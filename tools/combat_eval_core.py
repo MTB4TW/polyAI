@@ -26,10 +26,11 @@ POOL_ROOT_REL = "pol_env/Tribes/levels/phase2_pool_1v1"
 MANIFEST_REL = f"{POOL_ROOT_REL}/eval_manifest.json"
 EVAL_POOLS = ("eval_validation", "eval_test")
 TEST_POOLS = ("eval_test",)
-STOCHASTIC_POLICIES = ("ppo_sampled", "random_legal")
+STOCHASTIC_POLICIES = ("ppo_sampled", "random_legal", "simple_agent")
 ALL_POLICIES = ("ppo_argmax", "ppo_sampled", "random_legal")
-# Optional, not part of the canonical set: tactical search where it applies, otherwise ppo_argmax.
-OPTIONAL_POLICIES = ("ppo_search",)
+# Optional, not part of the canonical set: ppo_search (tactical search where it applies, otherwise ppo_argmax) and
+# simple_agent (diagnostic: SimpleAgent in our seat, restricted to the learner's legal actions).
+OPTIONAL_POLICIES = ("ppo_search", "simple_agent")
 OUTCOMES = ("win", "loss", "timeout")
 
 # A canonical combat evaluation: the full eval_validation pool, 5 replicates, seed 42, all three policies.

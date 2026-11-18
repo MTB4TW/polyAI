@@ -9,6 +9,11 @@ plays every map of the `eval_validation` pool (120 maps never used for training)
 from the checkpoint's environment version, and the checkpoint is checked against the environment before any
 game is played. Compare two evaluations map by map with `tools/compare_combat_evals.py`.
 
+`--opponent mcts|rhea` replaces SimpleAgent with the engine's MCTS or RHEA (2000 forward-model calls per move,
+planning on their own fogged view; `--opponent-budget`, `--opponent-full-information`). The opponent is part of the
+evaluation id and config, and `tools/compare_combat_evals.py` only pairs evaluations against the same opponent.
+Canonical against MCTS/RHEA means the usual settings plus the default budget and the fogged view.
+
 `eval_test` is held out: it needs `--pool eval_test --confirm-test` and must only be used when a person asks.
 """
 
@@ -52,6 +57,34 @@ DIAGNOSTICS = {  # episode field <- end-of-game info key (engine-side facts, not
     "warriors_ours": "combat_end_raw_units_WARRIOR_ours",
     "swordsmen_ours": "combat_end_raw_units_SWORDMAN_ours",
 }
+
+
+OPPONENTS = ("simple", "mcts", "rhea")
+SEARCH_OPPONENTS = ("mcts", "rhea")
+DEFAULT_SEARCH_BUDGET = 2000  # forward-model calls per move: the engine's AlgParams.num_fmcalls default
+OPPONENT_NAMES = {"simple": "SimpleAgent", "mcts": "MCTS", "rhea": "RHEA"}
+
+
+def opponent_label(opponent: str, budget: int, full_information: bool) -> str:
+    """Evaluation-id tag for the opponent: '' for SimpleAgent (ids unchanged), else e.g. 'mcts' or 'rhea_b500_full'."""
+    if opponent == "simple":
+        return ""
+    tag = opponent
+    if budget != DEFAULT_SEARCH_BUDGET:
+        tag += f"_b{budget}"
+    if full_information:
+        tag += "_full"
+    return tag
+
+
+def canonical_for_opponent(opponent: str, budget: int, full_information: bool, pool: str, n_maps: int, repeats: int,
+                           seed: int, policies, max_maps) -> bool:
+    """The usual rule (pool, maps, repeats, seed, three policies) for every opponent; for MCTS/RHEA also the default
+    budget and the fogged view (other settings are diagnostics)."""
+    base = is_canonical(pool, n_maps, repeats, seed, policies, max_maps)
+    if opponent == "simple":
+        return base
+    return base and budget == DEFAULT_SEARCH_BUDGET and not full_information
 
 
 def utc_now() -> str:
@@ -99,7 +132,50 @@ class SearchAssistedPolicy:
         return self.ppo.choose_action(obs, info)
 
 
+class SimpleAgentPolicy:
+    """simple_agent (diagnostic): the engine's SimpleAgent plays our seat (tribe 0) on the live state, seeded with the
+    policy seed, choosing among the learner's legal actions (no tech research or diplomacy, as for our models).
+    Baselines an opponent: how strong is MCTS/RHEA against the bot our models already beat?"""
+
+    name = "simple_agent"
+
+    def __init__(self, env, policy_seed):
+        self.env = env
+        java_env = env.tribes_env._env
+        jvm = env.tribes_env._gateway.jvm
+        self.agent = jvm.players.SimpleAgent(int(policy_seed) & 0x7FFFFFFFFFFFFFFF)
+        ids = jvm.java.util.ArrayList()
+        for i in range(2):  # combat maps are 1v1
+            ids.add(i)
+        self.agent.setPlayerIDs(0, ids)
+        self.java_env = java_env
+        self.fallbacks = 0
+
+    def choose_action(self, obs, info):
+        ids = np.asarray(info["legal_global_ids_padded"], dtype=np.int64).reshape(-1)
+        valid = np.asarray(info["legal_action_valid_mask"], dtype=bool).reshape(-1)
+        gs = self.java_env.getGameState()
+        acts = gs.getAllAvailableActions()
+        jvm = self.env.tribes_env._gateway.jvm
+        candidates = jvm.java.util.ArrayList()
+        by_raw = {}
+        for slot in np.flatnonzero(valid):  # SimpleAgent chooses among the learner's legal actions only
+            raw = self.env._current_legal_id_to_raw_index.get(int(ids[slot]))
+            if raw is not None and int(raw) not in by_raw:
+                by_raw[int(raw)] = (int(ids[slot]), int(slot))
+                candidates.add(acts.get(int(raw)))
+        action = self.agent.actAmong(gs, candidates) if candidates.size() else None
+        raw = int(acts.indexOf(action)) if action is not None else -1
+        if raw in by_raw:
+            return by_raw[raw]
+        self.fallbacks += 1  # never expected: the first legal slot
+        slot = int(np.flatnonzero(valid)[0])
+        return int(ids[slot]), slot
+
+
 def make_policy(name, agent, device, policy_seed, env=None, episode_seed=0):
+    if name == "simple_agent":
+        return SimpleAgentPolicy(env, policy_seed)
     if name == "ppo_search":
         return SearchAssistedPolicy(agent, device, env, episode_seed)
     if name == "ppo_argmax":
@@ -160,6 +236,12 @@ def parse_args():
     p.add_argument("--repeats-per-map", type=int, default=5)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--max-maps", type=int)
+    p.add_argument("--opponent", choices=OPPONENTS, default="simple",
+                   help="Scripted opponent: SimpleAgent (default, the canonical baseline), or the engine's MCTS / RHEA")
+    p.add_argument("--opponent-budget", type=int, default=DEFAULT_SEARCH_BUDGET,
+                   help="MCTS/RHEA: forward-model calls per move (reproducible, independent of node speed)")
+    p.add_argument("--opponent-full-information", action="store_true",
+                   help="MCTS/RHEA plan on the full state instead of their own fogged view (a harder, privileged test)")
     p.add_argument("--rules", default="tribes_2020", help="Without --model-path: POLYVISION_RULES to play")
     p.add_argument("--max-turns", type=int, default=20, help="Without --model-path: turn limit")
     p.add_argument("--device", default="cpu")
@@ -170,8 +252,8 @@ def parse_args():
     return p.parse_args()
 
 
-def print_summary(pool, n_maps, summary, paired, out_dir):
-    print("\n" + "=" * 72 + f"\nPOLYVISION COMBAT — {pool.upper()} EVALUATION ({n_maps} maps)\n" + "=" * 72)
+def print_summary(pool, n_maps, summary, paired, out_dir, opponent="SimpleAgent"):
+    print("\n" + "=" * 72 + f"\nPOLYVISION COMBAT — {pool.upper()} EVALUATION ({n_maps} maps) vs {opponent}\n" + "=" * 72)
     print(f"{'Policy':14s} {'Games':>6s} {'Win':>7s} {'95% CI':>16s} {'Loss':>7s} {'Timeout':>8s} {'Win turn':>9s}")
     for policy, v in summary.items():
         ci = v["win_rate_ci95"]
@@ -191,6 +273,11 @@ def main():
         raise SystemExit("Refusing the held-out eval_test pool without --confirm-test (evaluate it only when asked)")
     if args.repeats_per_map < 1 or (args.max_maps is not None and args.max_maps < 1):
         raise SystemExit("Replicate and map counts must be positive")
+    search = args.opponent in SEARCH_OPPONENTS
+    if not search and (args.opponent_budget != DEFAULT_SEARCH_BUDGET or args.opponent_full_information):
+        raise SystemExit("--opponent-budget / --opponent-full-information only apply to --opponent mcts|rhea")
+    if args.opponent_budget < 1:
+        raise SystemExit("--opponent-budget must be positive")
     policies = tuple(dict.fromkeys(args.policy or (ALL_POLICIES if args.model_path else ("random_legal",))))
     if any(p.startswith("ppo_") for p in policies) and not args.model_path:
         raise SystemExit("--model-path is required for the ppo_* policies")
@@ -200,9 +287,14 @@ def main():
     )
 
     manifest, maps, manifest_path = load_verified_pool(REPO_ROOT, args.pool, args.max_maps)
-    canonical = is_canonical(args.pool, len(maps), args.repeats_per_map, args.seed, policies, args.max_maps)
+    canonical = canonical_for_opponent(args.opponent, args.opponent_budget, args.opponent_full_information, args.pool,
+                                       len(maps), args.repeats_per_map, args.seed, policies, args.max_maps)
     label = "canonical" if canonical else "partial-diagnostic-noncanonical"
-    evaluation_id = args.evaluation_id or f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_combat_{args.pool}_{label}"
+    opp_tag = opponent_label(args.opponent, args.opponent_budget, args.opponent_full_information)
+    pool_tag = f"{args.pool}_{opp_tag}" if opp_tag else args.pool
+    evaluation_id = args.evaluation_id or f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_combat_{pool_tag}_{label}"
+    if opp_tag and opp_tag not in evaluation_id:
+        raise SystemExit(f"--evaluation-id must name the opponent ({opp_tag!r}), e.g. ..._combat_{pool_tag}_{label}")
     out_dir = args.output_root / evaluation_id
     if out_dir.exists():
         raise SystemExit(f"Output directory already exists: {out_dir}")
@@ -239,6 +331,13 @@ def main():
     env = TribesGymWrapper()
     agent, env_meta = None, None
     try:
+        java = env.tribes_env._env
+        if search:
+            java.setSearchOpponentBudget(int(args.opponent_budget))
+            java.setSearchOpponentFullInformation(bool(args.opponent_full_information))
+        java.setOpponentAgent(args.opponent, 0)  # reseeded with the episode seed at every reset
+        opponent_config = json.loads(str(java.opponentConfigJson()))
+        opponent_config.update({"name": OPPONENT_NAMES[args.opponent], "label": opp_tag or "simple"})
         if checkpoint_meta:
             env_meta = environment_compatibility_metadata(env, actor_mode=checkpoint_meta["actor_mode"],
                                                           max_legal_actions=checkpoint_meta["max_legal_actions"])
@@ -255,8 +354,14 @@ def main():
         for i, game in enumerate(schedule, 1):
             policy = make_policy(game.policy, agent, device, game.policy_seed, env, game.episode_seed)
             row = run_game(env, policy, game, args.max_decisions_per_game)
+            row["opponent"] = args.opponent
+            if search:
+                row["opponent_forced_end_turns"] = int(java.getSearchForcedEndTurns())
+                row["opponent_infeasible_actions"] = int(java.getSearchInfeasibleActions())
             if isinstance(policy, SearchAssistedPolicy):
                 row["search_moves"] = policy.search_moves
+            if isinstance(policy, SimpleAgentPolicy):
+                row["simple_agent_fallbacks"] = policy.fallbacks
             episodes.append(row)
             if args.progress_every and (i % args.progress_every == 0 or i == len(schedule)):
                 print(f"{game.policy}: {i}/{len(schedule)} games", flush=True)
@@ -275,12 +380,15 @@ def main():
             "pool": args.pool, "manifest_path": str(manifest_path.relative_to(REPO_ROOT)),
             "manifest_sha256": sha256_file(manifest_path), "evaluated_map_count": len(maps),
             "ordered_maps": [m.__dict__ for m in maps], "evaluation_seed": args.seed,
-            "repeats_per_map": args.repeats_per_map, "policies": list(policies), "opponent": "SimpleAgent (seeded by the episode seed)",
+            "repeats_per_map": args.repeats_per_map, "policies": list(policies),
+            "opponent": "SimpleAgent (seeded by the episode seed)" if not search else f"{OPPONENT_NAMES[args.opponent]} (seeded by the episode seed)",
+            "opponent_type": args.opponent, "opponent_config": opponent_config,
             "game_mode": "CAPITALS", "rules": rules, "fog_memory": bool(fog_memory), "max_turns": max_turns,
             "schedule_rules": "episode seed depends on map and replicate only, so every policy and evaluation with the same seed meets the same games; policy seed is policy-specific",
             "policy_semantics": {"ppo_argmax": "highest-logit valid slot", "ppo_sampled": "sampled from the policy with a per-game generator",
                                  "random_legal": "uniform over valid slots",
-                                 "ppo_search": "combat tactical search (depth 3, beam 8, fogged) where it beats stopping, else highest-logit slot"},
+                                 "ppo_search": "combat tactical search (depth 3, beam 8, fogged) where it beats stopping, else highest-logit slot",
+                                 "simple_agent": "diagnostic: the engine's SimpleAgent plays our seat on the live state (policy-seeded)"},
             "model_path": str(model_path) if model_path else None,
             "checkpoint_sha256": sha256_file(model_path) if model_path else None,
             "sidecar_sha256": sha256_file(sidecar) if sidecar else None,
@@ -290,7 +398,8 @@ def main():
         }
         full_summary = {"evaluation_schema_version": SCHEMA_VERSION, "evaluation_id": evaluation_id, "canonical": canonical,
                         "pool": args.pool, "rules": rules, "max_turns": max_turns,
-                        "primary_metric": "win rate against SimpleAgent (per-map mean over replicates, mean over maps)",
+                        "opponent_type": args.opponent, "opponent_config": opponent_config,
+                        "primary_metric": f"win rate against {OPPONENT_NAMES[args.opponent]} (per-map mean over replicates, mean over maps)",
                         "bootstrap": {"samples": 5000, "unit": "map"}, "policies": summary, "paired": paired}
         out_dir.mkdir(parents=True, exist_ok=False)
         (out_dir / "config.json").write_text(json.dumps(json_safe(config), indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -301,7 +410,7 @@ def main():
         (out_dir / "summary.json").write_text(json.dumps(json_safe(full_summary), indent=2, sort_keys=True) + "\n", encoding="utf-8")
         write_csv(out_dir / "summary.csv", [{"policy": p, **{k: v for k, v in s.items() if not isinstance(v, dict)}}
                                             for p, s in summary.items()])
-        print_summary(args.pool, len(maps), summary, paired, out_dir)
+        print_summary(args.pool, len(maps), summary, paired, out_dir, OPPONENT_NAMES[args.opponent])
     finally:
         env.close()
 

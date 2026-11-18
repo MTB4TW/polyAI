@@ -2,6 +2,76 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Combat_Eval_MCTS_RHEA_Opponents-073] - (2026-11-18)
+
+### Problem
+- The 4M seat-swap league model beats SimpleAgent in 600/600 canonical games, so the combat evaluation no longer
+  measures progress. The engine ships MCTS (`players/mcts`) and RHEA (`players/rhea`), but
+  `PythonEnv.setOpponentAgent` only knew `simple`, `random` and `donothing`.
+
+### Scope (evaluation only; training, Phase 1 and the default SimpleAgent evaluation unchanged)
+- Java, `PythonEnv`:
+  - `setOpponentAgent("mcts"|"rhea", seed)` builds them as `Run.getAgent` does with `tournament.json`: DIFF
+    heuristic, budget `STOP_FMCALLS` with the engine default of 2000 forward-model calls per move (reproducible,
+    independent of node speed; `setSearchOpponentBudget(n)`), search depth 20, MCTS without rollouts and with
+    `PRIORITIZE_ROOT`, RHEA population 1. Agent seeded with the episode seed.
+  - Their turns go through a new `playSearchOpponentTurn`, which plays them the way `core.game.Game` does:
+    player ids set (PythonEnv never set them, so a search would have evaluated tribe 0's position), and each
+    action chosen on a fresh copy of the state: `gs.copy(tribe)` by default, the fogged view (unseen tiles are FOG,
+    unseen enemy units and cities removed). `setSearchOpponentFullInformation(true)` gives the full state instead
+    (a privileged, harder setting; diagnostic only). For comparison, SimpleAgent is handed the live, unfogged state,
+    as it always has been. A turn ends when no unit or city has an action left. After 100 actions it is ended for
+    the bot (counted in `getSearchForcedEndTurns`). An action that is not feasible in the real state becomes
+    END_TURN (counted in `getSearchInfeasibleActions`). Both counts were 0 in every game below.
+  - Reproducibility: `GameState.copy` used an unseeded `new Random()` for every copy, and moves, pushes and
+    exploring draw from it, so a search could play differently on the same seed. `GameState.setCopyRandomSource`
+    (package-private) seeds every copy, and copies of copies, from one source. PythonEnv sets it only on the
+    search opponent's view, so the live game and every other copy are unchanged. Same seed → identical games
+    (tested).
+  - `opponentConfigJson()` describes the opponent (agent, heuristic, budget, visibility, seeding) for configs.
+- `SimpleAgent.actAmong(gs, candidates)`: `act()` restricted to a candidate list (`act` now calls it with every
+  available action; same scoring and RNG use, tested equal).
+- `tools/evaluate_combat.py`: `--opponent {simple,mcts,rhea}` (default simple), `--opponent-budget`,
+  `--opponent-full-information`. The opponent goes into the evaluation id (`..._combat_eval_validation_mcts_canonical`,
+  `_rhea_b500_full_...` for non-default settings; a custom `--evaluation-id` must contain it), into config and summary
+  (`opponent_type`, `opponent_config`), and into every episode (`opponent`, and for search opponents the forced-end
+  and infeasible counts). Canonical against MCTS/RHEA = the usual rule (120 maps, 5 repeats, seed 42, three
+  policies) plus the default budget and the fogged view. With `--opponent simple` ids, schedules and outcomes are
+  as before.
+- New optional, non-canonical policy `simple_agent`: SimpleAgent plays our seat, choosing among the learner's legal
+  actions (no tech research or diplomacy, as for our models). It shows how strong an opponent is.
+- `tools/compare_combat_evals.py` refuses to pair evaluations against different opponents (type, budget or
+  visibility); evaluations written before this change count as SimpleAgent.
+- `cluster/eval_combat_farmshare.sbatch`: `OPPONENT=simple|mcts|rhea`, optional `OPPONENT_BUDGET`.
+
+### Cost (Mac, M-series, one process per run, 2026-11-18)
+- About 15 µs per forward-model call: 2000 calls ≈ 30 ms per move. Seconds per game, league model (ppo_argmax /
+  ppo_sampled / random_legal): SimpleAgent 0.21 / 0.19 / 0.24, MCTS 0.38 / 0.41 / 1.36, RHEA 0.56 / 0.49 / 2.23.
+  The model wins by turn ~8, so its games are short. A canonical MCTS or RHEA evaluation (1800 games) takes about
+  20-30 minutes on the Mac. Budget 20000 is about 10x slower per opponent move.
+
+### Validation (all diagnostics, NOT canonical: first 10 eval_validation maps, seed 42)
+- 5 repeats per map, default budget, fogged. Win rates of each policy (tribe 0) against the opponent:
+
+  | Our seat                        | vs SimpleAgent | vs MCTS | vs RHEA |
+  |---------------------------------|----------------|---------|---------|
+  | league 4M, ppo_argmax           | 50/50          | 50/50   | 50/50   |
+  | league 4M, ppo_sampled          | 49/50          | 50/50   | 50/50   |
+  | random_legal                    | 1/50           | 2/50    | 1/50    |
+  | simple_agent (SimpleAgent)      | 19/50          | 20/50   | 27/50   |
+
+  Losses of random_legal: 8/50 vs SimpleAgent, 2/50 vs MCTS, 0/50 vs RHEA.
+- 2 repeats per map, ppo_argmax / simple_agent: MCTS budget 20000 20/20 / 9/20, RHEA budget 20000 20/20 / 15/20,
+  MCTS full information 20/20 / 5/20, RHEA full information 20/20 / 9/20.
+- So with the 20-turn CAPITALS setup, MCTS and RHEA are not stronger than SimpleAgent. SimpleAgent in our seat wins
+  as often or more often against them, and random play loses less to them. A 10x budget or full information does
+  not change that. Their DIFF heuristic scores the whole position (score, units, cities), not the capital race.
+- `tools/tests/test_combat_search_opponents.py`: id labels, the canonical rule, compare refusing different
+  opponents (legacy configs pair as SimpleAgent); live engine: MCTS and RHEA finish games with no forced or
+  infeasible moves and reproduce the same game from the same seed; SimpleAgent unchanged; `actAmong` = `act`.
+  `tools/run_core_ci_checks.py` passes, and so do the live-engine `test_combat_eval`, `_seat_swap`, `_h2h` and
+  `_integration` tests.
+
 ## [Phase2-Combat_League_Seat_Swap-072] - (2026-11-16)
 
 ### Problem
