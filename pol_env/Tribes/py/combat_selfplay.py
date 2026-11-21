@@ -26,6 +26,10 @@ Settings (environment variables, read by the wrapper in combat mode):
                                               rules instead of the run's (default 0)
   POLYVISION_COMBAT_LEAGUE_SWAP_PROB          share of games where the learner plays tribe 1 (moves second, the
                                               opponent's usual tribe and start) and the opponent tribe 0 (default 0)
+  POLYVISION_COMBAT_LEAGUE_SCRIPTED           a fixed Java opponent beside SimpleAgent, e.g. "polyfish" (greedy port
+                                              of HenBOMB/polyfish's move scorer); unset (default): none
+  POLYVISION_COMBAT_LEAGUE_SCRIPTED_PROB      share of games against it (default 0.25 when SCRIPTED is set); drawn
+                                              first, then SIMPLE_PROB and the snapshots share the remaining games
 
 Seat swap: in a swapped game Java's controlled tribe is 1 (`PythonEnv.setControlledTribe`), the opponent moves
 first, and `TribesGymEnv` relabels every observation, legal action, score and combat state so the learner still
@@ -45,6 +49,19 @@ import numpy as np
 
 EXTERNAL_OPPONENT = "external"
 SIMPLE_OPPONENT = "simple"
+# Java opponents the league can add beside SimpleAgent (POLYVISION_COMBAT_LEAGUE_SCRIPTED); PythonEnv.setOpponentAgent names.
+SCRIPTED_OPPONENTS = ("polyfish",)
+# League labels that are fixed scripted opponents, not snapshots (no PFSP weight).
+FIXED_LABELS = (SIMPLE_OPPONENT,) + SCRIPTED_OPPONENTS
+
+
+class ScriptedOpponent:
+    """A fixed Java opponent picked by the league (no snapshot): PythonEnv.setOpponentAgent(name) plays it."""
+
+    path = None
+
+    def __init__(self, name: str):
+        self.name = name
 # Wrapper attributes shared (not copied) by the opponent view: the Java bridge, the catalog and large constants.
 _SHARED_ATTRS = {"tribes_env", "_catalog", "observation_space", "action_space", "_level_pool"}
 
@@ -373,6 +390,13 @@ class CombatLeague:
             raise ValueError("POLYVISION_COMBAT_LEAGUE_SIMPLE_PROB must be between 0 and 1")
         if not 0.0 <= self.swap_prob <= 1.0:
             raise ValueError("POLYVISION_COMBAT_LEAGUE_SWAP_PROB must be between 0 and 1")
+        scripted = str(environ.get("POLYVISION_COMBAT_LEAGUE_SCRIPTED", "") or "").strip().lower()
+        if scripted and scripted not in SCRIPTED_OPPONENTS:
+            raise ValueError(f"POLYVISION_COMBAT_LEAGUE_SCRIPTED must be one of {SCRIPTED_OPPONENTS} (got {scripted!r})")
+        self.scripted = ScriptedOpponent(scripted) if scripted else None
+        self.scripted_prob = float(environ.get("POLYVISION_COMBAT_LEAGUE_SCRIPTED_PROB", "0.25")) if scripted else 0.0
+        if not 0.0 <= self.scripted_prob <= 1.0:
+            raise ValueError("POLYVISION_COMBAT_LEAGUE_SCRIPTED_PROB must be between 0 and 1")
         self.rng = rng if rng is not None else np.random.default_rng()
         self.stats: Dict[str, List[int]] = {}   # path -> [games, learner wins]
         self.loaded: Dict[str, SnapshotOpponent] = {}
@@ -407,11 +431,14 @@ class CombatLeague:
         w = np.asarray(w, dtype=np.float64)
         return w / w.sum() if w.sum() > 0 else np.full(len(paths), 1.0 / max(1, len(paths)))
 
-    def choose(self, wrapper) -> Optional[SnapshotOpponent]:
-        """None = SimpleAgent; otherwise a loaded snapshot for this game."""
+    def choose(self, wrapper):
+        """None = SimpleAgent; a ScriptedOpponent (POLYVISION_COMBAT_LEAGUE_SCRIPTED); otherwise a loaded snapshot.
+        Without a scripted opponent the random stream is the same as before it existed."""
         if self._games_since_refresh >= self.refresh_every:
             self.refresh()
         self._games_since_refresh += 1
+        if self.scripted is not None and self.rng.random() < self.scripted_prob:
+            return self.scripted
         if not self.pool or self.rng.random() < self.simple_prob:
             return None
         while self.pool:
@@ -515,14 +542,15 @@ class LeagueStatsTracker:
             s = seats.setdefault(seat, [0, 0])
             s[0] += 1
             s[1] += won
-        snap_games = sum(g for lab, (g, _) in games.items() if lab != "simple")
-        weights = {lab: (1.0 - (w + 1.0) / (g + 2.0)) ** self.power for lab, (g, w) in games.items() if lab != "simple"}
+        snap_games = sum(g for lab, (g, _) in games.items() if lab not in FIXED_LABELS)
+        weights = {lab: (1.0 - (w + 1.0) / (g + 2.0)) ** self.power for lab, (g, w) in games.items()
+                   if lab not in FIXED_LABELS}
         wsum = sum(weights.values())
         for label, (g, w) in games.items():
             key = label.replace(" ", "_")
             out[f"league/pick_share/{key}"] = g / n
             out[f"league/win_rate/{key}"] = w / g
-            if label != "simple" and snap_games:
+            if label not in FIXED_LABELS and snap_games:
                 out[f"league/snapshot_pick_share/{key}"] = g / snap_games
                 if wsum > 0:
                     out[f"league/pfsp_weight/{key}"] = weights[label] / wsum

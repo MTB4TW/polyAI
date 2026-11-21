@@ -207,11 +207,14 @@ public class PythonEnv {
             p.FORCE_TURN_END = p.INDIVIDUAL_LENGTH + 1;
             p.POP_SIZE = RHEA_POP_SIZE;
             this.opponentAgent = new players.rhea.RHEAAgent(seed, p);
+        } else if ("polyfish".equalsIgnoreCase(type)) {
+            // Greedy port of polyfish's move scorer (players.PolyfishAgent); plays its own fogged view like MCTS/RHEA.
+            this.opponentAgent = new players.PolyfishAgent(seed);
         } else {
             this.opponentAgent = null;
         }
         // Copies the search makes draw their randomness from here, so its games are reproducible from the seed.
-        this.searchCopySource = isSearchOpponent() ? new Random(seed * 0x9E3779B97F4A7C15L + 0x5DEECE66DL) : null;
+        this.searchCopySource = playsOwnView() ? new Random(seed * 0x9E3779B97F4A7C15L + 0x5DEECE66DL) : null;
         this.searchForcedEndTurns = 0;
         this.searchInfeasibleActions = 0;
     }
@@ -219,6 +222,14 @@ public class PythonEnv {
     /** The opponent is a forward-model search (MCTS or RHEA). */
     public boolean isSearchOpponent() {
         return "mcts".equalsIgnoreCase(opponentType) || "rhea".equalsIgnoreCase(opponentType);
+    }
+
+    /**
+     * The opponent acts on its own copy of the state, fogged for its tribe unless full information is on, refreshed
+     * after every action (MCTS, RHEA and polyfish). SimpleAgent and the others act on the live state.
+     */
+    public boolean playsOwnView() {
+        return isSearchOpponent() || "polyfish".equalsIgnoreCase(opponentType);
     }
 
     /** Forward-model calls per move for search opponents; takes effect at the next setOpponentAgent/initFromLevel. */
@@ -258,6 +269,16 @@ public class PythonEnv {
             o.put("individual_length", SEARCH_DEPTH);
             o.put("population_size", RHEA_POP_SIZE);
             o.put("mutation_rate", d.MUTATION_RATE);
+        } else if ("polyfish".equalsIgnoreCase(opponentType)) {
+            o.put("agent", "players.PolyfishAgent");
+            o.put("scorer", "players.heuristics.PolyfishScorer (port of HenBOMB/polyfish score_move, Apache-2.0)");
+            o.put("turn", "greedy argmax per action, seeded tie-break; turn ends when no action scores above END_TURN (0)");
+            o.put("full_information", searchFullInformation);
+            o.put("observation", searchFullInformation
+                    ? "full state copy (sees every unit and tile)"
+                    : "fogged copy gs.copy(tribe): unseen tiles are FOG and unseen enemy units/cities are removed, as core.game.Game gives agents");
+            o.put("max_actions_per_turn", SEARCH_MAX_ACTIONS_PER_TURN);
+            o.put("seeding", "agent seeded with the episode seed; state copies seeded from it");
         } else if ("simple".equalsIgnoreCase(opponentType)) {
             o.put("agent", "players.SimpleAgent");
             o.put("observation", "full live state (PythonEnv passes the game state itself)");
@@ -830,7 +851,7 @@ public class PythonEnv {
      */
     public void playOpponentTurn() {
         if (opponentAgent == null) return;
-        if (isSearchOpponent()) {
+        if (playsOwnView()) {
             playSearchOpponentTurn();
             return;
         }
@@ -849,7 +870,7 @@ public class PythonEnv {
     }
 
     /**
-     * MCTS/RHEA turn, as core.game.Game plays an agent: it acts on a copy of the state (fogged for its tribe unless
+     * MCTS/RHEA/polyfish turn, as core.game.Game plays an agent: it acts on a copy of the state (fogged for its tribe unless
      * full information is on) refreshed after every action, with its player id set; after
      * SEARCH_MAX_ACTIONS_PER_TURN actions, or when no unit or city has an action left, the turn ends.
      */

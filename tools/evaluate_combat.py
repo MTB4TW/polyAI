@@ -14,6 +14,10 @@ planning on their own fogged view; `--opponent-budget`, `--opponent-full-informa
 evaluation id and config, and `tools/compare_combat_evals.py` only pairs evaluations against the same opponent.
 Canonical against MCTS/RHEA means the usual settings plus the default budget and the fogged view.
 
+`--opponent polyfish` plays a greedy port of the polyfish move scorer (players.PolyfishAgent; HenBOMB/polyfish,
+Apache-2.0) on its own fogged view, like MCTS/RHEA but with no search budget. Canonical means the usual settings and
+the fogged view.
+
 `eval_test` is held out: it needs `--pool eval_test --confirm-test` and must only be used when a person asks.
 """
 
@@ -86,10 +90,12 @@ def assert_evaluation_environment(env) -> None:
         raise SystemExit("Combat evaluation must not export privileged observations (POLYVISION_PRIVILEGED_OBS)")
 
 
-OPPONENTS = ("simple", "mcts", "rhea")
+OPPONENTS = ("simple", "mcts", "rhea", "polyfish")
 SEARCH_OPPONENTS = ("mcts", "rhea")
+# Opponents that act on their own (fogged unless full information) copy of the state: PythonEnv.playsOwnView().
+VIEW_OPPONENTS = SEARCH_OPPONENTS + ("polyfish",)
 DEFAULT_SEARCH_BUDGET = 2000  # forward-model calls per move: the engine's AlgParams.num_fmcalls default
-OPPONENT_NAMES = {"simple": "SimpleAgent", "mcts": "MCTS", "rhea": "RHEA"}
+OPPONENT_NAMES = {"simple": "SimpleAgent", "mcts": "MCTS", "rhea": "RHEA", "polyfish": "Polyfish"}
 
 
 def opponent_label(opponent: str, budget: int, full_information: bool) -> str:
@@ -107,10 +113,12 @@ def opponent_label(opponent: str, budget: int, full_information: bool) -> str:
 def canonical_for_opponent(opponent: str, budget: int, full_information: bool, pool: str, n_maps: int, repeats: int,
                            seed: int, policies, max_maps) -> bool:
     """The usual rule (pool, maps, repeats, seed, three policies) for every opponent; for MCTS/RHEA also the default
-    budget and the fogged view (other settings are diagnostics)."""
+    budget and the fogged view, for polyfish the fogged view (other settings are diagnostics)."""
     base = is_canonical(pool, n_maps, repeats, seed, policies, max_maps)
     if opponent == "simple":
         return base
+    if opponent == "polyfish":
+        return base and not full_information
     return base and budget == DEFAULT_SEARCH_BUDGET and not full_information
 
 
@@ -170,7 +178,7 @@ class SimpleAgentPolicy:
         self.env = env
         java_env = env.tribes_env._env
         jvm = env.tribes_env._gateway.jvm
-        self.agent = jvm.players.SimpleAgent(int(policy_seed) & 0x7FFFFFFFFFFFFFFF)
+        self.agent = self.make_agent(jvm, int(policy_seed) & 0x7FFFFFFFFFFFFFFF)
         ids = jvm.java.util.ArrayList()
         for i in range(2):  # combat maps are 1v1
             ids.add(i)
@@ -199,10 +207,27 @@ class SimpleAgentPolicy:
         slot = int(np.flatnonzero(valid)[0])
         return int(ids[slot]), slot
 
+    @staticmethod
+    def make_agent(jvm, seed):
+        return jvm.players.SimpleAgent(seed)
+
+
+class PolyfishAgentPolicy(SimpleAgentPolicy):
+    """polyfish_agent (diagnostic): the polyfish port (players.PolyfishAgent) plays our seat on the live state, seeded
+    with the policy seed, among the learner's legal actions (as simple_agent). Its scorer reads only explored tiles."""
+
+    name = "polyfish_agent"
+
+    @staticmethod
+    def make_agent(jvm, seed):
+        return jvm.players.PolyfishAgent(seed)
+
 
 def make_policy(name, agent, device, policy_seed, env=None, episode_seed=0):
     if name == "simple_agent":
         return SimpleAgentPolicy(env, policy_seed)
+    if name == "polyfish_agent":
+        return PolyfishAgentPolicy(env, policy_seed)
     if name == "ppo_search":
         return SearchAssistedPolicy(agent, device, env, episode_seed)
     if name == "ppo_argmax":
@@ -264,11 +289,12 @@ def parse_args():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--max-maps", type=int)
     p.add_argument("--opponent", choices=OPPONENTS, default="simple",
-                   help="Scripted opponent: SimpleAgent (default, the canonical baseline), or the engine's MCTS / RHEA")
+                   help="Scripted opponent: SimpleAgent (default, the canonical baseline), the engine's MCTS / RHEA, or "
+                        "polyfish (greedy port of HenBOMB/polyfish's move scorer)")
     p.add_argument("--opponent-budget", type=int, default=DEFAULT_SEARCH_BUDGET,
                    help="MCTS/RHEA: forward-model calls per move (reproducible, independent of node speed)")
     p.add_argument("--opponent-full-information", action="store_true",
-                   help="MCTS/RHEA plan on the full state instead of their own fogged view (a harder, privileged test)")
+                   help="MCTS/RHEA/polyfish act on the full state instead of their own fogged view (a privileged test)")
     p.add_argument("--rules", default="tribes_2020", help="Without --model-path: POLYVISION_RULES to play")
     p.add_argument("--max-turns", type=int, default=20, help="Without --model-path: turn limit")
     p.add_argument("--rules-off", default=None,
@@ -305,8 +331,11 @@ def main():
     if args.repeats_per_map < 1 or (args.max_maps is not None and args.max_maps < 1):
         raise SystemExit("Replicate and map counts must be positive")
     search = args.opponent in SEARCH_OPPONENTS
-    if not search and (args.opponent_budget != DEFAULT_SEARCH_BUDGET or args.opponent_full_information):
-        raise SystemExit("--opponent-budget / --opponent-full-information only apply to --opponent mcts|rhea")
+    own_view = args.opponent in VIEW_OPPONENTS
+    if not search and args.opponent_budget != DEFAULT_SEARCH_BUDGET:
+        raise SystemExit("--opponent-budget only applies to --opponent mcts|rhea")
+    if not own_view and args.opponent_full_information:
+        raise SystemExit("--opponent-full-information only applies to --opponent mcts|rhea|polyfish")
     if args.opponent_budget < 1:
         raise SystemExit("--opponent-budget must be positive")
     policies = tuple(dict.fromkeys(args.policy or (ALL_POLICIES if args.model_path else ("random_legal",))))
@@ -385,6 +414,7 @@ def main():
         java = env.tribes_env._env
         if search:
             java.setSearchOpponentBudget(int(args.opponent_budget))
+        if own_view:
             java.setSearchOpponentFullInformation(bool(args.opponent_full_information))
         java.setOpponentAgent(args.opponent, 0)  # reseeded with the episode seed at every reset
         opponent_config = json.loads(str(java.opponentConfigJson()))
@@ -409,13 +439,13 @@ def main():
             policy = make_policy(game.policy, agent, device, game.policy_seed, env, game.episode_seed)
             row = run_game(env, policy, game, args.max_decisions_per_game)
             row["opponent"] = args.opponent
-            if search:
+            if own_view:
                 row["opponent_forced_end_turns"] = int(java.getSearchForcedEndTurns())
                 row["opponent_infeasible_actions"] = int(java.getSearchInfeasibleActions())
             if isinstance(policy, SearchAssistedPolicy):
                 row["search_moves"] = policy.search_moves
             if isinstance(policy, SimpleAgentPolicy):
-                row["simple_agent_fallbacks"] = policy.fallbacks
+                row[f"{policy.name}_fallbacks"] = policy.fallbacks
             episodes.append(row)
             if args.progress_every and (i % args.progress_every == 0 or i == len(schedule)):
                 print(f"{game.policy}: {i}/{len(schedule)} games", flush=True)
@@ -435,7 +465,7 @@ def main():
             "manifest_sha256": sha256_file(manifest_path), "evaluated_map_count": len(maps),
             "ordered_maps": [m.__dict__ for m in maps], "evaluation_seed": args.seed,
             "repeats_per_map": args.repeats_per_map, "policies": list(policies),
-            "opponent": "SimpleAgent (seeded by the episode seed)" if not search else f"{OPPONENT_NAMES[args.opponent]} (seeded by the episode seed)",
+            "opponent": f"{OPPONENT_NAMES[args.opponent]} (seeded by the episode seed)",
             "opponent_type": args.opponent, "opponent_config": opponent_config,
             "game_mode": "CAPITALS", "rules": rules, "fog_memory": bool(fog_memory), "max_turns": max_turns,
             "wrapper_rules_off": sorted(rules_off), "wrapper_rules_override": bool(rules_override),
@@ -443,7 +473,8 @@ def main():
             "policy_semantics": {"ppo_argmax": "highest-logit valid slot", "ppo_sampled": "sampled from the policy with a per-game generator",
                                  "random_legal": "uniform over valid slots",
                                  "ppo_search": "combat tactical search (depth 3, beam 8, fogged) where it beats stopping, else highest-logit slot",
-                                 "simple_agent": "diagnostic: the engine's SimpleAgent plays our seat on the live state (policy-seeded)"},
+                                 "simple_agent": "diagnostic: the engine's SimpleAgent plays our seat on the live state (policy-seeded)",
+                                 "polyfish_agent": "diagnostic: the polyfish port plays our seat on the live state (policy-seeded)"},
             "model_path": str(model_path) if model_path else None,
             "checkpoint_sha256": sha256_file(model_path) if model_path else None,
             "sidecar_sha256": sha256_file(sidecar) if sidecar else None,

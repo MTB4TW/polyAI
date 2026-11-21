@@ -1031,6 +1031,10 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             from pol_env.Tribes.py.combat_selfplay import CombatLeague
 
             league = CombatLeague(loader=lambda path, _w: load_snapshot(path, self.encoder))
+        if league is not None and getattr(league, "scripted", None) is not None:
+            # POLYVISION_COMBAT_LEAGUE_SCRIPTED names a Tribes Java opponent (PythonEnv.setOpponentAgent).
+            raise ValueError("POLYVISION_COMBAT_LEAGUE_SCRIPTED is a Tribes-engine opponent; "
+                             "it is not available with POLYVISION_ENGINE=polybots")
         self.league = league
         self._meta = self.encoder.info_metadata()
         self._rng = np.random.default_rng()

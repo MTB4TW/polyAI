@@ -24,6 +24,7 @@
 #   sbatch cluster/eval_combat_farmshare.sbatch
 # OPPONENT_BUDGET=N (forward-model calls per move) gives a non-canonical diagnostic. 06:00 covers all three
 # opponents (measured on a Mac, 2026-11-18: about 1-2.5 s per game against MCTS/RHEA, 1800 games).
+# OPPONENT=polyfish: the greedy port of HenBOMB/polyfish's move scorer (fogged view, no budget).
 #
 # The held-out eval_test pool is refused here on purpose; run it by hand with --confirm-test, and only when a
 # person asks. No partition is set, so SLURM uses the cluster default; override with -p.
@@ -59,8 +60,8 @@ export PYTHONUNBUFFERED="1"
 EVAL_ARGS=(--model-path "$MODEL_PATH" --pool eval_validation --repeats-per-map 5 --seed 42)
 OPPONENT="${OPPONENT:-simple}"
 case "$OPPONENT" in
-    simple|mcts|rhea) ;;
-    *) echo "OPPONENT must be simple, mcts or rhea (got $OPPONENT)" >&2; exit 1 ;;
+    simple|mcts|rhea|polyfish) ;;
+    *) echo "OPPONENT must be simple, mcts, rhea or polyfish (got $OPPONENT)" >&2; exit 1 ;;
 esac
 EVAL_ARGS+=(--opponent "$OPPONENT")
 if [ -n "${OPPONENT_BUDGET:-}" ]; then

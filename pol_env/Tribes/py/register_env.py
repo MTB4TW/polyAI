@@ -5885,15 +5885,17 @@ class TribesGymWrapper(gym.Env):
         (tribe 0, or tribe 1 with probability POLYVISION_COMBAT_LEAGUE_SWAP_PROB; the opponent takes the other)."""
         if self._combat_league is None or self._catalog is None:
             return
-        from pol_env.Tribes.py.combat_selfplay import EXTERNAL_OPPONENT, SIMPLE_OPPONENT, OpponentView, play_external_turn
+        from pol_env.Tribes.py.combat_selfplay import (EXTERNAL_OPPONENT, SIMPLE_OPPONENT, OpponentView,
+                                                       ScriptedOpponent, play_external_turn)
 
         opponent = self._combat_league.choose(self)
         self._combat_opponent = opponent
         self.tribes_env.learner_seat = self._combat_league.choose_seat()
         java = self.tribes_env._env
         self._combat_opponent_own_rules = False
-        if opponent is None:
-            java.setOpponentAgent(SIMPLE_OPPONENT, 0)  # reseeded with the episode seed by the reset
+        if opponent is None or isinstance(opponent, ScriptedOpponent):
+            # SimpleAgent, or a fixed Java opponent (POLYVISION_COMBAT_LEAGUE_SCRIPTED); reseeded by the reset.
+            java.setOpponentAgent(SIMPLE_OPPONENT if opponent is None else opponent.name, 0)
             self.tribes_env.opponent_turn_hook = None
             return
         opponent.reseed(int(self._last_reset_seed or 0) * 31 + 7)
@@ -5916,11 +5918,15 @@ class TribesGymWrapper(gym.Env):
         """End-of-game opponent facts; with a league, also records the result for snapshot sampling."""
         if self._combat_league is None:
             return {}
-        snapshot = self._combat_opponent
+        from pol_env.Tribes.py.combat_selfplay import ScriptedOpponent
+
+        opponent = self._combat_opponent
+        scripted = opponent if isinstance(opponent, ScriptedOpponent) else None
+        snapshot = None if scripted is not None else opponent
         won = float(outcome == "win")
         seat = int(getattr(self.tribes_env, "learner_seat", 0))
         self._combat_league.record(snapshot.path if snapshot is not None else None, outcome == "win")
-        kind = "snapshot" if snapshot is not None else "simple"
+        kind = "snapshot" if snapshot is not None else (scripted.name if scripted is not None else "simple")
         info = {"combat_end_raw_opponent_snapshot": float(snapshot is not None),
                 "combat_end_raw_league_pool_size": float(len(self._combat_league.pool)),
                 "combat_end_raw_learner_seat": float(seat),
@@ -5929,9 +5935,10 @@ class TribesGymWrapper(gym.Env):
                 f"combat_end_raw_win_vs_{kind}_seat{seat}": won,
                 "combat_end_raw_opponent_own_rules": float(bool(getattr(self, "_combat_opponent_own_rules", False))),
                 # Per-opponent picks and results, aggregated over env workers by ppo.py (league/...); games where
-                # the snapshot kept its own wrapper rules are listed separately.
-                "combat_league_opponent": self._combat_league.label(snapshot.path if snapshot is not None else None)
-                + ("@own_rules" if getattr(self, "_combat_opponent_own_rules", False) else ""),
+                # the snapshot kept its own wrapper rules are listed separately; a scripted opponent goes by its name.
+                "combat_league_opponent": (scripted.name if scripted is not None else
+                                           self._combat_league.label(snapshot.path if snapshot is not None else None)
+                                           + ("@own_rules" if getattr(self, "_combat_opponent_own_rules", False) else "")),
                 "combat_league_learner_won": won}
         return info
 
