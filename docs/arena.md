@@ -55,6 +55,8 @@ export POLYBOTS_ARENA_TOKEN=...   # paste it in the shell only
 | improvement 1 (city) whose tile is ruled by itself, owner > 0 | CITY terrain + a city record (level, capital, walls, population for our own cities, production = level + 1 if capital) |
 | improvement 1 otherwise (unowned, or inside someone's borders) | VILLAGE terrain |
 | improvement 2 (ruin) | RUINS resource |
+| farm, windmill, port, lumber hut, sawmill, temples, mine, forge, market | building channels (the market stands in for our Customs House) |
+| resource 1 game, 2 crop, 3 fish, 4 whale, 5 metal, 6 fruit | ANIMAL, CROPS, FISH, WHALES, ORE, FRUIT |
 | `ruling_city` of owned tiles | `cityID` territory plane |
 | `unit_*` planes | unit records: type, owner, health (both games show 10 for a full warrior), veteran, kills, moved/attacked status, home city (our own units) |
 | `scalars`: viewer, turn, stars | we are tribe 0, the other seat tribe 1; stars; tick = turns we have ended |
@@ -70,35 +72,53 @@ export POLYBOTS_ARENA_TOKEN=...   # paste it in the shell only
 | Research (tech we have) | RESEARCH_TECH |
 | Recover, Promote, ExamineRuins | RECOVER, MAKE_VETERAN, EXAMINE |
 | CityReward | LEVEL_UP (the reward told apart by the pair offered) |
-| Build costing at most 2 stars on fruit, game or fish | RESOURCE_GATHERING |
-| everything else (Build of farms, mines, ports, temples...; Disband, Destroy, Upgrade, Disembark, peace and embassy moves, tribe abilities, Resign, EndMatch) | not offered to the policy |
+| Build of hunting (9), harvest fruit (15), fishing (7) | RESOURCE_GATHERING (animal, fruit, fish) |
+| Build of a building we have (farm, mine, lumber hut, ...) | BUILD |
+| everything else (Build of monuments, roads, bridges, forest actions, tribe improvements; Disband, Destroy, Upgrade, Disembark, peace and embassy moves, tribe abilities, Resign, EndMatch) | not offered to the policy |
 
 The env's own action filter then applies as in training (for example, with fewer than 2 cities a village capture
 is held back from the policy and played when it ends its turn; the bot does the same). If a turn cannot be encoded,
 a heuristic plays it: capture, else an attack the preview says kills without losing the attacker, else end turn.
-The bot never resigns, and ends any turn that reaches 200 of our moves.
+The heuristic also answers what the policy is never asked: it declines a peace request (the arena offers only
+the two answers then) and confirms EndMatch when a game is over. The bot never resigns, and ends any turn that
+reaches 200 of our moves.
 
-## Ids: confirmed and assumed
+## Ids
 
-The game's numeric ids for unit kinds, techs, resources, improvements and city rewards come from the game's rule
-data, which neither the arena nor polybots-engine publishes. The ids that polybots-engine's source names as
-constants are **confirmed**; the rest are **assumed** from the game's enum order:
+The game's numeric ids for terrain, unit kinds, techs, resources and improvements are the `idx` fields of the
+game's rule data for rules version 28 (`GameLogicData28`, the asset polybots-engine reads for build 2.18). Neither
+the arena nor polybots-engine publishes it; the tables in `tools/arena_bot.py` are read from the copy bundled with
+[Kenzim/polytopia-sim](https://github.com/Kenzim/polytopia-sim) (`data/rules/v28.json`, commit `a272e23`), and are
+**confirmed** three ways:
 
-| Table | Confirmed | Assumed |
-|---|---|---|
-| terrain | all 8 | - |
-| units | 2 warrior, 12 giant, 37 dagger, 38 cloak | 3 rider, 4 knight, 5 defender, 8 catapult, 9 archer, 10 mind bender, 11 swordsman |
-| improvements | 1 city, 2 ruin | - (no others are used) |
-| resources | 4 whale/fish | 1 game, 2 fruit, 3 crop, 6 metal |
-| techs | none | all (`TECH_TO_OURS`) |
-| city rewards | 1 city wall, 2 park, 6 super unit | the other five, from the pair a city is offered |
-| tribes | 2-17 (arena README) | - |
+- every constant polybots-engine's source names agrees (city 1, ruin 2, road 3, ice bank 34, fungi 37,
+  lighthouse 47, bridge 48; warrior 2, giant 12, dagger 37, cloak 38, pirate 40, transport ship 43, juggernaut 45;
+  whale 4, starfish 8);
+- 215 arena games the bot recorded (22,954 turns, all 16 tribes): every game's first turn shows exactly the
+  tribe's starting techs and starting unit from the rule data; Train prices match the units (warrior 2, rider,
+  archer and defender 3, swordsman and mind bender 5); and every harvest Build sits on its resource (harvest
+  fruit on fruit, farm on crop, fishing on fish, hunting on game);
+- the human games parsed from Kenzim/polytopia-matches (rules versions 120-124) agree on techs and resources.
 
-**Check them on the first recorded games** (`--record`): the starting unit of most tribes is a warrior (2);
-Oumaji's is a rider; each tribe's starting tech shows in `turn.tech` on turn 0 (Bardur hunting, Imperius
-organization, Xin-xi climbing, Oumaji riding); a Train move's `price` gives the unit (warrior 2, rider, defender
-and archer 3, swordsman and mind bender 5, catapult and knight 8, giant 10 or more); tier-1 Research moves cost
-5 with one city. A wrong unit id makes the policy misread units; a wrong tech id makes it research the wrong tech.
+| Table | Ids we map |
+|---|---|
+| terrain | 1 water, 2 ocean, 3 field, 4 mountain, 5 forest, 6 ice, 7 wetland, 8 mangrove |
+| units | 2 warrior, 3 rider, 4 knight, 5 defender, 8 catapult, 9 archer, 10 mind bender, 11 swordsman, 12 giant, 37 dagger, 38 cloak |
+| techs | 1 riding, 2 free spirit, 3 chivalry, 4 roads, 5 trade, 6 organization, 7 shields (Strategy), 8 farming, 9 construction, 10 fishing, 12 aquatism, 13 sailing, 14 navigation, 15 hunting, 16 forestry, 17 mathematics, 18 archery, 19 spiritualism, 20 climbing, 21 meditation, 22 philosophy, 23 mining, 24 smithery, 38 diplomacy (0 is "basic", which every tribe has) |
+| resources | 1 game, 2 crop, 3 fish, 4 whale, 5 metal, 6 fruit |
+| improvements | 1 city, 2 ruin, 5 farm, 6 windmill, 7 fishing, 8 port, 9 hunting, 12 lumber hut, 13 sawmill, 15 harvest fruit, 17 temple, 18 forest temple, 19 water temple, 20 mountain temple, 21 mine, 22 forge, 50 market |
+| tribes | 2-17 (arena README; the rule data agrees) |
+
+`tools/tests/test_arena_bot.py` pins these tables, and checks them against `v28.json` when a polytopia-sim clone
+is present at `/Users/devin/repos/human-games/polytopia-sim`.
+
+City rewards are not in the rule data. 1 city wall, 2 park and 6 super unit are polybots-engine constants; the
+other five are told apart by the pair a city is offered. Monuments (23-29) are left unmapped: the rule data does
+not say which monument is which of ours.
+
+The first arena version (`arena_adapter_v1`, label `league4m-a1`) used assumed tables that were wrong for techs
+(off by one from id 7) and resources: its policy saw the wrong techs (Bardur's hunting read as forestry),
+researched the wrong ones, and was never offered a fruit harvest. Its games do not measure the checkpoint.
 
 ## Gap list: how far our engine is from the real game
 
@@ -113,7 +133,7 @@ whose rules equal 2.15 (2.16-2.18 have no balance changes). What is left:
 | Board size | 11, 14, 16, 18, 20, 30 | 11 only (the network's input is 11x11) | only 11x11 accepted; the 11x11 table only |
 | Map type | 6 types | Drylands only | dryland accepted by default; water maps need naval play we lack |
 | Map generator | the game's own | Tribes `GenerateLevelCli` | different city spacing, terrain mix, village counts |
-| Tribes | 16, drawn by the arena | us Bardur, opponent Imperius, Xin-xi or Oumaji (seat swap: we play those too) | 12 of 16 tribes exist in our engine; Aquarion, Elyrion, Polaris and Cymanti do not (their terrain, units and abilities are unknown to the policy) |
+| Tribes | 16, drawn by the arena | us Bardur, opponent Imperius, Xin-xi or Oumaji (seat swap: we play those too) | 12 of 16 tribes exist in our engine; Aquarion, Elyrion, Polaris and Cymanti do not (their terrain, units and abilities are unknown to the policy). In the first 215 arena games we were given one of them in 60 (28%), Aquarion alone in 27 |
 | Starting stars and capitals | per tribe (2.14.0) | per tribe under 2.15 rules | matches for the tribes we have |
 | Game length | to a capital capture or the move limit (3,000 moves at 11x11) | 20 turns, then a timeout | the policy's turn scalars saturate after turn 20; it never learned a long game |
 | Opponents | other people's bots | SimpleAgent and our own league | new play styles |
@@ -124,8 +144,8 @@ whose rules equal 2.15 (2.16-2.18 have no balance changes). What is left:
 
 - Fog: both games show explored tiles in full and hide unexplored ones, so the fog matches. Fog memory is not
   rebuilt; fog-memory checkpoints are refused.
-- Buildings other than cities and ruins are not mapped: the 19 building channels stay empty (our own farms,
-  mines, temples and monuments are invisible to the policy).
+- Monuments, bridges and the special tribes' improvements (atolls, mycelium, sanctuaries, ice banks...) are not
+  mapped; the other buildings fill our building channels.
 - Enemy stars, techs and city population are not in the arena view; they are zero, as when our engine fogs them.
 - City production is estimated (level, +1 for the capital); workshops and markets are not counted. The arena's
   `turn.income` is not used.
@@ -136,8 +156,8 @@ whose rules equal 2.15 (2.16-2.18 have no balance changes). What is left:
 
 ### Actions we lack
 
-- Every Build except harvesting: farms, mines, lumber huts, sawmills, windmills, forges, ports, temples, monuments,
-  roads, bridges, markets. Our combat policy never builds much, but the economy behind its army is thinner.
+- Builds of monuments, roads, bridges, forest actions and tribe-special improvements. Harvests and the buildings
+  we have (farms, mines, lumber huts, sawmills, windmills, forges, ports, temples, markets) are offered.
 - Units we lack cannot be trained: all naval units and tribe specials. Disembark and Upgrade are not offered, so
   a unit that embarks (a Move onto a port or water, which we do offer) is shown as a warrior and cannot land.
 - Disband, Destroy, Clear / Burn / Grow Forest (Build moves on the arena, ids unknown), HealOthers (mind

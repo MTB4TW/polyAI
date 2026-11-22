@@ -6,6 +6,7 @@ POLYVISION_RUN_JAVA_TESTS=1 python -m unittest tools.tests.test_arena_bot
 
 import contextlib
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -97,7 +98,9 @@ def scenario():
     b.set("improvement", 4, 1, ab.IMPROVEMENT_CITY)  # a village nobody owns
     b.set("improvement", 3, 3, ab.IMPROVEMENT_CITY)  # a village inside our borders (owned tile, ruled by 2,2)
     b.set("improvement", 0, 5, ab.IMPROVEMENT_RUIN)
-    b.set("resource", 1, 2, 2)    # fruit, in our territory
+    b.set("resource", 1, 2, 6)    # fruit, in our territory
+    b.set("resource", 1, 3, 2)    # crop, in our territory
+    b.set("improvement", 3, 2, 12)  # our lumber hut
     b.unit(2, 3, 2, ME, home=tile(2, 2))            # our warrior
     b.unit(4, 1, 3, ME, home=tile(2, 2), moved=1)   # our rider, on the village
     b.unit(3, 4, 2, THEM, health=8)                 # their warrior
@@ -111,16 +114,18 @@ def scenario():
         move("Train", tile(2, 2), -1, 15, 10),                   # 5 polytaur: not ours
         move("Research", -1, -1, 1, 5),                          # 6 riding
         move("Resign"),                                          # 7
-        move("Build", tile(2, 2), tile(1, 2), 40, 2),            # 8 harvest fruit
+        move("Build", tile(2, 2), tile(1, 2), 15, 2),            # 8 harvest fruit
         move("Disband", tile(2, 3)),                             # 9
         move("Recover", tile(2, 3)),                             # 10
+        move("Build", tile(2, 2), tile(1, 3), 5, 5),             # 11 farm on the crop
+        move("Build", tile(2, 2), tile(1, 3), 23, 20),           # 12 a monument: not mapped
     ]
     players = np.full((4, 4), -1, dtype=np.int64)
     players[0] = [ME, 4, 0, 1000]     # us: Bardur
     players[1] = [THEM, 3, 0, 900]    # them: Aquarion
     return SimpleNamespace(
         game="g1", seat=0, size=N, time_left=600.0, income=3, names=NAMES, tiles=b.tiles(),
-        scalars=np.array([ME, 3, 7], dtype=np.int32), players=players, tech=np.array([14, -1, -1], dtype=np.int16),
+        scalars=np.array([ME, 3, 7], dtype=np.int32), players=players, tech=np.array([0, 15, -1], dtype=np.int16),
         moves=np.array(moves, dtype=np.int32), previews=np.zeros((len(moves), 4), dtype=np.int16),
         defence=np.full(N * N, -1, dtype=np.int16), max_health=np.full(N * N, -1, dtype=np.int16))
 
@@ -173,6 +178,10 @@ class TranslateObservation(unittest.TestCase):
         self.assertEqual(self.tr.notes.get("tribe_3"), 1)  # Aquarion: shown as Bardur
         resource = np.asarray(self.obs["board"]["resource"])
         self.assertEqual(resource[1, 2], ab.OUR_RESOURCE_KEYS["FRUIT"])
+        self.assertEqual(resource[1, 3], ab.OUR_RESOURCE_KEYS["CROPS"])
+        building = np.asarray(self.obs["board"]["building"])
+        self.assertEqual(building[3, 2], ab.SUPPORTED_BUILDINGS.index("LUMBER_HUT"))
+        self.assertEqual(building[0, 0], -1)
         self.assertEqual(resource[0, 5], ab.OUR_RESOURCE_KEYS["RUINS"])
         researched = self.obs["tribes"]["0"]["technology"]["researched"]
         self.assertEqual([t for t, r in zip(ab.OUR_TECH_ORDER, researched) if r], ["HUNTING"])
@@ -187,7 +196,7 @@ class TranslateMoves(unittest.TestCase):
         self.by_index = dict(zip(self.tr.arena_index, self.tr.legal))
 
     def test_mapped_moves_point_at_their_arena_rows(self):
-        self.assertEqual(sorted(self.by_index), [0, 1, 2, 3, 4, 6, 8, 10])
+        self.assertEqual(sorted(self.by_index), [0, 1, 2, 3, 4, 6, 8, 10, 11])
         self.assertEqual([a["idx"] for a in self.tr.legal], list(range(len(self.tr.legal))))
         self.assertEqual(self.by_index[0]["type"], "END_TURN")
         mv = self.by_index[1]
@@ -204,9 +213,13 @@ class TranslateMoves(unittest.TestCase):
         hv = self.by_index[8]
         self.assertEqual((hv["type"], hv["resource_type"], hv["city_id"]), ("RESOURCE_GATHERING", "FRUIT", ab.city_id_at(2, 2, N)))
         self.assertEqual(self.by_index[10]["type"], "RECOVER")
+        bd = self.by_index[11]
+        self.assertEqual((bd["type"], bd["building_type"], bd["star_cost"], bd["target_x"], bd["target_y"]),
+                         ("BUILD", "FARM", 5, 1, 3))
+        self.assertEqual(bd["city_id"], ab.city_id_at(2, 2, N))
 
     def test_unmapped_moves_are_counted_and_resign_is_never_offered(self):
-        self.assertEqual(self.tr.unmapped, {"Train": 1, "Resign": 1, "Disband": 1})
+        self.assertEqual(self.tr.unmapped, {"Train": 1, "Resign": 1, "Disband": 1, "Build": 1})
         self.assertNotIn(7, self.tr.arena_index)
 
     def test_city_capture_is_a_city(self):
@@ -227,6 +240,62 @@ class TranslateMoves(unittest.TestCase):
         self.assertEqual(names, ["EXPLORER", "WORKSHOP"])  # level 2 city: lower option id first
 
 
+# The game's ids (rule data v28), pinned: a change here must be checked against the game's rule data.
+PINNED_TECHS = {"riding": 1, "freespirit": 2, "chivalry": 3, "roads": 4, "trade": 5, "organization": 6,
+                "shields": 7, "farming": 8, "construction": 9, "fishing": 10, "aquatism": 12, "sailing": 13,
+                "navigation": 14, "hunting": 15, "forestry": 16, "mathematics": 17, "archery": 18,
+                "spiritualism": 19, "climbing": 20, "meditation": 21, "philosophy": 22, "mining": 23,
+                "smithery": 24, "diplomacy": 38}
+PINNED_RESOURCES = {"game": 1, "crop": 2, "fish": 3, "whale": 4, "metal": 5, "fruit": 6}
+PINNED_UNITS = {"warrior": 2, "rider": 3, "knight": 4, "defender": 5, "catapult": 8, "archer": 9, "mindbender": 10,
+                "swordsman": 11, "giant": 12, "dagger": 37, "cloak": 38}
+PINNED_TERRAIN = {"water": 1, "ocean": 2, "field": 3, "mountain": 4, "forest": 5, "ice": 6, "wetland": 7,
+                  "mangrove": 8}
+PINNED_IMPROVEMENTS = {"city": 1, "ruin": 2, "farm": 5, "windmill": 6, "fishing": 7, "port": 8, "hunting": 9,
+                       "lumberhut": 12, "sawmill": 13, "harvestfruit": 15, "temple": 17, "foresttemple": 18,
+                       "watertemple": 19, "mountaintemple": 20, "mine": 21, "forge": 22, "market": 50}
+OURS = {  # the game's name -> ours
+    "freespirit": "FREE_SPIRIT", "mindbender": "MIND_BENDER", "swordsman": "SWORDMAN", "giant": "SUPERUNIT",
+    "game": "ANIMAL", "crop": "CROPS", "whale": "WHALES", "metal": "ORE", "lumberhut": "LUMBER_HUT",
+    "foresttemple": "FOREST_TEMPLE", "watertemple": "WATER_TEMPLE", "mountaintemple": "MOUNTAIN_TEMPLE",
+    "market": "CUSTOMS_HOUSE",
+}
+HARVESTS = {"hunting": "ANIMAL", "harvestfruit": "FRUIT", "fishing": "FISH"}  # improvement -> resource taken
+SIM_RULES = Path("/Users/devin/repos/human-games/polytopia-sim/data/rules/v28.json")
+
+
+def ours(name):
+    return OURS.get(name, name.upper())
+
+
+class IdTables(unittest.TestCase):
+    def test_tables_are_the_pinned_game_ids(self):
+        self.assertEqual(ab.TECH_TO_OURS, {i: ours(n) for n, i in PINNED_TECHS.items()})
+        self.assertEqual(ab.RESOURCE_TO_OURS, {i: ours(n) for n, i in PINNED_RESOURCES.items()})
+        self.assertEqual(ab.UNIT_TO_OURS, {i: ours(n) for n, i in PINNED_UNITS.items()})
+        self.assertEqual(set(ab.TERRAIN_TO_OURS), set(PINNED_TERRAIN.values()))
+        self.assertEqual((ab.IMPROVEMENT_CITY, ab.IMPROVEMENT_RUIN), (1, 2))
+        self.assertEqual(ab.HARVEST_TO_RESOURCE, {PINNED_IMPROVEMENTS[n]: r for n, r in HARVESTS.items()})
+        self.assertEqual(ab.IMPROVEMENT_TO_BUILDING, {i: ours(n) for n, i in PINNED_IMPROVEMENTS.items()
+                                                      if n not in set(HARVESTS) | {"city", "ruin"}})
+        for name in list(ab.UNIT_TO_OURS.values()):
+            self.assertIn(name, ab.OUR_UNIT_KEYS)
+        for name in list(ab.TECH_TO_OURS.values()):
+            self.assertIn(name, ab.OUR_TECH_ORDER)
+        for name in list(ab.IMPROVEMENT_TO_BUILDING.values()):
+            self.assertIn(name, ab.SUPPORTED_BUILDINGS)
+        for name in list(ab.RESOURCE_TO_OURS.values()) + list(ab.HARVEST_TO_RESOURCE.values()):
+            self.assertIn(name, ab.OUR_RESOURCE_KEYS)
+
+    @unittest.skipUnless(SIM_RULES.is_file(), "needs a local Kenzim/polytopia-sim clone (rules data v28)")
+    def test_pinned_ids_match_the_game_rule_data(self):
+        rules = json.loads(SIM_RULES.read_text())
+        for section, pinned in (("techs", PINNED_TECHS), ("resources", PINNED_RESOURCES), ("units", PINNED_UNITS),
+                                ("terrains", PINNED_TERRAIN), ("improvements", PINNED_IMPROVEMENTS)):
+            for name, idx in pinned.items():
+                self.assertEqual(rules[section][name]["idx"], idx, f"{section}.{name}")
+
+
 class Heuristic(unittest.TestCase):
     def test_capture_then_killing_attack_then_end_turn(self):
         turn = scenario()
@@ -238,6 +307,14 @@ class Heuristic(unittest.TestCase):
         self.assertEqual(ab.heuristic_move(turn), 1)
         turn.previews[1] = [1, 8, 0, 3]  # kills, but the attacker dies too
         self.assertEqual(ab.heuristic_move(turn), 2)
+
+    def test_declines_peace_and_confirms_the_end_of_a_game(self):
+        turn = scenario()
+        turn.moves = np.array([move("PeaceRequestResponse", option=1), move("PeaceRequestResponse", option=0),
+                               move("Resign")], dtype=np.int32)
+        self.assertEqual(ab.heuristic_move(turn), 1)
+        turn.moves = np.array([move("Resign"), move("EndMatch")], dtype=np.int32)
+        self.assertEqual(ab.heuristic_move(turn), 1)
 
 
 class Bot(unittest.TestCase):
@@ -324,6 +401,8 @@ class EncodeThroughTheWrapper(unittest.TestCase):
         offered = sorted(tr.legal[id_to_raw[int(g)]]["type"] for g in ids[valid])
         self.assertIn("END_TURN", offered)
         self.assertIn("ATTACK", offered)
+        self.assertIn("BUILD", offered)
+        self.assertIn("RESOURCE_GATHERING", offered)
         # With one city the env holds village captures back from the policy and plays them at END_TURN.
         self.assertNotIn("CAPTURE", offered)
         self.assertEqual(self.encoder.queued_village_captures(), {ab.unit_id_at(4, 1, N)})

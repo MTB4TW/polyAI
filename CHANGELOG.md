@@ -2,6 +2,35 @@
 
 All notable changes to this project are documented in this file.
 
+## [Eval-Arena_Adapter_Game_Ids-096] - (2026-11-22)
+
+### Problem
+- The first arena adapter (095, `arena_adapter_v1`) used assumed game ids. The techs were off by one from id 7
+  upwards (hunting is 15, not 14; climbing 20, not 19; shields 7; diplomacy 38), and the resources were wrong
+  (1 game, 2 crop, 3 fish, 4 whale, 5 metal, 6 fruit). The policy saw the wrong techs (Bardur's hunting read as
+  forestry), researched the wrong ones, and was never offered a fruit harvest. Games played as `league4m-a1` do
+  not measure the checkpoint.
+
+### Scope (tools/arena_bot.py only; no environment, observation or training change)
+- Every id table now comes from the game's rule data for rules version 28 (GameLogicData28, the asset
+  polybots-engine reads), as bundled with Kenzim/polytopia-sim (`data/rules/v28.json`). Unit and terrain ids were
+  already right.
+- Checked three ways: every constant in polybots-engine's source agrees; the 215 arena games the bot recorded
+  (all 16 tribes) start with exactly each tribe's starting techs and unit from the rule data, Train prices match,
+  and every harvest Build sits on its resource; the parsed human games (Kenzim/polytopia-matches, v120-124) agree.
+- With the improvement ids known: harvests are mapped by improvement (hunting 9, harvest fruit 15, fishing 7)
+  instead of by price, buildings we have (farm, mine, lumber hut, sawmill, windmill, forge, port, temples; the
+  market as our Customs House) fill the building channels and are offered as BUILD. Monuments stay unmapped.
+- The heuristic declines a peace request and confirms EndMatch explicitly (it already did, by move order).
+- `ADAPTER_VERSION` is `arena_adapter_v2`: restart the bot under a new version label.
+
+### Validation
+- `tools/tests/test_arena_bot.py`: the tables are pinned, and checked against `v28.json` when a polytopia-sim
+  clone is present; builds, harvests, building channels and the peace/EndMatch answers are tested. 21 tests pass,
+  with `POLYVISION_RUN_JAVA_TESTS=1` too (BUILD and RESOURCE_GATHERING reach the policy through the env's filter).
+- All 23,771 recorded arena turns translate without an error. What is still unknown is the special tribes' own
+  units, techs and improvements, and the techs and units we lack.
+
 ## [Eval-Arena_Adapter-095] - (2026-11-22)
 
 ### Scope

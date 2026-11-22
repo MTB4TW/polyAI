@@ -11,8 +11,9 @@ uses), and plays the policy's highest-logit action among the arena moves it can 
 are never offered to the policy; when encoding fails, a small heuristic plays (capture, a killing attack, end turn).
 
 The rules, observation and actions differ from our Tribes engine, so expect poor transfer: see docs/arena.md for the
-gap list. The game's numeric ids (unit kinds, techs, resources) are not published; the tables below say which ids
-are confirmed by the engine's source and which are assumed. `--record DIR` saves every turn so they can be checked.
+gap list. The game's numeric ids come from the game's rule data (GameLogicData28, the asset polybots-engine reads);
+the tables below are taken from it and checked against the turns the arena sent us. `--record DIR` saves every
+turn.
 
 The JVM is started once at start-up (the wrapper's catalog and settings come from a real reset), and is not used
 again while playing.
@@ -36,57 +37,70 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from pol_env.Tribes.py.environment_contract import SUPPORTED_BUILDINGS  # noqa: E402
+
 ARENA_URL = "wss://polybot-arena.taild6d50c.ts.net/"
 TOKEN_ENV_VAR = "POLYBOTS_ARENA_TOKEN"
-ADAPTER_VERSION = "arena_adapter_v1"
+ADAPTER_VERSION = "arena_adapter_v2"
 
 # ---------------------------------------------------------------------------------------------------------------
-# Id tables: the real game's ids (arena / polybots-engine, rules version 124) to our Tribes engine's names and keys.
-# "confirmed" ids appear as named constants in polybots-engine's source (src/*.rs, commit 3437692); the others are
-# assumed from the game's enum order and must be checked against recorded games (docs/arena.md).
+# Id tables: the real game's ids to our Tribes engine's names and keys. Every id is the `idx` of the game's rule
+# data for rules version 28 (GameLogicData28, game build 2.18 / arena rules 124), read from the copy bundled with
+# Kenzim/polytopia-sim (data/rules/v28.json, commit a272e23). They agree with every constant polybots-engine's
+# source names (city 1, ruin 2, road 3, ice bank 34, fungi 37, lighthouse 47, bridge 48; warrior 2, giant 12,
+# dagger 37, cloak 38, pirate 40, transport ship 43, juggernaut 45; whale 4, starfish 8), and with 215 arena games
+# we recorded (every tribe's starting techs and unit, train prices, the resource under each harvest build).
+# tools/tests/test_arena_bot.py pins them.
 # ---------------------------------------------------------------------------------------------------------------
 
-# Arena terrain -> our Types.TERRAIN key. Confirmed: 1 water, 2 ocean, 3 field, 4 mountain, 5 forest, 6 ice,
-# 7 wetland, 8 mangrove. Our engine has no ice, wetland or mangrove: ice and wetland become plain, mangrove forest.
+# Arena terrain -> our Types.TERRAIN key: 1 water, 2 ocean, 3 field, 4 mountain, 5 forest, 6 ice, 7 wetland,
+# 8 mangrove. Our engine has no ice, wetland or mangrove: ice and wetland become plain, mangrove forest.
 OUR_PLAIN, OUR_SHALLOW, OUR_DEEP, OUR_MOUNTAIN, OUR_VILLAGE, OUR_CITY, OUR_FOREST, OUR_FOG = range(8)
 TERRAIN_TO_OURS = {1: OUR_SHALLOW, 2: OUR_DEEP, 3: OUR_PLAIN, 4: OUR_MOUNTAIN, 5: OUR_FOREST, 6: OUR_PLAIN,
                    7: OUR_PLAIN, 8: OUR_FOREST}
 
-# Arena unit kind -> our unit name (SUPPORTED_UNIT_TYPES plus CLOAK/DAGGER). Confirmed: 2 warrior, 12 giant,
-# 37 dagger, 38 cloak. Assumed: the rest. Real-game units we do not have (naval units, tribe specials) have no
-# entry: they are drawn as warriors so the policy still sees a unit there, and cannot be trained.
+# Arena unit kind -> our unit name (SUPPORTED_UNIT_TYPES plus CLOAK/DAGGER). Real-game units we do not have (the
+# naval units 41-45, scout 1, and the special tribes' units) have no entry: they are drawn as warriors so the
+# policy still sees a unit there, and cannot be trained.
 UNIT_TO_OURS = {2: "WARRIOR", 3: "RIDER", 4: "KNIGHT", 5: "DEFENDER", 8: "CATAPULT", 9: "ARCHER",
                 10: "MIND_BENDER", 11: "SWORDMAN", 12: "SUPERUNIT", 37: "DAGGER", 38: "CLOAK"}
-UNIT_CONFIRMED = {2, 12, 37, 38}
 # Our Types.UNIT keys (the obs "type" field): SUPPORTED_UNIT_TYPES order, then CLOAK 12, DAGGER 13.
 OUR_UNIT_KEYS = {"WARRIOR": 0, "RIDER": 1, "DEFENDER": 2, "SWORDMAN": 3, "ARCHER": 4, "CATAPULT": 5, "KNIGHT": 6,
                  "MIND_BENDER": 7, "BOAT": 8, "SHIP": 9, "BATTLESHIP": 10, "SUPERUNIT": 11, "CLOAK": 12, "DAGGER": 13}
 
-# Arena improvement kinds. Confirmed: 1 city (a village is a city nobody owns), 2 ruin. Other improvements
-# (farms, mines, ports, temples, monuments...) are not mapped: our building channels stay empty.
+# Arena improvement kinds: 1 city (a village is a city that does not rule its own tile), 2 ruin.
 IMPROVEMENT_CITY, IMPROVEMENT_RUIN = 1, 2
+# Arena improvement -> our building (SUPPORTED_BUILDINGS), shown in the building channels and offered as BUILD.
+# The market (50) replaced our Customs House in 2.8 and stands in for it. Monuments (23-29) are not mapped: the
+# rule data does not say which monument is which.
+IMPROVEMENT_TO_BUILDING = {8: "PORT", 21: "MINE", 22: "FORGE", 5: "FARM", 6: "WINDMILL", 50: "CUSTOMS_HOUSE",
+                           12: "LUMBER_HUT", 13: "SAWMILL", 17: "TEMPLE", 19: "WATER_TEMPLE", 18: "FOREST_TEMPLE",
+                           20: "MOUNTAIN_TEMPLE"}
+# Arena harvest improvements -> the resource our RESOURCE_GATHERING takes: 9 hunting, 15 harvest fruit, 7 fishing.
+HARVEST_TO_RESOURCE = {9: "ANIMAL", 15: "FRUIT", 7: "FISH"}
 
-# Arena resource kind -> our Types.RESOURCE name. Confirmed: 4 whale (the sea resource; ours is FISH). Assumed:
-# 1 game, 2 fruit, 3 crop, 6 metal. Our RUINS resource (7) marks a ruin tile.
-RESOURCE_TO_OURS = {1: "ANIMAL", 2: "FRUIT", 3: "CROPS", 4: "FISH", 6: "ORE"}
+# Arena resource kind -> our Types.RESOURCE name: 1 game, 2 crop, 3 fish, 4 whale, 5 metal, 6 fruit. Spores (7),
+# starfish (8) and aquacrop (9) have no counterpart. Our RUINS resource (7) marks a ruin tile.
+RESOURCE_TO_OURS = {1: "ANIMAL", 2: "CROPS", 3: "FISH", 4: "WHALES", 5: "ORE", 6: "FRUIT"}
 OUR_RESOURCE_KEYS = {"FISH": 0, "FRUIT": 1, "ANIMAL": 2, "WHALES": 3, "ORE": 5, "CROPS": 6, "RUINS": 7}
-HARVESTABLE = {"ANIMAL", "FRUIT", "FISH"}  # one 2-star harvest in both games
 
-# Arena tech id -> our TECHNOLOGY name. All assumed (the game's TechData order); real-game techs we lack
-# (free diving, spearing, tribe specials) have no entry and are not offered.
+# Arena tech id -> our TECHNOLOGY name. 0 is "basic", which every tribe has. Real-game techs we lack (ramming 44,
+# free diving 25, spearing 26, the special tribes' techs) have no entry and are not offered.
 TECH_TO_OURS = {1: "RIDING", 2: "FREE_SPIRIT", 3: "CHIVALRY", 4: "ROADS", 5: "TRADE", 6: "ORGANIZATION",
-                7: "FARMING", 8: "CONSTRUCTION", 9: "FISHING", 10: "WHALING", 11: "AQUATISM", 12: "SAILING",
-                13: "NAVIGATION", 14: "HUNTING", 15: "FORESTRY", 16: "MATHEMATICS", 17: "ARCHERY",
-                18: "SPIRITUALISM", 19: "CLIMBING", 20: "MEDITATION", 21: "PHILOSOPHY", 22: "MINING",
-                23: "SMITHERY", 24: "SHIELDS", 27: "DIPLOMACY"}
+                7: "SHIELDS", 8: "FARMING", 9: "CONSTRUCTION", 10: "FISHING", 12: "AQUATISM", 13: "SAILING",
+                14: "NAVIGATION", 15: "HUNTING", 16: "FORESTRY", 17: "MATHEMATICS", 18: "ARCHERY",
+                19: "SPIRITUALISM", 20: "CLIMBING", 21: "MEDITATION", 22: "PHILOSOPHY", 23: "MINING",
+                24: "SMITHERY", 38: "DIPLOMACY"}
+TECH_BASIC = 0
 # Our Types.TECHNOLOGY order (the obs techTree index), DIPLOMACY last.
 OUR_TECH_ORDER = ("CLIMBING", "FISHING", "HUNTING", "ORGANIZATION", "RIDING", "ARCHERY", "FARMING", "FORESTRY",
                   "FREE_SPIRIT", "MEDITATION", "MINING", "ROADS", "SAILING", "SHIELDS", "WHALING", "AQUATISM",
                   "CHIVALRY", "CONSTRUCTION", "MATHEMATICS", "NAVIGATION", "SMITHERY", "SPIRITUALISM", "TRADE",
                   "PHILOSOPHY", "DIPLOMACY")
 
-# Arena city reward -> our CITY_LEVEL_UP name. Confirmed: 1 city wall, 2 park, 6 super unit. The other rewards
-# are told apart by the pair a city is offered (see `_city_reward_names`).
+# Arena city reward -> our CITY_LEVEL_UP name. City rewards are not in the rule data; 1 city wall, 2 park and
+# 6 super unit are polybots-engine constants, and the other rewards are told apart by the pair a city is offered
+# (see `_city_reward_names`).
 REWARD_CONFIRMED = {1: "CITY_WALL", 2: "PARK", 6: "SUPERUNIT"}
 REWARD_PARTNER = {"CITY_WALL": "RESOURCES", "PARK": "SUPERUNIT", "SUPERUNIT": "PARK"}
 
@@ -214,8 +228,10 @@ def translate(turn, turn_count: int = 0) -> Translation:
                 }
             elif imp == IMPROVEMENT_RUIN:
                 resource[x, y] = OUR_RESOURCE_KEYS["RUINS"]
+            elif imp in IMPROVEMENT_TO_BUILDING:
+                building[x, y] = SUPPORTED_BUILDINGS.index(IMPROVEMENT_TO_BUILDING[imp])
             elif imp > 0:
-                note("unmapped_improvement")
+                note(f"improvement_{imp}")
             r = int(p["resource"][x, y])
             if r > 0 and imp != IMPROVEMENT_RUIN:
                 name = RESOURCE_TO_OURS.get(r)
@@ -279,7 +295,7 @@ def translate(turn, turn_count: int = 0) -> Translation:
         name = TECH_TO_OURS.get(int(t))
         if name is not None:
             researched[OUR_TECH_ORDER.index(name)] = True
-        elif int(t) > 0:
+        elif int(t) > TECH_BASIC:
             note(f"tech_{int(t)}")
 
     tribe_rows = np.asarray(turn.players)
@@ -427,25 +443,21 @@ def translate_moves(turn, p: Planes, obs: dict) -> tuple[list[dict], list[int], 
             add(i, {"type": "LEVEL_UP", "repr": f"LEVEL_UP by city {city_id_at(sx, sy, size)} with bonus {name}",
                     "levelup_choice": name, "target_x": sx, "target_y": sy, "target_tile": sx * size + sy,
                     **city_fields(sx, sy)})
-        elif kind == "Build" and dst >= 0 and price <= 2 and _harvest_resource(p, tx, ty) is not None:
-            # Harvesting fruit, game or fish is a 2-star improvement in the real game; our RESOURCE_GATHERING.
-            ruling = int(p["ruling_city"][tx, ty])
-            if ruling < 0:
-                skip(kind)
-                continue
-            cx, cy = p.xy(ruling)
-            name = _harvest_resource(p, tx, ty)
+        elif kind == "Build" and dst >= 0 and option in HARVEST_TO_RESOURCE and int(p["ruling_city"][tx, ty]) >= 0:
+            cx, cy = p.xy(int(p["ruling_city"][tx, ty]))
+            name = HARVEST_TO_RESOURCE[option]
             add(i, {"type": "RESOURCE_GATHERING", "repr": f"RESOURCE_GATHERED by city {city_id_at(cx, cy, size)} : {name}",
                     "resource_type": name, "star_cost": price, "target_x": tx, "target_y": ty,
+                    "target_tile": tx * size + ty, **city_fields(cx, cy)})
+        elif kind == "Build" and dst >= 0 and option in IMPROVEMENT_TO_BUILDING and int(p["ruling_city"][tx, ty]) >= 0:
+            cx, cy = p.xy(int(p["ruling_city"][tx, ty]))
+            name = IMPROVEMENT_TO_BUILDING[option]
+            add(i, {"type": "BUILD", "repr": f"BUILD by city {city_id_at(cx, cy, size)} at {tx} : {ty} : {name}",
+                    "building_type": name, "star_cost": price, "target_x": tx, "target_y": ty,
                     "target_tile": tx * size + ty, **city_fields(cx, cy)})
         else:
             skip(kind)
     return legal, index, unmapped
-
-
-def _harvest_resource(p: Planes, x: int, y: int) -> str | None:
-    name = RESOURCE_TO_OURS.get(int(p["resource"][x, y]))
-    return name if name in HARVESTABLE else None
 
 
 def heuristic_move(turn) -> int:
@@ -465,8 +477,14 @@ def heuristic_move(turn) -> int:
                 return i
     if "EndTurn" in names:
         return names.index("EndTurn")
+    for i, (n, m) in enumerate(zip(names, moves)):  # decline a peace request: capture-the-capital needs the war
+        if n == "PeaceRequestResponse" and int(_field(turn, "move_fields", m, "option")) == 0:
+            return i
     safe = [i for i, n in enumerate(names) if n not in NEVER]
-    return safe[0] if safe else 0
+    if safe:
+        return safe[0]
+    # Only EndMatch and Resign left (the game is over): confirm with EndMatch, never Resign.
+    return names.index("EndMatch") if "EndMatch" in names else 0
 
 
 class PolicyEncoder:
