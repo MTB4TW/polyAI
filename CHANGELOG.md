@@ -2,6 +2,33 @@
 
 All notable changes to this project are documented in this file.
 
+## [Eval-Arena_Adapter-095] - (2026-11-22)
+
+### Scope
+- New `tools/arena_bot.py`: plays a combat checkpoint on PolyBot Arena (polybots-arena), the rated bot
+  leaderboard that runs every game on the real rules (polybots-engine, rules version 124). It rebuilds our
+  combat observation dict and Java-format legal actions from the arena's `turn`, encodes them with the wrapper's
+  own methods (`_build_action_mask_and_mapping`, `_build_legal_slot_tensors`, `_build_legal_action_features_padded`,
+  `_dict_to_array`, as `combat_selfplay.OpponentView` does), and plays the highest-logit legal slot. Arena moves
+  we cannot express (most Builds, naval and tribe-special units and techs, diplomacy, Resign) are never offered;
+  a turn that cannot be encoded falls back to a heuristic (capture, killing attack, end turn). Village captures
+  held back by the env's filter (fewer than 2 cities) are played before the policy's END_TURN, as in the env.
+- Accepts only 11x11 (`sizes=[11]`) and by default only dryland (`maps=[1]`); refuses fog-memory and non-11x11
+  checkpoints. The token is read from `POLYBOTS_ARENA_TOKEN` only. `--record DIR` saves every turn as `.npz`.
+- The game's unit, tech, resource and city-reward ids are not published; the adapter's tables mark which are
+  confirmed by polybots-engine's source and which are assumed. `docs/arena.md` covers running it, the id tables,
+  how to check them, and the gap list between our engine and the real game.
+- Tooling only: no environment, reward, observation, action or training change; Phase 1 is untouched.
+
+### Validation
+- `tools/tests/test_arena_bot.py` (hand-built 11x11 turns, no network): board orientation and fog, cities,
+  villages inside borders, territory, units, techs, every move mapping, the heuristic, turn counting, the
+  deferred village capture, record/load and the CLI. With `POLYVISION_RUN_JAVA_TESTS=1`: a translated turn
+  encodes to the checkpoint layout through the real wrapper, and on 25 of the env's own states the bot's
+  encoding path equals the env's observation, legal ids, mask and features exactly.
+- Manual: `combat_pcritic_t1_league_swap_4m` loads and plays a hand-built turn, 1.4 s start-up and about 5 ms
+  per move on a Mac CPU. Not yet run against the live arena.
+
 ## [Phase2-Combat_League_Seat_Swap-094] - (2026-11-16)
 
 ### Problem
