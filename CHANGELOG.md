@@ -40,6 +40,12 @@ All notable changes to this project are documented in this file.
 - `ppo.py`: `_configure_polybots_engine` switches `--env-id` to `PolybotsCombat-v0` when `POLYVISION_ENGINE=polybots`
   (combat mode required; `dense_debug`, `--teacher` and `--capture-video` refused; the Tribes action-interface
   validator is skipped). Nothing changes when the variable is unset.
+- Checkpoint interfaces (on top of the arena adapter's 097): `ppo.py --init-from X` and `tools/evaluate_polybots.py`
+  set unit status, the wrapper rules off and the extra action families from X's environment version
+  (`polybots_env.use_checkpoint_interface`; a conflicting explicit setting is refused), so Kevin's riders 8M
+  checkpoint (7,300 observations, 51 features, 108,881 actions, every wrapper rule off) trains and evaluates here.
+  `cluster/train_polybots_combat.sbatch` gives a fresh privileged critic 20k warm-up steps when the checkpoint has
+  no saved one. No version changes: the env reports the wrapper's version for that interface plus the marker.
 - `combat_selfplay.CombatLeague` takes an optional snapshot `loader` (default `SnapshotOpponent`, unchanged) and
   shortens `PolybotsCombat-v0__...` run names in league labels as it does `Tribes-v0__...`.
 - New tools: `tools/evaluate_polybots.py` (fixed engine seeds 1..N below the training seeds, both seats, against

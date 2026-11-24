@@ -24,7 +24,7 @@ loads any of this.
 
 polybots-engine 0.2.0 carries the rules of version 124 (`rules/rules-124.json`, in the engine's own format), so
 **no copy of the game is needed**: `engine_fast.Batch()` plays the carried rules unless `ENGINE_FAST_RULES` names
-another file. Real games, training and evaluation run on the Mac; the measurements are under "First measurements".
+another file. Real games, training and evaluation run on the Mac; speeds are under "Farmshare", results in docs/experiments.md ("Combat on polybots-engine").
 
 ## Build (Mac, done once)
 
@@ -158,7 +158,14 @@ version for the 4M checkpoint's settings is `combat_v5_scaled_scalars_horizon_20
 - The polybots env and evaluator accept a Tribes checkpoint whose version is the same string without the marker
   (`checkpoint_origin`: `"tribes"`). That is the transfer case.
 - `--init-from` resets only the policy's own critic head (unused with `--privileged-critic`) and loads the saved
-  privileged critic.
+  privileged critic (a fresh one when the checkpoint has none, as Kevin's riders 8M).
+- **The interface comes from the checkpoint.** `ppo.py --init-from X` and `tools/evaluate_polybots.py --model-path X`
+  read X's environment version and set unit status (`POLYVISION_UNIT_STATUS`), the wrapper rules it trained
+  without (`POLYVISION_COMBAT_RULES_OFF`) and its extra action families (`POLYVISION_COMBAT_EXTRA_ACTIONS`) before
+  the wrapper starts (`polybots_env.use_checkpoint_interface`). One of these set by hand to a different value is
+  refused. The riders 8M checkpoint thus gets 7,300 observations, 51 legal-action features, its 9 extra action
+  families (the arena adapter maps them, docs/arena.md) and every wrapper rule off, including the village rules,
+  so the env's deferred village captures do not happen for it.
 
 ## Settings
 
@@ -212,7 +219,17 @@ srun --time=00:30:00 --cpus-per-task=4 --mem=8G bash -c \
     'source .venv/bin/activate && POLYVISION_RUN_JAVA_TESTS=1 python -m unittest -v tools.tests.test_polybots_env.RealEngineTest'
 ```
 
-- **4. Jobs** (from the repo root; the 4M checkpoint is at the path below on Farmshare). Each prints `SPS:` lines;
+- **4. Copy the riders checkpoint** (Kevin's riders 8M, `riders_final_4m`; both files, CLAUDE.md rule 6), from
+  the Mac:
+
+```bash
+ssh farmshare mkdir -p polyAI/runs/riders8m && scp /Users/devin/repos/polyAI/runs/riders8m/riders_final_4m.cleanrl_model /Users/devin/repos/polyAI/runs/riders8m/riders_final_4m.cleanrl_model.action_interface.json farmshare:polyAI/runs/riders8m/
+```
+
+  (`farmshare` stands for your ssh host alias.) It has no saved privileged critic, so the job gives the fresh critic
+  20k warm-up steps.
+
+- **5. Jobs** (from the repo root). Each prints `SPS:` lines;
   read the smoke run's SPS before trusting the time limits below, which assume about 60 SPS (Farmshare cores are
   slower than the Mac's, and our Tribes combat jobs ran at 45 to 78 SPS there).
 
@@ -220,22 +237,23 @@ srun --time=00:30:00 --cpus-per-task=4 --mem=8G bash -c \
 
 ```bash
 EXP_NAME=polybots_smoke TOTAL_TIMESTEPS=20000 NUM_ENVS=4 TRACK=0 \
-    INIT_FROM=runs/Tribes-v0__combat_pcritic_t1_league_swap_4m__1__1794900049/combat_pcritic_t1_league_swap_4m.cleanrl_model \
+    INIT_FROM=runs/riders8m/riders_final_4m.cleanrl_model \
     sbatch --time=01:00:00 --cpus-per-task=8 --mem=16G cluster/train_polybots_combat.sbatch
 ```
 
-(b) The long run: fine-tune the 4M checkpoint for 4M steps against the rush bot, with the learner moving second in
-half the games (16 envs; about 18 h at 60 SPS):
+(b) The long run: fine-tune the riders 8M checkpoint for 4M steps against the rush bot, with the learner moving
+second in half the games (16 envs; about 18 h at 60 SPS):
 
 ```bash
-EXP_NAME=polybots_ft_league4m_4m TOTAL_TIMESTEPS=4000000 NUM_ENVS=16 \
-    INIT_FROM=runs/Tribes-v0__combat_pcritic_t1_league_swap_4m__1__1794900049/combat_pcritic_t1_league_swap_4m.cleanrl_model \
+EXP_NAME=polybots_ft_riders8m_4m TOTAL_TIMESTEPS=4000000 NUM_ENVS=16 \
+    INIT_FROM=runs/riders8m/riders_final_4m.cleanrl_model \
     sbatch --time=36:00:00 cluster/train_polybots_combat.sbatch
 ```
 
-The rush bot is beaten 89.5% of the time already, so it stops teaching soon. To make the 4M checkpoint a fixed
+The rush bot is beaten 90% of the time already, so it stops teaching soon. To add the riders checkpoint as a fixed
 league opponent (snapshots plus the scripted bot in the SimpleAgent share), add `LEAGUE=1` and
-`LEAGUE_GLOB="runs/Tribes-v0__combat_pcritic_t1_league_swap_4m__1__1794900049/combat_pcritic_t1_league_swap_4m.cleanrl_model"`.
+`LEAGUE_GLOB="runs/riders8m/riders_final_4m.cleanrl_model"`. A league opponent must have the learner's interface,
+so the 4M league checkpoint (default interface) cannot be one in this run.
 
 (c) From scratch, 4M steps:
 
@@ -244,28 +262,29 @@ EXP_NAME=polybots_scratch_4m TOTAL_TIMESTEPS=4000000 NUM_ENVS=16 \
     sbatch --time=36:00:00 cluster/train_polybots_combat.sbatch
 ```
 
-(d) Evaluate the result paired against the 4M checkpoint (a few minutes on one CPU):
+(d) Evaluate the result paired against the riders checkpoint (a few minutes on one CPU):
 
 ```bash
 srun --time=01:00:00 --cpus-per-task=2 --mem=8G .venv/bin/python tools/evaluate_polybots.py \
-    --model-path runs/PolybotsCombat-v0__polybots_ft_league4m_4m__1__<id>/polybots_ft_league4m_4m.cleanrl_model \
+    --model-path runs/PolybotsCombat-v0__polybots_ft_riders8m_4m__1__<id>/polybots_ft_riders8m_4m.cleanrl_model \
     --opponents rush heuristic random \
-    --baseline outputs/evaluations/polybots_diag_league4m_scripted_20261123
+    --baseline outputs/evaluations/polybots_diag_riders8m_scripted_20261123
 ```
 
 The job uses our combat PPO settings (`--gamma-per-turn --no-clip-vloss --update-epochs 8 --num-steps 128`,
 `spatial_resnet_composed`, `legal_features`, 512 legal slots, `--privileged-critic`) and the reward of
 `cluster/combat_cap_all_v2.env`. With `INIT_FROM` it uses the 4M run's fine-tuning settings
-(`--learning-rate 2.5e-4 --target-kl 0.02 --ent-coef 0.01 --critic-warmup-steps 0`); from scratch it uses
+(`--learning-rate 2.5e-4 --target-kl 0.02 --ent-coef 0.01`, critic warm-up 0, or 20k steps when the checkpoint has
+no saved privileged critic) and the checkpoint's interface; from scratch it uses the default interface and
 `--learning-rate 5e-4 --target-kl 0.03 --ent-coef 0.02`.
 
 ## Evaluation
 
 ```bash
 .venv/bin/python tools/evaluate_polybots.py \
-    --model-path runs/.../polybots_ft_league4m_2m.cleanrl_model \
-    --opponents rush heuristic "snapshot:runs/Tribes-v0__combat_pcritic_t1_league_swap_4m__1__1794900049/combat_pcritic_t1_league_swap_4m.cleanrl_model" \
-    --baseline outputs/evaluations/polybots_diag_league4m_scripted_20261123
+    --model-path runs/.../polybots_ft_riders8m_4m.cleanrl_model \
+    --opponents rush heuristic "snapshot:runs/riders8m/riders_final_4m.cleanrl_model" \
+    --baseline outputs/evaluations/polybots_diag_riders8m_scripted_20261123
 ```
 
 - It plays map seeds 1 to 100 on 11×11 Drylands, each in both seats, against every listed opponent, with the
@@ -275,8 +294,10 @@ The job uses our combat PPO settings (`--gamma-per-turn --no-clip-vloss --update
 - It writes `outputs/evaluations/<id>/` (config, episodes, summary). Commit it as usual (CLAUDE.md rule 3).
 - **These are diagnostics** (CLAUDE.md rule 2). The canonical pool remains the Tribes validation pool, and there is no
   polybots validation pool or test pool. Label the results "polybots diagnostic" wherever they are reported.
-- The 4M checkpoint's evaluation, `outputs/evaluations/polybots_diag_league4m_scripted_20261123` (rush, heuristic,
-  random; seeds 1 to 100, both seats), is the baseline every fine-tune is paired against.
+- Baselines (rush, heuristic, random; seeds 1 to 100, both seats): the riders 8M checkpoint,
+  `outputs/evaluations/polybots_diag_riders8m_scripted_20261123`, for fine-tunes from it, and the 4M league
+  checkpoint, `outputs/evaluations/polybots_diag_league4m_scripted_20261123`, for fine-tunes from that one. A
+  `snapshot:` opponent must have the evaluated checkpoint's interface.
 
 ## Known limits
 

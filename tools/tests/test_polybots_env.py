@@ -10,8 +10,10 @@ Opt-in tests:
     .venv/bin/python -m unittest tools.tests.test_polybots_env
 """
 
+import json
 import os
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -374,6 +376,44 @@ class VersionTest(unittest.TestCase):
 
         with self.assertRaises(Exception):  # the Tribes tools refuse a polybots checkpoint
             validate_checkpoint_compatibility(env_meta, self.meta(self.BASE))
+
+
+class CheckpointInterfaceTest(unittest.TestCase):
+    RIDERS = Path(__file__).resolve().parent / "data" / "riders8m_action_interface.json"
+
+    def test_default_interface(self):
+        meta = {"phase1_environment_version": VersionTest.BASE}
+        self.assertEqual(pe.checkpoint_interface(meta), {"POLYVISION_UNIT_STATUS": "0", "POLYVISION_COMBAT_RULES_OFF": "",
+                                                         "POLYVISION_COMBAT_EXTRA_ACTIONS": ""})
+        env = {}
+        pe.use_checkpoint_interface(meta, env)
+        self.assertEqual(env["POLYVISION_UNIT_STATUS"], "0")
+
+    def test_riders_interface(self):
+        meta = json.loads(self.RIDERS.read_text())
+        want = pe.checkpoint_interface(meta)
+        self.assertEqual(want["POLYVISION_UNIT_STATUS"], "1")
+        self.assertIn("village_forced_moves", want["POLYVISION_COMBAT_RULES_OFF"].split(","))
+        self.assertEqual(len(want["POLYVISION_COMBAT_RULES_OFF"].split(",")), 6)
+        self.assertIn("SEND_STARS", want["POLYVISION_COMBAT_EXTRA_ACTIONS"].split(","))
+        env = {"POLYVISION_UNIT_STATUS": "1"}  # the same value given explicitly is fine
+        pe.use_checkpoint_interface(meta, env)
+        self.assertEqual(env, want)
+        from pol_env.Tribes.py.environment_contract import (
+            resolve_combat_extra_actions, resolve_combat_rules_off, resolve_unit_status,
+        )
+        env.update({"POLYVISION_COMBAT_MODE": "1"})  # what the wrapper reads back
+        self.assertTrue(resolve_unit_status(env))
+        self.assertEqual(len(resolve_combat_rules_off(env)), 6)
+        self.assertEqual(len(resolve_combat_extra_actions(env)), 9)
+
+    def test_conflicting_setting_is_refused(self):
+        meta = json.loads(self.RIDERS.read_text())
+        with self.assertRaises(SystemExit):
+            pe.use_checkpoint_interface(meta, {"POLYVISION_UNIT_STATUS": "0"})
+        with self.assertRaises(SystemExit):
+            pe.use_checkpoint_interface({"phase1_environment_version": VersionTest.BASE},
+                                        {"POLYVISION_COMBAT_EXTRA_ACTIONS": "DISBAND"})
 
 
 class ConfigTest(unittest.TestCase):

@@ -13,14 +13,15 @@
 # Usage (from the repo root; engine_fast 0.2.0+ in .venv, which carries the rules):
 #   EXP_NAME=polybots_smoke TOTAL_TIMESTEPS=20000 NUM_ENVS=4 \
 #       sbatch --time=01:00:00 --cpus-per-task=8 --mem=16G cluster/train_polybots_combat.sbatch
-#   EXP_NAME=polybots_ft_league4m_2m TOTAL_TIMESTEPS=2000000 \
-#       INIT_FROM=runs/Tribes-v0__combat_pcritic_t1_league_swap_4m__1__1794900049/combat_pcritic_t1_league_swap_4m.cleanrl_model \
-#       sbatch cluster/train_polybots_combat.sbatch
+#   EXP_NAME=polybots_ft_riders8m_4m TOTAL_TIMESTEPS=4000000 \
+#       INIT_FROM=runs/riders8m/riders_final_4m.cleanrl_model \
+#       sbatch --time=36:00:00 cluster/train_polybots_combat.sbatch
 #   EXP_NAME=polybots_scratch_2m TOTAL_TIMESTEPS=2000000 \
 #       sbatch cluster/train_polybots_combat.sbatch
 #
 # Settings (environment variables):
-#   INIT_FROM                 fine-tune this checkpoint (its .action_interface.json beside it); unset = from scratch
+#   INIT_FROM                 fine-tune this checkpoint (its .action_interface.json beside it; the env takes its
+#                             interface); unset = from scratch
 #   POLYBOTS_OPPONENT=rush    scripted opponent: rush | heuristic | random
 #   POLYBOTS_SWAP_PROB=0.5    share of games where the learner moves second (the 4M model trained with 0.5)
 #   POLYBOTS_MAP=1            map preset(s), e.g. "1" drylands or "1,6" drylands and pangea
@@ -84,8 +85,12 @@ EXP_NAME=${EXP_NAME:-"polybots_combat"}
 SEED=${SEED:-1}
 TORCH_THREADS=${TORCH_THREADS:-8}
 if [ -n "${INIT_FROM:-}" ]; then
-    # Fine-tuning: the 4M league run's settings (docs/experiments.md, 2026-11-17).
-    TUNE_ARGS=(--learning-rate 2.5e-4 --target-kl 0.02 --ent-coef 0.01 --critic-warmup-steps 0)
+    # Fine-tuning: the 4M league run's settings (docs/experiments.md, 2026-11-17). A checkpoint without a saved
+    # privileged critic (e.g. Kevin's riders 8M) starts a fresh critic: give it 20k steps before the policy moves.
+    # The env takes the checkpoint's interface (unit status, wrapper rules off, extra actions) from its sidecar.
+    WARMUP=0
+    [ -f "${INIT_FROM}.privileged_critic.pt" ] || WARMUP=20000
+    TUNE_ARGS=(--learning-rate 2.5e-4 --target-kl 0.02 --ent-coef 0.01 --critic-warmup-steps "$WARMUP")
 else
     TUNE_ARGS=(--learning-rate 5e-4 --target-kl 0.03 --ent-coef 0.02)
 fi

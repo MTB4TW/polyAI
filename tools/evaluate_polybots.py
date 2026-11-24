@@ -200,7 +200,8 @@ def main(argv=None):
     os.environ.update({"POLYVISION_PHASE": "2", "POLYVISION_COMBAT_MODE": "1", "POLYVISION_FOG_MEMORY": "0"})
     ef = pe.import_engine()
     id_changes = pe.use_rule_ids(rules_path) if args.ids == "rules" else {}
-    encoder = pe.WrapperEncoder(pe.start_tribes_wrapper(rules=rules, max_turns=max_turns, max_legal_actions=max_legal))
+    encoder = pe.WrapperEncoder(pe.start_tribes_wrapper(rules=rules, max_turns=max_turns, max_legal_actions=max_legal,
+                                                          meta=meta))
     learner_snap = pe.load_snapshot(str(model), encoder)
     learner_snap.deterministic = args.policy == "argmax"
     learner = pe.PolicySeat(encoder.copy(), learner_snap.act)

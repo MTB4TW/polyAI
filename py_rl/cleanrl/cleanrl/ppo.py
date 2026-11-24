@@ -507,6 +507,18 @@ def _gym_make_id(env_id):
     return f"pol_env.Tribes.py.polybots_env:{POLYBOTS_ENV_ID}" if env_id == POLYBOTS_ENV_ID else env_id
 
 
+def _polybots_interface_from_init(args):
+    """POLYVISION_ENGINE=polybots with --init-from: the env takes the init checkpoint's interface (unit status, the
+    wrapper rules it trained without, its extra actions), set before any worker starts its wrapper. On Tribes these
+    stay whatever the environment says, as before."""
+    if not args.init_from or str(os.environ.get("POLYVISION_ENGINE", "") or "").strip().lower() != "polybots":
+        return None
+    from pol_env.Tribes.py.environment_contract import read_checkpoint_metadata
+    from pol_env.Tribes.py.polybots_env import use_checkpoint_interface
+
+    return use_checkpoint_interface(read_checkpoint_metadata(args.init_from), source="--init-from checkpoint")
+
+
 def _configure_polybots_engine(args):
     """POLYVISION_ENGINE=polybots: train combat on polybots-engine (pol_env/Tribes/py/polybots_env.py) instead of
     the Tribes engine. Tribes stays the default; nothing changes unless the variable is set."""
@@ -1651,6 +1663,7 @@ if __name__ == "__main__":
         raise RuntimeError("--max-legal-actions must be > 0.")
     if int(args.legal_action_feature_dim) <= 0:
         raise RuntimeError("--legal-action-feature-dim must be > 0.")
+    _polybots_interface_from_init(args)
     from pol_env.Tribes.py.environment_contract import UNIT_STATUS_ACTION_FEATURES, resolve_unit_status
     if resolve_unit_status() and int(args.legal_action_feature_dim) == int(TribesGymWrapper.ACTION_FEATURE_DIM):
         # POLYVISION_UNIT_STATUS=1 appends the attack-outcome features (environment_contract.UNIT_STATUS_ACTION_FEATURES).

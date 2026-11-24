@@ -138,6 +138,37 @@ def checkpoint_origin(meta: dict, env_meta: dict) -> str:
         return "tribes"
 
 
+def checkpoint_interface(meta: Optional[dict]) -> dict:
+    """The wrapper settings a checkpoint was trained with, read from its environment version: unit status
+    (observation planes and attack-outcome features), the optional wrapper rules it trained without, and its extra
+    action families (environment_contract). Empty strings / "0" for a checkpoint with the default interface."""
+    from pol_env.Tribes.py.environment_contract import (
+        COMBAT_EXTRA_ACTIONS_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR, UNIT_STATUS_ENV_VAR, extra_actions_of_version,
+        rules_off_of_version, unit_status_of_version,
+    )
+
+    version = str((meta or {}).get("phase1_environment_version", "") or "")
+    return {UNIT_STATUS_ENV_VAR: "1" if unit_status_of_version(version) else "0",
+            COMBAT_RULES_OFF_ENV_VAR: ",".join(sorted(rules_off_of_version(version))),
+            COMBAT_EXTRA_ACTIONS_ENV_VAR: ",".join(extra_actions_of_version(version))}
+
+
+def use_checkpoint_interface(meta: Optional[dict], environ=None, source: str = "checkpoint") -> dict:
+    """Set the checkpoint's interface (`checkpoint_interface`) in `environ` (default os.environ), so the wrapper
+    every worker starts encodes exactly what the checkpoint saw. A setting given explicitly with another value is
+    refused: the checkpoint's own interface is the only one it can be loaded into."""
+    environ = os.environ if environ is None else environ
+    wanted = checkpoint_interface(meta)
+    for key, value in wanted.items():
+        given = str(environ.get(key, "") or "").strip()
+        same = given == value or (given in ("", "0", "none") and value in ("", "0"))
+        if given and not same:
+            raise SystemExit(f"{key}={given!r} differs from the {source}'s interface ({value!r}); unset it")
+        environ[key] = value
+    print(f"[POLYBOTS] interface from the {source}: " + ", ".join(f"{k}={v or '(none)'}" for k, v in wanted.items()))
+    return wanted
+
+
 # --- the engine ---------------------------------------------------------------------------------------------
 
 def import_engine():
@@ -835,9 +866,12 @@ _ENCODER_SUPPRESSED = ("POLYVISION_COMBAT_LEAGUE", "POLYVISION_TEACHER", "POLYVI
 
 
 def start_tribes_wrapper(rules: Optional[str] = None, max_turns: Optional[int] = None,
-                         max_legal_actions: Optional[int] = None):
-    """Start the Tribes wrapper once (JVM), in combat mode, for its catalog and encoding code."""
+                         max_legal_actions: Optional[int] = None, meta: Optional[dict] = None):
+    """Start the Tribes wrapper once (JVM), in combat mode, for its catalog and encoding code. With `meta` (a
+    checkpoint's .action_interface.json contents) the wrapper takes that checkpoint's interface."""
     ab._use_bundled_jdk()
+    if meta is not None:
+        use_checkpoint_interface(meta)
     saved = {k: os.environ.get(k) for k in _ENCODER_SUPPRESSED}
     for k in _ENCODER_SUPPRESSED:
         os.environ.pop(k, None)
