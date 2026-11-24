@@ -366,6 +366,16 @@ class VersionTest(unittest.TestCase):
         self.assertEqual(legacy_scalar_scales(v), legacy_scalar_scales(self.BASE))
         self.assertEqual(pe.polybots_environment_version("combat_v5_x"), "combat_v5_x" + pe.VERSION_MARKER)
 
+    def test_marker_survives_a_snapshot_reload(self):
+        from pol_env.Tribes.py.environment_contract import rules_off_of_version, with_rules_off
+
+        meta = json.loads(CheckpointInterfaceTest.RIDERS.read_text())
+        v = pe.polybots_environment_version(meta["phase1_environment_version"])
+        self.assertLess(v.index(pe.VERSION_MARKER), v.index("+wrapper_rules_off_"))
+        self.assertEqual(with_rules_off(v, rules_off_of_version(v)), v)  # what SnapshotOpponent compares
+        self.assertEqual(pe.polybots_environment_version(v), v)
+        self.assertEqual(pe.tribes_base_version(v), meta["phase1_environment_version"])
+
     def test_checkpoint_origin(self):
         env_meta = self.meta(pe.polybots_environment_version(self.BASE))
         self.assertEqual(pe.checkpoint_origin(self.meta(self.BASE), env_meta), "tribes")

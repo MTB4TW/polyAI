@@ -112,12 +112,18 @@ def combat_mode_enabled(environ=None) -> bool:
 # --- versions and checkpoints ---------------------------------------------------------------------------------
 
 def polybots_environment_version(tribes_version: str) -> str:
-    """The polybots environment version for a Tribes combat environment version (marker before "+rules_")."""
+    """The polybots environment version for a Tribes combat environment version: the marker goes before the
+    wrapper-rules-off part if there is one, else before "+rules_". environment_contract.with_rules_off (used when a
+    snapshot is loaded) re-inserts the rules-off part just before "+rules_", so only this place keeps the string the
+    same when a polybots checkpoint is loaded back."""
+    from pol_env.Tribes.py.environment_contract import COMBAT_RULES_OFF_PREFIX
+
     v = str(tribes_version)
     if VERSION_MARKER in v:
-        return v
-    i = v.find("+rules_")
-    return v + VERSION_MARKER if i < 0 else v[:i] + VERSION_MARKER + v[i:]
+        v = v.replace(VERSION_MARKER, "")
+    cut = [i for i in (v.find(COMBAT_RULES_OFF_PREFIX), v.find("+rules_")) if i >= 0]
+    i = min(cut) if cut else len(v)
+    return v[:i] + VERSION_MARKER + v[i:]
 
 
 def tribes_base_version(version: str) -> str:

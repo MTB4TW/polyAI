@@ -242,11 +242,19 @@ EXP_NAME=polybots_smoke TOTAL_TIMESTEPS=20000 NUM_ENVS=4 TRACK=0 \
 ```
 
 (b) The long run: fine-tune the riders 8M checkpoint for 4M steps against the rush bot, with the learner moving
-second in half the games (16 envs; about 18 h at 60 SPS):
+second in half the games (16 envs; about 18 h at 60 SPS).
+
+**Caution before submitting:** the 400k-step Mac fine-tune from riders got worse (rush 0.90 → 0.79, paired
+−11.0 ± 3.2 points; docs/experiments.md), probably because riders has no saved privileged critic and the fresh one
+had only 20k warm-up steps. The 4M fine-tune, which kept its trained critic, did not degrade. A longer warm-up is
+one option to try, e.g. `EXTRA_PPO_ARGS="--critic-warmup-steps 200000"` (appended last, so it overrides); watch the
+smoke run's and the first checkpoints' evaluations.
+
 
 ```bash
 EXP_NAME=polybots_ft_riders8m_4m TOTAL_TIMESTEPS=4000000 NUM_ENVS=16 \
     INIT_FROM=runs/riders8m/riders_final_4m.cleanrl_model \
+    EXTRA_PPO_ARGS="--critic-warmup-steps 200000" \
     sbatch --time=36:00:00 cluster/train_polybots_combat.sbatch
 ```
 

@@ -69,6 +69,14 @@ All notable changes to this project are documented in this file.
   rerun under adapter v3, `..._v3_20261123`, is identical game for game). A 400k-step Mac fine-tune from it
   (`polybots_ft_league4m_400k_mac`, 8 envs, about 104 steps/s) wins rush 0.92: paired +2.5 ± 2.6 points
   (16 games only it won, 11 only the 4M won), heuristic and random unchanged at 1.0.
+- Riders 8M (Kevin, `riders_final_4m`) with its own interface: rush 0.90, heuristic 1.0, random 0.995
+  (`polybots_diag_riders8m_scripted_20261123`). The same 400k fine-tune from it, with a fresh privileged critic
+  (none saved; 20k warm-up), is worse: rush 0.79, paired −11.0 ± 3.2 points (timeouts 0.10 → 0.205)
+  (`polybots_diag_ft_riders8m_400k_mac_scripted_20261123`).
+- Marker position: the first riders fine-tune could not be loaded back (`SnapshotOpponent` re-inserts the rules-off
+  part just before `+rules_`, after the marker). The marker now goes before `+wrapper_rules_off_` when there is one
+  (versions without rules off, such as the 4M line, are unchanged); that fine-tune's sidecars were rewritten to the
+  new position (same interface). Test: `test_marker_survives_a_snapshot_reload`.
 - `ppo.py` smoke on the fake engine (`POLYVISION_POLYBOTS_ENGINE_MODULE=tools.tests.polybots_fakes`, 256 steps, 2
   envs, `--privileged-critic --init-from combat_pcritic_t1_league_swap_4m`): policy copied (33 tensors), privileged
   critic loaded, the saved sidecar carries the polybots version. `tools/evaluate_polybots.py` ran on the fake engine
