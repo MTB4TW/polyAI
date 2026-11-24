@@ -12,6 +12,9 @@ Tribes engine would give the policy, encodes them with the env wrapper's own cod
 express. **Expect poor transfer at first**: the rules, the observation and the actions all differ (below). The
 point is to learn how far off we are.
 
+To train on these rules rather than only play on them, see [polybots-engine.md](polybots-engine.md): the same
+translation drives PPO on polybots-engine directly.
+
 Arena results are **diagnostics**, not canonical results (CLAUDE.md rule 2): they are not our validation pool,
 the opponents change, and the conditions are drawn by the arena.
 
@@ -71,7 +74,7 @@ export POLYBOTS_ARENA_TOKEN=...   # paste it in the shell only
 | Train (unit we have) | SPAWN |
 | Research (tech we have) | RESEARCH_TECH |
 | Recover, Promote, ExamineRuins | RECOVER, MAKE_VETERAN, EXAMINE |
-| CityReward | LEVEL_UP (the reward told apart by the pair offered) |
+| CityReward | LEVEL_UP (option id -> reward, polybots-engine src/menu.rs) |
 | Build of hunting (9), harvest fruit (15), fishing (7) | RESOURCE_GATHERING (animal, fruit, fish) |
 | Build of a building we have (farm, mine, lumber hut, ...) | BUILD |
 | everything else (Build of monuments, roads, bridges, forest actions, tribe improvements; Disband, Destroy, Upgrade, Disembark, peace and embassy moves, tribe abilities, Resign, EndMatch) | not offered to the policy |
@@ -112,13 +115,18 @@ the arena nor polybots-engine publishes it; the tables in `tools/arena_bot.py` a
 `tools/tests/test_arena_bot.py` pins these tables, and checks them against `v28.json` when a polytopia-sim clone
 is present at `/Users/devin/repos/human-games/polytopia-sim`.
 
-City rewards are not in the rule data. 1 city wall, 2 park and 6 super unit are polybots-engine constants; the
-other five are told apart by the pair a city is offered. Monuments (23-29) are left unmapped: the rule data does
+City rewards are not in the rule data; their ids come from polybots-engine's `src/menu.rs`, which offers the
+pairs [3 workshop, 4 explorer], [1 city wall, 7 resources], [8 population growth, 5 border growth] and [2 park,
+6 super unit] at city levels 2, 3, 4 and 5+, with the city in the move's target (source -1). The earlier adapter read
+the city from the source, so it never offered a city reward on the real engine, and guessed the level-4 pair the
+wrong way round. Monuments (23-29) are left unmapped: the rule data does
 not say which monument is which of ours.
 
 The first arena version (`arena_adapter_v1`, label `league4m-a1`) used assumed tables that were wrong for techs
 (off by one from id 7) and resources: its policy saw the wrong techs (Bardur's hunting read as forestry),
 researched the wrong ones, and was never offered a fruit harvest. Its games do not measure the checkpoint.
+`arena_adapter_v2` (the ids from `v28.json`) still never offered a city reward; `arena_adapter_v3` (2026-11-23)
+offers them with the engine's option ids and shows walls on rivals' cities (engine_fast 0.2.0's `city_wall`).
 
 ## Gap list: how far our engine is from the real game
 

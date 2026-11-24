@@ -2,6 +2,67 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Polybots_Engine_Training-097] - (2026-11-23)
+
+### Scope (combat only, opt-in: `POLYVISION_ENGINE=polybots` with `POLYVISION_COMBAT_MODE=1`; Tribes stays the default)
+- New `pol_env/Tribes/py/polybots_env.py`: gym env `PolybotsCombat-v0` that plays combat on polybots-engine
+  (`engine_fast`, the real rules, version 124) instead of the Tribes engine. Each worker holds a one-game
+  `engine_fast.Batch`. The learner's view and legal moves are translated by the arena adapter
+  (`tools/arena_bot.translate`) and encoded by the Tribes wrapper's own code (started once per worker for its
+  catalog; the JVM plays no game), so the observation layout, action catalog and legal-action features are those of
+  Tribes-trained combat checkpoints and `--init-from` works unchanged. Default game: 11x11 Drylands, mode Might
+  (capitals), learner Bardur against Imperius / Xin-xi / Oumaji, 20 turns per side. The other seat is a scripted bot
+  (`rush` by default, `heuristic` = the adapter's fallback, `random`) or, with `POLYVISION_COMBAT_LEAGUE=1`, a
+  snapshot (Tribes checkpoints included).
+- Reward: the Tribes combat reward (outcome, potential, opt-in events) through the wrapper's own `_combat_phi_terms`
+  and `_combat_event_rewards`, on a `combatStateJson`-format state rebuilt from the learner's view plus the
+  opponent's own view (`other_view`). Kills come from the attack previews of played moves; unit identity is followed
+  through played moves so `damage_trade` and `capital_region_kill` do not mistake a move for a death. `embassy` is
+  never paid (embassy moves are not offered). docs/polybots-engine.md has the table.
+- Contract: polybots checkpoints get `phase1_environment_version` with `+polybots_r124_v1` inserted before `+rules_`
+  (e.g. `combat_v5_scaled_scalars_horizon_20+polybots_r124_v1+rules_polytopia_2_15_r2`). The Tribes tools refuse
+  them; the polybots env and evaluator explicitly accept the Tribes checkpoint whose version is the same string
+  without the marker (`checkpoint_origin`). Observation and action layouts are unchanged, so no layout version moves.
+- polybots-engine 0.2.0 (`73c9bc3`) carries the rules of version 124, so no copy of the game is needed;
+  `ENGINE_FAST_RULES` is optional. With a rule file present (`ENGINE_FAST_RULES`, or `POLYVISION_POLYBOTS_RULES_JSON`
+  for the engine clone's `rules/rules-124.json`), the adapter's unit / tech / resource / tribe ids are rebuilt from
+  its names (`POLYVISION_POLYBOTS_IDS=rules`, default; the game's format and the engine's are both read) and unit
+  cost, health, movement and range come from it. Without one the adapter's tables are used: on top of the arena
+  adapter's `v28.json` ids (096) they agree with rules-124.json in every table (`tools/check_polybots_ids.py`).
+- Arena adapter (`tools/arena_bot.py`, `ADAPTER_VERSION` `arena_adapter_v3`): city rewards. The engine puts a
+  CityReward's city in the move's target (source -1, `src/menu.rs`); the adapter read the source, so on the real
+  engine a city reward was never offered (a turn with a pending reward had no legal action). It now reads the
+  target and maps the option id exactly (3 workshop, 4 explorer, 1 city wall, 7 resources, 8 population growth,
+  5 border growth, 2 park, 6 super unit); the previous pair guess had the level-4 pair reversed. `hasWalls` now
+  shows rivals' walls (engine_fast 0.2.0's `city_wall` plane has them, and Tribes' city JSON does too); neither the
+  observation vector nor the reward reads it. This changes what the arena bot does (it can take city rewards), so
+  restart it under a new version label.
+- `ppo.py`: `_configure_polybots_engine` switches `--env-id` to `PolybotsCombat-v0` when `POLYVISION_ENGINE=polybots`
+  (combat mode required; `dense_debug`, `--teacher` and `--capture-video` refused; the Tribes action-interface
+  validator is skipped). Nothing changes when the variable is unset.
+- `combat_selfplay.CombatLeague` takes an optional snapshot `loader` (default `SnapshotOpponent`, unchanged) and
+  shortens `PolybotsCombat-v0__...` run names in league labels as it does `Tribes-v0__...`.
+- New tools: `tools/evaluate_polybots.py` (fixed engine seeds 1..N below the training seeds, both seats, against
+  rush / heuristic / random / a fixed snapshot; paired difference with `--baseline`; diagnostics, never canonical),
+  `tools/check_polybots_ids.py` (adapter ids vs the rule data, starting unit and tech of our four tribes),
+  `tools/polybots_first_run.sh` (the first run in one command), `cluster/train_polybots_combat.sbatch`.
+- The rule values belong to Midjiwan: `rules.json`, `rules-*.json` and `GameLogicData*` are git-ignored and any copy
+  stays outside the repository; the engine is cloned outside it. Phase 1 is untouched.
+
+### Validation
+- `tools/tests/test_polybots_env.py` and `tools/tests/test_evaluate_polybots.py` (44 tests, scripted fake engine
+  and encoder, no rule data or JVM): turn packing, scripted bots, two-view state and merged privileged view, reward
+  terms, unit identity, wins / losses / turn-limit truncation in both seats, deferred village captures, league
+  snapshot seat, refused games, versions and checkpoint acceptance, rule-data id derivation, the ppo hook, evaluator
+  schedule / games / summary / pairing. With `POLYVISION_RUN_JAVA_TESTS=1` the real Tribes wrapper encodes the fake
+  engine's turns (observation and privileged observation have the checkpoint's shape; the capital capture is
+  offered). With `ENGINE_FAST_RULES` set: real engine games, and a short real training rollout. Not yet run: no
+  rule data on hand.
+- `ppo.py` smoke on the fake engine (`POLYVISION_POLYBOTS_ENGINE_MODULE=tools.tests.polybots_fakes`, 256 steps, 2
+  envs, `--privileged-critic --init-from combat_pcritic_t1_league_swap_4m`): policy copied (33 tensors), privileged
+  critic loaded, the saved sidecar carries the polybots version. `tools/evaluate_polybots.py` ran on the fake engine
+  with the 4M checkpoint as learner and as snapshot opponent.
+
 ## [Eval-Arena_Adapter_Game_Ids-096] - (2026-11-22)
 
 ### Problem

@@ -24,3 +24,12 @@ pol_env/Tribes/game_moves_*.json
 # Local Polytopia harvesting calibration and genuine raw-save datasets
 tools/polytopia_harvester/harvester_config.json
 data/polytopia_maps/
+
+# polybots-engine (docs/polybots-engine.md). The game's rule data belongs to Midjiwan and is never committed;
+# keep it outside the repository. The engine is cloned outside the repository too.
+rules.json
+rules-*.json
+GameLogicData*
+polybots-engine/
+polybots-engine-src/
+local/polybots/

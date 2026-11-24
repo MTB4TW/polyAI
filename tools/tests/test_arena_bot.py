@@ -230,14 +230,17 @@ class TranslateMoves(unittest.TestCase):
 
     def test_city_rewards_by_pair(self):
         turn = scenario()
-        turn.moves = np.array([move("CityReward", tile(2, 2), -1, 1), move("CityReward", tile(2, 2), -1, 3),
+        turn.moves = np.array([move("CityReward", -1, tile(2, 2), 1), move("CityReward", -1, tile(2, 2), 7),
                                move("EndTurn")], dtype=np.int32)
         names = [a.get("levelup_choice") for a in ab.translate(turn).legal]
         self.assertEqual(names, ["CITY_WALL", "RESOURCES", None])
-        turn.moves = np.array([move("CityReward", tile(2, 2), -1, 7), move("CityReward", tile(2, 2), -1, 4)],
+        turn.moves = np.array([move("CityReward", -1, tile(2, 2), 7), move("CityReward", -1, tile(2, 2), 4)],
                               dtype=np.int32)
         names = [a["levelup_choice"] for a in ab.translate(turn).legal]
-        self.assertEqual(names, ["EXPLORER", "WORKSHOP"])  # level 2 city: lower option id first
+        self.assertEqual(names, ["RESOURCES", "EXPLORER"])  # polybots-engine src/menu.rs option ids
+        turn.moves = np.array([move("CityReward", -1, tile(2, 2), 8), move("CityReward", -1, tile(2, 2), 5)],
+                              dtype=np.int32)
+        self.assertEqual([a["levelup_choice"] for a in ab.translate(turn).legal], ["POP_GROWTH", "BORDER_GROWTH"])
 
 
 # The game's ids (rule data v28), pinned: a change here must be checked against the game's rule data.

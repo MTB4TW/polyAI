@@ -219,8 +219,10 @@ def play_external_turn(wrapper, opponent: SnapshotOpponent, view: OpponentView, 
 class CombatLeague:
     """Chooses each game's opponent and tracks the learner's results against every snapshot (per env worker)."""
 
-    def __init__(self, environ=None, rng: Optional[np.random.Generator] = None):
+    def __init__(self, environ=None, rng: Optional[np.random.Generator] = None, loader=None):
         environ = os.environ if environ is None else environ
+        # loader(path, wrapper) -> SnapshotOpponent; polybots_env passes one that also accepts Tribes checkpoints.
+        self.loader = loader or SnapshotOpponent
         self.self_dir = str(environ.get("POLYVISION_COMBAT_LEAGUE_SELF_DIR", "") or "")
         self.globs = [g for g in str(environ.get("POLYVISION_COMBAT_LEAGUE_GLOB", "") or "").split(":") if g]
         self.simple_prob = float(environ.get("POLYVISION_COMBAT_LEAGUE_SIMPLE_PROB", "0.5"))
@@ -281,7 +283,7 @@ class CombatLeague:
             if path in self.loaded:
                 return self.loaded[path]
             try:
-                self.loaded[path] = SnapshotOpponent(path, wrapper)
+                self.loaded[path] = self.loader(path, wrapper)
                 for old in [p for p in self.loaded if p not in self.pool]:
                     del self.loaded[old]
                 return self.loaded[path]
@@ -310,7 +312,7 @@ class CombatLeague:
         run = os.path.basename(parent)
         # Run folders are Tribes-v0__<exp name>__<seed>__<time>; the experiment name is what people recognise.
         parts = run.split("__")
-        if len(parts) >= 3 and parts[0].startswith("Tribes"):
+        if len(parts) >= 3 and parts[0].startswith(("Tribes", "Polybots")):
             run = parts[1]
         return f"{run}/{stem}" if stem != run and not stem.startswith(run) else stem
 

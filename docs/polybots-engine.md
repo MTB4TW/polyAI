@@ -1,0 +1,295 @@
+# Training combat agents on polybots-engine (the real rules)
+
+[polybots-engine](https://github.com/polybots-dev/polybots-engine) (Apache-2.0) is a Rust simulator of *The Battle
+of Polytopia* that follows the real game's rules exactly (rules version 124, game build 2.18.0.16751), exposed as
+the batched numpy package `engine_fast`. The PolyBot Arena ([docs/arena.md](arena.md)) runs its games on it. Our
+Tribes engine only approximates the game ([rules-parity.md](rules-parity.md)), so this is how we train and evaluate
+combat (Phase 2) agents on the exact rules.
+
+`POLYVISION_ENGINE=polybots` (with combat mode) switches `ppo.py` to it. Tribes stays the default and Phase 1 never
+loads any of this.
+
+| Piece | Where |
+|---|---|
+| Env wrapper (gym env `PolybotsCombat-v0`), scripted opponents, reward, encoder | `pol_env/Tribes/py/polybots_env.py` |
+| Translation of the engine's view and moves into our observation and actions | `tools/arena_bot.py` (the arena adapter) |
+| Trainer hook | `py_rl/cleanrl/cleanrl/ppo.py` (`_configure_polybots_engine`) |
+| Evaluator (fixed seeds, paired) | `tools/evaluate_polybots.py` |
+| Id check against the rule data | `tools/check_polybots_ids.py` |
+| First run, one command | `tools/polybots_first_run.sh` |
+| Farmshare job | `cluster/train_polybots_combat.sbatch` |
+| Tests | `tools/tests/test_polybots_env.py`, `tools/tests/test_evaluate_polybots.py`, fakes in `tools/tests/polybots_fakes.py` |
+
+## Status (2026-11-23)
+
+polybots-engine 0.2.0 carries the rules of version 124 (`rules/rules-124.json`, in the engine's own format), so
+**no copy of the game is needed**: `engine_fast.Batch()` plays the carried rules unless `ENGINE_FAST_RULES` names
+another file. Real games, training and evaluation run on the Mac; the measurements are under "First measurements".
+
+## Build (Mac, done once)
+
+The engine lives outside the repository. On Devin's Mac it is at `~/repos/polybots-engine-src` (0.2.0, commit
+`73c9bc3`) and is installed in the repo's `.venv`.
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
+git clone https://github.com/polybots-dev/polybots-engine ~/repos/polybots-engine-src
+git -C ~/repos/polybots-engine-src checkout v0.2.0
+cd ~/repos/polybots-engine-src/python && PATH="$HOME/.cargo/bin:$PATH" ~/repos/polyAI/.venv/bin/pip install .
+.venv/bin/python -c "import engine_fast as e; e.Batch(games=1); print(e.RULES, e.RULES_SHA256[:12])"   # 124 35588a5fe3de
+```
+
+`pip` builds it with maturin in about two minutes. Python 3.11+ and numpy 2.1+ are needed; the `.venv` has 3.12 and
+2.2. The repository also ships prebuilt wheels (`wheels/`: macOS arm64, Linux CPU and CUDA sm_86, plus Windows and
+Intel macOS in the release); we build from the reviewed source instead.
+
+What was reviewed before building: the engine, batch, Python and GPU crates have no network code (checked at
+`3437692` and again for the diff to `73c9bc3`). The only process calls are in `gpu/build.rs` (clang, nvcc, ar, CUDA
+build only); the only network call in the diff is `curl rustup` in the CI wheel workflow. The Python package reads
+no file unless `rules=` or `ENGINE_FAST_RULES` names one.
+
+## The rules
+
+The rule values (unit statistics, costs, the tech tree) are Midjiwan's game design, also in the engine's
+`rules/rules-124.json` (its NOTICE says so). **Never commit, share or upload a copy** (not to W&B either);
+`.gitignore` and `.git/info/exclude` ignore `rules.json`, `rules-*.json` and `GameLogicData*`.
+
+- **Training and evaluation need no file**: the package carries the rules.
+- **The id check** (`tools/check_polybots_ids.py`) needs a rule file to read names from. Python cannot read the
+  carried copy, so point it at the engine clone's: `--rules ~/repos/polybots-engine-src/rules/rules-124.json`, or set
+  `POLYVISION_POLYBOTS_RULES_JSON` to that path. The env then also derives its ids from that file
+  (`POLYVISION_POLYBOTS_IDS=rules`, the default); without a file it uses the adapter's tables, which the check found
+  identical to rules-124.json (2026-11-23).
+- **Another rules file** (the game's own asset, extracted with the engine's `tools/extract_rules.py` from a Steam
+  install of build 2.18.0.16751) can still be named with `ENGINE_FAST_RULES`; the engine accepts it only if it is
+  version 124's. Keep it outside the repository; the cluster job refuses one inside it.
+
+## First run
+
+```bash
+POLYVISION_POLYBOTS_RULES_JSON=~/repos/polybots-engine-src/rules/rules-124.json \
+    bash tools/polybots_first_run.sh /Users/devin/repos/polyAI/runs/Tribes-v0__combat_pcritic_t1_league_swap_4m__1__1794900049/combat_pcritic_t1_league_swap_4m.cleanrl_model
+```
+
+The script writes its logs to `runs/polybots_first_run/` (git-ignored) and runs five steps:
+
+1. `Batch()` loads the rules (prints the rules version and SHA-256).
+2. `tools/check_polybots_ids.py` compares the arena adapter's unit, tech, resource and tribe ids with the rule file
+   and checks the starting unit and tech of Bardur, Imperius, Xin-xi and Oumaji (skipped without a rule file).
+3. The real-engine tests: four games (rush bot vs the adapter's fallback) with every learner turn translated, then
+   two short episodes of the real training env with random legal actions.
+4. A 4,096-step fine-tuning smoke run of the checkpoint (2 envs), with `--old-logprob-recompute-tol 1e-3` because
+   the Mac fails the 1e-5 recompute check by float noise (CHANGELOG 080, 094).
+5. A 10-game diagnostic of the checkpoint against the rush bot (seeds 1 to 5, both seats).
+
+The real-engine tests alone (they run whenever engine_fast 0.2.0+ is installed):
+
+```bash
+POLYVISION_RUN_JAVA_TESTS=1 .venv/bin/python -m unittest -v tools.tests.test_polybots_env.RealEngineTest
+```
+
+## How it works
+
+- **Engine.** Each vector-env worker holds a one-game `engine_fast.Batch` (CPU backend), with the outputs
+  `previews` (attack forecasts) and `other_view` (the other seat's view). The default game is 11×11 Drylands
+  (preset 1), game mode 4 (Might: win by capturing the capitals, our CAPITALS mode), learner Bardur (tribe 4)
+  against Imperius, Xin-xi or Oumaji (7, 13, 10), which is our training mix. Each side plays at most
+  `POLYVISION_MAX_TURNS` (20) turns, as on Tribes. Training map seeds start at 1,000,000; evaluation uses seeds
+  below that.
+- **Observation and actions.** `tools/arena_bot.translate` turns the learner's view and legal moves into our combat
+  observation dict and Tribes-format legal actions, and the Tribes wrapper's own code encodes them. That code is
+  `_build_action_mask_and_mapping`, `_build_legal_slot_tensors`, `_build_legal_action_features_padded` and
+  `_dict_to_array`, used through `WrapperEncoder`. So the observation layout (6,695 values at 11×11 under 2.15
+  rules), the action catalog (93,454 ids) and the legal-action features are exactly those of Tribes-trained
+  checkpoints, and `--init-from` works unchanged. Each worker starts the Tribes wrapper once, on one Tribes level,
+  for its catalog and settings; the JVM plays no game. The env's action filter applies as on Tribes; for example,
+  with fewer than 2 cities a village capture is held back and played when the policy ends its turn.
+- **Engine columns mapped onto the adapter.** `views()` gives `tiles[slot, plane, y*size+x]`, `scalars`
+  (`viewer, turn, stars`), `players` (`seat, tribe, relation, score`; the viewer first) and `tech` (ascending ids,
+  padded with -1). `moves()` gives `kind, source, target, option, opponent, price`, plus `previews()` per move row.
+  These are the arena's `turn` fields one for one; `EngineGame.turn()` packs them. They differ from what the
+  adapter assumed in two ways only: the engine's `turn` scalar is the game's turn, while the adapter counts the
+  learner's ended turns itself (as our engine does); and nothing carries a game id or time bank.
+- **Ids.** The adapter's unit, tech, resource and tribe tables come from polytopia-sim's `v28.json` (docs/arena.md,
+  CHANGELOG 096) and agree with rules-124.json in every table (`tools/check_polybots_ids.py`, 2026-11-23); our
+  `WHALING` tech has no counterpart in version 124. With a rule file present the env rebuilds the tables from its
+  names (`ids_from_rules`, either the game's format or the engine's), and unit cost, health, movement and range
+  come from it as well. City rewards come from the engine's `src/menu.rs` (the option id names the reward).
+- **Walls.** engine_fast 0.2.0's `city_wall` plane shows walls on rivals' explored cities too. The adapter passes
+  them on (`hasWalls` for every city, as Tribes' city JSON has it). Neither the observation vector nor the reward
+  reads `hasWalls`, so this changes no input of the policy.
+- **Opponents.** The `rush` bot (default) captures; makes a killing attack it survives, or any attack that deals at
+  least what it takes; trains its cheapest unit; moves toward the nearest village, enemy city or enemy unit it can
+  see (else toward fog); then ends its turn. The other choices are `heuristic` (the adapter's fallback: capture,
+  killing attack, end turn) and `random`. With the self-play league (`POLYVISION_COMBAT_LEAGUE=1`, the usual
+  `POLYVISION_COMBAT_LEAGUE_*` settings), snapshot checkpoints play the other seat through the same translation and
+  encoding, and the scripted bot takes SimpleAgent's share. Tribes checkpoints are valid league opponents.
+- **Seats.** `POLYVISION_POLYBOTS_SWAP_PROB` sets the share of games in which the learner is seat 2 and moves
+  second; with the league, `POLYVISION_COMBAT_LEAGUE_SWAP_PROB` decides.
+
+### Reward
+
+This is the Tribes combat reward, computed with the wrapper's own methods (`_combat_phi_terms`,
+`_combat_event_rewards`) on a state dict in `combatStateJson`'s format. The state is rebuilt from the learner's view
+plus the opponent's own view (`other_view`), so each side's totals are true, not fogged.
+
+| Terms | Status |
+|---|---|
+| win, loss, timeout, early_win, terminal_potential | exact (engine status and winner, turns) |
+| phi: city, unit, unit_value, giant, tile, road | exact counts from each side's own view; unit cost from the rule data |
+| phi: score | the real game's score (its scale differs from Tribes' score, so the same weight pays differently) |
+| phi: kill | counted from the attack previews of the moves played; exact for ordinary attacks, misses splash, explosions and conversions |
+| capital_proximity(_late), zone_of_control, rider, capital_hold, capital_region_kill, regional_attack, role_positioning | computed as on Tribes (movement and range from the rule data) |
+| damage_trade | computed; units are followed through the moves played (`EngineGame` unit ids), so a move is not a death |
+| hanging_population, star_hoard, turn_penalty, train_rider, train_infantry, rider_attack | computed |
+| tech_order, tech_cost, unused_tech, avoid_fishing / philosophy_meditation / whaling | computed from the translated action (correct once the tech ids come from the rule data) |
+| pop_tech | as on Tribes for the buildings the adapter maps (farm, mine, forge, port, lumber hut, sawmill, windmill, market, temples); lighthouses and monuments are not mapped |
+| embassy | never paid (embassy moves are not offered to the policy) |
+
+When a game ends on a capture, the engine gives no view of the final position. The last state seen before the
+final move then stands in for it (one city off in the potential, against a ±30/−10 outcome).
+
+### Versions and checkpoints
+
+The env reports `phase1_environment_version` with the marker `+polybots_r124_v1` inserted before `+rules_`, so the
+version for the 4M checkpoint's settings is `combat_v5_scaled_scalars_horizon_20+polybots_r124_v1+rules_polytopia_2_15_r2`.
+- Checkpoints trained here are refused by the Tribes tools (`evaluate_combat.py`, the Tribes league), because they
+  saw a different game.
+- The polybots env and evaluator accept a Tribes checkpoint whose version is the same string without the marker
+  (`checkpoint_origin`: `"tribes"`). That is the transfer case.
+- `--init-from` resets only the policy's own critic head (unused with `--privileged-critic`) and loads the saved
+  privileged critic.
+
+## Settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `POLYVISION_ENGINE` | `tribes` | `polybots` switches combat training to polybots-engine |
+| `ENGINE_FAST_RULES` | (none) | another rule file for the engine (default: the rules engine_fast carries) |
+| `POLYVISION_POLYBOTS_RULES_JSON` | (none) | a rule file read only for the ids (e.g. the engine clone's `rules/rules-124.json`) |
+| `POLYVISION_POLYBOTS_SIZE` | 11 | board side; the network and the Tribes catalog must match (a Tribes level pool of that size) |
+| `POLYVISION_POLYBOTS_MAP` | 1 | map preset(s): 1 drylands, 2 lakes, 3 continents, 4 archipelago, 5 water world, 6 pangea; `1,6` draws per game |
+| `POLYVISION_POLYBOTS_MODE` | 4 | game mode (4 might) |
+| `POLYVISION_POLYBOTS_LEARNER_TRIBES` / `_OPPONENT_TRIBES` | 4 / 7,13,10 | game tribe ids, drawn per game |
+| `POLYVISION_POLYBOTS_OPPONENT` | rush | rush, heuristic or random |
+| `POLYVISION_POLYBOTS_SWAP_PROB` | 0 | share of games with the learner in seat 2 (the cluster job sets 0.5) |
+| `POLYVISION_POLYBOTS_ACTION_LIMIT` | 3000 | engine decisions (both seats) before the engine truncates a game |
+| `POLYVISION_POLYBOTS_MAX_DECISIONS` | 1000 | learner decisions per game before truncation |
+| `POLYVISION_POLYBOTS_IDS` | rules | ids from the rule file's names when there is one, or `adapter` for the adapter's tables |
+| `POLYVISION_POLYBOTS_ENGINE_MODULE` | engine_fast | another engine module; `tools.tests.polybots_fakes` runs the trainer on the fake game (smoke tests only) |
+
+## Farmshare
+
+Devin submits these; nothing here has run on Farmshare yet.
+
+- **Backend: CPU.** On the Mac the engine plus translation take about 0.13 ms per decision. Training ran at about
+  107 SPS with 2 envs and 140 SPS with 8 envs (`--update-epochs 8`, CPU torch). The cost is the policy network and
+  the PPO update, not the game, so more envs help little and the CUDA backend would not help at all.
+- **1. Get the code.** This branch is not pushed yet. Once it is on GitHub (or merged), on Farmshare:
+
+```bash
+cd ~/polyAI && git fetch origin && git checkout feat/polybots-engine-training
+```
+
+- **2. Install the engine once,** into the repo's `.venv` (Python 3.11+ and glibc 2.28+; check with
+  `.venv/bin/python --version` and `ldd --version`). The release has a manylinux CPU wheel, but build from the
+  reviewed tag:
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
+git clone https://github.com/polybots-dev/polybots-engine ~/polybots-engine && git -C ~/polybots-engine checkout v0.2.0
+cd ~/polybots-engine/python && PATH="$HOME/.cargo/bin:$PATH" ~/polyAI/.venv/bin/pip install .
+cd ~/polyAI && .venv/bin/python -c "import engine_fast as e, numpy, torch; e.Batch(games=1); print(e.RULES, numpy.__version__, torch.__version__)"
+```
+
+  The engine needs numpy 2.1+, and `pip` upgrades an older numpy; the last line checks that torch still imports. If
+  the venv's Python is older than 3.11, make a 3.11+ venv for these jobs first. No rule file is needed.
+
+- **3. Check it on a compute node** (real games, the real Tribes wrapper; a few minutes):
+
+```bash
+srun --time=00:30:00 --cpus-per-task=4 --mem=8G bash -c \
+    'source .venv/bin/activate && POLYVISION_RUN_JAVA_TESTS=1 python -m unittest -v tools.tests.test_polybots_env.RealEngineTest'
+```
+
+- **4. Jobs** (from the repo root; the 4M checkpoint is at the path below on Farmshare). Each prints `SPS:` lines;
+  read the smoke run's SPS before trusting the time limits below, which assume about 60 SPS (Farmshare cores are
+  slower than the Mac's, and our Tribes combat jobs ran at 45 to 78 SPS there).
+
+(a) Smoke run, 20k steps on 4 envs:
+
+```bash
+EXP_NAME=polybots_smoke TOTAL_TIMESTEPS=20000 NUM_ENVS=4 TRACK=0 \
+    INIT_FROM=runs/Tribes-v0__combat_pcritic_t1_league_swap_4m__1__1794900049/combat_pcritic_t1_league_swap_4m.cleanrl_model \
+    sbatch --time=01:00:00 --cpus-per-task=8 --mem=16G cluster/train_polybots_combat.sbatch
+```
+
+(b) The long run: fine-tune the 4M checkpoint for 4M steps against the rush bot, with the learner moving second in
+half the games (16 envs; about 18 h at 60 SPS):
+
+```bash
+EXP_NAME=polybots_ft_league4m_4m TOTAL_TIMESTEPS=4000000 NUM_ENVS=16 \
+    INIT_FROM=runs/Tribes-v0__combat_pcritic_t1_league_swap_4m__1__1794900049/combat_pcritic_t1_league_swap_4m.cleanrl_model \
+    sbatch --time=36:00:00 cluster/train_polybots_combat.sbatch
+```
+
+The rush bot is beaten 89.5% of the time already, so it stops teaching soon. To make the 4M checkpoint a fixed
+league opponent (snapshots plus the scripted bot in the SimpleAgent share), add `LEAGUE=1` and
+`LEAGUE_GLOB="runs/Tribes-v0__combat_pcritic_t1_league_swap_4m__1__1794900049/combat_pcritic_t1_league_swap_4m.cleanrl_model"`.
+
+(c) From scratch, 4M steps:
+
+```bash
+EXP_NAME=polybots_scratch_4m TOTAL_TIMESTEPS=4000000 NUM_ENVS=16 \
+    sbatch --time=36:00:00 cluster/train_polybots_combat.sbatch
+```
+
+(d) Evaluate the result paired against the 4M checkpoint (a few minutes on one CPU):
+
+```bash
+srun --time=01:00:00 --cpus-per-task=2 --mem=8G .venv/bin/python tools/evaluate_polybots.py \
+    --model-path runs/PolybotsCombat-v0__polybots_ft_league4m_4m__1__<id>/polybots_ft_league4m_4m.cleanrl_model \
+    --opponents rush heuristic random \
+    --baseline outputs/evaluations/polybots_diag_league4m_scripted_20261123
+```
+
+The job uses our combat PPO settings (`--gamma-per-turn --no-clip-vloss --update-epochs 8 --num-steps 128`,
+`spatial_resnet_composed`, `legal_features`, 512 legal slots, `--privileged-critic`) and the reward of
+`cluster/combat_cap_all_v2.env`. With `INIT_FROM` it uses the 4M run's fine-tuning settings
+(`--learning-rate 2.5e-4 --target-kl 0.02 --ent-coef 0.01 --critic-warmup-steps 0`); from scratch it uses
+`--learning-rate 5e-4 --target-kl 0.03 --ent-coef 0.02`.
+
+## Evaluation
+
+```bash
+.venv/bin/python tools/evaluate_polybots.py \
+    --model-path runs/.../polybots_ft_league4m_2m.cleanrl_model \
+    --opponents rush heuristic "snapshot:runs/Tribes-v0__combat_pcritic_t1_league_swap_4m__1__1794900049/combat_pcritic_t1_league_swap_4m.cleanrl_model" \
+    --baseline outputs/evaluations/polybots_diag_league4m_scripted_20261123
+```
+
+- It plays map seeds 1 to 100 on 11×11 Drylands, each in both seats, against every listed opponent, with the
+  checkpoint's highest-logit action (`snapshot:` opponents also play their highest-logit action).
+- Every game is a pure function of (opponent, seed, seat, policy), so evaluations with the same settings pair game
+  by game. `--baseline` writes `paired.json` with the difference in win rate.
+- It writes `outputs/evaluations/<id>/` (config, episodes, summary). Commit it as usual (CLAUDE.md rule 3).
+- **These are diagnostics** (CLAUDE.md rule 2). The canonical pool remains the Tribes validation pool, and there is no
+  polybots validation pool or test pool. Label the results "polybots diagnostic" wherever they are reported.
+- The 4M checkpoint's evaluation, `outputs/evaluations/polybots_diag_league4m_scripted_20261123` (rush, heuristic,
+  random; seeds 1 to 100, both seats), is the baseline every fine-tune is paired against.
+
+## Known limits
+
+- **11×11 only with today's networks.** Other sizes need a network of that size and a Tribes level pool of that size
+  (`POLYVISION_LEVEL_POOL_GLOB`) for the catalog.
+- **Water maps** (presets 2 to 5) run, but our policy cannot build boats the real way: naval units and their techs
+  are not in our action catalog (docs/arena.md, gap list).
+- **The observation gaps of the adapter** apply as listed in docs/arena.md: lighthouses and monuments are not shown
+  or offered (a monument, once a task unlocks it, is offered on every owned tile: these are most of the "unmapped
+  moves" in `info`), units we lack are drawn as warriors, enemy stars and techs are hidden (as on Tribes), and city
+  production is estimated.
+- **The scripted opponents are not SimpleAgent.** Win rates against them are not comparable to our Tribes results.
+- **Tribes evaluation of a polybots checkpoint is refused** (different environment version); checking for
+  forgetting on Tribes would need an explicit override.
+- A game the engine refuses or fails (a rule it does not implement) is truncated and logged
+  (`polybots_engine_stopped`, `polybots_stop_reason`). The evaluator counts such games as `stopped`.

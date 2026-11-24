@@ -41,7 +41,7 @@ from pol_env.Tribes.py.environment_contract import SUPPORTED_BUILDINGS  # noqa: 
 
 ARENA_URL = "wss://polybot-arena.taild6d50c.ts.net/"
 TOKEN_ENV_VAR = "POLYBOTS_ARENA_TOKEN"
-ADAPTER_VERSION = "arena_adapter_v2"
+ADAPTER_VERSION = "arena_adapter_v3"
 
 # ---------------------------------------------------------------------------------------------------------------
 # Id tables: the real game's ids to our Tribes engine's names and keys. Every id is the `idx` of the game's rule
@@ -98,11 +98,11 @@ OUR_TECH_ORDER = ("CLIMBING", "FISHING", "HUNTING", "ORGANIZATION", "RIDING", "A
                   "CHIVALRY", "CONSTRUCTION", "MATHEMATICS", "NAVIGATION", "SMITHERY", "SPIRITUALISM", "TRADE",
                   "PHILOSOPHY", "DIPLOMACY")
 
-# Arena city reward -> our CITY_LEVEL_UP name. City rewards are not in the rule data; 1 city wall, 2 park and
-# 6 super unit are polybots-engine constants, and the other rewards are told apart by the pair a city is offered
-# (see `_city_reward_names`).
-REWARD_CONFIRMED = {1: "CITY_WALL", 2: "PARK", 6: "SUPERUNIT"}
-REWARD_PARTNER = {"CITY_WALL": "RESOURCES", "PARK": "SUPERUNIT", "SUPERUNIT": "PARK"}
+# Arena city reward option -> our CITY_LEVEL_UP name: polybots-engine src/menu.rs offers the pairs [3 workshop,
+# 4 explorer], [1 city wall, 7 resources], [8 population growth, 5 border growth], [2 park, 6 super unit] at city
+# levels 2, 3, 4 and 5+.
+REWARD_TO_OURS = {1: "CITY_WALL", 2: "PARK", 3: "WORKSHOP", 4: "EXPLORER", 5: "BORDER_GROWTH", 6: "SUPERUNIT",
+                  7: "RESOURCES", 8: "POP_GROWTH"}
 
 # Arena tribe id -> our Types.TRIBE key. The arena's four special tribes (3 Aquarion, 5 Elyrion, 16 Polaris,
 # 17 Cymanti) do not exist in our engine; they are shown to the policy as Bardur.
@@ -223,7 +223,7 @@ def translate(turn, turn_count: int = 0) -> Translation:
                 cities[str(city_id_at(x, y, size))] = {
                     "x": x, "y": y, "tribeID": side(owner), "level": level, "population": max(0, pop),
                     "population_need": level + 1, "production": level + (1 if capital else 0),
-                    "isCapital": bool(capital), "hasWalls": bool(own and int(p["city_wall"][x, y]) == 1),
+                    "isCapital": bool(capital), "hasWalls": int(p["city_wall"][x, y]) == 1,
                     "units": [], "buildings": [], "bound": 1, "pointsWorth": 0,
                 }
             elif imp == IMPROVEMENT_RUIN:
@@ -339,28 +339,19 @@ def translate(turn, turn_count: int = 0) -> Translation:
     return Translation(obs=obs, legal=legal, arena_index=arena_index, unmapped=unmapped, notes=notes)
 
 
+def _reward_city_tile(turn, row) -> int:
+    """The city tile of a CityReward move: polybots-engine puts it in `target` (src/menu.rs), source -1."""
+    target = int(_field(turn, "move_fields", row, "target"))
+    return target if target >= 0 else int(_field(turn, "move_fields", row, "source"))
+
+
 def _city_reward_names(turn, p: Planes, rows: list[int]) -> dict[int, str]:
-    """Our CITY_LEVEL_UP name for each CityReward move (by row), from the pair of rewards its city is offered."""
+    """Our CITY_LEVEL_UP name for each CityReward move (by row) with a known option."""
     moves = np.asarray(turn.moves)
     out = {}
-    by_city: dict[int, list[int]] = {}
     for i in rows:
-        by_city.setdefault(int(_field(turn, "move_fields", moves[i], "source")), []).append(i)
-    for city_tile, idx in by_city.items():
-        options = {i: int(_field(turn, "move_fields", moves[i], "option")) for i in idx}
-        known = {i: REWARD_CONFIRMED[o] for i, o in options.items() if o in REWARD_CONFIRMED}
-        unknown = sorted((i for i in idx if i not in known), key=lambda i: options[i])
-        if known:
-            partner = REWARD_PARTNER.get(next(iter(known.values())))
-            out.update(known)
-            for i in unknown[:1]:
-                if partner is not None and partner not in known.values():
-                    out[i] = partner
-            continue
-        x, y = p.xy(city_tile) if city_tile >= 0 else (0, 0)
-        level = int(p["improvement_level"][x, y]) if city_tile >= 0 else 1
-        pair = ("WORKSHOP", "EXPLORER") if level <= 2 else ("POP_GROWTH", "BORDER_GROWTH")
-        for i, name in zip(unknown, pair):
+        name = REWARD_TO_OURS.get(int(_field(turn, "move_fields", moves[i], "option")))
+        if name is not None:
             out[i] = name
     return out
 
@@ -438,8 +429,9 @@ def translate_moves(turn, p: Planes, obs: dict) -> tuple[list[dict], list[int], 
             uid = unit_id_at(sx, sy, size)
             add(i, {"type": "EXAMINE", "repr": f"EXAMINE by unit {uid} of ruins.", "unit_id": uid, "src_x": sx,
                     "src_y": sy, "target_x": sx, "target_y": sy})
-        elif kind == "CityReward" and i in rewards and src >= 0:
+        elif kind == "CityReward" and i in rewards and _reward_city_tile(turn, m) >= 0:
             name = rewards[i]
+            sx, sy = p.xy(_reward_city_tile(turn, m))
             add(i, {"type": "LEVEL_UP", "repr": f"LEVEL_UP by city {city_id_at(sx, sy, size)} with bonus {name}",
                     "levelup_choice": name, "target_x": sx, "target_y": sy, "target_tile": sx * size + sy,
                     **city_fields(sx, sy)})

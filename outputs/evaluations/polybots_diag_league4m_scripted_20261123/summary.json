@@ -1,0 +1,41 @@
+{
+  "by_opponent": {
+    "heuristic": {
+      "games": 200,
+      "loss_rate": 0.0,
+      "mean_decisions": 71.69,
+      "mean_learner_turns": 8.615,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.0,
+      "win_rate": 1.0,
+      "win_rate_seat1": 1.0,
+      "win_rate_seat2": 1.0
+    },
+    "random": {
+      "games": 200,
+      "loss_rate": 0.0,
+      "mean_decisions": 93.385,
+      "mean_learner_turns": 8.45,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.0,
+      "win_rate": 1.0,
+      "win_rate_seat1": 1.0,
+      "win_rate_seat2": 1.0
+    },
+    "rush": {
+      "games": 200,
+      "loss_rate": 0.025,
+      "mean_decisions": 151.58,
+      "mean_learner_turns": 12.34,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.08,
+      "win_rate": 0.895,
+      "win_rate_seat1": 0.88,
+      "win_rate_seat2": 0.91
+    }
+  },
+  "finished": "2026-11-24T02:22:29.914400+00:00",
+  "games": 600,
+  "label": "polybots diagnostic (not canonical)",
+  "schema_version": "polybots_eval_v1"
+}
