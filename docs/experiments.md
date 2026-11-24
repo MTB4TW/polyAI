@@ -91,6 +91,17 @@ Baselines on the same 250 validation maps: visible greedy 7.93, random legal 6.6
 
 ## Combat (Phase 2)
 
+### Combat on polybots-engine (diagnostics, real rules version 124)
+
+`tools/evaluate_polybots.py` (docs/polybots-engine.md): 100 engine seeds × 2 seats against each scripted bot
+(rush, heuristic, random), drylands map, 20 turns, argmax. **Diagnostics, not canonical**: there is no canonical
+polybots evaluation yet. Paired by game (same seed, seat and opponent); ± is one standard error.
+
+| Date | Name | Steps | Ran by | Evaluation | rush win | heuristic | random | Paired vs | rush Δ | Notes |
+|---|---|---:|---|---|---:|---:|---:|---|---|---|
+| 2026-11-23 | polybots_ft_league4m_400k_mac | 400k | Devin (Claude agent, Mac) | `outputs/evaluations/polybots_diag_ft_league4m_400k_mac_scripted_20261123` | 0.92 (seat 1 0.91, seat 2 0.93) | 1.0 | 1.0 | league_swap_4m (below) | +2.5 ± 2.6 (16 / 11 games only one won) | Fine-tune of `combat_pcritic_t1_league_swap_4m` (policy and privileged critic) on polybots-engine 0.2.0 against the rush bot, seat swap 0.5, 8 envs, `--learning-rate 2.5e-4 --target-kl 0.02 --ent-coef 0.01`, about 104 steps/s. No measurable change. Loss 0.01, timeout 0.07. Commit `8a42e32`. |
+| 2026-11-23 | combat_pcritic_t1_league_swap_4m on polybots | (Tribes 4M) | Devin (Claude agent, Mac) | `outputs/evaluations/polybots_diag_league4m_scripted_20261123` | 0.895 (0.88, 0.91) | 1.0 | 1.0 | | | The best Tribes combat model, transferred without training. Loss 0.025, timeout 0.08, 12.3 learner turns on average against rush. Rerun under adapter v3 (`polybots_diag_league4m_scripted_v3_20261123`): identical game for game. |
+
 ### Canonical combat results (eval_validation, 120 maps × 5 replicates, seed 42, vs SimpleAgent)
 
 | Date | Name | Steps | Seeds | Ran by | Evaluation | argmax win (per seed) | Loss | Timeout | sampled win (per seed) | Notes |

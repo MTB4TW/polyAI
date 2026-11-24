@@ -56,8 +56,13 @@ All notable changes to this project are documented in this file.
   snapshot seat, refused games, versions and checkpoint acceptance, rule-data id derivation, the ppo hook, evaluator
   schedule / games / summary / pairing. With `POLYVISION_RUN_JAVA_TESTS=1` the real Tribes wrapper encodes the fake
   engine's turns (observation and privileged observation have the checkpoint's shape; the capital capture is
-  offered). With `ENGINE_FAST_RULES` set: real engine games, and a short real training rollout. Not yet run: no
-  rule data on hand.
+  offered). With engine_fast 0.2.0 installed (it carries rules version 124): real engine games and a short real
+  training rollout pass. `tools/check_polybots_ids.py` on `rules-124.json`: the adapter's ids match.
+- Real engine, Mac (diagnostics, not canonical): the 4M checkpoint against the scripted bots (100 seeds × 2 seats)
+  wins rush 0.895, heuristic 1.0, random 1.0 (`outputs/evaluations/polybots_diag_league4m_scripted_20261123`; the
+  rerun under adapter v3, `..._v3_20261123`, is identical game for game). A 400k-step Mac fine-tune from it
+  (`polybots_ft_league4m_400k_mac`, 8 envs, about 104 steps/s) wins rush 0.92: paired +2.5 ± 2.6 points
+  (16 games only it won, 11 only the 4M won), heuristic and random unchanged at 1.0.
 - `ppo.py` smoke on the fake engine (`POLYVISION_POLYBOTS_ENGINE_MODULE=tools.tests.polybots_fakes`, 256 steps, 2
   envs, `--privileged-critic --init-from combat_pcritic_t1_league_swap_4m`): policy copied (33 tensors), privileged
   critic loaded, the saved sidecar carries the polybots version. `tools/evaluate_polybots.py` ran on the fake engine
