@@ -33,3 +33,4 @@ GameLogicData*
 polybots-engine/
 polybots-engine-src/
 local/polybots/
+logs/resume_*.txt

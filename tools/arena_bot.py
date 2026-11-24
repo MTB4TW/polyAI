@@ -15,6 +15,10 @@ gap list. The game's numeric ids come from the game's rule data (GameLogicData28
 the tables below are taken from it and checked against the turns the arena sent us. `--record DIR` saves every
 turn.
 
+The wrapper takes the checkpoint's interface from its .action_interface.json, as tools/evaluate_combat.py does:
+unit status (planes and attack-outcome features, filled from the arena's unit planes, max_health output and
+attack previews), the wrapper rules it trained without, and its extra action families (roads, disband, ...).
+
 The JVM is started once at start-up (the wrapper's catalog and settings come from a real reset), and is not used
 again while playing.
 """
@@ -78,6 +82,29 @@ IMPROVEMENT_TO_BUILDING = {8: "PORT", 21: "MINE", 22: "FORGE", 5: "FARM", 6: "WI
                            20: "MOUNTAIN_TEMPLE"}
 # Arena harvest improvements -> the resource our RESOURCE_GATHERING takes: 9 hunting, 15 harvest fruit, 7 fishing.
 HARVEST_TO_RESOURCE = {9: "ANIMAL", 15: "FRUIT", 7: "FISH"}
+# Build moves that are actions of their own in our engine: road (our BUILD_ROAD) and burn forest (BURN_FOREST).
+IMPROVEMENT_ROAD, IMPROVEMENT_BURN_FOREST = 3, 11
+# The mind bender's attack converts the target in the real game: our CONVERT.
+UNIT_MIND_BENDER = 10
+
+# Arena unit kind -> (attack, defence, max health) in the rule data's tenths (a warrior is 20, 20, 100). Used for
+# the attack outcome when the preview hides the number (a kill, or a retaliation that kills the attacker) and for
+# max health when the max_health output has none.
+UNIT_STATS = {1: (0, 0, 1), 2: (20, 20, 100), 3: (20, 10, 100), 4: (35, 10, 100), 5: (10, 30, 150),
+              8: (40, 0, 100), 9: (20, 10, 100), 10: (0, 10, 100), 11: (30, 30, 150), 12: (50, 40, 400),
+              13: (50, 10, 200), 15: (30, 10, 150), 17: (0, 20, 100), 18: (30, 30, 150), 19: (40, 30, 200),
+              20: (20, 10, 100), 21: (25, 10, 100), 22: (0, 10, 100), 23: (30, 20, 150), 24: (40, 30, 200),
+              25: (10, 10, 100), 26: (40, 40, 400), 27: (40, 30, 300), 28: (30, 10, 50), 29: (35, 20, 200),
+              30: (7, 10, 50), 31: (10, 30, 150), 32: (30, 10, 100), 33: (40, 30, 200), 34: (20, 20, 100),
+              35: (30, 20, 100), 36: (10, 10, 100), 37: (20, 20, 100), 38: (20, 5, 50), 39: (20, 5, 100),
+              40: (20, 20, 150), 41: (30, 20, 100), 42: (20, 10, 100), 43: (0, 10, 100), 44: (30, 30, 100),
+              45: (40, 40, 100), 46: (20, 20, 100), 47: (20, 10, 100), 48: (30, 30, 150), 49: (10, 30, 150),
+              50: (20, 5, 50), 51: (20, 20, 100), 52: (20, 20, 200), 53: (35, 20, 100), 54: (0, 10, 100),
+              55: (40, 0, 100), 56: (30, 30, 100), 57: (40, 40, 200), 58: (10, 10, 50), 59: (30, 30, 150),
+              60: (20, 30, 100), 61: (20, 1, 100), 62: (20, 20, 100)}
+VETERAN_EXTRA_HEALTH = 5
+# Attack preview flags (polybots-engine batch/src/outputs.rs).
+PREVIEW_KILLS, PREVIEW_ATTACKER_DIES, PREVIEW_RETALIATION = 1, 2, 4
 
 # Arena resource kind -> our Types.RESOURCE name: 1 game, 2 crop, 3 fish, 4 whale, 5 metal, 6 fruit. Spores (7),
 # starfish (8) and aquacrop (9) have no counterpart. Our RUINS resource (7) marks a ruin tile.
@@ -172,6 +199,80 @@ def unit_id_at(x: int, y: int, size: int) -> int:
 
 def city_id_at(x: int, y: int, size: int) -> int:
     return CITY_ID_BASE + y * size + x
+
+
+def _tile_output(turn, name: str, x: int, y: int, size: int) -> int:
+    """An optional per-tile output (`max_health`, `defence`) at (x, y), or -1 where the arena gives none."""
+    values = getattr(turn, name, None)
+    if values is None:
+        return -1
+    values = np.asarray(values).reshape(-1)
+    return int(values[y * size + x]) if len(values) == size * size else -1
+
+
+def max_health(turn, p: Planes, x: int, y: int) -> int:
+    """The unit's max health (10 per warrior), as the game's unit panel shows it; from the rule data if absent."""
+    shown = _tile_output(turn, "max_health", x, y, p.size)
+    if shown > 0:
+        return shown
+    stats = UNIT_STATS.get(int(p["unit_kind"][x, y]))
+    base = stats[2] // 10 if stats else 10
+    return max(1, base + (VETERAN_EXTRA_HEALTH if int(p["unit_veteran"][x, y]) == 1 else 0))
+
+
+def _round_damage(v: int) -> int:
+    """polybots-engine combat.rs round_damage: to the nearest 10, a tie going up."""
+    base = (v // 10) * 10
+    return base + 10 if v % 10 >= 10 - v % 10 else base
+
+
+def battle(turn, p: Planes, src: tuple[int, int], dst: tuple[int, int]) -> tuple[int, int] | None:
+    """(damage dealt, retaliation), uncapped, on the 10-per-warrior scale, as polybots-engine's combat.rs `battle`
+    computes them (the game's health is 10 x the shown health, and every hit is a multiple of 10). None if a
+    stat is unknown. Ignores the boost and tentacle effects; checked against every attack preview recorded."""
+    (sx, sy), (tx, ty) = src, dst
+    a, d = UNIT_STATS.get(int(p["unit_kind"][sx, sy])), UNIT_STATS.get(int(p["unit_kind"][tx, ty]))
+    bonus = _tile_output(turn, "defence", tx, ty, p.size)
+    if a is None or d is None or bonus <= 0:
+        return None
+    ah, dh = 10 * int(p["unit_health"][sx, sy]), 10 * int(p["unit_health"][tx, ty])
+    amax, dmax = 10 * max_health(turn, p, sx, sy), 10 * max_health(turn, p, tx, ty)
+    atk, de = a[0] * 10, d[1] * bonus
+    af, df = ah * atk * 100 // amax, de * dh * 100 // dmax
+    if af + df <= 0:
+        return None
+    den = (af + df) * 1000
+    return _round_damage(atk * af * 450 // den) // 10, _round_damage(df * de * 4500 // (den * bonus)) // 10
+
+
+def attack_outcome(turn, p: Planes, row: int, src: tuple[int, int], dst: tuple[int, int]) -> dict:
+    """Our engine's attack-outcome fields (PythonEnv with setCombatDetail: damage and retaliation uncapped, no
+    retaliation after a kill) from the arena's preview of move `row`. The preview hides the number when it
+    kills; the battle formula supplies it then. Empty if the arena gave no preview."""
+    previews = np.asarray(getattr(turn, "previews", np.zeros((0, 4))))
+    fields = list(turn.names.get("preview_fields", []))
+    if previews.ndim != 2 or row >= len(previews) or "present" not in fields:
+        return {}
+    pv = {name: int(previews[row, i]) for i, name in enumerate(fields)}
+    if pv["present"] != 1:
+        return {}
+    flags = pv.get("flags", 0)
+    kills = bool(flags & PREVIEW_KILLS)
+    retaliates = bool(flags & PREVIEW_RETALIATION) and not kills
+    computed = battle(turn, p, src, dst)
+    target_hp, attacker_hp = int(p["unit_health"][dst]), int(p["unit_health"][src])
+    if not kills:
+        dealt = pv["damage_dealt"]
+    else:
+        dealt = computed[0] if computed and computed[0] >= target_hp else target_hp
+    if not retaliates:
+        back = 0
+    elif pv["damage_taken"] >= 0:
+        back = pv["damage_taken"]
+    else:
+        back = computed[1] if computed and computed[1] >= attacker_hp else attacker_hp
+    return {"attack_damage": int(dealt), "attack_retaliation": int(back), "attack_kills": kills,
+            "attack_attacker_dies": bool(retaliates and flags & PREVIEW_ATTACKER_DIES)}
 
 
 def translate(turn, turn_count: int = 0) -> Translation:
@@ -285,7 +386,8 @@ def translate(turn, turn_count: int = 0) -> Translation:
                 kills += k
             units[str(uid)] = {
                 "x": x, "y": y, "tribeId": side(owner), "type": OUR_UNIT_KEYS[name],
-                "currentHP": max(1, int(p["unit_health"][x, y])), "isVeteran": int(p["unit_veteran"][x, y]) == 1,
+                "currentHP": max(1, int(p["unit_health"][x, y])), "maxHP": max_health(turn, p, x, y),
+                "isVeteran": int(p["unit_veteran"][x, y]) == 1,
                 "cityID": home_id, "kill": k, "status": status, "hidden": False,
             }
             unit_grid[x, y] = uid
@@ -394,11 +496,34 @@ def translate_moves(turn, p: Planes, obs: dict) -> tuple[list[dict], list[int], 
             uid = unit_id_at(sx, sy, size)
             add(i, {"type": "MOVE", "repr": f"MOVE by unit {uid} to {tx} : {ty}", "unit_id": uid, "src_x": sx,
                     "src_y": sy, "dst_x": tx, "dst_y": ty, "target_x": tx, "target_y": ty})
+        elif kind == "Attack" and src >= 0 and dst >= 0 and int(p["unit_kind"][sx, sy]) == UNIT_MIND_BENDER:
+            uid, vid = unit_id_at(sx, sy, size), unit_id_at(tx, ty, size)
+            add(i, {"type": "CONVERT", "repr": f"CONVERT by unit {uid} to unit {vid}", "unit_id": uid,
+                    "target_unit_id": vid, "src_x": sx, "src_y": sy, "target_x": tx, "target_y": ty})
         elif kind == "Attack" and src >= 0 and dst >= 0:
             uid, vid = unit_id_at(sx, sy, size), unit_id_at(tx, ty, size)
             add(i, {"type": "ATTACK", "repr": f"ATTACK by unit {uid} to unit {vid}", "unit_id": uid,
                     "target_unit_id": vid, "src_x": sx, "src_y": sy, "dst_x": tx, "dst_y": ty, "target_x": tx,
-                    "target_y": ty})
+                    "target_y": ty, **attack_outcome(turn, p, i, (sx, sy), (tx, ty))})
+        elif kind in ("Disband", "HealOthers") and src >= 0:
+            uid = unit_id_at(sx, sy, size)
+            our, text = ("DISBAND", f"DISBAND of unit {uid}") if kind == "Disband" else \
+                ("HEAL_OTHERS", f"HEAL by unit {uid}")
+            add(i, {"type": our, "repr": text, "unit_id": uid, "src_x": sx, "src_y": sy, "target_x": sx,
+                    "target_y": sy})
+        elif kind == "BreakPeace":
+            add(i, {"type": "BREAK_PEACE", "repr": "BREAK_PEACE by tribe 0 toward tribe 1", "tribe_id": 0,
+                    "target_tribe_id": 1})
+        elif kind == "Build" and dst >= 0 and option == IMPROVEMENT_ROAD:
+            add(i, {"type": "BUILD_ROAD", "repr": f"BUILD_ROAD by tribe 0 at location {tx} : {ty}", "star_cost": price,
+                    "src_x": tx, "src_y": ty, "target_x": tx, "target_y": ty})
+        elif ((kind == "Build" and option == IMPROVEMENT_BURN_FOREST) or kind == "Destroy") and tx >= 0 \
+                and int(p["ruling_city"][tx, ty]) >= 0:
+            cx, cy = p.xy(int(p["ruling_city"][tx, ty]))
+            our = "DESTROY" if kind == "Destroy" else "BURN_FOREST"
+            add(i, {"type": our, "repr": f"{our} by city {city_id_at(cx, cy, size)} at {tx} : {ty}",
+                    "star_cost": price if our == "BURN_FOREST" else 0, "target_x": tx, "target_y": ty,
+                    "target_tile": tx * size + ty, **city_fields(cx, cy)})
         elif kind == "Capture" and src >= 0:
             uid = unit_id_at(sx, sy, size)
             cx, cy = (tx, ty) if dst >= 0 else (sx, sy)
@@ -485,24 +610,34 @@ class PolicyEncoder:
     Built once: sets the combat environment variables from the checkpoint (as tools/evaluate_combat.py does),
     starts the wrapper, resets it on a validation map (for its catalog and settings), and loads the agent."""
 
-    def __init__(self, model_path: Path | None, device: str = "cpu", agent=None, max_turns: int | None = None):
+    def __init__(self, model_path: Path | None, device: str = "cpu", agent=None, max_turns: int | None = None,
+                 meta: dict | None = None):
+        """`meta` (a checkpoint's .action_interface.json contents) stands in for `model_path`'s, for tests."""
         import torch
 
         from pol_env.Tribes.py.environment_contract import (
-            environment_compatibility_metadata, fog_memory_of_version, read_checkpoint_metadata,
+            COMBAT_RULES_OFF_ENV_VAR, environment_compatibility_metadata, extra_actions_of_version,
+            fog_memory_of_version, read_checkpoint_metadata, rules_off_of_version, unit_status_of_version,
             validate_checkpoint_compatibility,
         )
         from tools.evaluate_combat import clear_training_only_environment, environment_settings
 
         self.torch = torch
         self.device = torch.device(device)
-        meta = read_checkpoint_metadata(str(model_path)) if model_path else None
+        if meta is None and model_path:
+            meta = read_checkpoint_metadata(str(model_path))
         rules, turns, max_legal = environment_settings(meta, "polytopia_2_15", max_turns or 20)
+        version = meta.get("phase1_environment_version") if meta else None
         if meta is not None:
-            if fog_memory_of_version(meta.get("phase1_environment_version")):
+            if fog_memory_of_version(version):
                 raise SystemExit("Fog-memory checkpoints are not supported on the arena (its memory is not rebuilt)")
             if (int(meta.get("map_width", 11)), int(meta.get("map_height", 11))) != (11, 11):
                 raise SystemExit("Only 11x11 checkpoints are supported")
+        # The checkpoint's interface, as tools/evaluate_combat.py sets it: unit status (observation planes and
+        # attack-outcome features), the wrapper rules it trained without, and its extra action families.
+        self.unit_status = bool(unit_status_of_version(version)) if version else False
+        self.rules_off = sorted(rules_off_of_version(version)) if version else []
+        self.extra_actions = list(extra_actions_of_version(version)) if version else []
         clear_training_only_environment(os.environ)
         _use_bundled_jdk()
         os.environ.update({
@@ -511,6 +646,9 @@ class PolicyEncoder:
             "POLYVISION_LEVEL_SELECTION_MODE": "round_robin", "POLYVISION_INFO_MODE": "fast",
             "POLYVISION_MAX_TURNS": str(turns), "POLYVISION_RULES": rules, "POLYVISION_FOG_MEMORY": "0",
             "POLYVISION_MAX_LEGAL_ACTIONS": str(max_legal),
+            "POLYVISION_UNIT_STATUS": "1" if self.unit_status else "0",
+            COMBAT_RULES_OFF_ENV_VAR: ",".join(self.rules_off),
+            "POLYVISION_COMBAT_EXTRA_ACTIONS": ",".join(self.extra_actions),
         })
         from pol_env.Tribes.py.register_env import TribesGymWrapper
 
@@ -524,13 +662,14 @@ class PolicyEncoder:
         self.wrapper._controlled_tribe_id = 0
         self.max_legal = int(max_legal)
         self.agent = agent
+        if meta is not None:  # the wrapper must give exactly the interface the checkpoint was trained on
+            env_meta = environment_compatibility_metadata(self.wrapper, actor_mode=meta["actor_mode"],
+                                                          max_legal_actions=meta["max_legal_actions"])
+            validate_checkpoint_compatibility(meta, env_meta)
         if meta is not None and agent is None:
             from py_rl.cleanrl.cleanrl.agent_factory import make_agent
             from py_rl.cleanrl.cleanrl.obs_normalization import observation_normalization_from_metadata
 
-            env_meta = environment_compatibility_metadata(self.wrapper, actor_mode=meta["actor_mode"],
-                                                          max_legal_actions=meta["max_legal_actions"])
-            validate_checkpoint_compatibility(meta, env_meta)
             adapter = SimpleNamespace(single_observation_space=self.wrapper.observation_space,
                                       single_action_space=self.wrapper.action_space)
             self.agent = make_agent(adapter, network_arch=meta.get("network_arch", "mlp"), actor_mode=meta["actor_mode"],

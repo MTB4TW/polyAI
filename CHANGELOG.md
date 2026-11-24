@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented in this file.
 
-## [Phase2-Polybots_Engine_Training-097] - (2026-11-23)
+## [Phase2-Polybots_Engine_Training-098] - (2026-11-23)
 
 ### Scope (combat only, opt-in: `POLYVISION_ENGINE=polybots` with `POLYVISION_COMBAT_MODE=1`; Tribes stays the default)
 - New `pol_env/Tribes/py/polybots_env.py`: gym env `PolybotsCombat-v0` that plays combat on polybots-engine
@@ -68,6 +68,55 @@ All notable changes to this project are documented in this file.
   critic loaded, the saved sidecar carries the polybots version. `tools/evaluate_polybots.py` ran on the fake engine
   with the 4M checkpoint as learner and as snapshot opponent.
 
+## [Eval-Arena_Adapter_Checkpoint_Interfaces-097] - (2026-11-23)
+
+### Problem
+- The arena adapter could only play checkpoints with the default interface (the 4M league). Kevin's riders 8M
+  checkpoint has unit status (PR #32: 7,300 observations, 51 features), every wrapper rule off and the extra
+  action families of PR #34 (108,881 actions), so the wrapper the bot built rejected it.
+
+### Scope (tools/arena_bot.py; merges `feat/combat-optional-rules`; no environment change of our own)
+- Merges Kevin's `feat/combat-optional-rules` (PRs #30-#32, #34: unit status, optional wrapper rules and
+  extra actions, map pool versions, resumable training), resolving its conflicts with main: the CHANGELOG and
+  docs keep both sides, `COMBAT_EVENT_TERMS` has `riding_tech`, `roads_tech` and `star_hoard`, and
+  `tools/evaluate_combat.py` keeps main's `clear_training_only_environment` with Kevin's rules and unit-status
+  settings.
+- The bot builds the wrapper with the checkpoint's unit status, wrapper rules and extra actions, read from its
+  `.action_interface.json`, as `tools/evaluate_combat.py` does, and validates the interface before playing.
+- Unit status: max HP from the arena's `max_health` output (rule data health, +5 if veteran, when absent).
+- Attack outcome: damage, retaliation, kill and attacker-dies from the arena's attack preview. When the preview
+  hides a number (a kill), a port of polybots-engine's `battle` formula fills it in, as our engine reports it
+  (uncapped).
+- New move mappings: Build road (3) and burn forest (11) to BUILD_ROAD and BURN_FOREST; Destroy, Disband and
+  HealOthers to their own actions; a mind bender's Attack to CONVERT; BreakPeace to BREAK_PEACE. A checkpoint
+  without a family never sees it (the wrapper's mask drops it). DECLARE_WAR and SEND_STARS have no move in the real
+  game.
+- City rewards (found on polybots-engine 0.2.0 by the polybots training session, `feat/polybots-engine-training`):
+  the engine puts the city tile in the move's target with source -1 (`src/menu.rs`), so earlier adapters never
+  offered a city reward. The option ids are now an exact table from `menu.rs` (1 city wall, 2 park, 3 workshop,
+  4 explorer, 5 border growth, 6 super unit, 7 resources, 8 population growth), replacing the pair guess, which
+  had the level-4 pair reversed. `hasWalls` is read for every city, not only ours (the arena hides rivals' walls
+  as -1; engine_fast 0.2.0 shows them).
+- `ADAPTER_VERSION` is `arena_adapter_v3`.
+
+### Validation
+- `tools/tests/test_arena_bot.py` (34 tests, all passing with `POLYVISION_RUN_JAVA_TESTS=1`): the bot's encoding
+  path equals the env's on its own states with the riders 8M interface (150 steps, built from
+  `tools/tests/data/riders8m_action_interface.json`; no weights) as well as the default one. Every extra move
+  carries the keys PythonEnv.java writes and gets a global id in the riders catalog. Real recorded previews pin the
+  attack outcome (shown, kill, attacker dies, no retaliation). The tables and `UNIT_STATS` are checked against
+  `v28.json`.
+- The battle port reproduces every number the recorded previews show (1,575 / 1,575 damages, 968 / 968
+  retaliations) and puts every kill at or above the target's health.
+- All 119,731 recorded arena turns through the riders 8M checkpoint: no error. 114,864 turns had a legal action,
+  and 28,226 of 28,244 attacks carried an outcome (18 had no preview). Offered: BUILD_ROAD 155,869, CONVERT 1,119,
+  HEAL_OTHERS 766, LEVEL_UP 330 (never offered before), CAPTURE 5,654 with the wrapper rules off. 29 minutes on a
+  Mac CPU, about 15 ms per turn including encoding.
+- 4M league checkpoint, adapter v2 against v3 on 2,873 recorded turns: the same move in 2,871. The two others are
+  mind-bender attacks, now CONVERT, which the 4M's catalog lacks (our engine never offers a mind bender ATTACK).
+- After the merge: 156 tests pass (arena, unit status, optional rules, selfplay, shaping terms, resume, combat
+  eval environment, h2h, Phase 1 contract and parity tests), on an engine rebuilt with JDK 11.
+
 ## [Eval-Arena_Adapter_Game_Ids-096] - (2026-11-22)
 
 ### Problem
@@ -123,6 +172,278 @@ All notable changes to this project are documented in this file.
   encoding path equals the env's observation, legal ids, mask and features exactly.
 - Manual: `combat_pcritic_t1_league_swap_4m` loads and plays a hand-built turn, 1.4 s start-up and about 5 ms
   per move on a Mac CPU. Not yet run against the live arena.
+
+## [Phase2-Combat_Roads_Reward-091] - (2026-11-19)
+
+### Problem
+- With road building offered (`POLYVISION_COMBAT_EXTRA_ACTIONS`, CHANGELOG 090), the no-rules league run built
+  almost no roads by 2.3M steps: 0.00–0.02 per game. It never researched Roads: 0% of games, against 0–8% in the
+  rules-on run.
+- The road potential (`ROAD`, 0.05 per road tile in territory) only pays once a road exists, so it gives no reason
+  to research the tech first.
+
+### Change
+- New opt-in event term `roads_tech` (`POLYVISION_COMBAT_REWARD_ROADS_TECH`, default 0): a one-time bonus when the
+  learner researches ROADS.
+- The road potential is unchanged. A run raises `POLYVISION_COMBAT_REWARD_ROAD` to make roads worth building. It
+  is a potential, so a road that is lost takes its reward back and road churn cannot be farmed.
+- Defaults are unchanged, and observations and actions are unchanged, so no contract bump.
+- Test: `tools/tests/test_combat_shaping_terms.py` (`test_roads_tech_bonus`).
+- Also opt-in:
+  - `riding_tech` (`POLYVISION_COMBAT_REWARD_RIDING_TECH`): a one-time bonus for researching RIDING, which unlocks
+    Riders and leads to ROADS.
+  - `POLYVISION_COMBAT_UNUSED_TECH_EXEMPT` (comma-separated techs, default none): techs exempt from the
+    `unused_tech` penalty on the turn they are researched. A road or a Rider often has to wait for stars.
+- Why: at 3.4M steps the no-rules run researched RIDING in 50% of games, at about turn 13; ROADS in 0%; built 0
+  roads; and fielded 8.8 Warriors against 0.6 Riders. With ROADS costing about 6 stars, `tech_cost` 0.05 and
+  `unused_tech` 0.5 left the roads bonus about +0.2 net.
+- Test: `test_riding_tech_bonus_and_unused_tech_exemption`.
+
+
+## [Phase2-Combat_Optional_Wrapper_Rules_And_Actions-090] - (2026-11-18)
+
+### Scope
+- `POLYVISION_COMBAT_RULES_OFF` (combat only; comma-separated names, `all` or `none`) switches off the wrapper's
+  hard-coded rules on the learner's choices.
+- The rules are listed in `environment_contract.COMBAT_OPTIONAL_RULES`:
+  - `village_capture_freeze`: with fewer than 2 cities, a unit on a capturable village is frozen and captures at
+    END_TURN.
+  - `village_forced_moves`: with fewer than 2 cities, only moves onto a visible village are legal when one exists.
+    This removes attacks, spawns, research and END_TURN.
+  - `village_progress_moves`: otherwise, with villages visible, only the closest unit's moves towards them are legal.
+  - `unit2_backtrack`: a Phase 1 relic; on turns 1–2, unit 2 may not step back to its previous tile.
+  - `city_wall_mask`: the CITY_WALL level-up choice is never offered.
+  - `fishing_mask`: Fishing is masked on Drylands.
+- The default is unchanged: every rule is on, and Phase 1 is untouched (setting it outside combat is an error).
+- Switching any rule off changes what a checkpoint may do. The environment version gains
+  `+wrapper_rules_off_<names>`, placed before the game-rules suffix.
+  - Observations and the action catalog are unchanged, so `--init-from` warm-starts as before.
+- League snapshots trained with other rules play under the run's rules: `SnapshotOpponent` matches the rules-off
+  part of the version.
+- Evaluators:
+  - `tools/evaluate_combat.py` follows the checkpoint by default.
+  - `--rules-off` overrides it, and the evaluation is then labelled a diagnostic (`rules-override-diagnostic`,
+    `canonical: false`). Its config records `wrapper_rules_off` and `wrapper_rules_override`.
+  - `tools/evaluate_combat_h2h.py` follows checkpoint A.
+  - `cluster/eval_combat_farmshare.sbatch` accepts `EXTRA_EVAL_ARGS`.
+- `POLYVISION_COMBAT_EXTRA_ACTIONS` (combat only; comma-separated families or `all`) offers engine actions the
+  wrapper never offered:
+  - `BUILD_ROAD`: roads are rewarded but were never available.
+  - `MAKE_VETERAN`: the only promotion the engine has. Without it, units with 3 kills never became veterans.
+  - `DISBAND`, `BURN_FOREST`, `DESTROY`, `HEAL_OTHERS`, `CONVERT`, `DECLARE_WAR` and `SEND_STARS`.
+- How the extra families are added:
+  - Each gets a block of global ids after every existing block, so the ids of older checkpoints are unchanged.
+    The order is `COMBAT_EXTRA_ACTION_FAMILIES`.
+  - Tile families have one id per tile, `CONVERT` one per source x target tile, `DECLARE_WAR` one per target
+    tribe, and `SEND_STARS` one per target tribe and star amount 1–14.
+  - The environment version gains `+extra_actions_<names>`, and `action_space_n` and the catalog fingerprint grow.
+- Engine: `PythonEnv` now reports the tiles of these actions (burn forest, destroy, disband, heal others,
+  convert), and the target tribe and amount of declare war and send stars.
+- Warm start: the composed network matches action types by name, so `--init-from` copies every old type and the
+  new families start fresh.
+- League snapshots with fewer extra families still play: `combat_selfplay.fewer_extra_actions` translates ids
+  into their catalog and never offers them a family they have not seen.
+- Evaluators set the extra families from the checkpoint.
+- Remaining rules, on purpose:
+  - BOAT, SHIP, BATTLESHIP, SUPERUNIT and DAGGER are never trained, because none can be on Drylands or from a
+    city.
+  - `UPGRADE_BOAT` / `UPGRADE_SHIP` and `CLIMB_MOUNTAIN` are never offered by the engine in these games.
+- `POLYVISION_COMBAT_LEAGUE_OWN_RULES_PROB` (default 0) sets the share of snapshot games in which the snapshot keeps
+  the wrapper rules it trained with, instead of playing under the run's.
+  - Example: in a rules-off run, an old opponent sometimes still plays the scripted village rules.
+  - Only snapshots trained with other rules are affected, and the league's random stream is untouched at 0.
+  - Those games are logged under `<opponent>@own_rules` (`league/...`, `league_stats.json`), and
+    `combat_end_raw/opponent_own_rules` counts them.
+- `tools/evaluate_combat_h2h.py`:
+  - A and B must be trained for the same game: the same turn limit and game rules. They may differ in unit status,
+    optional wrapper rules and extra action families; B plays under A's settings through
+    `combat_selfplay.SnapshotOpponent`'s adapters.
+  - Tribe 0 now also plays through `SnapshotOpponent.act`. Before, it used `PPOPolicy` on the raw observation, so a
+    checkpoint on an older contract got the wrong inputs in seat 0.
+  - Sampling in seat 0 now uses `SnapshotOpponent`'s per-game generator. Results match earlier head-to-heads in
+    distribution, not game for game.
+- Tests: `tools/tests/test_combat_optional_rules.py`.
+
+## [Phase2-Combat_League_Opponent_Village_Capture-089] - (2026-11-18)
+
+### Problem
+- League snapshot opponents could not capture villages while they had one city.
+- The wrapper's capture rule (`_filter_allowed_raw_indices`):
+  - With fewer than 2 cities, a unit standing on a village is frozen and its CAPTURE is masked.
+  - `step()` then captures it when the tribe ends its turn.
+- `combat_selfplay.play_external_turn` drives the opponent tribe. Its `OpponentView` applied the mask but never
+  made the deferred capture. Units sat on villages for good and the opponent's economy stalled.
+- The same loop plays tribe 1 in `tools/evaluate_combat_h2h.py`.
+
+### Evidence
+- The 4M league checkpoint played against itself: one side through the wrapper (as the learner plays), the other
+  through `play_external_turn`, sampling, 200 games per seat.
+- Before the fix the wrapper side scored 0.90 moving first and 0.69 moving second, a sum of 1.59 where equal
+  paths give 1.
+- After the fix it scored 0.685 and 0.320 (sum 1.005).
+- Inputs matched exactly: observations and legal-action features, checked move by move in both seats, apart
+  from `is_immediate_backtrack`.
+
+### Fix
+- `play_deferred_village_captures`: when a snapshot opponent chooses END_TURN with queued village captures, it
+  captures them first, as `step()` does for the learner.
+- Unit tests are in `tools/tests/test_combat_selfplay.py`.
+
+### Impact
+- League runs before this trained against handicapped snapshots. Their league win rates (about 0.8 against their
+  own recent snapshots) are inflated.
+- Combat head-to-head results before this handicapped tribe 1:
+  - The "first mover scores ~0.94" was mostly this bug.
+  - With it fixed, the first mover scores about 0.68 with sampled play.
+- Evaluations against SimpleAgent are unaffected, because Java plays SimpleAgent.
+- Copies of this loop also need the fix: `tools/play_vs_agent.py` (agent as tribe 1) and
+  `tools/evaluate_search_h2h.py` on feat/play-vs-agent.
+
+## [Phase2-Combat_Map_Pool_Version-088] - (2026-11-18)
+
+### Scope
+- `POLYVISION_COMBAT_POOL` selects the combat map pool version: a folder under `pol_env/Tribes/levels`.
+  The default is `phase2_pool_1v1`, so nothing changes unless it is set.
+- New pool `phase2_pool_1v1_wiki`, made by the wiki-parity generator (086) with the same seeds and tribe pairings.
+  It has train 50, validation 10, eval_validation 120 and eval_test 120 maps, plus `eval_manifest.json`.
+- All 50 train maps differ from the old pool.
+- `tools/audit_map_generation.py` on train and eval_validation: no rule violations.
+  - Terrain: Bardur field 55.0 / forest 30.8 / mountain 14.3% (wiki 55.6 / 30.4 / 14.0).
+  - Ruins: 4 per map, as the wiki's table gives for 11x11.
+- Wiring:
+  - The training jobs (`train_combat_cpu.sbatch`, `train_farmshare_combat.sbatch`) read the setting.
+  - So do `tools/evaluate_combat.py` and `tools/evaluate_combat_h2h.py`, through `tools/combat_eval_core.py`.
+  - Evaluations record the manifest path and SHA-256, so results from different pool versions are never mixed up.
+- `cluster/league_unit_status_wiki.sbatch`:
+  - Runs a league with unit status on the new pool, warm-started from league8m segment 1 at 1.2M steps.
+  - Its league settings are Devin's league8m settings.
+  - It resumes itself across the time limit (AUTO_RESUME).
+
+## [Train-Stop_And_Resume-085] - (2026-11-18)
+
+### Scope
+- `ppo.py --resume <checkpoint or run dir>` continues a stopped run exactly (`py_rl/cleanrl/cleanrl/resume.py`).
+  - Every checkpoint gets a `.resume.pt` bundle holding the optimizer state, the iteration and global step (so
+    the learning-rate schedule, the teacher decay and the checkpoint numbering continue), the return
+    normalisation, the RNG states, the privileged-critic guard state and the arguments.
+  - Structural argument changes are refused; schedule changes are warned about.
+  - A resumed run writes into the same run directory. Env episodes restart with an offset seed.
+  - `--resume` and `--init-from` are exclusive.
+- **Stopping:**
+  - `runs/<run>/STOP` or SIGUSR1: save and stop at the end of the iteration.
+  - SIGTERM (`scancel`): save immediately, then exit 143.
+  - An early stop writes no "final" model, so a stopped run is never mistaken for a finished one.
+- **Cluster:** `cluster/trainer_signals.sh` is used by `train_combat_cpu.sbatch`, `train_farmshare_combat.sbatch`
+  and `train_farmshare.sbatch`.
+  - SLURM sends SIGUSR1 ten minutes before the time limit, and the batch shell forwards it to the trainer.
+  - `RESUME_FROM` passes `--resume`.
+  - `AUTO_RESUME=1` resubmits the job after a time-limit stop, so a run chains across the 48 h limit.
+- An early stop exits with status 3 (`resume.EXIT_STOPPED_EARLY`), so `afterok` chains (such as segmented league
+  runs) never start the next segment from an unfinished run.
+- SPS and ETA in a resumed run count only the steps since the resume.
+- No contract change: checkpoints are unchanged, and the bundle is an extra file.
+
+### Validation
+- `tools/tests/test_resume.py`:
+  - a bundle round trip (Adam moments, return normaliser, RNG streams, the LATEST pointer);
+  - finding the newest bundle in a run directory;
+  - structural changes refused and schedule changes warned;
+  - the STOP file and SIGUSR1.
+- `tools/tests/test_ppo_experiment_options.py`, `test_training_autoreset.py` and core CI pass.
+- Live combat smoke test (2 envs, 640 steps, privileged critic, `--norm-returns`):
+  1. A STOP file stops it after iteration 1 (step 128).
+  2. `--resume` continues from step 128 in the same directory.
+  3. SIGTERM in iteration 5 saves at once (marked "resumes after iteration 4").
+  4. A second `--resume` finishes at step 640 and writes the final model.
+- The job-script test: SIGUSR1 to the batch shell reaches the trainer, and AUTO_RESUME resubmits with
+  `RESUME_FROM` set.
+
+## [Maps-Wiki_Generation_Parity-086] - (2026-11-18)
+
+### Scope
+- Audited the combat map generator against the Polytopia wiki's Map Generation page (Tiny 11×11 Drylands) with the
+  new `tools/audit_map_generation.py`. It runs on the 170 maps of the train and eval_validation pools.
+- **Already matched:**
+  - all land;
+  - capitals in different quadrants (the generator's domains);
+  - village spacing and distance from the edge;
+  - no ruin next to a village or ruin;
+  - every resource within 2 tiles of a city or village;
+  - Bardur's terrain: field 54.8 / forest 30.6 / mountain 14.6% (wiki 55.6 / 30.4 / 14.0), and Imperius's and
+    Xin-xi's terrain.
+- **Fixed in the generator:**
+  - `terrainProbs.json` tribe modifiers, set to the wiki:
+    - Imperius fruit ×2 and animal ×0.5; these were on Luxidoor, which is now base;
+    - Oumaji mountain ×0.5, forest ×0.2 (was 0.1) and animal ×0.2;
+    - Xin-xi metal ×1.5;
+    - Quetzali metal ×1 (was 0.1).
+  - **Modifiers multiply resource rates directly, and the empty share absorbs the difference** (`LevelGenerator`).
+    Before, a removed resource was redistributed: Bardur's ×0 crop gave its inner fields about 56–60% fruit
+    instead of 37.5%.
+  - **Ruins per map size** from the wiki table: Tiny 4 (was 3), Small 5, Normal 7, Large 9, Huge 11, Massive 23.
+- **After the fix,** on the same 120 seeds:
+  - 4 ruins per map;
+  - Bardur inner fruit 40% (wiki 37.5%);
+  - Imperius inner animal 28.5% (wiki 25%);
+  - Xin-xi inner metal 98% (×1.5, capped);
+  - Oumaji mountain 8.2% (wiki 7%).
+  - Remaining small gaps near the border come from the audit's nearest-capital ownership approximation.
+- `tools/generate_phase2_maps.py`:
+  - `--pool-root` writes a pool version beside the current one;
+  - the bundled JDK is found on Linux too.
+- **The committed pools are unchanged.** `levels/phase2_pool_1v1/*` and its manifest are files; regenerating them
+  would change every training and canonical evaluation map. Moving to wiki-parity pools is a separate, deliberate
+  step (a new pool version and a new reference).
+- Phase 1 maps are fixed files and are unaffected.
+
+## [Phase2-Combat_Unit_Status-087] - (2026-11-18)
+
+### Problem
+- The policy could not see unit health. `_dict_to_array` encodes each unit as type and owner only (±1).
+- It also had no HP, no veteran status, and nothing saying whether a unit has already moved or attacked. The 47
+  legal-action features describe no attack outcome.
+- So it could not tell whether an attack kills, or order attacks. In a human game it attacked a capital's defender
+  with its weakest units first and gave the finishing blow p 0.003 (`docs/human-games.md`).
+
+### Scope (opt-in, `POLYVISION_UNIT_STATUS=1`, combat only; Phase 1 and existing combat runs unchanged)
+- **Observation:** 5 planes after the fog-memory planes (`environment_contract.UNIT_STATUS_CHANNELS`):
+  - HP as a fraction of max;
+  - HP / 40 (absolute);
+  - veteran;
+  - for our own units: can still move (status FRESH) and can still attack (FRESH or MOVED).
+  - Visible units only. 6,695 → 7,300 dims on 11×11 under 2.15 rules.
+- **Action features:** 4 extra legal-action features for ATTACK (`UNIT_STATUS_ACTION_FEATURES`), from the engine's
+  deterministic damage formula, the one the tactical search uses:
+  - damage / 10;
+  - retaliation / 10;
+  - kills;
+  - attacker dies.
+  - 47 → 51 features; feature version `+attack_outcome_v1`.
+- **Engine:** `PythonEnv.setCombatDetail(true)` (off by default) adds `maxHP` to the unit JSON and the attack
+  outcome to ATTACK actions. No extra Py4J calls per step.
+- **Contract:** the environment version gains `+unit_status_v1`, so checkpoints with and without it are told apart.
+  `ppo.py` raises `--legal-action-feature-dim` to 51 by itself when the flag is on.
+- **Warm start from a current checkpoint:**
+  - `--init-from` maps the grown observation (a new `unit_status` layout block) and the grown feature encoder,
+    with new inputs at zero weight. The warm-started policy then chooses exactly as the source did.
+  - The privileged-critic warm start grows its stem's input channels the same way.
+- **League and evaluation:**
+  - Older snapshots still play as league opponents in a unit-status run: `combat_selfplay.without_unit_status`
+    drops the new planes and features for them.
+  - `evaluate_combat.py` and `evaluate_combat_h2h.py` set the flag from the checkpoint's version.
+
+### Validation
+- `tools/tests/test_combat_unit_status.py`:
+  - **Contract:** layout and version suffix; refused outside combat.
+  - **Live engine:**
+    - the planes match the engine's HP / max HP, and a unit's can-move plane clears after it moves;
+    - on real attacks, the damage, retaliation, kill and attacker-dies features equal what the attack then does;
+    - a model warm-started from an old checkpoint gives identical logits on the same game;
+    - an old snapshot acts in the new env.
+- Existing live combat suites pass with the flag off (84 tests: self-play, seat swap, h2h, init-from, privileged
+  critic, fog memory, integration, eval), and so does core CI.
+- Smoke training run with the flag on, warm-started from `combat_pcritic_t1_league_swap_4m` with the privileged
+  critic: observation remapped 6,695 → 7,300, features 47 → 51, critic channels 54 → 59. It ran to the end and saved.
 
 ## [Phase2-Combat_League_Seat_Swap-094] - (2026-11-16)
 

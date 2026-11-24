@@ -196,7 +196,7 @@ class TranslateMoves(unittest.TestCase):
         self.by_index = dict(zip(self.tr.arena_index, self.tr.legal))
 
     def test_mapped_moves_point_at_their_arena_rows(self):
-        self.assertEqual(sorted(self.by_index), [0, 1, 2, 3, 4, 6, 8, 10, 11])
+        self.assertEqual(sorted(self.by_index), [0, 1, 2, 3, 4, 6, 8, 9, 10, 11])
         self.assertEqual([a["idx"] for a in self.tr.legal], list(range(len(self.tr.legal))))
         self.assertEqual(self.by_index[0]["type"], "END_TURN")
         mv = self.by_index[1]
@@ -212,6 +212,7 @@ class TranslateMoves(unittest.TestCase):
         self.assertEqual((self.by_index[6]["tech_type"], self.by_index[6]["star_cost"]), ("RIDING", 5))
         hv = self.by_index[8]
         self.assertEqual((hv["type"], hv["resource_type"], hv["city_id"]), ("RESOURCE_GATHERING", "FRUIT", ab.city_id_at(2, 2, N)))
+        self.assertEqual((self.by_index[9]["type"], self.by_index[9]["src_x"], self.by_index[9]["src_y"]), ("DISBAND", 2, 3))
         self.assertEqual(self.by_index[10]["type"], "RECOVER")
         bd = self.by_index[11]
         self.assertEqual((bd["type"], bd["building_type"], bd["star_cost"], bd["target_x"], bd["target_y"]),
@@ -219,7 +220,7 @@ class TranslateMoves(unittest.TestCase):
         self.assertEqual(bd["city_id"], ab.city_id_at(2, 2, N))
 
     def test_unmapped_moves_are_counted_and_resign_is_never_offered(self):
-        self.assertEqual(self.tr.unmapped, {"Train": 1, "Resign": 1, "Disband": 1, "Build": 1})
+        self.assertEqual(self.tr.unmapped, {"Train": 1, "Resign": 1, "Build": 1})
         self.assertNotIn(7, self.tr.arena_index)
 
     def test_city_capture_is_a_city(self):
@@ -243,6 +244,134 @@ class TranslateMoves(unittest.TestCase):
         self.assertEqual([a["levelup_choice"] for a in ab.translate(turn).legal], ["POP_GROWTH", "BORDER_GROWTH"])
 
 
+def set_tile_output(turn, name, x, y, value):
+    getattr(turn, name)[tile(x, y)] = value
+
+
+# The keys PythonEnv.java writes for each action type (buildActionJsonObject + addStructuredActionFields).
+COMMON_KEYS = {"idx", "type", "repr", "schema_version", "star_cost"}
+JAVA_KEYS = {
+    "BUILD_ROAD": {"src_x", "src_y", "target_x", "target_y"},
+    "BURN_FOREST": {"city_id", "city_x", "city_y", "city_tile", "src_x", "src_y", "target_x", "target_y", "target_tile"},
+    "DESTROY": {"city_id", "city_x", "city_y", "city_tile", "src_x", "src_y", "target_x", "target_y", "target_tile"},
+    "DISBAND": {"unit_id", "src_x", "src_y", "target_x", "target_y"},
+    "HEAL_OTHERS": {"unit_id", "src_x", "src_y", "target_x", "target_y"},
+    "MAKE_VETERAN": {"unit_id", "src_x", "src_y", "target_x", "target_y"},
+    "CONVERT": {"unit_id", "target_unit_id", "src_x", "src_y", "target_x", "target_y"},
+    "BREAK_PEACE": {"tribe_id", "target_tribe_id"},
+}
+ATTACK_OUTCOME_KEYS = {"attack_damage", "attack_retaliation", "attack_kills", "attack_attacker_dies"}
+
+
+def extra_moves_scenario():
+    """scenario() plus one of each move that maps to an extra action family or to BREAK_PEACE."""
+    turn = scenario()
+    b_moves = [
+        move("EndTurn"),                                         # 0
+        move("Build", tile(2, 2), tile(2, 1), 3, 3),             # 1 road
+        move("Build", tile(2, 2), tile(1, 1), 11, 3),            # 2 burn forest
+        move("Destroy", tile(3, 2), tile(3, 2)),                 # 3 destroy our lumber hut
+        move("Disband", tile(2, 3)),                             # 4
+        move("HealOthers", tile(2, 3)),                          # 5
+        move("Promote", tile(2, 3)),                             # 6
+        move("Attack", tile(1, 4), tile(3, 4)),                  # 7 our mind bender: convert
+        move("BreakPeace", -1, -1, -1),                          # 8
+    ]
+    turn.moves = np.array(b_moves, dtype=np.int32)
+    turn.previews = np.zeros((len(b_moves), 4), dtype=np.int16)
+    tiles = turn.tiles.reshape(len(TILE_PLANES), N, N)
+    for name, value in (("unit_kind", ab.UNIT_MIND_BENDER), ("unit_owner", ME), ("unit_health", 10),
+                        ("unit_veteran", 0), ("unit_kills", 0), ("unit_moved", 0), ("unit_attacked", 0)):
+        tiles[TILE_PLANES.index(name), 4, 1] = value
+    turn.tiles = tiles.reshape(len(TILE_PLANES), -1)
+    return turn
+
+
+class ExtraMoves(unittest.TestCase):
+    def setUp(self):
+        self.tr = ab.translate(extra_moves_scenario())
+        self.by_index = dict(zip(self.tr.arena_index, self.tr.legal))
+
+    def test_each_maps_to_our_action_with_the_engines_fields(self):
+        types = {i: a["type"] for i, a in self.by_index.items()}
+        self.assertEqual(types, {0: "END_TURN", 1: "BUILD_ROAD", 2: "BURN_FOREST", 3: "DESTROY", 4: "DISBAND",
+                                 5: "HEAL_OTHERS", 6: "MAKE_VETERAN", 7: "CONVERT", 8: "BREAK_PEACE"})
+        for a in self.tr.legal[1:]:
+            self.assertEqual(set(a), COMMON_KEYS | JAVA_KEYS[a["type"]], a["type"])
+
+    def test_fields(self):
+        road, burn, destroy = self.by_index[1], self.by_index[2], self.by_index[3]
+        self.assertEqual((road["target_x"], road["target_y"], road["star_cost"], road["repr"]),
+                         (2, 1, 3, "BUILD_ROAD by tribe 0 at location 2 : 1"))
+        cid = ab.city_id_at(2, 2, N)
+        self.assertEqual((burn["city_id"], burn["target_tile"], burn["star_cost"], burn["repr"]),
+                         (cid, 1 * N + 1, 3, f"BURN_FOREST by city {cid} at 1 : 1"))
+        self.assertEqual((destroy["city_id"], destroy["target_x"], destroy["target_y"]), (cid, 3, 2))
+        convert = self.by_index[7]
+        self.assertEqual((convert["unit_id"], convert["target_unit_id"]), (ab.unit_id_at(1, 4, N), ab.unit_id_at(3, 4, N)))
+        self.assertNotIn("attack_damage", convert)
+        self.assertEqual((self.by_index[8]["tribe_id"], self.by_index[8]["target_tribe_id"]), (0, 1))
+
+    def test_road_without_a_ruling_city_is_still_a_road(self):
+        turn = extra_moves_scenario()
+        turn.moves = np.array([move("Build", tile(7, 0), tile(7, 0), 3, 3)], dtype=np.int32)
+        self.assertEqual(ab.translate(turn).legal[0]["type"], "BUILD_ROAD")
+
+
+class AttackOutcome(unittest.TestCase):
+    """Real previews from recorded arena games (warrior 2, defender 5, mind bender 10, rider 3)."""
+
+    def attack(self, attacker, a_hp, defender, d_hp, bonus, preview, a_max=None, d_max=None):
+        turn = scenario()
+        b = Board()
+        b.unit(2, 3, attacker, ME, health=a_hp)
+        b.unit(3, 4, defender, THEM, health=d_hp)
+        turn.tiles = b.tiles()
+        turn.moves = np.array([move("Attack", tile(2, 3), tile(3, 4))], dtype=np.int32)
+        turn.previews = np.array([preview], dtype=np.int16)
+        for x, y, m in ((2, 3, a_max), (3, 4, d_max)):
+            if m is not None:
+                set_tile_output(turn, "max_health", x, y, m)
+        set_tile_output(turn, "defence", 3, 4, bonus)
+        a = ab.translate(turn).legal[0]
+        self.assertEqual(a["type"], "ATTACK")
+        return {k: a[k] for k in ATTACK_OUTCOME_KEYS}, ab.battle(turn, ab.Planes(turn), (2, 3), (3, 4))
+
+    def test_shown_damage_and_retaliation(self):
+        out, computed = self.attack(2, 10, 5, 15, 10, (1, 4, 8, 4), 10, 15)
+        self.assertEqual(out, {"attack_damage": 4, "attack_retaliation": 8, "attack_kills": False,
+                               "attack_attacker_dies": False})
+        self.assertEqual(computed, (4, 8))
+
+    def test_kill_gets_the_uncapped_damage_and_no_retaliation(self):
+        out, computed = self.attack(2, 5, 2, 4, 10, (1, -1, 0, 5), 10, 10)
+        self.assertEqual(out, {"attack_damage": 5, "attack_retaliation": 0, "attack_kills": True,
+                               "attack_attacker_dies": False})
+        self.assertEqual(computed, (5, 4))
+
+    def test_attacker_dies_gets_the_uncapped_retaliation(self):
+        out, _ = self.attack(2, 5, 2, 10, 15, (1, 2, -1, 6), 10, 10)
+        self.assertEqual(out, {"attack_damage": 2, "attack_retaliation": 7, "attack_kills": False,
+                               "attack_attacker_dies": True})
+
+    def test_no_retaliation_and_max_health_from_the_rule_data(self):
+        out, computed = self.attack(3, 10, 10, 10, 15, (1, 5, -1, 0))  # no max_health output: from UNIT_STATS
+        self.assertEqual(out, {"attack_damage": 5, "attack_retaliation": 0, "attack_kills": False,
+                               "attack_attacker_dies": False})
+        self.assertEqual(computed, (5, 2))
+
+    def test_no_preview_no_outcome(self):
+        turn = scenario()
+        self.assertTrue(ATTACK_OUTCOME_KEYS.isdisjoint(ab.translate(turn).legal[2]))  # previews all zero
+
+    def test_units_carry_max_health(self):
+        turn = scenario()
+        set_tile_output(turn, "max_health", 2, 3, 15)
+        units = ab.translate(turn).obs["unit"]
+        self.assertEqual(units[str(ab.unit_id_at(2, 3, N))]["maxHP"], 15)   # from the arena
+        self.assertEqual(units[str(ab.unit_id_at(4, 1, N))]["maxHP"], 10)   # a rider, from the rule data
+
+
 # The game's ids (rule data v28), pinned: a change here must be checked against the game's rule data.
 PINNED_TECHS = {"riding": 1, "freespirit": 2, "chivalry": 3, "roads": 4, "trade": 5, "organization": 6,
                 "shields": 7, "farming": 8, "construction": 9, "fishing": 10, "aquatism": 12, "sailing": 13,
@@ -257,6 +386,7 @@ PINNED_TERRAIN = {"water": 1, "ocean": 2, "field": 3, "mountain": 4, "forest": 5
 PINNED_IMPROVEMENTS = {"city": 1, "ruin": 2, "farm": 5, "windmill": 6, "fishing": 7, "port": 8, "hunting": 9,
                        "lumberhut": 12, "sawmill": 13, "harvestfruit": 15, "temple": 17, "foresttemple": 18,
                        "watertemple": 19, "mountaintemple": 20, "mine": 21, "forge": 22, "market": 50}
+PINNED_ACTION_IMPROVEMENTS = {"road": 3, "burnforest": 11}  # Build moves that are actions of their own in ours
 OURS = {  # the game's name -> ours
     "freespirit": "FREE_SPIRIT", "mindbender": "MIND_BENDER", "swordsman": "SWORDMAN", "giant": "SUPERUNIT",
     "game": "ANIMAL", "crop": "CROPS", "whale": "WHALES", "metal": "ORE", "lumberhut": "LUMBER_HUT",
@@ -278,6 +408,10 @@ class IdTables(unittest.TestCase):
         self.assertEqual(ab.UNIT_TO_OURS, {i: ours(n) for n, i in PINNED_UNITS.items()})
         self.assertEqual(set(ab.TERRAIN_TO_OURS), set(PINNED_TERRAIN.values()))
         self.assertEqual((ab.IMPROVEMENT_CITY, ab.IMPROVEMENT_RUIN), (1, 2))
+        self.assertEqual((ab.IMPROVEMENT_ROAD, ab.IMPROVEMENT_BURN_FOREST), (PINNED_ACTION_IMPROVEMENTS["road"],
+                                                                         PINNED_ACTION_IMPROVEMENTS["burnforest"]))
+        self.assertEqual(ab.UNIT_MIND_BENDER, PINNED_UNITS["mindbender"])
+        self.assertEqual(ab.UNIT_STATS[PINNED_UNITS["warrior"]], (20, 20, 100))
         self.assertEqual(ab.HARVEST_TO_RESOURCE, {PINNED_IMPROVEMENTS[n]: r for n, r in HARVESTS.items()})
         self.assertEqual(ab.IMPROVEMENT_TO_BUILDING, {i: ours(n) for n, i in PINNED_IMPROVEMENTS.items()
                                                       if n not in set(HARVESTS) | {"city", "ruin"}})
@@ -297,6 +431,11 @@ class IdTables(unittest.TestCase):
                                 ("terrains", PINNED_TERRAIN), ("improvements", PINNED_IMPROVEMENTS)):
             for name, idx in pinned.items():
                 self.assertEqual(rules[section][name]["idx"], idx, f"{section}.{name}")
+        for name, idx in PINNED_ACTION_IMPROVEMENTS.items():
+            self.assertEqual(rules["improvements"][name]["idx"], idx, f"improvements.{name}")
+        stats = {u["idx"]: (u["attack"], u["defence"], u["health"]) for u in rules["units"].values()
+                 if isinstance(u, dict) and u.get("idx", 0) > 0}
+        self.assertEqual(ab.UNIT_STATS, stats)
 
 
 class Heuristic(unittest.TestCase):
@@ -387,8 +526,31 @@ class UniformAgent:
         return SimpleNamespace(logits=torch.zeros(legal_action_valid_mask.shape))
 
 
+class EnvParity:
+    def test_encode_matches_the_env_on_its_own_states(self):
+        """The bot's encoding path is the env's: on the env's own observation and legal list it gives the env's
+        observation vector, legal ids and features."""
+        env = self.encoder.wrapper
+        obs, info = env.reset(seed=3)
+        rng = np.random.default_rng(0)
+        for _ in range(self.PARITY_STEPS):
+            raw_obs = env.tribes_env._last_obs
+            vec, ids, valid, feats, _ = self.encoder.encode(raw_obs, env._current_legal_actions, env._turn_count)
+            np.testing.assert_array_equal(vec, obs)
+            np.testing.assert_array_equal(ids, info["legal_global_ids_padded"])
+            np.testing.assert_array_equal(valid, info["legal_action_valid_mask"])
+            np.testing.assert_allclose(feats, info["legal_action_features_padded"])
+            slots = np.flatnonzero(info["legal_action_valid_mask"])
+            obs, _r, term, trunc, info = env.step(int(info["legal_global_ids_padded"][int(rng.choice(slots))]))
+            if term or trunc:
+                obs, info = env.reset(seed=4)
+
+
+
 @unittest.skipUnless(os.environ.get("POLYVISION_RUN_JAVA_TESTS") == "1", "requires the local Java gateway")
-class EncodeThroughTheWrapper(unittest.TestCase):
+class EncodeThroughTheWrapper(EnvParity, unittest.TestCase):
+    PARITY_STEPS = 25
+
     @classmethod
     def setUpClass(cls):
         saved = dict(os.environ)
@@ -432,23 +594,57 @@ class EncodeThroughTheWrapper(unittest.TestCase):
         g = bot.games["g1"]
         self.assertEqual((g.deferred_captures, g.turns_ended, g.pending_captures), (1, 1, None))
 
-    def test_encode_matches_the_env_on_its_own_states(self):
-        """The bot's encoding path is the env's: on the env's own observation and legal list it gives the env's
-        observation vector, legal ids and features."""
-        env = self.encoder.wrapper
-        obs, info = env.reset(seed=3)
-        rng = np.random.default_rng(0)
-        for _ in range(25):
-            raw_obs = env.tribes_env._last_obs
-            vec, ids, valid, feats, _ = self.encoder.encode(raw_obs, env._current_legal_actions, env._turn_count)
-            np.testing.assert_array_equal(vec, obs)
-            np.testing.assert_array_equal(ids, info["legal_global_ids_padded"])
-            np.testing.assert_array_equal(valid, info["legal_action_valid_mask"])
-            np.testing.assert_allclose(feats, info["legal_action_features_padded"])
-            slots = np.flatnonzero(info["legal_action_valid_mask"])
-            obs, _r, term, trunc, info = env.step(int(info["legal_global_ids_padded"][int(rng.choice(slots))]))
-            if term or trunc:
-                obs, info = env.reset(seed=4)
+RIDERS_INTERFACE = Path(__file__).resolve().parent / "data" / "riders8m_action_interface.json"
+
+
+@unittest.skipUnless(os.environ.get("POLYVISION_RUN_JAVA_TESTS") == "1", "requires the local Java gateway")
+class EncodeRidersInterface(EnvParity, unittest.TestCase):
+    """The riders 8M checkpoint's interface (from its .action_interface.json, weights not needed): unit status,
+    every wrapper rule off, the extra action families."""
+    PARITY_STEPS = 150
+
+    @classmethod
+    def setUpClass(cls):
+        saved = dict(os.environ)
+        cls.addClassCleanup(lambda: (os.environ.clear(), os.environ.update(saved)))
+        cls.meta = json.loads(RIDERS_INTERFACE.read_text())
+        cls.encoder = ab.PolicyEncoder(None, agent=UniformAgent(), meta=cls.meta)  # validates the interface
+        cls.addClassCleanup(cls.encoder.close)
+
+    def test_interface_is_the_checkpoints(self):
+        e = self.encoder
+        self.assertTrue(e.unit_status)
+        self.assertEqual(len(e.rules_off), 6)
+        self.assertIn("BUILD_ROAD", e.extra_actions)
+        self.assertEqual(e.wrapper.observation_space.shape, (int(self.meta["observation_dim"]),))
+        self.assertEqual(int(e.wrapper.action_space.n), int(self.meta["action_space_n"]))
+
+    def test_extra_moves_get_ids_in_the_checkpoints_catalog(self):
+        tr = ab.translate(extra_moves_scenario(), turn_count=3)
+        vec, ids, valid, feats, id_to_raw = self.encoder.encode(tr.obs, tr.legal, 3)
+        offered = {tr.legal[id_to_raw[int(g)]]["type"] for g in ids[valid]}
+        # BREAK_PEACE needs a treaty in the observation, BURN_FOREST and DESTROY are city actions our mask checks
+        # against the city; every family the move list can carry must at least get a global id.
+        _mask, id_to_raw_all, diag = self.encoder.wrapper._build_action_mask_and_mapping(tr.legal, obs=tr.obs)
+        mapped = {tr.legal[r]["type"] for r in id_to_raw_all.values()}
+        for t in ("BUILD_ROAD", "BURN_FOREST", "DESTROY", "DISBAND", "HEAL_OTHERS", "MAKE_VETERAN", "CONVERT"):
+            self.assertIn(t, mapped, diag)
+        self.assertIn("END_TURN", offered)
+
+    def test_attack_outcome_reaches_the_features_and_unit_status_the_observation(self):
+        turn = scenario()
+        turn.previews[2] = (1, -1, 0, 5)  # our warrior's attack kills
+        tr = ab.translate(turn, turn_count=3)
+        vec, ids, valid, feats, id_to_raw = self.encoder.encode(tr.obs, tr.legal, 3)
+        base = len(type(self.encoder.wrapper).LEGAL_ACTION_FEATURE_NAMES)
+        slot = next(s for s in np.flatnonzero(valid) if tr.legal[id_to_raw[int(ids[s])]]["type"] == "ATTACK")
+        np.testing.assert_allclose(feats[slot, base:base + 4], [0.8, 0.0, 1.0, 0.0])  # no defence output: the kill is the 8 HP it takes
+        plain = ab.translate(scenario(), turn_count=3)
+        plain_vec = self.encoder.encode(plain.obs, plain.legal, 3)[0]
+        np.testing.assert_array_equal(vec, plain_vec)  # previews change features only
+        for u in plain.obs["unit"].values():
+            u["currentHP"] = 1
+        self.assertFalse(np.array_equal(self.encoder.encode(plain.obs, plain.legal, 3)[0], plain_vec))
 
 
 if __name__ == "__main__":
