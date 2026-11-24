@@ -51,6 +51,9 @@ public class PythonEnv {
     // Combat only, opt-in (POLYVISION_FOG_MEMORY=1): one FogMemory per tribe; null when off.
     private boolean fogMemoryEnabled = false;
     private boolean fogMemorySeeMoves = true;
+    // Combat unit status (POLYVISION_UNIT_STATUS=1): unit JSON gains "maxHP", ATTACK actions gain the engine's
+    // attack outcome. Off by default; when off every output is unchanged.
+    private boolean combatDetail = false;
     private FogMemory[] fogMemories = null;
 
     /**
@@ -80,6 +83,11 @@ public class PythonEnv {
      * nothing is tracked and every output is unchanged. Takes effect from the next initFromLevel.
      * @param seeMoves follow a watched move (the unit was visible, or had just attacked us) into the fog
      */
+    /** Combat only: add max HP to units and the deterministic attack outcome to ATTACK actions in the JSON. */
+    public void setCombatDetail(boolean enabled) { this.combatDetail = enabled; }
+
+    public boolean getCombatDetail() { return combatDetail; }
+
     public void setFogMemory(boolean enabled, boolean seeMoves) {
         this.fogMemoryEnabled = enabled;
         this.fogMemorySeeMoves = seeMoves;
@@ -367,6 +375,17 @@ public class PythonEnv {
                 jo.put("target_x", defender.getPosition().x);
                 jo.put("target_y", defender.getPosition().y);
             }
+            if (combatDetail && attacker != null && defender != null) {
+                // Engine damage formula (deterministic): what this attack does, as the tactical search computes it.
+                utils.Pair<Integer, Integer> r = core.actions.unitactions.command.AttackCommand.computeAttackResults(attacker, defender, gs, false);
+                boolean kills = r.getFirst() >= defender.getCurrentHP();
+                boolean retaliates = !kills && utils.Vector2d.chebychevDistance(attacker.getPosition(), defender.getPosition()) <= defender.RANGE;
+                int retaliation = retaliates ? r.getSecond() : 0;
+                jo.put("attack_damage", r.getFirst());
+                jo.put("attack_retaliation", retaliation);
+                jo.put("attack_kills", kills);
+                jo.put("attack_attacker_dies", retaliates && retaliation >= attacker.getCurrentHP());
+            }
             return;
         }
 
@@ -404,6 +423,54 @@ public class PythonEnv {
                 jo.put("target_x", br.getPosition().x);
                 jo.put("target_y", br.getPosition().y);
             }
+            return;
+        }
+
+        // Action families the Python wrapper offers only when asked (POLYVISION_COMBAT_EXTRA_ACTIONS): their tiles.
+        if (a instanceof core.actions.cityactions.BurnForest || a instanceof core.actions.cityactions.Destroy) {
+            addCityFields(jo, (CityAction) a);
+            putTargetFieldsFromCityAction(jo, (CityAction) a);
+            return;
+        }
+        if (a instanceof core.actions.unitactions.Disband || a instanceof core.actions.unitactions.HealOthers) {
+            int unitId = ((core.actions.unitactions.UnitAction) a).getUnitId();
+            jo.put("unit_id", unitId);
+            Unit u = safeGetUnit(unitId);
+            if (u != null) {
+                jo.put("src_x", u.getPosition().x);
+                jo.put("src_y", u.getPosition().y);
+                jo.put("target_x", u.getPosition().x);
+                jo.put("target_y", u.getPosition().y);
+            }
+            return;
+        }
+        if (a instanceof core.actions.unitactions.Convert) {
+            core.actions.unitactions.Convert cv = (core.actions.unitactions.Convert) a;
+            jo.put("unit_id", cv.getUnitId());
+            jo.put("target_unit_id", cv.getTargetId());
+            Unit u = safeGetUnit(cv.getUnitId());
+            Unit t = safeGetUnit(cv.getTargetId());
+            if (u != null) {
+                jo.put("src_x", u.getPosition().x);
+                jo.put("src_y", u.getPosition().y);
+            }
+            if (t != null) {
+                jo.put("target_x", t.getPosition().x);
+                jo.put("target_y", t.getPosition().y);
+            }
+            return;
+        }
+        if (a instanceof core.actions.tribeactions.SendStars) {
+            core.actions.tribeactions.SendStars ss = (core.actions.tribeactions.SendStars) a;
+            jo.put("tribe_id", ss.getTribeId());
+            jo.put("target_tribe_id", ss.getTargetID());
+            jo.put("num_stars", ss.getNumStars());
+            return;
+        }
+        if (a instanceof core.actions.tribeactions.DeclareWar) {
+            core.actions.tribeactions.DeclareWar dw = (core.actions.tribeactions.DeclareWar) a;
+            jo.put("tribe_id", dw.getTribeId());
+            jo.put("target_tribe_id", dw.getTargetID());
         }
     }
 
@@ -441,6 +508,9 @@ public class PythonEnv {
         }
         if (a instanceof core.actions.tribeactions.BuildRoad) {
             return core.TribesConfig.roadCost();
+        }
+        if (a instanceof core.actions.tribeactions.SendStars) {
+            return ((core.actions.tribeactions.SendStars) a).getNumStars();  // the stars given away
         }
         if (a instanceof core.actions.unitactions.Upgrade) {
             core.actions.unitactions.Upgrade u = (core.actions.unitactions.Upgrade) a;
@@ -753,6 +823,7 @@ public class PythonEnv {
             uInfo.put("cityID", u.getCityId());
             uInfo.put("tribeId", u.getTribeId());
             uInfo.put("currentHP", u.getCurrentHP());
+            if (combatDetail) uInfo.put("maxHP", u.getMaxHP());
             uInfo.put("status", u.getStatus() != null ? u.getStatus().toString() : "FRESH");
             DiplomacyJson.addUnitFields(uInfo, u);  // 2.15 rules Cloak only
             unit.put(String.valueOf(u.getActorId()), uInfo);
