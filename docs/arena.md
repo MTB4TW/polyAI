@@ -27,9 +27,12 @@ the opponents change, and the conditions are drawn by the arena.
 
 ```bash
 export POLYBOTS_ARENA_TOKEN=...   # paste it in the shell only
-.venv/bin/python tools/arena_bot.py --model-path runs/league4m/combat_pcritic_t1_league_swap_4m.cleanrl_model \
-    --version league4m-a1 --record arena_turns/
+.venv/bin/python tools/arena_bot.py --model-path runs/riders8m/riders_final_4m.cleanrl_model \
+    --version riders8m-a1 --record arena_turns_riders8m-a1/
 ```
+
+- The adapter follows the checkpoint's `.action_interface.json`, as `tools/evaluate_combat.py` does (next
+  section). Both interfaces in use work: the 4M league checkpoint and Kevin's riders 8M one.
 
 - `--sizes 11` and `--maps 1` (dryland) are the defaults: all our combat training maps are 11x11 Drylands, and the
   adapter refuses any other size. `--maps 1 2 6` adds lakes and pangea. The tribe rule cannot narrow tribes
@@ -43,6 +46,30 @@ export POLYBOTS_ARENA_TOKEN=...   # paste it in the shell only
   arena moves it could not express by kind, and the ids it did not recognise (`unit_N`, `tech_N`, `tribe_N`...).
 - Stop with Ctrl-C between matches. A bot gone for over 60 seconds forfeits its game.
 - Thinking time: about 5 ms per move on a Mac CPU and 1.4 s start-up, far inside the 10-minute bank.
+
+## Checkpoint interfaces
+
+The wrapper is built with the checkpoint's own settings, read from its environment version, and must then give
+exactly the checkpoint's observation size, action catalog and feature layout (`validate_checkpoint_compatibility`),
+or the bot refuses to start.
+
+| | 4M league (`combat_pcritic_t1_league_swap_4m`) | riders 8M (`riders_final_4m`, Kevin) |
+|---|---|---|
+| observation | 6,695 | 7,300: + unit status planes (`+unit_status_v1`, PR #32): HP fraction, HP / 40, veteran, can move, can attack |
+| legal-action features | 47 | 51: + attack outcome (`+attack_outcome_v1`): damage, retaliation, kills, attacker dies |
+| actions | 93,454 | 108,881: + the extra families of PR #34 (`build_road`, `disband`, `burn_forest`, `destroy`, `make_veteran`, `heal_others`, `convert`, `declare_war`, `send_stars`) |
+| wrapper rules | all on (village capture freeze, forced village moves, ...) | all off, which is how the real game plays |
+
+**Unit status.** HP and veteran come from the arena's unit planes, and max HP from its `max_health` output (the
+rule data's health, +5 for a veteran, if absent). Can-move and can-attack follow from the moved and attacked
+planes, as our engine's turn status does.
+
+**Attack outcome.** Our engine writes the damage the attack deals and the retaliation, uncapped, with no
+retaliation after a kill. The arena's preview gives the same two numbers, except that it hides one when it kills
+(the target, or the attacker by retaliation). Then the adapter computes it with a port of polybots-engine's
+`battle` formula (`combat.rs`), using the rule data's attack and defence and the arena's `defence` output. On the
+recorded games, the port reproduced every number the previews do show: 1,575 of 1,575 damages and 968 of 968
+retaliations. It also put every kill at or above the target's health.
 
 ## How a turn is translated
 
@@ -66,15 +93,24 @@ export POLYBOTS_ARENA_TOKEN=...   # paste it in the shell only
 | Arena move | Our action |
 |---|---|
 | EndTurn | END_TURN |
-| Move / Attack | MOVE / ATTACK (units are identified by their tile) |
+| Move / Attack | MOVE / ATTACK (units are identified by their tile; the preview gives the attack outcome) |
+| Attack by a mind bender | CONVERT (the real game's mind bender converts; our engine never offers it ATTACK) |
 | Capture | CAPTURE, CITY or VILLAGE |
 | Train (unit we have) | SPAWN |
 | Research (tech we have) | RESEARCH_TECH |
 | Recover, Promote, ExamineRuins | RECOVER, MAKE_VETERAN, EXAMINE |
-| CityReward | LEVEL_UP (the reward told apart by the pair offered) |
+| CityReward (the city tile is the move's target) | LEVEL_UP, by option id (polybots-engine `src/menu.rs`) |
 | Build of hunting (9), harvest fruit (15), fishing (7) | RESOURCE_GATHERING (animal, fruit, fish) |
 | Build of a building we have (farm, mine, lumber hut, ...) | BUILD |
-| everything else (Build of monuments, roads, bridges, forest actions, tribe improvements; Disband, Destroy, Upgrade, Disembark, peace and embassy moves, tribe abilities, Resign, EndMatch) | not offered to the policy |
+| Build of road (3), burn forest (11) | BUILD_ROAD, BURN_FOREST (burn forest by the city that rules the tile) |
+| Destroy, Disband, HealOthers | DESTROY, DISBAND, HEAL_OTHERS |
+| BreakPeace | BREAK_PEACE (our 2.15-rules diplomacy action) |
+| everything else (Build of monuments, bridges, clear / grow forest, tribe improvements; Upgrade, Disembark, peace treaty and embassy moves, tribe abilities, Resign, EndMatch) | not offered to the policy |
+
+An action reaches the policy only if the checkpoint's catalog has it: for the 4M, BUILD_ROAD, BURN_FOREST,
+DESTROY, DISBAND, HEAL_OTHERS and CONVERT are dropped by the wrapper's mask, as in its training. Two of the
+riders' families have no move in the real game: DECLARE_WAR (our engine's 2020 allegiance war) and SEND_STARS.
+The arena never offers them.
 
 The env's own action filter then applies as in training (for example, with fewer than 2 cities a village capture
 is held back from the policy and played when it ends its turn; the bot does the same). If a turn cannot be encoded,
@@ -112,8 +148,11 @@ the arena nor polybots-engine publishes it; the tables in `tools/arena_bot.py` a
 `tools/tests/test_arena_bot.py` pins these tables, and checks them against `v28.json` when a polytopia-sim clone
 is present at `/Users/devin/repos/human-games/polytopia-sim`.
 
-City rewards are not in the rule data. 1 city wall, 2 park and 6 super unit are polybots-engine constants; the
-other five are told apart by the pair a city is offered. Monuments (23-29) are left unmapped: the rule data does
+City rewards are not in the rule data. polybots-engine's `src/menu.rs` offers the pairs [3 workshop, 4 explorer],
+[1 city wall, 7 resources], [8 population growth, 5 border growth] and [2 park, 6 super unit] at city levels 2,
+3, 4 and 5+, with the city tile in the move's target (source -1). Adapters before v3 read the source, so no city
+reward was ever offered to the policy (a turn with only a pending reward fell to the heuristic), and their
+pair guess had the level-4 pair reversed. Monuments (23-29) are left unmapped: the rule data does
 not say which monument is which of ours.
 
 The first arena version (`arena_adapter_v1`, label `league4m-a1`) used assumed tables that were wrong for techs
@@ -149,6 +188,7 @@ whose rules equal 2.15 (2.16-2.18 have no balance changes). What is left:
 - Enemy stars, techs and city population are not in the arena view; they are zero, as when our engine fogs them.
 - City production is estimated (level, +1 for the capital); workshops and markets are not counted. The arena's
   `turn.income` is not used.
+- The attack outcome ignores the boost (+0.5 attack) and tentacle effects when it has to compute a hidden number.
 - Unit effects (poisoned, boosted, frozen, invisible), passengers on boats, roads' `route`, climate, lighthouses,
   tasks and diplomacy beyond peace are dropped.
 - Units we lack (Raft, Scout, Rammer, Bomber, Juggernaut, Polytaur, Pirate, the special tribes' units) are drawn
@@ -156,13 +196,15 @@ whose rules equal 2.15 (2.16-2.18 have no balance changes). What is left:
 
 ### Actions we lack
 
-- Builds of monuments, roads, bridges, forest actions and tribe-special improvements. Harvests and the buildings
-  we have (farms, mines, lumber huts, sawmills, windmills, forges, ports, temples, markets) are offered.
+- Builds of monuments, bridges, clear / grow forest and tribe-special improvements. Harvests, roads, burn forest
+  and the buildings we have (farms, mines, lumber huts, sawmills, windmills, forges, ports, temples, markets) are
+  offered.
 - Units we lack cannot be trained: all naval units and tribe specials. Disembark and Upgrade are not offered, so
   a unit that embarks (a Move onto a port or water, which we do offer) is shown as a warrior and cannot land.
-- Disband, Destroy, Clear / Burn / Grow Forest (Build moves on the arena, ids unknown), HealOthers (mind
-  bender), Peace Treaty, Embassy, Break Peace, tribe abilities (Freeze Area, Break Ice, Explode, Boost, Swarm,
-  Decompose, Clear Tile Effect).
+- Clear and Grow Forest (improvements 10 and 14; our engine has them, but no checkpoint's catalog offers them),
+  Peace Treaty, Embassy, tribe abilities (Freeze Area, Break Ice, Explode, Boost, Swarm, Decompose, Clear Tile
+  Effect). Disband, Destroy, Burn Forest, roads, HealOthers, Convert and Break Peace are offered to checkpoints
+  that have them (riders 8M).
 - Techs we lack (Free Diving, Ramming, Spearing, Strategy's peace treaty, tribe-specific techs) cannot be
   researched; Diplomacy is not offered.
 
@@ -189,5 +231,7 @@ naval units or a stronger opponent. Measuring how much weaker is the point of th
 `tools/tests/test_arena_bot.py` builds 11x11 arena turns by hand and checks the board orientation, fog, cities,
 villages inside borders, territory, units, tech, every move mapping, the heuristic, turn counting, the deferred
 village capture, recording and the CLI. With `POLYVISION_RUN_JAVA_TESTS=1` it also encodes a translated turn
-through the real wrapper, and checks on 25 of the env's own states that the bot's encoding path gives exactly
-the env's observation, legal ids and features. Nothing connects to the arena.
+through the real wrapper, and checks that the bot's encoding path gives exactly the env's observation, legal ids
+and features on the env's own states: 25 states with the default interface, and 150 with the riders 8M
+interface (built from `tools/tests/data/riders8m_action_interface.json`, which needs no weights). Real
+recorded previews pin the attack outcome and the battle port. Nothing connects to the arena.

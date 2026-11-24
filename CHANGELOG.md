@@ -2,6 +2,55 @@
 
 All notable changes to this project are documented in this file.
 
+## [Eval-Arena_Adapter_Checkpoint_Interfaces-097] - (2026-11-23)
+
+### Problem
+- The arena adapter could only play checkpoints with the default interface (the 4M league). Kevin's riders 8M
+  checkpoint has unit status (PR #32: 7,300 observations, 51 features), every wrapper rule off and the extra
+  action families of PR #34 (108,881 actions), so the wrapper the bot built rejected it.
+
+### Scope (tools/arena_bot.py; merges `feat/combat-optional-rules`; no environment change of our own)
+- Merges Kevin's `feat/combat-optional-rules` (PRs #30-#32, #34: unit status, optional wrapper rules and
+  extra actions, map pool versions, resumable training), resolving its conflicts with main: the CHANGELOG and
+  docs keep both sides, `COMBAT_EVENT_TERMS` has `riding_tech`, `roads_tech` and `star_hoard`, and
+  `tools/evaluate_combat.py` keeps main's `clear_training_only_environment` with Kevin's rules and unit-status
+  settings.
+- The bot builds the wrapper with the checkpoint's unit status, wrapper rules and extra actions, read from its
+  `.action_interface.json`, as `tools/evaluate_combat.py` does, and validates the interface before playing.
+- Unit status: max HP from the arena's `max_health` output (rule data health, +5 if veteran, when absent).
+- Attack outcome: damage, retaliation, kill and attacker-dies from the arena's attack preview. When the preview
+  hides a number (a kill), a port of polybots-engine's `battle` formula fills it in, as our engine reports it
+  (uncapped).
+- New move mappings: Build road (3) and burn forest (11) to BUILD_ROAD and BURN_FOREST; Destroy, Disband and
+  HealOthers to their own actions; a mind bender's Attack to CONVERT; BreakPeace to BREAK_PEACE. A checkpoint
+  without a family never sees it (the wrapper's mask drops it). DECLARE_WAR and SEND_STARS have no move in the real
+  game.
+- City rewards (found on polybots-engine 0.2.0 by the polybots training session, `feat/polybots-engine-training`):
+  the engine puts the city tile in the move's target with source -1 (`src/menu.rs`), so earlier adapters never
+  offered a city reward. The option ids are now an exact table from `menu.rs` (1 city wall, 2 park, 3 workshop,
+  4 explorer, 5 border growth, 6 super unit, 7 resources, 8 population growth), replacing the pair guess, which
+  had the level-4 pair reversed. `hasWalls` is read for every city, not only ours (the arena hides rivals' walls
+  as -1; engine_fast 0.2.0 shows them).
+- `ADAPTER_VERSION` is `arena_adapter_v3`.
+
+### Validation
+- `tools/tests/test_arena_bot.py` (34 tests, all passing with `POLYVISION_RUN_JAVA_TESTS=1`): the bot's encoding
+  path equals the env's on its own states with the riders 8M interface (150 steps, built from
+  `tools/tests/data/riders8m_action_interface.json`; no weights) as well as the default one. Every extra move
+  carries the keys PythonEnv.java writes and gets a global id in the riders catalog. Real recorded previews pin the
+  attack outcome (shown, kill, attacker dies, no retaliation). The tables and `UNIT_STATS` are checked against
+  `v28.json`.
+- The battle port reproduces every number the recorded previews show (1,575 / 1,575 damages, 968 / 968
+  retaliations) and puts every kill at or above the target's health.
+- All 119,731 recorded arena turns through the riders 8M checkpoint: no error. 114,864 turns had a legal action,
+  and 28,226 of 28,244 attacks carried an outcome (18 had no preview). Offered: BUILD_ROAD 155,869, CONVERT 1,119,
+  HEAL_OTHERS 766, LEVEL_UP 330 (never offered before), CAPTURE 5,654 with the wrapper rules off. 29 minutes on a
+  Mac CPU, about 15 ms per turn including encoding.
+- 4M league checkpoint, adapter v2 against v3 on 2,873 recorded turns: the same move in 2,871. The two others are
+  mind-bender attacks, now CONVERT, which the 4M's catalog lacks (our engine never offers a mind bender ATTACK).
+- After the merge: 156 tests pass (arena, unit status, optional rules, selfplay, shaping terms, resume, combat
+  eval environment, h2h, Phase 1 contract and parity tests), on an engine rebuilt with JDK 11.
+
 ## [Eval-Arena_Adapter_Game_Ids-096] - (2026-11-22)
 
 ### Problem
