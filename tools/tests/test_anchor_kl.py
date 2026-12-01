@@ -13,7 +13,12 @@ if str(REPO_ROOT) not in sys.path:
 
 class AnchorKLTest(unittest.TestCase):
     def setUp(self):
+        # Set the rules for this test only: a leftover POLYVISION_RULES changes the observation size for every
+        # test that runs after this one in the same process (tools/tests/test_learner_speed.py).
+        previous = os.environ.get("POLYVISION_RULES")
         os.environ.setdefault("POLYVISION_RULES", "polytopia_2_15")
+        self.addCleanup(lambda: os.environ.pop("POLYVISION_RULES", None) if previous is None
+                        else os.environ.__setitem__("POLYVISION_RULES", previous))
 
     def _agent(self):
         import gymnasium as gym
