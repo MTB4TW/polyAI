@@ -502,6 +502,11 @@ def translate(turn, turn_count: int = 0, with_moves: bool = True, game_tribes=No
         obs["tribes"]["1"]["gameTribe"] = (int(theirs) if theirs is not None
                                            else game_tribe(others[0]) if others else None)
         obs["tribes"]["1"]["met"] = bool(others)
+        # Climate (the tribe whose land a tile is) of the explored tiles, counted per game tribe id 2..17.
+        climate = p._grids.get("climate")
+        if climate is not None:
+            seen = np.asarray(climate)[explored]
+            obs["climateSeen"] = [int((seen == t).sum()) for t in range(2, 18)]
     hidden = _cap_owned_cities(obs)
     if hidden:
         note("owned_city_over_cap", len(hidden))

@@ -51,7 +51,7 @@ The environment version gains `+fog_memory_v1`. See CHANGELOG 076 for exactly wh
 
 ## Combat tribe inputs
 
-`POLYVISION_TRIBE_INPUTS=1` (combat only, off by default; CHANGELOG 113) appends 34 scalars at the very end of the
+`POLYVISION_TRIBE_INPUTS=1` (combat only, off by default; CHANGELOG 113) appends 50 scalars at the very end of the
 observation:
 
 | Values | Meaning |
@@ -60,6 +60,17 @@ observation:
 | 16 | one-hot of the opponent's tribe: **zero until first contact** |
 | 1 | `opponent_met`: 1 once we have met the opponent |
 | 1 | `opponent_score`: its score / 1000 (as our own score in the combat scalars), zero until first contact |
+| 16 | `climate_seen_*`: for each tribe, 1 once we have explored a tile of its climate (its land) |
+
+- **Climate.** polybots-engine gives every tile a climate: the tribe whose land it is (each player's climate is its
+  tribe). It is visible on every explored tile, as in the real game, so the opponent's land can show before contact:
+  the main cue for guessing its tribe early. It is encoded as 16 flags rather than 16 spatial one-hot planes: the
+  guess needs which tribes' land we have seen, not where (the opponent's position already shows through its
+  territory and units), and planes would add 1,936 mostly-zero inputs and widen the ResNet's first layer. Flags, not
+  shares of the board: a few foreign tiles out of 121 are worth ~0.02, which the guess head learned from far too
+  slowly (an offline probe at the trainer's learning rate: 29% with shares, 84% with flags, after 4,000 steps). The arena's
+  turn message carries the same `climate` tile plane, so the arena bot fills it too. The Tribes engine has no
+  climate: zeros there.
 
 - **First contact** follows the real game. polybots-engine (`src/viewer.rs`) shows an opponent's tribe and score only
   for `known_players`: a player becomes known on the first sight of one of its units or of its territory on an
@@ -72,20 +83,22 @@ observation:
   (`TRIBES_ENGINE_TO_GAME_TRIBE`); on polybots-engine and in the arena from the game's tribe ids. Unknown: zeros.
 - **Privileged critic.** Its full-information view shows the opponent's tribe from turn 1 (and, on the Tribes engine,
   its score; on polybots-engine the merged view has no score before contact). It is a training-time input only.
-- **Contract.** The environment version gains `+tribe_inputs_v2` (v1, a smoke-test-only layout without the contact
-  rule, is refused). Size: 6,695 → 6,729 under the 2.15 rules (7,300 → 7,334 with unit status).
+- **Contract.** The environment version gains `+tribe_inputs_v3` (v1 and v2, smoke-test-only layouts without the
+  contact rule or the climate, are refused). Size: 6,695 → 6,745 under the 2.15 rules (7,300 → 7,350 with unit
+  status).
 - **Checkpoints without the inputs.** `--init-from` gives the new inputs zero weight (policy, value and privileged
   critic), so the warm-started model chooses exactly as its source, and `--init-from-reset auto` keeps the critic.
   On polybots-engine a warm start may add the inputs to the init checkpoint's interface (never remove them). League
-  snapshots without them still play: the adapter drops the 34 values before their network sees the observation.
+  snapshots without them still play: the adapter drops the 50 values before their network sees the observation.
   The evaluators and the arena bot take the setting from the checkpoint.
 
 ### Opponent-tribe guess (opt-in)
 
 `ppo.py --opponent-tribe-aux-coef C` (C > 0; needs the tribe inputs and `--privileged-critic`) gives the network a
-16-way head that guesses the opponent's tribe from the policy's own features (`spatial_agent.py`), so before contact
-the policy can act on a best guess from what it may see: its own tribe, the terrain explored so far (each tribe's
-start region has its own terrain mix), the units it has seen. The head is trained with weight C on the cross-entropy
+16-way head that guesses the opponent's tribe from the policy's own features and, directly, the 50 tribe inputs
+(`spatial_agent.py`), so before contact
+the policy can act on a best guess from what it may see: the climate of the land it has explored, the terrain, the
+units it has seen. The head is trained with weight C on the cross-entropy
 to the true tribe, taken from the privileged observation (`py_rl/cleanrl/cleanrl/tribe_guess.py`); the policy never
 sees that label. Its softmax, detached, is added to the scalar branch's first layer.
 

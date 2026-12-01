@@ -43,8 +43,10 @@ class TribeGuessAux:
         self.correct: Dict[Tuple[bool, int], List[int]] = {}  # (met, turn) -> [correct, total]
 
     def loss(self, logits: torch.Tensor, mb_inds, record: bool = False):
-        """Mean cross-entropy over the minibatch's labelled steps (None if there is none); with `record`, add the
-        minibatch's predictions to the accuracy counts."""
+        """Cross-entropy over the minibatch's labelled steps, balanced between before and after contact: the mean of
+        the two groups' means (after contact the answer is in the inputs, and those steps are most of the batch, so a
+        plain mean would leave the pre-contact guess, the one that matters, barely trained). None without labels.
+        With `record`, add the minibatch's predictions to the accuracy counts."""
         if logits is None:
             raise RuntimeError("the network has no opponent-tribe guess head (network_arch ...+tribe_guess)")
         idx = torch.as_tensor(mb_inds, device=self.label.device, dtype=torch.long)
@@ -53,7 +55,9 @@ class TribeGuessAux:
             return None
         target = self.label[idx][lab]
         pred = logits.float()[lab]
-        ce = F.cross_entropy(pred, target)
+        per_step = F.cross_entropy(pred, target, reduction="none")
+        met = self.met[idx][lab]
+        ce = torch.stack([per_step[m].mean() for m in (~met, met) if bool(m.any())]).mean()
         self.ce_sum += float(ce.item()) * int(lab.sum())
         self.ce_n += int(lab.sum())
         if record:

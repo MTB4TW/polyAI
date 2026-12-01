@@ -438,13 +438,14 @@ class CheckpointInterfaceTest(unittest.TestCase):
         self.assertEqual(len(resolve_combat_extra_actions(env)), 9)
 
     def test_a_warm_start_may_add_tribe_inputs(self):
+        from pol_env.Tribes.py.environment_contract import TRIBE_INPUTS_VERSION_SUFFIX
         meta = {"phase1_environment_version": VersionTest.BASE}
         env = {"POLYVISION_TRIBE_INPUTS": "1"}
         with self.assertRaises(SystemExit):  # evaluation: the checkpoint's own interface only
             pe.use_checkpoint_interface(meta, dict(env))
         got = pe.use_checkpoint_interface(meta, env, growable=("POLYVISION_TRIBE_INPUTS",))
         self.assertEqual((got["POLYVISION_TRIBE_INPUTS"], env["POLYVISION_TRIBE_INPUTS"]), ("1", "1"))
-        with_inputs = {"phase1_environment_version": VersionTest.BASE.replace("+rules", "+tribe_inputs_v2+rules")}
+        with_inputs = {"phase1_environment_version": VersionTest.BASE.replace("+rules", TRIBE_INPUTS_VERSION_SUFFIX + "+rules")}
         with self.assertRaises(SystemExit):  # never removed
             pe.use_checkpoint_interface(with_inputs, {"POLYVISION_TRIBE_INPUTS": "0"}, growable=("POLYVISION_TRIBE_INPUTS",))
 

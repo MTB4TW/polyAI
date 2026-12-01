@@ -21,13 +21,17 @@ from pol_env.Tribes.py import environment_contract as C
 RUN_JAVA = os.environ.get("POLYVISION_RUN_JAVA_TESTS") == "1"
 COMBAT = "combat_v5_scaled_scalars_horizon_20"
 RULES_SUFFIX = "+rules_polytopia_2_15_r2"  # last, as the wrapper builds the version
-DIM = C.TRIBE_INPUTS_SCALAR_DIM  # 34
+DIM = C.TRIBE_INPUTS_SCALAR_DIM  # 50
 
 
 def tribe_block(obs, layout):
     """(own one-hot, opponent one-hot, met, opponent score) of an observation."""
     block = np.asarray(obs, dtype=np.float32).reshape(-1)[layout.tribe_scalar_start:layout.tribe_scalar_end]
     return block[:16], block[16:32], float(block[32]), float(block[33])
+
+
+def climate_block(obs, layout):
+    return np.asarray(obs, dtype=np.float32).reshape(-1)[layout.tribe_scalar_start + 34:layout.tribe_scalar_end]
 
 
 def game_id_of(one_hot):
@@ -48,18 +52,20 @@ class ContractTests(unittest.TestCase):
             self.assertEqual((on.tribe_scalar_start, on.tribe_scalar_end), (off.expected_obs_dim, on.expected_obs_dim))
             self.assertEqual(on.spatial_channels, off.spatial_channels)
             self.assertEqual(off.tribe_scalar_start, off.tribe_scalar_end)
-        self.assertEqual(DIM, 34)
+        self.assertEqual(DIM, 50)
         self.assertEqual(layout_215(False, False).expected_obs_dim, 6695)
-        self.assertEqual(layout_215(False, True).expected_obs_dim, 6729)
-        self.assertEqual(layout_215(True, True).expected_obs_dim, 7334)
+        self.assertEqual(layout_215(False, True).expected_obs_dim, 6745)
+        self.assertEqual(layout_215(True, True).expected_obs_dim, 7350)
+        self.assertEqual(C.TRIBE_INPUTS_SCALARS[C.TRIBE_CLIMATE_OFFSET], "climate_seen_Ai-Mo")
         self.assertEqual(C.TRIBE_INPUTS_SCALARS[C.TRIBE_MET_OFFSET], "opponent_met")
         self.assertEqual(C.TRIBE_INPUTS_SCALARS[C.TRIBE_SCORE_OFFSET], "opponent_score")
 
     def test_version_suffix_and_combat_only(self):
         v = C.versioned_for_tribe_inputs("combat_v5_x", True)
-        self.assertEqual(v, "combat_v5_x+tribe_inputs_v2")
+        self.assertEqual(v, "combat_v5_x+tribe_inputs_v3")
         self.assertTrue(C.tribe_inputs_of_version(v))
-        self.assertFalse(C.tribe_inputs_of_version("combat_v5_x+tribe_inputs_v1"))  # v1 (no contact rule) refused
+        for old in ("v1", "v2"):  # smoke-test layouts without the contact rule / the climate: refused
+            self.assertFalse(C.tribe_inputs_of_version(f"combat_v5_x+tribe_inputs_{old}"))
         self.assertEqual(C.versioned_for_tribe_inputs("combat_v5_x", False), "combat_v5_x")
         self.assertTrue(C.resolve_tribe_inputs({"POLYVISION_TRIBE_INPUTS": "1", "POLYVISION_PHASE": "2"}))
         self.assertFalse(C.resolve_tribe_inputs({}))
@@ -91,8 +97,16 @@ class EncoderTests(unittest.TestCase):
     def scalars(self, tribes, controlled, reveal=False):
         from pol_env.Tribes.py.register_env import TribesGymWrapper
         v = TribesGymWrapper._tribe_input_scalars(tribes, controlled, reveal)
-        self.assertEqual(len(v), DIM)
+        self.assertEqual(len(v), 34)
         return game_id_of(v[:16]), game_id_of(v[16:32]), v[32], v[33]
+
+    def test_climate_seen(self):
+        from pol_env.Tribes.py.register_env import TribesGymWrapper
+        counts = [0] * 16
+        counts[2], counts[8] = 22, 11  # Bardur and Oumaji land
+        v = TribesGymWrapper._climate_seen_scalars(counts, 121)
+        self.assertEqual((v[2], v[8], sum(v)), (1.0, 1.0, 2.0))  # seen or not
+        self.assertEqual(TribesGymWrapper._climate_seen_scalars(None, 121), [0.0] * 16)  # Tribes engine: no climate
 
     def test_tribes_engine_dict_hides_the_opponent_until_contact_in_both_seats(self):
         unmet = {"0": {"type": 3, "score": 400, "tribesMet": []}, "1": {"type": 1, "score": 700, "tribesMet": []}}
@@ -120,6 +134,17 @@ class EncoderTests(unittest.TestCase):
                 obs = ab.translate(turn, with_moves=False).obs
             # Met (the opponent's row is in the player table): its tribe and score (900 / 1000).
             self.assertEqual(self.scalars(obs["tribes"], 0), seat_tribes + (1.0, 0.9))
+        self.assertNotIn("climateSeen", plain)
+        # Climate of explored tiles only (columns x >= 8 are unexplored in the scenario).
+        turn = scenario()
+        names = list(turn.names["tile_planes"])
+        climate = np.full((11, 11), -1, dtype=np.int16)  # [y][x]
+        climate[:, :4] = 4
+        climate[:, 4:] = 10
+        turn.tiles[names.index("climate")] = climate.reshape(-1)
+        with patch.dict(os.environ, {"POLYVISION_TRIBE_INPUTS": "1"}):
+            seen = ab.translate(turn, with_moves=False).obs["climateSeen"]
+        self.assertEqual((seen[C.GAME_TRIBE_IDS.index(4)], seen[C.GAME_TRIBE_IDS.index(10)], sum(seen)), (44, 44, 88))
         # Not met yet: no opponent row. Even with the setup's tribes given, only the privileged view shows it.
         turn = scenario()
         turn.players[1][:] = -1
@@ -209,7 +234,8 @@ class WarmStartTests(_Combat215):
 
     def test_adding_the_guess_head_keeps_the_logits(self):
         n, src, tgt, report = self.warm("spatial_resnet_composed+tribe_guess")
-        self.assertEqual(sorted(report["kept_fresh"]), ["tribe_guess_head.bias", "tribe_guess_head.weight",
+        self.assertEqual(sorted(report["kept_fresh"]), ["tribe_guess_head.0.bias", "tribe_guess_head.0.weight",
+                                                        "tribe_guess_head.2.bias", "tribe_guess_head.2.weight",
                                                         "tribe_guess_input.weight"])
         self.assert_same(n, src, tgt)
 
@@ -259,7 +285,7 @@ class GuessHeadTests(_Combat215):
         self.assertEqual(split_network_arch("spatial_resnet_composed"), ("spatial_resnet_composed", False))
         self.assertTrue(self.make().opponent_tribe_guess)
         self.assertFalse(self.make("spatial_resnet_composed").opponent_tribe_guess)
-        self.assertNotIn("tribe_guess_head.weight", self.make("spatial_resnet_composed").state_dict())
+        self.assertFalse(any(k.startswith("tribe_guess") for k in self.make("spatial_resnet_composed").state_dict()))
         with self.assertRaises(ValueError):
             self.make("mlp+tribe_guess")
 
@@ -270,7 +296,7 @@ class GuessHeadTests(_Combat215):
             before = agent.get_action_distribution(x, **legal).logits.clone()
             self.assertTrue(torch.all(agent.last_tribe_guess_logits == 0))  # uniform guess at first
             agent.tribe_guess_input.weight.normal_()
-            agent.tribe_guess_head.weight.normal_()
+            agent.tribe_guess_head[2].weight.normal_()
             after = agent.get_action_distribution(x, **legal).logits
         self.assertFalse(torch.allclose(before, after))  # a non-zero guess changes the policy
         # The cross-entropy reaches the head and the shared trunk, but not through the (detached) guess input.
@@ -278,7 +304,9 @@ class GuessHeadTests(_Combat215):
         agent.get_action_distribution(x, **legal)
         target = torch.arange(8) % 16
         torch.nn.functional.cross_entropy(agent.last_tribe_guess_logits, target).backward()
-        self.assertGreater(float(agent.tribe_guess_head.weight.grad.abs().sum()), 0)
+        self.assertGreater(float(agent.tribe_guess_head[2].weight.grad.abs().sum()), 0)
+        # It reads the tribe inputs (contact, climate) directly too, not only through the trunk.
+        self.assertGreater(float(agent.tribe_guess_head[0].weight.grad[:, -DIM:].abs().sum()), 0)
         self.assertGreater(float(agent.spatial_backbone.stem[0].weight.grad.abs().sum()), 0)
         self.assertIsNone(agent.tribe_guess_input.weight.grad)
 
@@ -365,6 +393,7 @@ class TribesEngineTests(unittest.TestCase):
                     self.assertEqual((game_id_of(opp), score), (None, 0.0))
                 p_own, p_opp, _, _ = tribe_block(info["privileged_obs"], layout)
                 self.assertEqual((game_id_of(p_own), game_id_of(p_opp)), (want_own, want_opp))  # always shown
+                self.assertFalse(climate_block(obs, layout).any())  # the Tribes engine has no climate
                 seen.add((seat, met))
                 ids = np.asarray(info["legal_global_ids_padded"]).reshape(-1)
                 valid = np.flatnonzero(np.asarray(info["legal_action_valid_mask"], dtype=bool).reshape(-1))
@@ -406,7 +435,7 @@ class PolybotsEngineTests(unittest.TestCase):
             env = pe.PolybotsCombatEnv()
             self.assertTrue(C.tribe_inputs_of_version(env.encoder.metadata()["phase1_environment_version"]))
             layout = layout_215()
-            seen, rng = set(), np.random.default_rng(0)
+            seen, rng, climate_seen = set(), np.random.default_rng(0), set()
             for episode in range(10):
                 obs, info = env.reset(seed=episode)
                 ei = env.episode_info
@@ -426,6 +455,13 @@ class PolybotsEngineTests(unittest.TestCase):
                         self.assertEqual((game_id_of(opp), score), (None, 0.0))
                     p_own, p_opp, _, _ = tribe_block(info["privileged_obs"], layout)
                     self.assertEqual((game_id_of(p_own), game_id_of(p_opp)), (want_own, want_opp))
+                    names = list(env._turn.names["tile_planes"])
+                    tiles = np.asarray(env._turn.tiles)
+                    explored_cl = tiles[names.index("climate")][tiles[names.index("explored")] == 1]
+                    want_cl = np.array([float((explored_cl == t).any()) for t in C.GAME_TRIBE_IDS])
+                    np.testing.assert_allclose(climate_block(obs, layout), want_cl, atol=1e-6)
+                    climate_seen.add(bool(want_cl[C.GAME_TRIBE_IDS.index(want_opp)] > 0) and not met
+                                     and want_opp != want_own)
                     seen.add((seat, met))
                     ids = np.asarray(info["legal_global_ids_padded"]).reshape(-1)
                     valid = np.flatnonzero(np.asarray(info["legal_action_valid_mask"], dtype=bool).reshape(-1))
@@ -433,6 +469,7 @@ class PolybotsEngineTests(unittest.TestCase):
                     if term or trunc:
                         break
             self.assertEqual(seen, {(1, False), (1, True), (2, False), (2, True)}, f"before and after, both seats: {seen}")
+            self.assertIn(True, climate_seen, "the opponent's land should show before contact in some game")
 
             # A league snapshot without tribe inputs loads (pe.load_snapshot, as the league and evaluate_polybots do)
             # and plays on this env's observations.

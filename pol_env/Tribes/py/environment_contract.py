@@ -273,9 +273,12 @@ def unit_status_of_version(environment_version) -> bool:
 # the 2.15 rules). The one-hots are over the real game's 16 tribe ids (2..17, the rule data's and the arena's ids),
 # so the same inputs work on the Tribes engine (its 12 tribes, mapped through TRIBES_ENGINE_TO_GAME_TRIBE), on
 # polybots-engine, in the arena and for the special tribes. The version gains TRIBE_INPUTS_VERSION_SUFFIX (after
-# the unit-status suffix). v1 (never trained beyond a smoke test) had no contact rule, met bit or score.
+# the unit-status suffix). Last, the climate seen: for each tribe, 1 if we have explored a tile whose climate (the
+# tribe whose land it is, polybots-engine's per-tile "climate") is that tribe's. Climate is
+# visible on every explored tile in the real game, so the opponent's land can show before contact. The Tribes
+# engine has no climate: zeros there. v1 and v2 (smoke tests only) lacked the contact rule / the climate.
 TRIBE_INPUTS_ENV_VAR = "POLYVISION_TRIBE_INPUTS"
-TRIBE_INPUTS_VERSION_SUFFIX = "+tribe_inputs_v2"
+TRIBE_INPUTS_VERSION_SUFFIX = "+tribe_inputs_v3"
 # The real game's tribe ids in one-hot order (polybots-engine rules-124 / the arena: 2 Ai-Mo, 3 Aquarion, 4 Bardur,
 # 5 Elyrion, 6 Hoodrick, 7 Imperius, 8 Kickoo, 9 Luxidoor, 10 Oumaji, 11 Quetzali, 12 Vengir, 13 Xin-xi, 14 Yadakk,
 # 15 Zebasi, 16 Polaris, 17 Cymanti).
@@ -296,13 +299,16 @@ TRIBES_MET_FIELD = "tribesMet"
 # An observation dict with this key set (the privileged critic's full-information view) shows the opponent's tribe
 # and score whether or not we have met it.
 REVEAL_OPPONENT_FIELD = "revealOpponentTribe"
+# Explored tiles per climate, in GAME_TRIBE_IDS order (tools/arena_bot.translate), at the observation's top level.
+CLIMATE_FIELD = "climateSeen"
 TRIBE_INPUTS_SCORE_SCALE = 1000.0  # as our own score in the combat legacy scalars
 TRIBE_INPUTS_SCALARS = tuple(f"own_tribe_{GAME_TRIBE_NAMES[t]}" for t in GAME_TRIBE_IDS) + \
-    tuple(f"opponent_tribe_{GAME_TRIBE_NAMES[t]}" for t in GAME_TRIBE_IDS) + ("opponent_met", "opponent_score")
-TRIBE_INPUTS_SCALAR_DIM = len(TRIBE_INPUTS_SCALARS)  # 34
+    tuple(f"opponent_tribe_{GAME_TRIBE_NAMES[t]}" for t in GAME_TRIBE_IDS) + ("opponent_met", "opponent_score") + \
+    tuple(f"climate_seen_{GAME_TRIBE_NAMES[t]}" for t in GAME_TRIBE_IDS)
+TRIBE_INPUTS_SCALAR_DIM = len(TRIBE_INPUTS_SCALARS)  # 50
 N_GAME_TRIBES = len(GAME_TRIBE_IDS)  # 16
 # Offsets inside the tribe-input block (layout.tribe_scalar_start + ...).
-TRIBE_OWN_OFFSET, TRIBE_OPPONENT_OFFSET, TRIBE_MET_OFFSET, TRIBE_SCORE_OFFSET = 0, 16, 32, 33
+TRIBE_OWN_OFFSET, TRIBE_OPPONENT_OFFSET, TRIBE_MET_OFFSET, TRIBE_SCORE_OFFSET, TRIBE_CLIMATE_OFFSET = 0, 16, 32, 33, 34
 # Opt-in learned guess of the opponent's tribe (ppo.py --opponent-tribe-aux-coef): the network gains a 16-way head
 # whose detached softmax feeds its scalar branch. Recorded as this suffix of network_arch, so every loader rebuilds
 # the head and older code refuses the checkpoint.

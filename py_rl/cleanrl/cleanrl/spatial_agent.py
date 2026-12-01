@@ -155,15 +155,27 @@ class SpatialResNetAgent(nn.Module):
         )
 
         # Opt-in guess of the opponent's tribe (network_arch "...+tribe_guess", ppo.py --opponent-tribe-aux-coef): a
-        # 16-way head on the fused spatial + scalar features, trained against the true tribe; its detached softmax
-        # is added to the scalar branch's first layer. Both start at zero: the head predicts uniform and the guess
-        # has no effect, so a warm start computes exactly what its source did.
+        # 16-way head on the fused spatial + scalar features and, directly, the raw tribe inputs (the last scalars:
+        # own tribe, contact, climate seen; on a warm start the trunk reads those through zero weights at first, so
+        # without the direct path the head could not use the climate early on). Trained against the true tribe; its
+        # detached softmax is added to the scalar branch's first layer. Head and input start at zero: the head
+        # predicts uniform and the guess has no effect, so a warm start computes exactly what its source did.
         self.opponent_tribe_guess = bool(opponent_tribe_guess)
         self.last_tribe_guess_logits = None
         if self.opponent_tribe_guess:
-            self.tribe_guess_head = nn.Linear(S + 64, 16)
+            from pol_env.Tribes.py.environment_contract import observation_layout
+
+            layout = observation_layout(BOARD_WIDTH, BOARD_HEIGHT)
+            self.tribe_input_dim = int(layout.tribe_scalar_end - layout.tribe_scalar_start)
+            if self.tribe_input_dim <= 0:
+                raise ValueError("the opponent-tribe guess head needs POLYVISION_TRIBE_INPUTS=1")
+            self.tribe_guess_head = nn.Sequential(
+                layer_init(nn.Linear(S + 64 + self.tribe_input_dim, 64)),
+                nn.ReLU(),
+                nn.Linear(64, 16),
+            )
             self.tribe_guess_input = nn.Linear(16, 64, bias=False)
-            for layer in (self.tribe_guess_head, self.tribe_guess_input):
+            for layer in (self.tribe_guess_head[2], self.tribe_guess_input):  # zero output, no effect at first
                 nn.init.zeros_(layer.weight)
                 if layer.bias is not None:
                     nn.init.zeros_(layer.bias)
@@ -226,7 +238,8 @@ class SpatialResNetAgent(nn.Module):
         if self.opponent_tribe_guess:
             first, rest = self.scalar_backbone[0], self.scalar_backbone[1:]
             pre = first(scalar_raw)
-            guess_logits = self.tribe_guess_head(torch.cat([spatial_emb, rest(pre.clone())], dim=-1))
+            tribe_raw = scalar_raw[:, scalar_raw.shape[1] - self.tribe_input_dim:]
+            guess_logits = self.tribe_guess_head(torch.cat([spatial_emb, rest(pre.clone()), tribe_raw], dim=-1))
             self.last_tribe_guess_logits = guess_logits  # read by ppo.py's auxiliary loss
             guess = torch.softmax(guess_logits.float(), dim=-1).to(pre.dtype).detach()
             scalar_emb = rest(pre + self.tribe_guess_input(guess))

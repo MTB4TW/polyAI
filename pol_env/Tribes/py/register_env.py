@@ -56,6 +56,7 @@ from .environment_contract import (
     MET_FIELD,
     TRIBES_MET_FIELD,
     REVEAL_OPPONENT_FIELD,
+    CLIMATE_FIELD,
     TRIBE_INPUTS_SCORE_SCALE,
     resolve_combat_rules_off,
     versioned_for_rules_off,
@@ -6625,6 +6626,7 @@ class TribesGymWrapper(gym.Env):
         if layout.tribe_scalar_end > layout.tribe_scalar_start:
             features.extend(self._tribe_input_scalars(tribes_info, controlled_tribe,
                                                       bool(obs_dict.get(REVEAL_OPPONENT_FIELD))))
+            features.extend(self._climate_seen_scalars(obs_dict.get(CLIMATE_FIELD), width * height))
 
         if len(features) != layout.expected_obs_dim:
             raise ObservationContractError(
@@ -6654,6 +6656,17 @@ class TribesGymWrapper(gym.Env):
         opponent = game_tribe_of(opp_rec) if shown else None
         score = float(opp_rec.get("score", 0) or 0) / TRIBE_INPUTS_SCORE_SCALE if shown else 0.0
         return tribe_one_hot(game_tribe_of(own_rec)) + tribe_one_hot(opponent) + [1.0 if met else 0.0, score]
+
+    @staticmethod
+    def _climate_seen_scalars(counts, n_tiles):
+        """The last 16 tribe inputs: 1 if we have explored a tile of that tribe's climate (zeros without climate:
+        Tribes engine). A 0/1 flag, not a share of the board: a few foreign tiles would be ~0.02, which the guess
+        head learns from far too slowly at PPO learning rates (CHANGELOG 113)."""
+        if counts is None:
+            return [0.0] * 16
+        if len(counts) != 16:
+            raise ObservationContractError(f"{CLIMATE_FIELD} needs 16 counts, got {len(counts)}")
+        return [1.0 if int(c) > 0 else 0.0 for c in counts]
 
     # Engine turn statuses (core.Types.TURN_STATUS) under which an own unit can still move / attack this turn.
     UNIT_CAN_MOVE_STATUSES = frozenset({"FRESH"})
