@@ -1952,8 +1952,6 @@ if __name__ == "__main__":
         legal_action_feature_dim=args.legal_action_feature_dim,
         observation_normalization=OBS_NORMALIZATION_VERSION if args.norm_obs else None,
     ).to(device)
-    # Loaded before any update (also --async-update's learner thread): frozen, no gradients, read only.
-    anchor_agent = load_anchor(anchor_teacher, envs, device) if anchor_teacher else None
     return_normalizer = ReturnNormalizer(args.num_envs, args.gamma) if args.norm_returns else None
     privileged_critic = None
     privileged_critic_loaded = False
@@ -2304,6 +2302,9 @@ if __name__ == "__main__":
                 f"Reported global_action_space_n={action_interface_meta['global_action_space_n']} "
                 f"does not match env action space n={envs.single_action_space.n}"
             )
+    # Loaded before any update (also --async-update's learner thread): frozen, no gradients, read only. Refused if
+    # its action interface differs from this run's (its embeddings would read the wrong slots).
+    anchor_agent = load_anchor(anchor_teacher, envs, device, expected_meta=action_interface_meta) if anchor_teacher else None
     info_mode_values = _extract_vector_field(reset_infos, "info_mode", args.num_envs, default_value=None)
     detected_info_mode = next((str(v).strip().lower() for v in info_mode_values if v is not None), "fast")
     debug_chart_mode = detected_info_mode == "debug"
@@ -2448,6 +2449,8 @@ if __name__ == "__main__":
         use_teacher_loss = (not critic_warmup_now and b_teacher_slots is not None and teacher_coef_now > 0.0
                             and bool((b_teacher_slots >= 0).any()))
         use_anchor_loss = anchor_agent is not None and not critic_warmup_now and teacher_coef_now > 0.0
+        # Both losses go through teacher_ce: the modes are exclusive (an anchor run has no teacher_mode / labels).
+        assert not (use_anchor_loss and use_teacher_loss), "--teacher checkpoint: and a kickstart teacher are exclusive"
         teacher_ce_sum, teacher_ce_n, teacher_argmax_agree, teacher_argmax_n = 0.0, 0, 0, 0
         b_legal_global_ids = R["legal_global_ids"].reshape((-1, int(args.max_legal_actions)))
         b_legal_action_valid_mask = R["legal_action_valid_mask"].reshape((-1, int(args.max_legal_actions)))

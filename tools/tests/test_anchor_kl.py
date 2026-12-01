@@ -35,6 +35,22 @@ class AnchorKLTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             anchor_path("checkpoint:")
 
+    def test_interface_check(self):
+        from py_rl.cleanrl.cleanrl.anchor_kl import check_interface
+
+        run = {"action_catalog_fingerprint": "abc", "legal_action_feature_dim": 47, "observation_dim": "6695",
+               "phase1_environment_version": "combat_v5_scaled_scalars_horizon_20+polybots_r124_v1+rules_polytopia_2_15_r2"}
+        same = dict(run, phase1_environment_version="combat_v5_scaled_scalars_horizon_20+rules_polytopia_2_15_r2",
+                    observation_dim=6695)
+        check_interface(same, run)  # the Tribes checkpoint of the same interface; ints and strings compare equal
+        check_interface(dict(same, phase1_environment_version=
+                             "combat_v5_scaled_scalars_horizon_20+kevinz_r123_v1+rules_polytopia_2_15_r2"), run)
+        check_interface({"action_catalog_fingerprint": "abc"}, run)  # keys missing on one side are skipped
+        riders = dict(same, phase1_environment_version="combat_v5_scaled_scalars_horizon_20+unit_status_v1+rules_polytopia_2_15_r2")
+        for bad in (riders, dict(same, action_catalog_fingerprint="xyz"), dict(same, legal_action_feature_dim=51)):
+            with self.assertRaises(RuntimeError):
+                check_interface(bad, run)
+
     def test_zero_against_itself_positive_otherwise_and_only_policy_gets_gradients(self):
         import torch
         from py_rl.cleanrl.cleanrl.anchor_kl import anchor_kl

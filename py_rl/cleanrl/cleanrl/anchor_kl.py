@@ -16,9 +16,12 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Optional
 
+import re
+
 import torch
 
 ANCHOR_PREFIX = "checkpoint:"
+ENGINE_MARKER_RE = re.compile(r"\+(?:polybots|kevinz)_r\d+_v\d+")
 
 
 def anchor_path(teacher: Optional[str]) -> Optional[str]:
@@ -31,6 +34,31 @@ def anchor_path(teacher: Optional[str]) -> Optional[str]:
     return None
 
 
+INTERFACE_KEYS = ("action_catalog_fingerprint", "legal_action_feature_version", "legal_action_feature_dim",
+                  "observation_dim", "action_space_n", "actor_mode", "phase1_environment_version")
+
+
+def _base_version(version) -> str:
+    """The environment version without an engine marker (+polybots_r124_v1, +kevinz_r123_v1, ...): the same interface
+    on any engine."""
+    return ENGINE_MARKER_RE.sub("", str(version))
+
+
+def check_interface(meta: dict, expected: dict, path: str = "") -> None:
+    """Raise unless the anchor checkpoint `meta` has the run's action interface `expected` (keys the run has not
+    filled in are skipped). The environment version is compared without the engine marker, so an anchor trained
+    on Tribes, polybots-engine or kevinz917's engine fits a run on another of them with the same interface, but a
+    riders-interface anchor (unit status, extra actions, rules off) never fits a default-interface run."""
+    for key in INTERFACE_KEYS:
+        a, b = meta.get(key), expected.get(key)
+        if a is None or b is None:
+            continue
+        if key == "phase1_environment_version":
+            a, b = _base_version(a), _base_version(b)
+        if str(a) != str(b):
+            raise RuntimeError(f"--teacher {ANCHOR_PREFIX}{path}: {key} {a!r} differs from the run's {b!r}")
+
+
 def load_anchor(path: str, envs, device, expected_meta: Optional[dict] = None):
     """The frozen anchor agent of checkpoint `path` (its own architecture, from its sidecar). It must use the run's
     action interface (same catalog, legal-slot features): its KL is taken over the run's legal slots."""
@@ -40,10 +68,7 @@ def load_anchor(path: str, envs, device, expected_meta: Optional[dict] = None):
 
     meta = read_checkpoint_metadata(path)
     if expected_meta is not None:
-        for key in ("action_catalog_fingerprint", "legal_action_feature_version", "observation_dim", "actor_mode"):
-            a, b = meta.get(key), expected_meta.get(key)
-            if a is not None and b is not None and str(a) != str(b):
-                raise RuntimeError(f"--teacher {ANCHOR_PREFIX}{path}: {key} {a!r} differs from the run's {b!r}")
+        check_interface(meta, expected_meta, path)
     adapter = SimpleNamespace(single_observation_space=envs.single_observation_space,
                               single_action_space=envs.single_action_space)
     agent = make_agent(adapter, network_arch=meta.get("network_arch", "mlp"), actor_mode=meta["actor_mode"],
@@ -71,4 +96,4 @@ def anchor_kl(anchor, dist: torch.distributions.Categorical, obs, legal_ids, leg
     return kl.mean()
 
 
-__all__ = ["ANCHOR_PREFIX", "anchor_path", "anchor_kl", "load_anchor"]
+__all__ = ["ANCHOR_PREFIX", "anchor_path", "anchor_kl", "check_interface", "load_anchor"]
