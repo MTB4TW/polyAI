@@ -2,68 +2,112 @@
 
 All notable changes to this project are documented in this file.
 
-## [Phase2-Combat_Tribe_Inputs-112] - (2026-12-01)
+## [Phase2-Combat_Tribe_Inputs-113] - (2026-12-01)
 
-### Scope (combat only, opt-in: `POLYVISION_TRIBE_INPUTS=1`; Phase 1 and every default are untouched)
-- New observation inputs: a one-hot of the tribe the policy plays and one of the opponent's tribe, appended as the
-  last 32 scalars. A single network can then play by its own tribe and adapt to the opponent's from turn 1; before,
-  it saw only its starting tech and units and the enemy units it had seen. (Run 1 as Oumaji got better as Oumaji and
-  worse as Bardur, which suggests it mixed the tribes up.)
-  - Each one-hot covers the real game's 16 tribe ids (2..17, the rule data's and the arena's ids), so the same
-    inputs work on the Tribes engine (its 12 tribes, `TRIBES_ENGINE_TO_GAME_TRIBE`), polybots-engine, the arena
-    and the special tribes. An unknown tribe is all zeros.
-  - Tribes engine: from each tribe's `type`; with the seat swap, "own" is the learner's seat.
-  - polybots-engine: from the game's setup (`EngineGame.tribe_pair`) for the learner, a snapshot in the other seat,
-    the privileged critic and `tools/evaluate_polybots.py`. `tools/arena_bot.translate` takes `game_tribes` and,
-    only with the flag on, writes `gameTribe` into the observation's tribe records (so the dict without the flag is
-    byte-identical and the golden traces hold).
-  - Arena: our tribe always; the opponent's once it is in the turn's player table. The view lists only players we
-    have met and the arena's messages carry nothing else, so before first contact the opponent's one-hot is zero
-    there, while training always fills it.
-- Contract: the environment version gains `+tribe_inputs_v1` (after `+unit_status_v1`). Observation 6,695 -> 6,727
-  under the 2.15 rules (7,300 -> 7,332 with unit status).
+### Scope (combat only, opt-in: `POLYVISION_TRIBE_INPUTS=1`, `--opponent-tribe-aux-coef`; Phase 1 and every default are untouched)
+- New observation inputs, the last 34 scalars:
+  - a one-hot of the tribe the policy plays (always shown);
+  - a one-hot of the opponent's tribe, zero until first contact;
+  - `opponent_met` (1 once we have met it);
+  - the opponent's score / 1000, zero until first contact.
+
+  A single network can then play by its own tribe and adapt to the opponent's once it knows it. Before, it saw only
+  its starting tech and units and the enemy units it had seen. (Run 1 as Oumaji got better as Oumaji and worse as
+  Bardur, which suggests it mixed the tribes up.)
+  - First contact is the real game's rule. polybots-engine `src/viewer.rs` shows tribe and score only for
+    `known_players`: the first sight of a unit or of territory on our own turn, or a diplomatic message / embassy.
+    The arena's player table is the same view, and its messages carry nothing more. The Tribes engine uses
+    `Tribe.tribesMet`, the same rule under the 2.15 rules. `PythonEnv.setTribesMetDetail` adds it to the tribe
+    JSON, only with the flag on.
+  - The one-hots cover the real game's 16 tribe ids (2..17, the rule data's and the arena's), so the same inputs
+    work on the Tribes engine (its 12 tribes, `TRIBES_ENGINE_TO_GAME_TRIBE`), polybots-engine, the arena and the
+    special tribes.
+  - polybots-engine: tribes come from the game's setup (`EngineGame.tribe_pair`) for the learner, a snapshot in
+    the other seat, the privileged critic and `tools/evaluate_polybots.py`. `tools/arena_bot.translate` writes
+    `gameTribe` / `met` into the tribe records only with the flag on, so the dict without the flag is
+    byte-identical.
+  - The privileged critic's view shows the opponent's tribe from turn 1 (`revealOpponentTribe`).
+- Contract: the environment version gains `+tribe_inputs_v2`, after `+unit_status_v1`. v1 was a local-only smoke
+  layout of 32 values without the contact rule; it is refused. Observation 6,695 -> 6,729 under the 2.15 rules
+  (7,300 -> 7,334 with unit status).
+- Opponent-tribe guess (opt-in, `ppo.py --opponent-tribe-aux-coef C`, needs the tribe inputs and
+  `--privileged-critic`):
+  - A 16-way head on the policy's fused features is trained with weight C on the cross-entropy to the opponent's
+    true tribe. The label comes from the privileged observation and is used in training only.
+  - Its detached softmax is added to the scalar branch's first layer, so the policy can act on a guess before
+    contact.
+  - `network_arch` gains `+tribe_guess`, so every loader rebuilds the head and older code refuses the checkpoint.
+  - Head and input weights start at zero, so a warm start plays exactly like its source. `--init-from` may add the
+    head and never drops it.
+  - Logged: `tribe_guess/cross_entropy`, `acc_precontact`, `acc_postcontact`, `steps_*` and
+    `acc_precontact_turn_NN`, from each update's first epoch (`py_rl/cleanrl/cleanrl/tribe_guess.py`).
 - Checkpoints without the inputs:
   - `--init-from` remaps the scalar input layer with zero weight on the new inputs (new layout block
-    `tribe_scalar`), so the warm-started policy chooses exactly as its source; `--init-from-reset auto` no longer
-    resets the critic when the versions differ only by the tribe-input suffix.
-  - The privileged critic grows its scalar input the same way (and its observation-normalisation statistics).
+    `tribe_scalar`), so the warm-started policy chooses exactly as its source.
+  - `--init-from-reset auto` no longer resets the critic when the versions differ only by the tribe-input suffix.
+  - The privileged critic grows its scalar input the same way, including its observation-normalisation statistics.
   - On polybots-engine, `--init-from` takes the checkpoint's interface but may add tribe inputs
-    (`use_checkpoint_interface(growable=...)`); it never removes them, and evaluation still follows the checkpoint.
-  - League snapshots without them still play: `combat_selfplay.without_tribe_inputs` drops the 32 values before
-    their network sees the observation, on both engines (`polybots_env.load_snapshot` checks the snapshot against
-    the adapted interface; before, such a snapshot would have been refused and silently left out of the league).
-- Every tool that encodes observations takes the setting from the checkpoint: `tools/evaluate_combat.py`,
-  `tools/evaluate_combat_h2h.py` (follows A; a B without the inputs is adapted), `tools/evaluate_polybots.py`,
-  `tools/arena_bot.py`, `tools/play_vs_agent.py` (recorded with each saved game).
+    (`use_checkpoint_interface(growable=...)`). It never removes them, and evaluation still follows the
+    checkpoint.
+  - League snapshots without the inputs still play on both engines: `combat_selfplay.without_tribe_inputs` drops
+    the block before their network sees the observation. `polybots_env.load_snapshot` now checks such a snapshot
+    against the adapted interface; before, it would have been refused and silently left out of the league.
+- Every tool that encodes observations takes the setting from the checkpoint:
+  - `tools/evaluate_combat.py`
+  - `tools/evaluate_combat_h2h.py` (follows A; a B without the inputs is adapted)
+  - `tools/evaluate_polybots.py`
+  - `tools/arena_bot.py`
+  - `tools/play_vs_agent.py` (recorded with each saved game)
 - `tools/evaluate_polybots.py`: `--learner-tribe` (default 4 Bardur) and `--opponent-tribes` (default 7 13 10),
   recorded in config.json. The defaults reproduce the earlier schedule.
-- `cluster/cloud/train.sh`: `TRIBE_INPUTS=1`, `LEARNER_TRIBES`, `OPPONENT_TRIBES` (game tribe ids); `launch.sh`
-  saves them with the run's settings.
-- Fix: `--init-from` remapping an input layer failed when the agent was on a GPU (MPS/CUDA): the source tensor is
+- `cluster/cloud/train.sh`: `TRIBE_INPUTS=1`, `TRIBE_GUESS=C`, `LEARNER_TRIBES`, `OPPONENT_TRIBES` (game tribe
+  ids). `launch.sh` saves them with the run's settings.
+- Fix: `--init-from` remapping an input layer failed when the agent was on a GPU (MPS/CUDA). The source tensor is
   now moved to the target's device first. CPU runs were not affected.
-- docs/environment.md "Combat tribe inputs", docs/polybots-engine.md.
+- Docs: docs/environment.md "Combat tribe inputs", docs/polybots-engine.md.
 
 ### Validation
-- `tools/tests/test_combat_tribe_inputs.py`:
-  - pure: layout and sizes, version suffix, combat-only, the tribe table against `arena_bot.TRIBE_TO_OURS` and the
-    rule-data names, the encoder in both seats, the arena translation with and without the flag (special tribes
-    keep their id), warm start with identical logits and value (atol 1e-6), the privileged critic with identical
-    V, the league adapter;
-  - Tribes engine (`POLYVISION_RUN_JAVA_TESTS=1`): 12 league resets with seat swap 0.5, both seats, the one-hots
-    equal the engine's tribes and stay fixed within the game; flag off: 6,695 values and no suffix;
-  - polybots-engine (engine_fast too): 10 games, learner Oumaji or Bardur against Imperius / Xin-xi / Oumaji, both
-    seats, policy and privileged observations equal the game's tribes; a snapshot without the inputs loads through
-    `load_snapshot` and plays.
-- Flag off, unchanged: polybots golden traces (default and riders interfaces, fresh JDK 11 build) pass; Phase 1
-  trajectory and feature hashes (`tools/hash_env_trajectory.py --steps 1500`, seeds 7 and 11) identical to main.
-- `d332k_sp` and its warm start with the inputs on real polybots-engine turns: 240 decisions (Oumaji against Bardur,
-  Imperius, Xin-xi and Oumaji, both seats), largest logit difference 0.0, the same argmax every time.
-- Smoke: `cluster/cloud/train.sh` from `d332k_sp` with `TRIBE_INPUTS=1 LEARNER_TRIBES=10
-  OPPONENT_TRIBES=4,7,13,10`, league on (MPS, 4 envs): 8,192 steps, exit 0, policy remapped (6,695 -> 6,727) and
-  privileged critic grown (161 -> 193 scalars). `d332k_sp` stayed in the league pool as an old-interface snapshot
-  (pool size 1, 41% of the last 100 games). Its checkpoint sidecar has `+tribe_inputs_v1` and 6,727, and
-  `tools/evaluate_polybots.py --learner-tribe 10` played it (12 games, a smoke check, not a result).
-- The existing suites pass: polybots env, polybots speed, arena bot, unit status, init-from, seat swap.
+- `tools/tests/test_combat_tribe_inputs.py` (17 tests):
+  - pure:
+    - layout and sizes, version suffix (v1 refused), combat-only, the tribe table against `arena_bot.TRIBE_TO_OURS`
+      and the rule-data names;
+    - the encoder in both seats, before and after contact, revealed for the critic, failing closed without a
+      contact state;
+    - the arena translation with and without the flag, met and not met (special tribes keep their id);
+    - warm starts with identical logits and value (atol 1e-6), with and without adding the guess head;
+    - the privileged critic with identical V;
+    - the league adapter;
+    - the guess head: architecture names, the guess changing the policy once non-zero, the cross-entropy reaching
+      the head and trunk but not the detached input, `--init-from` refusing to drop the head, the loss and the
+      accuracy by contact and turn.
+  - Tribes engine (`POLYVISION_RUN_JAVA_TESTS=1`):
+    - 10 league games with seat swap 0.5, random play;
+    - at every step, the one-hots, met bit and score match the engine (`tribesMet`, types, score): zero before
+      contact, the true tribe after, in both seats;
+    - the privileged observation always shows the opponent;
+    - flag off: 6,695 values, no suffix, no `tribesMet` in the JSON.
+  - polybots-engine (engine_fast too):
+    - the same check against the view's player table and the game's setup, learner Oumaji or Bardur against
+      Imperius / Xin-xi / Oumaji, both seats, before and after contact;
+    - a snapshot without the inputs loads through `load_snapshot` and plays.
+- Flag off, unchanged:
+  - polybots golden traces (default and riders interfaces, fresh JDK 11 build) pass;
+  - Phase 1 trajectory and feature hashes (`tools/hash_env_trajectory.py --steps 1500`, seeds 7 and 11) are
+    identical to main.
+- `d332k_sp` and its warm start with the inputs and the guess head, on real polybots-engine turns: 240 decisions
+  (Bardur and Oumaji against Bardur, Imperius and Xin-xi, both seats). The largest logit difference was 0.0, with
+  the same argmax every time.
+- Smoke (diagnostic): `cluster/cloud/train.sh` from `d332k_sp` with `TRIBE_INPUTS=1 TRIBE_GUESS=0.1
+  LEARNER_TRIBES=4,10 OPPONENT_TRIBES=4,7,13,10`, league on, MPS, 4 envs.
+  - 32,768 steps, exit 0. Policy remapped (6,695 -> 6,729) with the guess head added at zero; the sidecar has
+    `spatial_resnet_composed+tribe_guess` and `+tribe_inputs_v2`.
+  - `d332k_sp` stayed in the league as an old-interface snapshot (about half the games).
+  - The guess was at chance. Before contact it was right 25.4% of the time over 2,457 steps (chance 25% with four
+    opponent tribes); after contact 31.8% over 30,311. The cross-entropy fell from 1.87 to 1.42, which is near
+    ln 4 = 1.39: the head has learned the opponent mix, not yet the tribe.
+  - Only 7.5% of learner steps come before contact on these 11x11 maps.
+- The existing suites pass: polybots env and speed, arena bot, unit status, init-from, seat swap, optional rules,
+  anchor KL, PPO options, resume, learner speed, and the CI tests.
 
 ## [Phase2-Kevinz_Distillation-109] - (2026-11-30)
 

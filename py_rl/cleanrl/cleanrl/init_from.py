@@ -300,9 +300,16 @@ def apply_init_from(agent: torch.nn.Module, path: str, *, target_meta: dict, net
         if src is not None and tgt is not None and str(src) != str(tgt):
             raise InitFromError(f"--init-from: checkpoint {field}={src} but this run has {field}={tgt}")
 
+    from py_rl.cleanrl.cleanrl.agent_factory import split_network_arch
+
     source_arch = str(source_meta.get("network_arch", "mlp"))
-    if (source_arch, str(network_arch)) not in ALLOWED_ARCH_CHANGES:
-        check_equal("network_arch", source_arch, network_arch)
+    # The opponent-tribe guess head (+tribe_guess) may be added: it starts at zero and changes nothing. Never removed.
+    (source_base, source_guess), (target_base, target_guess) = split_network_arch(source_arch), split_network_arch(network_arch)
+    if source_guess and not target_guess:
+        raise InitFromError(f"--init-from: checkpoint network_arch={source_arch} has the opponent-tribe guess head; "
+                            f"this run ({network_arch}) would drop it")
+    if (source_base, target_base) not in ALLOWED_ARCH_CHANGES:
+        check_equal("network_arch", source_base, target_base)
     for field in ("actor_mode", "map_width", "map_height"):
         check_equal(field, source_meta.get(field), target_meta.get(field))
     # Legal-action features: identical, or the target appends columns to the source's (e.g. the unit-status attack

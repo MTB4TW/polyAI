@@ -51,29 +51,50 @@ The environment version gains `+fog_memory_v1`. See CHANGELOG 076 for exactly wh
 
 ## Combat tribe inputs
 
-`POLYVISION_TRIBE_INPUTS=1` (combat only, off by default; CHANGELOG 112) appends 32 scalars at the very end of the
-observation: a one-hot of the tribe the policy plays, then a one-hot of the opponent's tribe. One network can then
-play differently by its own tribe and adapt to the opponent's from turn 1, instead of guessing them from its starting
-tech, its units and the enemy units it has seen.
+`POLYVISION_TRIBE_INPUTS=1` (combat only, off by default; CHANGELOG 113) appends 34 scalars at the very end of the
+observation:
 
+| Values | Meaning |
+|---|---|
+| 16 | one-hot of the tribe the policy plays (always shown) |
+| 16 | one-hot of the opponent's tribe: **zero until first contact** |
+| 1 | `opponent_met`: 1 once we have met the opponent |
+| 1 | `opponent_score`: its score / 1000 (as our own score in the combat scalars), zero until first contact |
+
+- **First contact** follows the real game. polybots-engine (`src/viewer.rs`) shows an opponent's tribe and score only
+  for `known_players`: a player becomes known on the first sight of one of its units or of its territory on an
+  explored tile (on our own turn), or by a diplomatic message or embassy. The arena's view is the same (its player
+  table lists only the players we have met; its messages name the opponent bot, not its tribe). The Tribes engine
+  applies the same rule under the 2.15 rules (`Tribe.tribesMet`, exported by `PythonEnv.setTribesMetDetail`).
 - **Tribe ids.** Each one-hot has 16 entries, the real game's tribe ids 2 to 17 in order (`GAME_TRIBE_IDS` in
   `environment_contract.py`): Ai-Mo, Aquarion, Bardur, Elyrion, Hoodrick, Imperius, Kickoo, Luxidoor, Oumaji,
-  Quetzali, Vengir, Xin-xi, Yadakk, Zebasi, Polaris, Cymanti. These are the ids of the rule data and the arena, so the
-  same inputs work on every engine and for the special tribes. An unknown tribe is all zeros.
-- **Tribes engine.** Filled from each tribe's `type` (`TRIBES_ENGINE_TO_GAME_TRIBE`, the inverse of
-  `tools/arena_bot.TRIBE_TO_OURS`). With the seat swap, "own" is the learner's seat and "opponent" the other one.
-- **polybots-engine.** Filled from the game's setup (the tribe ids the env drew for each seat,
-  `EngineGame.tribe_pair`), for the learner, a league snapshot in the other seat and the privileged critic.
-- **Arena.** The bot's own tribe always; the opponent's once it appears in the turn's player table. That table lists
-  only the players we have met, and the arena's messages carry nothing else, so before first contact the opponent's
-  one-hot is all zeros in the arena (training always shows it).
-- **Contract.** The environment version gains `+tribe_inputs_v1`, so a checkpoint with the inputs is refused where
-  they are off and the reverse. Size: 6,695 → 6,727 under the 2.15 rules (7,300 → 7,332 with unit status).
+  Quetzali, Vengir, Xin-xi, Yadakk, Zebasi, Polaris, Cymanti. On the Tribes engine they come from each tribe's `type`
+  (`TRIBES_ENGINE_TO_GAME_TRIBE`); on polybots-engine and in the arena from the game's tribe ids. Unknown: zeros.
+- **Privileged critic.** Its full-information view shows the opponent's tribe from turn 1 (and, on the Tribes engine,
+  its score; on polybots-engine the merged view has no score before contact). It is a training-time input only.
+- **Contract.** The environment version gains `+tribe_inputs_v2` (v1, a smoke-test-only layout without the contact
+  rule, is refused). Size: 6,695 → 6,729 under the 2.15 rules (7,300 → 7,334 with unit status).
 - **Checkpoints without the inputs.** `--init-from` gives the new inputs zero weight (policy, value and privileged
   critic), so the warm-started model chooses exactly as its source, and `--init-from-reset auto` keeps the critic.
   On polybots-engine a warm start may add the inputs to the init checkpoint's interface (never remove them). League
-  snapshots without them still play: the adapter drops the 32 values before their network sees the observation.
+  snapshots without them still play: the adapter drops the 34 values before their network sees the observation.
   The evaluators and the arena bot take the setting from the checkpoint.
+
+### Opponent-tribe guess (opt-in)
+
+`ppo.py --opponent-tribe-aux-coef C` (C > 0; needs the tribe inputs and `--privileged-critic`) gives the network a
+16-way head that guesses the opponent's tribe from the policy's own features (`spatial_agent.py`), so before contact
+the policy can act on a best guess from what it may see: its own tribe, the terrain explored so far (each tribe's
+start region has its own terrain mix), the units it has seen. The head is trained with weight C on the cross-entropy
+to the true tribe, taken from the privileged observation (`py_rl/cleanrl/cleanrl/tribe_guess.py`); the policy never
+sees that label. Its softmax, detached, is added to the scalar branch's first layer.
+
+- `network_arch` gains `+tribe_guess` (e.g. `spatial_resnet_composed+tribe_guess`), so every loader rebuilds the head
+  and older code refuses the checkpoint. The head and its input weights start at zero, so a warm start (from a
+  checkpoint without the head) plays exactly like its source. `--init-from` never drops the head.
+- Logged per update: `tribe_guess/cross_entropy`, `tribe_guess/acc_precontact`, `tribe_guess/acc_postcontact`,
+  `tribe_guess/steps_*` and `tribe_guess/acc_precontact_turn_NN` (by turn), from the update's first epoch.
+- Cloud runs: `TRIBE_GUESS=C` in `cluster/cloud/train.sh`.
 
 ## Map selection and seeds
 

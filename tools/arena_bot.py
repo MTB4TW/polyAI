@@ -494,12 +494,14 @@ def translate(turn, turn_count: int = 0, with_moves: bool = True, game_tribes=No
     }
     if os.environ.get("POLYVISION_TRIBE_INPUTS", "").strip() == "1":
         # Only with tribe inputs on, so the translated dict without them stays exactly as before (golden traces).
-        # `game_tribes` (ours, theirs), from the game's setup, wins: the view lists only the players we have met, so
-        # before first contact it has no opponent row (the arena tells us nothing more: unknown, all zeros).
+        # The view lists only the players we have met (polybots-engine viewer.rs `known_players`), so "met" is the
+        # opponent's row being there; the encoder hides its tribe and score until then. `game_tribes` (ours,
+        # theirs), from the game's setup, gives the tribe for the privileged view, which shows it regardless.
         ours, theirs = game_tribes if game_tribes is not None else (None, None)
         obs["tribes"]["0"]["gameTribe"] = int(ours) if ours is not None else game_tribe(my_row)
         obs["tribes"]["1"]["gameTribe"] = (int(theirs) if theirs is not None
                                            else game_tribe(others[0]) if others else None)
+        obs["tribes"]["1"]["met"] = bool(others)
     hidden = _cap_owned_cities(obs)
     if hidden:
         note("owned_city_over_cap", len(hidden))

@@ -107,6 +107,7 @@ class SpatialResNetAgent(nn.Module):
         local_action_features: bool = False,
         composed_actions: bool = False,
         widths: dict | None = None,
+        opponent_tribe_guess: bool = False,
     ):
         super().__init__()
         # widths (network_arch spatial_resnet_composed_wide, CHANGELOG): trunk channels, residual blocks, spatial
@@ -152,6 +153,20 @@ class SpatialResNetAgent(nn.Module):
             layer_init(nn.Linear(64, 64)),
             nn.ReLU(inplace=True),
         )
+
+        # Opt-in guess of the opponent's tribe (network_arch "...+tribe_guess", ppo.py --opponent-tribe-aux-coef): a
+        # 16-way head on the fused spatial + scalar features, trained against the true tribe; its detached softmax
+        # is added to the scalar branch's first layer. Both start at zero: the head predicts uniform and the guess
+        # has no effect, so a warm start computes exactly what its source did.
+        self.opponent_tribe_guess = bool(opponent_tribe_guess)
+        self.last_tribe_guess_logits = None
+        if self.opponent_tribe_guess:
+            self.tribe_guess_head = nn.Linear(S + 64, 16)
+            self.tribe_guess_input = nn.Linear(16, 64, bias=False)
+            for layer in (self.tribe_guess_head, self.tribe_guess_input):
+                nn.init.zeros_(layer.weight)
+                if layer.bias is not None:
+                    nn.init.zeros_(layer.bias)
 
         # Combined state representation
         combined_dim = S + 64  # 192 by default
@@ -208,7 +223,15 @@ class SpatialResNetAgent(nn.Module):
         scalar_raw = x[:, self.spatial_dim:].contiguous()
 
         spatial_emb, grid = self.spatial_backbone(spatial_raw, return_grid=True)
-        scalar_emb = self.scalar_backbone(scalar_raw)
+        if self.opponent_tribe_guess:
+            first, rest = self.scalar_backbone[0], self.scalar_backbone[1:]
+            pre = first(scalar_raw)
+            guess_logits = self.tribe_guess_head(torch.cat([spatial_emb, rest(pre.clone())], dim=-1))
+            self.last_tribe_guess_logits = guess_logits  # read by ppo.py's auxiliary loss
+            guess = torch.softmax(guess_logits.float(), dim=-1).to(pre.dtype).detach()
+            scalar_emb = rest(pre + self.tribe_guess_input(guess))
+        else:
+            scalar_emb = self.scalar_backbone(scalar_raw)
         combined = torch.cat([spatial_emb, scalar_emb], dim=-1)
         h = self.state_fusion(combined)
         return (h, combined, grid) if return_grid else (h, combined)

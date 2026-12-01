@@ -168,7 +168,8 @@ version for the 4M checkpoint's settings is `combat_v5_scaled_scalars_horizon_20
   so the env's deferred village captures do not happen for it.
 - **Tribe inputs** (`POLYVISION_TRIBE_INPUTS`, docs/environment.md "Combat tribe inputs") also come from the
   checkpoint, with one exception: `ppo.py --init-from X` may add them to a checkpoint without them (they start at
-  zero weight). The env fills both one-hots from the game's setup tribes.
+  zero weight). The env takes both tribes from the game's setup; the opponent's (and its score) is shown only after
+  first contact, as in the view.
 
 ## Settings
 
@@ -181,7 +182,7 @@ version for the 4M checkpoint's settings is `combat_v5_scaled_scalars_horizon_20
 | `POLYVISION_POLYBOTS_MAP` | 1 | map preset(s): 1 drylands, 2 lakes, 3 continents, 4 archipelago, 5 water world, 6 pangea; `1,6` draws per game |
 | `POLYVISION_POLYBOTS_MODE` | 4 | game mode (4 might) |
 | `POLYVISION_POLYBOTS_LEARNER_TRIBES` / `_OPPONENT_TRIBES` | 4 / 7,13,10 | game tribe ids, drawn per game |
-| `POLYVISION_TRIBE_INPUTS` | 0 | 1: one-hots of our tribe and the opponent's in the observation (CHANGELOG 112) |
+| `POLYVISION_TRIBE_INPUTS` | 0 | 1: our tribe, the opponent's from first contact, a met bit and its score (CHANGELOG 113) |
 | `POLYVISION_POLYBOTS_OPPONENT` | rush | rush, heuristic or random |
 | `POLYVISION_POLYBOTS_SWAP_PROB` | 0 | share of games with the learner in seat 2 (the cluster job sets 0.5) |
 | `POLYVISION_POLYBOTS_ACTION_LIMIT` | 3000 | engine decisions (both seats) before the engine truncates a game |

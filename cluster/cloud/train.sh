@@ -18,8 +18,10 @@
 #   POLYBOTS_OPPONENT=rush POLYBOTS_SWAP_PROB=0.5 POLYBOTS_MAP=1
 #   LEARNER_TRIBES / OPPONENT_TRIBES  game tribe ids drawn per game (POLYVISION_POLYBOTS_LEARNER_TRIBES /
 #                        _OPPONENT_TRIBES; default 4 / 7,13,10), e.g. LEARNER_TRIBES=10 for Oumaji
-#   TRIBE_INPUTS=1       one-hots of our tribe and the opponent's in the observation (POLYVISION_TRIBE_INPUTS,
-#                        CHANGELOG 112); a warm start from a checkpoint without them grows its inputs at zero weight
+#   TRIBE_INPUTS=1       our tribe, the opponent's (from first contact), a met bit and its score in the observation
+#                        (POLYVISION_TRIBE_INPUTS, CHANGELOG 113); a warm start without them grows at zero weight
+#   TRIBE_GUESS=0.1      with TRIBE_INPUTS=1: the opponent-tribe guess head, trained with this weight
+#                        (--opponent-tribe-aux-coef; 0 or unset: none)
 #   NUM_ENVS             default: CPU count - 2 (the trainer's main thread and learner thread need a core each);
 #                        three quarters of the CPUs on a machine without a GPU (the CPU learner needs the rest)
 #   MINIBATCH_SIZE=512   as in the 4M league run (16 envs x 128 steps / 4 minibatches)
@@ -89,6 +91,7 @@ else
     NUM_MINIBATCHES=$(( NUM_ENVS * NUM_STEPS / MINIBATCH_SIZE )); [ "$NUM_MINIBATCHES" -ge 1 ] || NUM_MINIBATCHES=1
 fi
 SPEED_ARGS=(--update-precision "${PRECISION:-fp32}")
+[ -n "${TRIBE_GUESS:-}" ] && [ "${TRIBE_GUESS}" != "0" ] && SPEED_ARGS+=(--opponent-tribe-aux-coef "$TRIBE_GUESS")
 [ "${ASYNC:-1}" = "1" ] && SPEED_ARGS+=(--async-update)
 [ "${TRIM:-1}" = "1" ] && SPEED_ARGS+=(--trim-legal-padding)
 [ "${SHM:-1}" = "1" ] && SPEED_ARGS+=(--shm-privileged-obs)

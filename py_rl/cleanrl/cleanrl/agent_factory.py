@@ -18,7 +18,28 @@ def make_agent(envs, *, network_arch="mlp", observation_normalization=None, **kw
     return ObsNormalizedAgent(agent, obs_dim)
 
 
+TRIBE_GUESS_ARCH_SUFFIX = "+tribe_guess"  # environment_contract.TRIBE_GUESS_ARCH_SUFFIX
+
+
+def split_network_arch(network_arch: str):
+    """(base architecture, whether it has the opponent-tribe guess head)."""
+    arch = str(network_arch)
+    if arch.endswith(TRIBE_GUESS_ARCH_SUFFIX):
+        return arch[: -len(TRIBE_GUESS_ARCH_SUFFIX)], True
+    return arch, False
+
+
+def unwrap_policy(agent):
+    """The policy network inside an ObsNormalizedAgent (or the agent itself)."""
+    return getattr(agent, "policy", agent)
+
+
 def _make_policy(envs, *, network_arch="mlp", **kwargs):
+    network_arch, guess = split_network_arch(network_arch)
+    if guess:
+        if network_arch not in ("spatial_resnet_composed", "spatial_resnet_composed_wide"):
+            raise ValueError(f"{TRIBE_GUESS_ARCH_SUFFIX} needs a composed spatial network, not {network_arch}")
+        kwargs["opponent_tribe_guess"] = True
     if network_arch == "mlp":
         from py_rl.cleanrl.cleanrl.ppo import Agent
         return Agent(envs, **kwargs)

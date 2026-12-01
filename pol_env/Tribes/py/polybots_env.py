@@ -1374,6 +1374,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
                 merged = merge_views(self._turn, self.game.other_turn())
                 full = ab.translate(merged, self.game.turns_ended[self.learner_seat], with_moves=False,
                                     game_tribes=self.game.tribe_pair(self.learner_seat)).obs
+                full["revealOpponentTribe"] = True  # tribe inputs: the critic sees the opponent's tribe (and score)
                 self._priv_vec = self.encoder.array(full, self.game.turns_ended[self.learner_seat])
             info[PRIVILEGED_OBS_INFO_KEY] = getattr(self, "_priv_vec", self._obs_vec)
         if reset:

@@ -265,14 +265,17 @@ def unit_status_of_version(environment_version) -> bool:
     return UNIT_STATUS_VERSION_SUFFIX in str(environment_version or "")
 
 
-# Combat tribe inputs (opt-in, POLYVISION_TRIBE_INPUTS=1, combat only): a one-hot of the tribe the policy plays and
-# one of the opponent's tribe, appended at the very end of the scalars. Both players know both tribes from the start
-# of a real game, so this reveals nothing hidden. The one-hots are over the real game's 16 tribe ids (2..17, the
-# rule data's and the arena's ids), so the same inputs work on the Tribes engine (its 12 tribes, mapped through
-# TRIBES_ENGINE_TO_GAME_TRIBE), on polybots-engine, in the arena and for the special tribes. The version gains
-# TRIBE_INPUTS_VERSION_SUFFIX (after the unit-status suffix).
+# Combat tribe inputs (opt-in, POLYVISION_TRIBE_INPUTS=1, combat only), appended at the very end of the scalars:
+# a one-hot of the tribe the policy plays, a one-hot of the opponent's tribe, whether we have met the opponent, and
+# the opponent's score. As in the real game (polybots-engine viewer.rs: only `known_players` are shown), the
+# opponent's tribe and score stay hidden (zeros) until first contact: the first sight of one of its units or of its
+# territory on our own turn, or a diplomatic message / embassy (Tribes engine: Tribe.tribesMet, the same rule under
+# the 2.15 rules). The one-hots are over the real game's 16 tribe ids (2..17, the rule data's and the arena's ids),
+# so the same inputs work on the Tribes engine (its 12 tribes, mapped through TRIBES_ENGINE_TO_GAME_TRIBE), on
+# polybots-engine, in the arena and for the special tribes. The version gains TRIBE_INPUTS_VERSION_SUFFIX (after
+# the unit-status suffix). v1 (never trained beyond a smoke test) had no contact rule, met bit or score.
 TRIBE_INPUTS_ENV_VAR = "POLYVISION_TRIBE_INPUTS"
-TRIBE_INPUTS_VERSION_SUFFIX = "+tribe_inputs_v1"
+TRIBE_INPUTS_VERSION_SUFFIX = "+tribe_inputs_v2"
 # The real game's tribe ids in one-hot order (polybots-engine rules-124 / the arena: 2 Ai-Mo, 3 Aquarion, 4 Bardur,
 # 5 Elyrion, 6 Hoodrick, 7 Imperius, 8 Kickoo, 9 Luxidoor, 10 Oumaji, 11 Quetzali, 12 Vengir, 13 Xin-xi, 14 Yadakk,
 # 15 Zebasi, 16 Polaris, 17 Cymanti).
@@ -285,9 +288,25 @@ TRIBES_ENGINE_TO_GAME_TRIBE = {0: 13, 1: 7, 2: 4, 3: 10, 4: 8, 5: 6, 6: 9, 7: 12
 # An observation's tribe record may carry the game id directly (tools/arena_bot.translate sets it, which covers
 # polybots-engine, the arena and the special tribes the Tribes engine lacks); otherwise its "type" is mapped.
 GAME_TRIBE_FIELD = "gameTribe"
+# Whether we have met the opponent: the arena translation sets MET_FIELD on the opponent's record (its row is in the
+# view's player table); the Tribes engine lists the met tribes in our own record's TRIBES_MET_FIELD
+# (PythonEnv.setTribesMetDetail).
+MET_FIELD = "met"
+TRIBES_MET_FIELD = "tribesMet"
+# An observation dict with this key set (the privileged critic's full-information view) shows the opponent's tribe
+# and score whether or not we have met it.
+REVEAL_OPPONENT_FIELD = "revealOpponentTribe"
+TRIBE_INPUTS_SCORE_SCALE = 1000.0  # as our own score in the combat legacy scalars
 TRIBE_INPUTS_SCALARS = tuple(f"own_tribe_{GAME_TRIBE_NAMES[t]}" for t in GAME_TRIBE_IDS) + \
-    tuple(f"opponent_tribe_{GAME_TRIBE_NAMES[t]}" for t in GAME_TRIBE_IDS)
-TRIBE_INPUTS_SCALAR_DIM = len(TRIBE_INPUTS_SCALARS)  # 32
+    tuple(f"opponent_tribe_{GAME_TRIBE_NAMES[t]}" for t in GAME_TRIBE_IDS) + ("opponent_met", "opponent_score")
+TRIBE_INPUTS_SCALAR_DIM = len(TRIBE_INPUTS_SCALARS)  # 34
+N_GAME_TRIBES = len(GAME_TRIBE_IDS)  # 16
+# Offsets inside the tribe-input block (layout.tribe_scalar_start + ...).
+TRIBE_OWN_OFFSET, TRIBE_OPPONENT_OFFSET, TRIBE_MET_OFFSET, TRIBE_SCORE_OFFSET = 0, 16, 32, 33
+# Opt-in learned guess of the opponent's tribe (ppo.py --opponent-tribe-aux-coef): the network gains a 16-way head
+# whose detached softmax feeds its scalar branch. Recorded as this suffix of network_arch, so every loader rebuilds
+# the head and older code refuses the checkpoint.
+TRIBE_GUESS_ARCH_SUFFIX = "+tribe_guess"
 
 
 def resolve_tribe_inputs(environ: Mapping[str, str] | None = None) -> bool:

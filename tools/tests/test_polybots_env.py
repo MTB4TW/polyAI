@@ -444,7 +444,7 @@ class CheckpointInterfaceTest(unittest.TestCase):
             pe.use_checkpoint_interface(meta, dict(env))
         got = pe.use_checkpoint_interface(meta, env, growable=("POLYVISION_TRIBE_INPUTS",))
         self.assertEqual((got["POLYVISION_TRIBE_INPUTS"], env["POLYVISION_TRIBE_INPUTS"]), ("1", "1"))
-        with_inputs = {"phase1_environment_version": VersionTest.BASE.replace("+rules", "+tribe_inputs_v1+rules")}
+        with_inputs = {"phase1_environment_version": VersionTest.BASE.replace("+rules", "+tribe_inputs_v2+rules")}
         with self.assertRaises(SystemExit):  # never removed
             pe.use_checkpoint_interface(with_inputs, {"POLYVISION_TRIBE_INPUTS": "0"}, growable=("POLYVISION_TRIBE_INPUTS",))
 
