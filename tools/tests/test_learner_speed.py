@@ -1,4 +1,4 @@
-"""Learner speed options of ppo.py (CHANGELOG 100): --trim-legal-padding and --update-precision.
+"""Learner speed options of ppo.py (CHANGELOG 104): --trim-legal-padding and --update-precision.
 
 Trimming must give the policy the same distribution as the full 512-slot tensors (log-probabilities equal up to
 float noise) and change nothing in a checkpoint; reduced precision must leave the PPO gradient pointing the same way.

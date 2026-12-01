@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented in this file.
 
-## [Phase2-Polybots_Cloud_Learner-100] - (2026-11-30)
+## [Phase2-Polybots_Cloud_Learner-104] - (2026-11-30)
 
 ### Scope (training speed and cloud tooling; no change to what a checkpoint sees or does; no version moves)
 - `ppo.py` runs the rollout inference and the PPO update on `--cuda` or `--mps` end to end. The MPS crash was a

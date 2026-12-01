@@ -2,7 +2,7 @@
 
 One cloud VM (many CPU cores and one NVIDIA GPU) runs the polybots combat trainer (`ppo.py` on
 `POLYVISION_ENGINE=polybots`, docs/polybots-engine.md) with the GPU learner, the asynchronous update and the other
-speed options of CHANGELOG 100. The scripts are in `cluster/azure/`. Nothing here creates Azure resources until you
+speed options of CHANGELOG 104. The scripts are in `cluster/azure/`. Nothing here creates Azure resources until you
 run it; nothing stores a secret (you run `az login` and `wandb login` yourself).
 
 **The per-account runbook with the budget cap is docs/final-runs.md.** Shared scripts live in `cluster/cloud/`
