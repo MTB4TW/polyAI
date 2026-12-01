@@ -285,6 +285,42 @@ class GlobalActionCatalog:
         return hashlib.sha256(dumped.encode("utf-8")).hexdigest()
 
 # wrapper to make it gym-compatible
+class _ObservationChunks:
+    """The observation vector under construction, as numpy chunks instead of one long list of Python numbers.
+    `extend` takes an array or sequence, `append` one number; `array()` is exactly np.array(<the same values in one
+    list>, dtype=np.float32): every value goes through float64 (exact for the int16, float32 and Python float
+    inputs used) and is then rounded to float32 once, as the list conversion does."""
+
+    __slots__ = ("_parts", "_scalars", "_n")
+
+    def __init__(self):
+        self._parts, self._scalars, self._n = [], [], 0
+
+    def _flush(self):
+        if self._scalars:
+            self._parts.append(np.asarray(self._scalars, dtype=np.float64))
+            self._scalars = []
+
+    def extend(self, values):
+        self._flush()
+        part = np.asarray(values, dtype=np.float64).reshape(-1)
+        self._parts.append(part)
+        self._n += part.size
+
+    def append(self, value):
+        self._scalars.append(value)
+        self._n += 1
+
+    def __len__(self):
+        return self._n
+
+    def array(self) -> np.ndarray:
+        self._flush()
+        if not self._parts:
+            return np.zeros(0, dtype=np.float32)
+        return np.concatenate(self._parts).astype(np.float32)
+
+
 class TribesGymWrapper(gym.Env):
     PHASE1_LEVEL_FILE = "levels/phase1_pool_bardur_real/train/map_000001.csv"
     DEFAULT_LEVEL_POOL_GLOB = "levels/phase1_pool_bardur_real/train/*.csv"
@@ -6324,7 +6360,7 @@ class TribesGymWrapper(gym.Env):
         return arr
 
     def _dict_to_array(self, obs_dict):
-        features = []
+        features = _ObservationChunks()
         board = obs_dict.get("board", {})
         dims = self._board_dimensions_from_obs(obs_dict)
         if dims is not None:
@@ -6362,10 +6398,9 @@ class TribesGymWrapper(gym.Env):
                         enemy = (getattr(self, "_is_combat_mode", False)
                                  and int(u_rec.get("tribeId", -1)) != int(getattr(self, "_controlled_tribe_id", 0)))
                         unit_type_channels[u_name][ux, uy] = -1.0 if enemy else 1.0
-        for u_name in SUPPORTED_UNIT_TYPES:
-            u_chan = unit_type_channels[u_name]
-            u_chan[fog_mask] = 0.0  # explicit fog defense
-            features.extend(u_chan.flatten())
+        u_stack = np.stack([unit_type_channels[u_name] for u_name in SUPPORTED_UNIT_TYPES])
+        u_stack[:, fog_mask] = 0.0  # explicit fog defense
+        features.extend(u_stack)
 
         # 3. Deterministic City Territory Channels (9 channels: 9 x width x height) (STATE-MAP-003 / STATE-ID-001)
         controlled_tribe = int(getattr(self, "_controlled_tribe_id", 0))
@@ -6390,28 +6425,32 @@ class TribesGymWrapper(gym.Env):
         city_id_raw = np.asarray(board.get("cityID", []), dtype=np.int64)
         territory_channels = [np.zeros((width, height), dtype=np.float32) for _ in range(MAX_OWNED_CITIES)]
         if city_id_raw.shape == (width, height):
-            for x in range(width):
-                for y in range(height):
-                    if not fog_mask[x, y]:
-                        cid = int(city_id_raw[x, y])
-                        if cid != -1:
-                            if cid not in city_actor_to_slot:
-                                owner = (city_dict.get(str(cid), {}) or {}).get("tribeID", -1)
-                                if getattr(self, "_is_combat_mode", False) and int(owner) != controlled_tribe:
-                                    # Combat-only signed encoding: enemy territory is -1
-                                    # in the first territory plane; owned slots remain +1.
-                                    territory_channels[0][x, y] = -1.0
-                                    continue
-                                raise ObservationContractError(
-                                    f"Visible city territory with cityID={cid} at ({x}, {y}) could not be mapped to any owned city slot"
-                                )
-                            slot_i = city_actor_to_slot[cid]
-                            if slot_i < MAX_OWNED_CITIES:
-                                territory_channels[slot_i][x, y] = 1.0
-        for i in range(MAX_OWNED_CITIES):
-            t_chan = territory_channels[i]
-            t_chan[fog_mask] = 0.0  # explicit fog defense
-            features.extend(t_chan.flatten())
+            # By city id rather than tile by tile; the same planes, and the same error (the first offending tile in
+            # x-major order).
+            visible_cid = np.where(fog_mask, -1, city_id_raw)
+            unmapped = []
+            for cid in np.unique(visible_cid[visible_cid != -1]).tolist():
+                if cid in city_actor_to_slot:
+                    slot_i = city_actor_to_slot[cid]
+                    if slot_i < MAX_OWNED_CITIES:
+                        territory_channels[slot_i][visible_cid == cid] = 1.0
+                    continue
+                owner = (city_dict.get(str(cid), {}) or {}).get("tribeID", -1)
+                if getattr(self, "_is_combat_mode", False) and int(owner) != controlled_tribe:
+                    # Combat-only signed encoding: enemy territory is -1
+                    # in the first territory plane; owned slots remain +1.
+                    territory_channels[0][visible_cid == cid] = -1.0
+                    continue
+                unmapped.append(cid)
+            if unmapped:
+                xs, ys = np.nonzero(np.isin(visible_cid, unmapped))
+                x, y = int(xs[0]), int(ys[0])
+                raise ObservationContractError(
+                    f"Visible city territory with cityID={int(visible_cid[x, y])} at ({x}, {y}) could not be mapped to any owned city slot"
+                )
+        t_stack = np.stack(territory_channels)
+        t_stack[:, fog_mask] = 0.0  # explicit fog defense
+        features.extend(t_stack)
 
         # 4. Unit Home-City Channels (9 channels: 9 x width x height) (STATE-UNIT-003)
         unit_home_city_channels = [np.zeros((width, height), dtype=np.float32) for _ in range(MAX_OWNED_CITIES)]
@@ -6438,10 +6477,9 @@ class TribesGymWrapper(gym.Env):
                             raise ObservationContractError(
                                 f"Visible owned unit at ({ux}, {uy}) has cityID={u_cid} which cannot be mapped to any owned city slot"
                             )
-        for i in range(MAX_OWNED_CITIES):
-            uhc_chan = unit_home_city_channels[i]
-            uhc_chan[fog_mask] = 0.0  # explicit fog defense
-            features.extend(uhc_chan.flatten())
+        uhc_stack = np.stack(unit_home_city_channels)
+        uhc_stack[:, fog_mask] = 0.0  # explicit fog defense
+        features.extend(uhc_stack)
 
         # 5. Road Grid (1 channel: width x height) (STATE-MAP-002)
         road_raw = np.asarray(board.get("road", []), dtype=np.float32)
@@ -6456,17 +6494,13 @@ class TribesGymWrapper(gym.Env):
         building_raw = np.asarray(board.get("building", []), dtype=np.int16)
         building_channels = {b_name: np.zeros((width, height), dtype=np.float32) for b_name in SUPPORTED_BUILDINGS}
         if building_raw.shape == (width, height):
-            for x in range(width):
-                for y in range(height):
-                    if not fog_mask[x, y]:
-                        b_key = int(building_raw[x, y])
-                        if 0 <= b_key < len(SUPPORTED_BUILDINGS):
-                            b_name = SUPPORTED_BUILDINGS[b_key]
-                            building_channels[b_name][x, y] = 1.0
-        for b_name in SUPPORTED_BUILDINGS:
-            b_chan = building_channels[b_name]
-            b_chan[fog_mask] = 0.0  # explicit fog defense
-            features.extend(b_chan.flatten())
+            visible_b = np.where(fog_mask, -1, building_raw)
+            for b_key in np.unique(visible_b).tolist():
+                if 0 <= b_key < len(SUPPORTED_BUILDINGS):
+                    building_channels[SUPPORTED_BUILDINGS[b_key]][visible_b == b_key] = 1.0
+        b_stack = np.stack([building_channels[b_name] for b_name in SUPPORTED_BUILDINGS])
+        b_stack[:, fog_mask] = 0.0  # explicit fog defense
+        features.extend(b_stack)
 
         # 6. Visible Resources (1 channel: width x height)
         resource_raw = np.asarray(board.get("resource", []), dtype=np.int16)
@@ -6570,7 +6604,7 @@ class TribesGymWrapper(gym.Env):
                 f"Constructed observation vector length {len(features)} != expected {layout.expected_obs_dim}"
             )
 
-        return np.array(features, dtype=np.float32)
+        return features.array()
     
     # Engine turn statuses (core.Types.TURN_STATUS) under which an own unit can still move / attack this turn.
     UNIT_CAN_MOVE_STATUSES = frozenset({"FRESH"})

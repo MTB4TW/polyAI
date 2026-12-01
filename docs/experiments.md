@@ -99,6 +99,7 @@ polybots evaluation yet. Paired by game (same seed, seat and opponent); ± is on
 
 | Date | Name | Steps | Ran by | Evaluation | rush win | heuristic | random | Paired vs | rush Δ | Notes |
 |---|---|---:|---|---|---:|---:|---:|---|---|---|
+| 2026-11-30 | polybots_recipe_league4m_400k_mac | 400k | Devin (Claude agent, Mac) | `outputs/evaluations/polybots_diag_polybots_recipe_league4m_400k_mac_scripted_20261130` | 0.935 (seat 1 0.95, seat 2 0.92) | 1.0 | 1.0 | league_swap_4m (below) | **+4.0 ± 2.5** (17 / 9 games only one won) | Test of the long-run recipe of docs/azure.md: fine-tune of `combat_pcritic_t1_league_swap_4m` (policy and privileged critic) with the league: the rush bot in half the games, otherwise PFSP over the 4M checkpoint itself (fixed) and the run's own snapshots (every 100k here), seat swap 0.5; `cluster/cloud/train.sh` settings (minibatch 512, `--learning-rate 2.5e-4 --target-kl 0.02 --ent-coef 0.01`), with `--mps --async-update --trim-legal-padding --shm-privileged-obs`, 8 envs, 213 SPS on a Mac shared with other jobs. Loss 0.01, timeout 0.055 against rush. Head to head against the 4M (`polybots_diag_polybots_recipe_league4m_400k_mac_vs_init_20261130`, 100 seeds x 2 seats, both argmax): win 0.70, loss 0.23, timeout 0.07; the 4M was one of its training opponents, so this overstates the gain. Compare the riders fine-tune below (fresh critic, rush only): −11.0. |
 | 2026-11-23 | polybots_ft_riders8m_400k_mac | 400k | Devin (Claude agent, Mac) | `outputs/evaluations/polybots_diag_ft_riders8m_400k_mac_scripted_20261123` | 0.79 (seat 1 0.77, seat 2 0.81) | 1.0 | 1.0 | riders8m (below) | **−11.0 ± 3.2** (10 / 32 games only one won) | Fine-tune of Kevin's riders 8M on polybots-engine 0.2.0, same settings as the 4M fine-tune, with the checkpoint's interface. The checkpoint has no saved privileged critic, so the critic started fresh with `--critic-warmup-steps 20000`. **Worse**: timeouts against rush rise 0.10 → 0.205 and wins come later (15.8 learner turns against 14.2); loss 0.005. Likely cause: the fresh critic's advantages (the 4M fine-tune kept its trained critic and did not degrade); not tested. About 60 steps/s (shared CPU). Commit `f3ea220`. |
 | 2026-11-23 | riders8m (`riders_final_4m`) on polybots | (Tribes 8M) | Devin (Claude agent, Mac) | `outputs/evaluations/polybots_diag_riders8m_scripted_20261123` | 0.90 (seat 1 0.85, seat 2 0.95) | 1.0 | 0.995 | | | Kevin's riders 8M checkpoint, transferred without training, with its own interface (unit status, 9 extra action families, every wrapper rule off). Loss 0.0, timeout 0.10 against rush (14.2 learner turns on average, slower than the 4M's 12.3); one random-bot game timed out. Commit after merge `3cf3085`. |
 | 2026-11-23 | polybots_ft_league4m_400k_mac | 400k | Devin (Claude agent, Mac) | `outputs/evaluations/polybots_diag_ft_league4m_400k_mac_scripted_20261123` | 0.92 (seat 1 0.91, seat 2 0.93) | 1.0 | 1.0 | league_swap_4m (below) | +2.5 ± 2.6 (16 / 11 games only one won) | Fine-tune of `combat_pcritic_t1_league_swap_4m` (policy and privileged critic) on polybots-engine 0.2.0 against the rush bot, seat swap 0.5, 8 envs, `--learning-rate 2.5e-4 --target-kl 0.02 --ent-coef 0.01`, about 104 steps/s. No measurable change. Loss 0.01, timeout 0.07. Commit `8a42e32`. |
@@ -162,6 +163,29 @@ Not worth repeating as is. What might give a learning signal:
 - a larger league share
 
 The Farmshare commands for longer runs are in docs/kevinz-bot.md.
+
+### Overnight sweep from the riders final, final (2.0M; 2026-11-22, Kevin's Claude agent; diagnostic)
+
+Same eight runs as the halfway table below, at their final 2M checkpoints, each head to head against the riders
+final (480 games, sampled, wiki pool; score counts a timeout as ½; margin is A's win rate minus B's, 95% CI over maps).
+
+| Run (final, 2.0M) | Change | Win | Timeout | Loss | Score | Margin |
+|---|---|---:|---:|---:|---:|---|
+| `sweep_norules_t13` | t13, from no-rules final | 30.0% | 42.5% | 27.5% | 0.512 | [−0.03, +0.08] |
+| `sweep_riders_t13_lr1e4` | t13, LR 1e-4 | 28.5% | 44.8% | 26.7% | 0.509 | [−0.04, +0.08] |
+| `sweep_riders_t13` | t13 | 26.5% | 46.3% | 27.3% | 0.496 | [−0.07, +0.05] |
+| `sweep_riders_t14` | t14 | 25.2% | 47.9% | 26.9% | 0.492 | [−0.08, +0.05] |
+| `sweep_riders_t13_seed2` | t13, seed 2 | 22.9% | 51.9% | 25.2% | 0.489 | [−0.08, +0.03] |
+| `sweep_riders_t13_city2` | t13, city reward 2 | 22.7% | 47.3% | 30.0% | 0.464 | [−0.14, −0.01] |
+| `sweep_riders_control` | none | 19.6% | 52.1% | 28.3% | 0.456 | [−0.14, −0.03] |
+| `sweep_riders_t13_ent02` | t13, entropy 0.02 | 18.1% | 46.0% | 35.8% | 0.411 | [−0.23, −0.12] |
+
+- No run beats the riders final after 2M more steps; every margin crosses zero or is negative.
+- The unchanged control got worse (0.522 at 1M → 0.456), so more of the same league training does not help.
+- Timeouts stay at 42–52%. The timeout penalty (−13/−14) does not remove them.
+- `sweep_norules_t13` improved in its second million (0.484 → 0.512) and has the fewest timeouts; it is playable
+  in the play tool as "No rules, timeout −13: final".
+- Folders: `outputs/evaluations/20261122_sweep_*_final_vs_riders_final_wiki_h2h_diagnostic`.
 
 ### 2026-11-20: league with seat swap, 4M and a 12M continuation
 
