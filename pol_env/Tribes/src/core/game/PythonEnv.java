@@ -44,6 +44,21 @@ public class PythonEnv {
     private String loadedLevelFile = null;
     private Agent opponentAgent = null;
     private String opponentType = "simple";
+    // Search opponents ("mcts", "rhea"): settings, read when the agent is (re)built at every initFromLevel.
+    // Budget: forward-model calls per move (the engine's AlgParams.num_fmcalls default, as in Run/tournament.json).
+    public static final int DEFAULT_SEARCH_FM_CALLS = 2000;
+    // Search depth (MCTS tree+rollout length, RHEA individual length) and RHEA population: tournament.json values.
+    public static final int SEARCH_DEPTH = 20;
+    public static final int RHEA_POP_SIZE = 1;
+    // Most actions a search opponent may take in one turn before its turn is ended for it (it never throws).
+    public static final int SEARCH_MAX_ACTIONS_PER_TURN = 100;
+    private int searchFmCalls = DEFAULT_SEARCH_FM_CALLS;
+    // false (default): the search plans on gs.copy(tribe), the fogged view core.game.Game gives every agent.
+    // true: it plans on the full state (a privileged, harder opponent).
+    private boolean searchFullInformation = false;
+    private Random searchCopySource = null;
+    private int searchForcedEndTurns = 0;
+    private int searchInfeasibleActions = 0;
     // Tribe the Python learner plays (combat seat swap, POLYVISION_COMBAT_LEAGUE_SWAP_PROB). 0 is the default and
     // keeps the original behaviour: stepByIndex plays the Java opponent's turns itself. With 1, the opponent
     // (tribe 0) moves first and Python asks for its turns with playOpponentTurn().
@@ -171,9 +186,114 @@ public class PythonEnv {
             this.opponentAgent = new players.RandomAgent(seed);
         } else if ("donothing".equalsIgnoreCase(type)) {
             this.opponentAgent = new players.DoNothingAgent(seed);
+        } else if ("mcts".equalsIgnoreCase(type)) {
+            // As Run.getAgent(MCTS) with tournament.json (Search Depth 20, Rollouts false, Force End false).
+            players.mcts.MCTSParams p = new players.mcts.MCTSParams();
+            p.stop_type = p.STOP_FMCALLS;
+            p.num_fmcalls = searchFmCalls;
+            p.heuristic_method = p.DIFF_HEURISTIC;
+            p.PRIORITIZE_ROOT = true;
+            p.ROLLOUT_LENGTH = SEARCH_DEPTH;
+            p.FORCE_TURN_END = p.ROLLOUT_LENGTH + 1;
+            p.ROLOUTS_ENABLED = false;
+            this.opponentAgent = new players.mcts.MCTSPlayer(seed, p);
+        } else if ("rhea".equalsIgnoreCase(type)) {
+            // As Run.getAgent(RHEA) with tournament.json (Search Depth 20, Population Size 1).
+            players.rhea.RHEAParams p = new players.rhea.RHEAParams();
+            p.stop_type = p.STOP_FMCALLS;
+            p.num_fmcalls = searchFmCalls;
+            p.heuristic_method = p.DIFF_HEURISTIC;
+            p.INDIVIDUAL_LENGTH = SEARCH_DEPTH;
+            p.FORCE_TURN_END = p.INDIVIDUAL_LENGTH + 1;
+            p.POP_SIZE = RHEA_POP_SIZE;
+            this.opponentAgent = new players.rhea.RHEAAgent(seed, p);
+        } else if ("polyfish".equalsIgnoreCase(type)) {
+            // Greedy port of polyfish's move scorer (players.PolyfishAgent); plays its own fogged view like MCTS/RHEA.
+            this.opponentAgent = new players.PolyfishAgent(seed);
         } else {
             this.opponentAgent = null;
         }
+        // Copies the search makes draw their randomness from here, so its games are reproducible from the seed.
+        this.searchCopySource = playsOwnView() ? new Random(seed * 0x9E3779B97F4A7C15L + 0x5DEECE66DL) : null;
+        this.searchForcedEndTurns = 0;
+        this.searchInfeasibleActions = 0;
+    }
+
+    /** The opponent is a forward-model search (MCTS or RHEA). */
+    public boolean isSearchOpponent() {
+        return "mcts".equalsIgnoreCase(opponentType) || "rhea".equalsIgnoreCase(opponentType);
+    }
+
+    /**
+     * The opponent acts on its own copy of the state, fogged for its tribe unless full information is on, refreshed
+     * after every action (MCTS, RHEA and polyfish). SimpleAgent and the others act on the live state.
+     */
+    public boolean playsOwnView() {
+        return isSearchOpponent() || "polyfish".equalsIgnoreCase(opponentType);
+    }
+
+    /** Forward-model calls per move for search opponents; takes effect at the next setOpponentAgent/initFromLevel. */
+    public void setSearchOpponentBudget(int fmCalls) {
+        if (fmCalls < 1) throw new IllegalArgumentException("search budget must be >= 1 forward-model call");
+        this.searchFmCalls = fmCalls;
+    }
+
+    public int getSearchOpponentBudget() { return searchFmCalls; }
+
+    /** Search opponents plan on the full state (true) or on their own fogged view (false, the default). */
+    public void setSearchOpponentFullInformation(boolean full) { this.searchFullInformation = full; }
+
+    public boolean getSearchOpponentFullInformation() { return searchFullInformation; }
+
+    /** Turns this game the search opponent did not end itself within SEARCH_MAX_ACTIONS_PER_TURN actions. */
+    public int getSearchForcedEndTurns() { return searchForcedEndTurns; }
+
+    /** Actions the search opponent returned that were not feasible in the real state (replaced by END_TURN). */
+    public int getSearchInfeasibleActions() { return searchInfeasibleActions; }
+
+    /** The opponent's construction, for evaluation configs (JSON). */
+    public String opponentConfigJson() {
+        JSONObject o = new JSONObject();
+        o.put("type", opponentType);
+        if ("mcts".equalsIgnoreCase(opponentType)) {
+            o.put("agent", "players.mcts.MCTSPlayer");
+            o.put("heuristic", "DIFF_HEURISTIC");
+            o.put("rollouts", false);
+            o.put("rollout_length", SEARCH_DEPTH);
+            o.put("prioritize_root", true);
+            o.put("k", new players.mcts.MCTSParams().K);
+        } else if ("rhea".equalsIgnoreCase(opponentType)) {
+            players.rhea.RHEAParams d = new players.rhea.RHEAParams();
+            o.put("agent", "players.rhea.RHEAAgent");
+            o.put("heuristic", "DIFF_HEURISTIC");
+            o.put("individual_length", SEARCH_DEPTH);
+            o.put("population_size", RHEA_POP_SIZE);
+            o.put("mutation_rate", d.MUTATION_RATE);
+        } else if ("polyfish".equalsIgnoreCase(opponentType)) {
+            o.put("agent", "players.PolyfishAgent");
+            o.put("scorer", "players.heuristics.PolyfishScorer (port of HenBOMB/polyfish score_move, Apache-2.0)");
+            o.put("turn", "greedy argmax per action, seeded tie-break; turn ends when no action scores above END_TURN (0)");
+            o.put("full_information", searchFullInformation);
+            o.put("observation", searchFullInformation
+                    ? "full state copy (sees every unit and tile)"
+                    : "fogged copy gs.copy(tribe): unseen tiles are FOG and unseen enemy units/cities are removed, as core.game.Game gives agents");
+            o.put("max_actions_per_turn", SEARCH_MAX_ACTIONS_PER_TURN);
+            o.put("seeding", "agent seeded with the episode seed; state copies seeded from it");
+        } else if ("simple".equalsIgnoreCase(opponentType)) {
+            o.put("agent", "players.SimpleAgent");
+            o.put("observation", "full live state (PythonEnv passes the game state itself)");
+        }
+        if (isSearchOpponent()) {
+            o.put("budget_type", "forward_model_calls_per_move");
+            o.put("budget", searchFmCalls);
+            o.put("full_information", searchFullInformation);
+            o.put("observation", searchFullInformation
+                    ? "full state copy (sees every unit and tile)"
+                    : "fogged copy gs.copy(tribe): unseen tiles are FOG and unseen enemy units/cities are removed, as core.game.Game gives agents");
+            o.put("max_actions_per_turn", SEARCH_MAX_ACTIONS_PER_TURN);
+            o.put("seeding", "agent seeded with the episode seed; state copies seeded from it");
+        }
+        return o.toString();
     }
 
     public Agent getOpponentAgent() {
@@ -655,6 +775,51 @@ public class PythonEnv {
     }
 
     /**
+     * Play-time analysis by the combat tactical search for the active tribe on its fogged view (see
+     * CombatTactics.analyze): best line and what it achieves, the value of stopping now, and the value of the line
+     * that starts with `forced` (the policy's planned move), optionally one turn deeper (the opponent's reply).
+     * Read-only: the live game is not changed. Used by tools/search_variants.py; training never calls it.
+     */
+    public double[] tacticalAnalyze(double[] weights, int[] allowed, int forced, int depth, int beam, int radius, long seed,
+                                    int replyActions) {
+        players.heuristics.CombatTactics t = new players.heuristics.CombatTactics(gs.getActiveTribeID(), weights, radius);
+        GameState root = searchCopy(false);
+        if (fogMemories != null) players.heuristics.CombatTactics.addRememberedUnits(root, fogMemories[gs.getActiveTribeID()]);
+        root.getRandomGenerator().setSeed(seed);
+        return t.analyze(root, gs.getAllAvailableActions(), allowed == null ? new int[0] : allowed, forced, depth, beam, seed,
+                         replyActions);
+    }
+
+    /**
+     * For each action in the current list: {damage dealt, retaliation taken, kills the target (0/1), attacker dies
+     * (0/1), target unit id} for ATTACK actions (engine damage formula, deterministic), NaN otherwise. Flattened,
+     * 5 values per action. Read-only.
+     */
+    public double[] attackPreviews() {
+        ArrayList<Action> acts = gs.getAllAvailableActions();
+        double[] out = new double[acts.size() * 5];
+        java.util.Arrays.fill(out, Double.NaN);
+        for (int i = 0; i < acts.size(); i++) {
+            Action a = acts.get(i);
+            if (a.getActionType() != Types.ACTION.ATTACK) continue;
+            core.actions.unitactions.Attack at = (core.actions.unitactions.Attack) a;
+            core.actors.Actor x = gs.getActor(at.getUnitId()), y = gs.getActor(at.getTargetId());
+            if (!(x instanceof Unit) || !(y instanceof Unit)) continue;
+            Unit attacker = (Unit) x, target = (Unit) y;
+            utils.Pair<Integer, Integer> r = core.actions.unitactions.command.AttackCommand.computeAttackResults(attacker, target, gs, false);
+            boolean kills = r.getFirst() >= target.getCurrentHP();
+            double distance = utils.Vector2d.chebychevDistance(attacker.getPosition(), target.getPosition());
+            boolean retaliates = !kills && distance <= target.RANGE;
+            out[i * 5] = r.getFirst();
+            out[i * 5 + 1] = retaliates ? r.getSecond() : 0;
+            out[i * 5 + 2] = kills ? 1 : 0;
+            out[i * 5 + 3] = retaliates && r.getSecond() >= attacker.getCurrentHP() ? 1 : 0;
+            out[i * 5 + 4] = target.getActorId();
+        }
+        return out;
+    }
+
+    /**
      * Diagnostic: the tactical search's next-turn danger term (quick value minus full value) for the active tribe
      * on its fogged view, with or without the remembered units the fog memory would add.
      */
@@ -715,6 +880,11 @@ public class PythonEnv {
         }
     }
 
+    /** Pushed units start their next turn fresh, as in the game (GameState.pushedUnitsStartFresh; play tool only). */
+    public void setPushedUnitsStartFresh(boolean v) {
+        GameState.pushedUnitsStartFresh = v;
+    }
+
     /** Combat seat swap: the tribe Python plays (0 or 1). Kept across initFromLevel calls. */
     public void setControlledTribe(int tribeId) {
         if (tribeId < 0) throw new IllegalArgumentException("controlled tribe must be >= 0");
@@ -731,6 +901,10 @@ public class PythonEnv {
      */
     public void playOpponentTurn() {
         if (opponentAgent == null) return;
+        if (playsOwnView()) {
+            playSearchOpponentTurn();
+            return;
+        }
         int maxOpponentActions = 100;
         while (!gs.isGameOver() && gs.getActiveTribeID() != controlledTribeId && maxOpponentActions-- > 0) {
             Action oppAct = opponentAgent.act(gs, null);
@@ -742,6 +916,44 @@ public class PythonEnv {
         }
         if (!gs.isGameOver() && gs.getActiveTribeID() != controlledTribeId) {
             throw new IllegalStateException("Opponent exceeded action budget without ending its turn");
+        }
+    }
+
+    /**
+     * MCTS/RHEA/polyfish turn, as core.game.Game plays an agent: it acts on a copy of the state (fogged for its tribe unless
+     * full information is on) refreshed after every action, with its player id set; after
+     * SEARCH_MAX_ACTIONS_PER_TURN actions, or when no unit or city has an action left, the turn ends.
+     */
+    private void playSearchOpponentTurn() {
+        int actions = 0;
+        while (!gs.isGameOver() && gs.getActiveTribeID() != controlledTribeId) {
+            int tribe = gs.getActiveTribeID();
+            Action oppAct;
+            if (actions > 2 * SEARCH_MAX_ACTIONS_PER_TURN) {
+                throw new IllegalStateException("Search opponent turn did not end (END_TURN not accepted)");
+            }
+            if (actions >= SEARCH_MAX_ACTIONS_PER_TURN) {
+                searchForcedEndTurns++;
+                oppAct = null;
+            } else {
+                ArrayList<Integer> ids = new ArrayList<>();
+                for (int i = 0; i < gs.getTribes().length; i++) ids.add(i);
+                opponentAgent.setPlayerIDs(tribe, ids);
+                GameState view = searchFullInformation ? gs.copy() : gs.copy(tribe);
+                view.setCopyRandomSource(searchCopySource);
+                oppAct = opponentAgent.act(view, null);
+                if (oppAct != null && oppAct.getActionType() != Types.ACTION.END_TURN && !oppAct.isFeasible(gs)) {
+                    searchInfeasibleActions++;
+                    oppAct = null;
+                }
+            }
+            if (oppAct == null) oppAct = new core.actions.tribeactions.EndTurn(tribe);
+            advanceCombatAction(oppAct);
+            actions++;
+            if (!gs.isGameOver() && gs.getActiveTribeID() == tribe && oppAct.getActionType() != Types.ACTION.END_TURN
+                    && !gs.existAvailableActions(gs.getTribe(tribe))) {
+                advanceCombatAction(new core.actions.tribeactions.EndTurn(tribe));
+            }
         }
     }
 

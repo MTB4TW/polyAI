@@ -175,6 +175,17 @@ class Planes:
         return int(tile) % self.size, int(tile) // self.size
 
 
+def planes(turn) -> Planes:
+    """The turn's Planes, built once per turn object (and rebuilt if its tiles array is replaced)."""
+    cached = turn.__dict__.get("_planes") if hasattr(turn, "__dict__") else None
+    if cached is not None and cached[0] is turn.tiles:
+        return cached[1]
+    p = Planes(turn)
+    if hasattr(turn, "__dict__"):
+        turn.__dict__["_planes"] = (turn.tiles, p)
+    return p
+
+
 @dataclass
 class Translation:
     """Our engine's view of one arena turn: the observation dict, the legal actions in our format, and for each
@@ -286,11 +297,33 @@ def attack_outcome(turn, p: Planes, row: int, src: tuple[int, int], dst: tuple[i
             "attack_attacker_dies": bool(retaliates and flags & PREVIEW_ATTACKER_DIES)}
 
 
-def translate(turn, turn_count: int = 0) -> Translation:
+def tile_index_grid(size: int) -> np.ndarray:
+    """[x][y] -> the arena's tile index y * size + x."""
+    grid = _TILE_INDEX.get(size)
+    if grid is None:
+        grid = _TILE_INDEX[size] = np.arange(size * size, dtype=np.int64).reshape(size, size).T.copy()
+    return grid
+
+
+_TILE_INDEX: dict[int, np.ndarray] = {}
+
+
+def city_grid_mask(p: Planes) -> np.ndarray:
+    """`is_city` for every tile at once ([x][y] booleans)."""
+    ruling = p["ruling_city"]
+    return ((p["improvement"] == IMPROVEMENT_CITY) & (p["owner"] > 0)
+            & ((ruling < 0) | (ruling == tile_index_grid(p.size))))
+
+
+def translate(turn, turn_count: int = 0, with_moves: bool = True) -> Translation:
     """Rebuild our combat observation dict and legal actions from an arena `turn` (see the module docstring).
 
-    Our tribe is always 0 and the opponent 1, as in our engine's observation of the learner."""
-    p = Planes(turn)
+    Our tribe is always 0 and the opponent 1, as in our engine's observation of the learner. `with_moves=False`
+    skips the legal actions (the privileged critic's input needs only the observation).
+
+    Board-wide work is done with numpy; units and cities are visited in x-major order (x outer, y inner), so the
+    dicts are built in the same order as a tile-by-tile loop would build them."""
+    p = planes(turn)
     size = p.size
     me = int(_field(turn, "scalar_fields", turn.scalars, "viewer"))
     stars = int(_field(turn, "scalar_fields", turn.scalars, "stars"))
@@ -303,105 +336,112 @@ def translate(turn, turn_count: int = 0) -> Translation:
         return 0 if int(owner) == me else 1
 
     explored = p["explored"] == 1
+    imp = p["improvement"]
+    owner_g = p["owner"]
+    ruling_g = p["ruling_city"]
+    city_mask = explored & city_grid_mask(p)
+    village_mask = explored & (imp == IMPROVEMENT_CITY) & ~city_mask
+
     terrain = np.full((size, size), OUR_FOG, dtype=np.int64)
+    t_raw = p["terrain"]
+    for t in np.unique(t_raw[explored]).tolist():
+        at = explored & (t_raw == t)
+        if t not in TERRAIN_TO_OURS:
+            note(f"terrain_{t}", int(at.sum()))
+        terrain[at] = TERRAIN_TO_OURS.get(t, OUR_PLAIN)
+    road = (explored & (p["road"] > 0)).astype(np.int64)
+    terrain[village_mask] = OUR_VILLAGE
+    terrain[city_mask] = OUR_CITY
+
     resource = np.full((size, size), -1, dtype=np.int64)
     building = np.full((size, size), -1, dtype=np.int64)
-    city_grid = np.full((size, size), -1, dtype=np.int64)
-    unit_grid = np.zeros((size, size), dtype=np.int64)
-    road = np.zeros((size, size), dtype=np.int64)
+    rest = explored & ~village_mask  # villages carry nothing else (a tile-by-tile loop skips them)
+    resource[rest & (imp == IMPROVEMENT_RUIN)] = OUR_RESOURCE_KEYS["RUINS"]
+    other_imp = rest & (imp > 0) & (imp != IMPROVEMENT_CITY) & (imp != IMPROVEMENT_RUIN)
+    for v in np.unique(imp[other_imp]).tolist():
+        at = other_imp & (imp == v)
+        if v in IMPROVEMENT_TO_BUILDING:
+            building[at] = SUPPORTED_BUILDINGS.index(IMPROVEMENT_TO_BUILDING[v])
+        else:
+            note(f"improvement_{v}", int(at.sum()))
+    r_raw = p["resource"]
+    has_res = rest & (r_raw > 0) & (imp != IMPROVEMENT_RUIN)
+    for r in np.unique(r_raw[has_res]).tolist():
+        at = has_res & (r_raw == r)
+        name = RESOURCE_TO_OURS.get(r)
+        if name is None:
+            note(f"resource_{r}", int(at.sum()))
+        else:
+            resource[at] = OUR_RESOURCE_KEYS[name]
+
     cities: dict[str, dict] = {}
-    units: dict[str, dict] = {}
+    level_g, capital_g, pop_g, wall_g = p["improvement_level"], p["capital_of"], p["city_population"], p["city_wall"]
+    for x, y in zip(*np.nonzero(city_mask)):
+        x, y = int(x), int(y)
+        owner = int(owner_g[x, y])
+        level = max(1, int(level_g[x, y]))
+        capital = int(capital_g[x, y]) == owner
+        own = owner == me
+        pop = int(pop_g[x, y]) if own else 0
+        cities[str(city_id_at(x, y, size))] = {
+            "x": x, "y": y, "tribeID": side(owner), "level": level, "population": max(0, pop),
+            "population_need": level + 1, "production": level + (1 if capital else 0),
+            "isCapital": bool(capital), "hasWalls": int(wall_g[x, y]) == 1,
+            "units": [], "buildings": [], "bound": 1, "pointsWorth": 0,
+        }
 
-    for x in range(size):
-        for y in range(size):
-            if not explored[x, y]:
-                continue
-            t = int(p["terrain"][x, y])
-            if t not in TERRAIN_TO_OURS:
-                note(f"terrain_{t}")
-            terrain[x, y] = TERRAIN_TO_OURS.get(t, OUR_PLAIN)
-            road[x, y] = 1 if int(p["road"][x, y]) > 0 else 0
-            imp = int(p["improvement"][x, y])
-            if imp == IMPROVEMENT_CITY:
-                owner = int(p["owner"][x, y])
-                if not is_city(p, x, y):
-                    terrain[x, y] = OUR_VILLAGE
-                    continue
-                terrain[x, y] = OUR_CITY
-                level = max(1, int(p["improvement_level"][x, y]))
-                capital = int(p["capital_of"][x, y]) == owner
-                own = owner == me
-                pop = int(p["city_population"][x, y]) if own else 0
-                cities[str(city_id_at(x, y, size))] = {
-                    "x": x, "y": y, "tribeID": side(owner), "level": level, "population": max(0, pop),
-                    "population_need": level + 1, "production": level + (1 if capital else 0),
-                    "isCapital": bool(capital), "hasWalls": int(p["city_wall"][x, y]) == 1,
-                    "units": [], "buildings": [], "bound": 1, "pointsWorth": 0,
-                }
-            elif imp == IMPROVEMENT_RUIN:
-                resource[x, y] = OUR_RESOURCE_KEYS["RUINS"]
-            elif imp in IMPROVEMENT_TO_BUILDING:
-                building[x, y] = SUPPORTED_BUILDINGS.index(IMPROVEMENT_TO_BUILDING[imp])
-            elif imp > 0:
-                note(f"improvement_{imp}")
-            r = int(p["resource"][x, y])
-            if r > 0 and imp != IMPROVEMENT_RUIN:
-                name = RESOURCE_TO_OURS.get(r)
-                if name is None:
-                    note(f"resource_{r}")
-                else:
-                    resource[x, y] = OUR_RESOURCE_KEYS[name]
-
-    # Territory: each explored owned tile belongs to the city that rules it.
-    for x in range(size):
-        for y in range(size):
-            if not explored[x, y] or int(p["owner"][x, y]) <= 0:
-                continue
-            ruling = int(p["ruling_city"][x, y])
-            if ruling < 0:
-                continue
-            cx, cy = p.xy(ruling)
-            cid = city_id_at(cx, cy, size)
-            if str(cid) in cities:
-                city_grid[x, y] = cid
-            else:  # the ruling city's tile is unexplored: territory we cannot attribute
-                note("territory_without_city")
+    # Territory: each explored owned tile belongs to the city that rules it (city id = CITY_ID_BASE + its tile).
+    city_grid = np.full((size, size), -1, dtype=np.int64)
+    ruled = explored & (owner_g > 0) & (ruling_g >= 0)
+    if ruled.any():
+        known = np.zeros(size * size, dtype=bool)
+        for c in cities.values():
+            known[c["y"] * size + c["x"]] = True
+        ruler = np.where(ruled, ruling_g, 0)
+        attributed = ruled & known[ruler]
+        city_grid[attributed] = CITY_ID_BASE + ruling_g[attributed]
+        unattributed = int((ruled & ~attributed).sum())
+        if unattributed:  # the ruling city's tile is unexplored: territory we cannot attribute
+            note("territory_without_city", unattributed)
 
     kills = 0
-    for x in range(size):
-        for y in range(size):
-            kind = int(p["unit_kind"][x, y])
-            if not explored[x, y] or kind <= 0:
-                continue
-            owner = int(p["unit_owner"][x, y])
-            name = UNIT_TO_OURS.get(kind)
-            if name is None:
-                note(f"unit_{kind}")
-                name = "WARRIOR"
-            own = owner == me
-            uid = unit_id_at(x, y, size)
-            moved = own and int(p["unit_moved"][x, y]) == 1
-            attacked = own and int(p["unit_attacked"][x, y]) == 1
-            status = ("MOVED_AND_ATTACKED" if moved and attacked else "MOVED" if moved
-                      else "ATTACKED" if attacked else "FRESH")
-            home = int(p["unit_home"][x, y]) if own else -1
-            home_id = -1
-            if home >= 0:
-                hx, hy = p.xy(home)
-                home_city = cities.get(str(city_id_at(hx, hy, size)))
-                if home_city is not None and home_city["tribeID"] == 0:  # a captured home city is not ours
-                    home_id = city_id_at(hx, hy, size)
-                    cities[str(home_id)]["units"].append(uid)
-            k = max(0, int(p["unit_kills"][x, y]))
-            if own:
-                kills += k
-            units[str(uid)] = {
-                "x": x, "y": y, "tribeId": side(owner), "type": OUR_UNIT_KEYS[name],
-                "currentHP": max(1, int(p["unit_health"][x, y])), "maxHP": max_health(turn, p, x, y),
-                "isVeteran": int(p["unit_veteran"][x, y]) == 1,
-                "cityID": home_id, "kill": k, "status": status, "hidden": False,
-            }
-            unit_grid[x, y] = uid
+    units: dict[str, dict] = {}
+    unit_grid = np.zeros((size, size), dtype=np.int64)
+    kind_g, uowner_g = p["unit_kind"], p["unit_owner"]
+    moved_g, attacked_g, home_g = p["unit_moved"], p["unit_attacked"], p["unit_home"]
+    kills_g, health_g, vet_g = p["unit_kills"], p["unit_health"], p["unit_veteran"]
+    for x, y in zip(*np.nonzero(explored & (kind_g > 0))):
+        x, y = int(x), int(y)
+        kind = int(kind_g[x, y])
+        owner = int(uowner_g[x, y])
+        name = UNIT_TO_OURS.get(kind)
+        if name is None:
+            note(f"unit_{kind}")
+            name = "WARRIOR"
+        own = owner == me
+        uid = unit_id_at(x, y, size)
+        moved = own and int(moved_g[x, y]) == 1
+        attacked = own and int(attacked_g[x, y]) == 1
+        status = ("MOVED_AND_ATTACKED" if moved and attacked else "MOVED" if moved
+                  else "ATTACKED" if attacked else "FRESH")
+        home = int(home_g[x, y]) if own else -1
+        home_id = -1
+        if home >= 0:
+            hx, hy = p.xy(home)
+            home_city = cities.get(str(city_id_at(hx, hy, size)))
+            if home_city is not None and home_city["tribeID"] == 0:  # a captured home city is not ours
+                home_id = city_id_at(hx, hy, size)
+                cities[str(home_id)]["units"].append(uid)
+        k = max(0, int(kills_g[x, y]))
+        if own:
+            kills += k
+        units[str(uid)] = {
+            "x": x, "y": y, "tribeId": side(owner), "type": OUR_UNIT_KEYS[name],
+            "currentHP": max(1, int(health_g[x, y])), "maxHP": max_health(turn, p, x, y),
+            "isVeteran": int(vet_g[x, y]) == 1,
+            "cityID": home_id, "kill": k, "status": status, "hidden": False,
+        }
+        unit_grid[x, y] = uid
 
     researched = [False] * len(OUR_TECH_ORDER)
     for t in np.asarray(turn.tech).reshape(-1).tolist():
@@ -451,6 +491,8 @@ def translate(turn, turn_count: int = 0) -> Translation:
     hidden = _cap_owned_cities(obs)
     if hidden:
         note("owned_city_over_cap", len(hidden))
+    if not with_moves:
+        return Translation(obs=obs, legal=[], arena_index=[], unmapped={}, notes=notes)
     legal, arena_index, unmapped = translate_moves(turn, p, obs)
     if hidden:  # the policy cannot see these cities, so it is not offered their actions
         keep = [i for i, a in enumerate(legal) if a.get("city_id") not in hidden]
@@ -503,13 +545,14 @@ def translate_moves(turn, p: Planes, obs: dict) -> tuple[list[dict], list[int], 
     """Our legal-action dicts (Java PythonEnv format) for the arena moves we can express, and their move indices."""
     size = p.size
     kinds = _kind_names(turn)
-    moves = np.asarray(turn.moves)
+    moves = np.asarray(turn.moves).tolist()  # rows of Python ints: cheaper to index than numpy rows
+    cols = {n: i for i, n in enumerate(turn.names["move_fields"])}
     legal: list[dict] = []
     index: list[int] = []
     unmapped: dict[str, int] = {}
 
     def f(row, name):
-        return int(_field(turn, "move_fields", row, name))
+        return int(row[cols[name]])
 
     def skip(kind):
         unmapped[kind] = unmapped.get(kind, 0) + 1

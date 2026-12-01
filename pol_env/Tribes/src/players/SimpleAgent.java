@@ -53,7 +53,14 @@ public class SimpleAgent extends Agent {
     @Override
     public Action act(GameState gs, ElapsedCpuTimer ect) {
         //Gather all available actions:
-        ArrayList<Action> allActions = gs.getAllAvailableActions();
+        return actAmong(gs, gs.getAllAvailableActions());
+    }
+
+    /**
+     * act() restricted to the given candidate actions (same scoring and tie-breaking; act() passes every available
+     * action). Lets SimpleAgent play inside a smaller action space, e.g. the combat learner's.
+     */
+    public Action actAmong(GameState gs, java.util.List<Action> allActions) {
         int nActions = allActions.size();
         //Initially pick a random action so that at least that can be returned
         //Action bestAction = allActions.get(m_rnd.nextInt(nActions));
