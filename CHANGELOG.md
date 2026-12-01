@@ -25,6 +25,250 @@ All notable changes to this project are documented in this file.
 - Smoke: 1,024 steps on polybots-engine with `--async-update --trim-legal-padding` and the 4M league as anchor and
   init (anchor KL 0.081 → 0.065, coefficient 1.0 → 0).
 - `test_learner_speed`, `test_teacher_kickstart`, `test_ppo_experiment_options`, `test_polybots_env` pass.
+## [Eval-Arena_Open_Table-105] - (2026-11-30)
+
+### Problem
+- PolyBot Arena's open table ("Free tribe choice, any board size, any map type") lists only bots that accept the
+  `open` tribe rule (polybots-arena 0.3.0, protocol 3: each bot picks its tribe), every board size and every map
+  type. The adapter accepted only 11x11 dryland under drawn tribes, and the 0.2.0 client it was written for is now
+  refused by the server.
+
+### Scope (tools/arena_bot.py only; no environment, network or training change)
+- CLI defaults: every size (11-30), every map type (1-6), tribe rule `open`. The bot refuses to start with a
+  polybots-arena older than 0.3.0.
+- Tribe: `pick_tribe` answers the arena's pick with Bardur (then Imperius, Xin-xi, Oumaji): the learner's tribe in
+  every training game, and the riders 8M checkpoint's best or near-best in its head-to-heads.
+- Boards above 11x11: `SizedPolicy` runs the composed spatial network on an n x n board. Its weights are
+  size-independent: the spatial reshape, the coordinate-to-tile lookup and the action-type table are redone for
+  n. For each size there is one more wrapper, reset on a plain n x n level and checked to differ from the
+  checkpoint's interface in geometry only, with up to 4,096 legal moves. Other architectures leave larger boards
+  to the heuristic.
+- More than 9 of our own cities (the observation's slots): the policy sees and is offered the capital, then
+  the highest-level cities. Below 90 s of clock left in a game, the heuristic plays. The per-turn move cap scales
+  with the board's area.
+- `ADAPTER_VERSION` is `arena_adapter_v4`.
+
+### Validation
+- `tools/tests/test_arena_bot.py`: 41 tests pass, with `POLYVISION_RUN_JAVA_TESTS=1` too. `SizedPolicy` matches
+  the agent on 11x11; 14x14 and 30x30 turns encode and play; the city cap, tribe pick, low-time fallback and
+  turn cap are tested. Offline against the installed polybots_arena 0.3.0, main's hello passes the server's
+  parser and a pick is answered with Bardur.
+- Riders 8M checkpoint on 11x11: the same move as v3 on all 2,878 compared recorded turns.
+- Local engine_fast 0.2.0 games against the scripted rush bot (diagnostic):
+  - One game per size and map type (36, cut at 1,500 moves): no encoding error, no stall.
+  - Full games, two per size for dryland, continents and water world: 18 wins, 18 draws, no losses. All 12
+    dryland games are wins; the draws are on the water maps (no naval rules in our engine).
+  - The heuristic-only bot drew all 36 of the same games.
+  - Speed: 5-8 ms per move at 11x11, up to 38 ms at 30x30, at most 326 s of thinking in a 10,000-move 30x30
+    game.
+## [Fix-Polybots_Golden_After_Kevinz-107] - (2026-11-30)
+
+### Problem
+- Since #44 (Kevinz bot opponent, CHANGELOG 106), `tools/tests/test_polybots_speed.py` GoldenTraceTest failed on
+  main for both interfaces from the first step: `want 2436451aa7785ae1df04, got fe13aed4325b4712e85e` (default).
+- Cause: `PolybotsCombatEnv._start_game` added `polybots_opponent` to every game's `episode_info`, which is part of
+  the info returned at reset. Observation, reward and legal features were unchanged, but the info was not, and the
+  golden traces hash every info entry.
+
+### Fix
+- `polybots_opponent` is set only for games against kevinz917's bot (where it names the bot). Every other game's info
+  is what it was before #44 again.
+
+### Validation
+- With a fresh JDK 11 build and `POLYVISION_RUN_JAVA_TESTS=1`, GoldenTraceTest passes for both interfaces, with the
+  goldens unchanged.
+- Also passing: `test_polybots_speed`, `test_kevinz_bot` (server tests on), `test_arena_bot`, `test_polybots_env`,
+  `test_evaluate_polybots` (99 tests), and core CI.
+
+## [Phase2-Combat_Polyfish_Opponent-103] - (2026-11-20)
+
+### Problem
+- The 4M seat-swap league model beats SimpleAgent, MCTS and RHEA in every game (CHANGELOG 102), so none of them
+  measures progress any more, and all three play alike. We need an opponent with a different, stronger style.
+
+### Scope (combat opponents only; default training, evaluation and Phase 1 unchanged; no contract bump)
+- New `players.heuristics.PolyfishScorer` + `players.PolyfishAgent`: a Java port of the hand-written move scorer
+  `score_move` (polyfish-rs/src/ai/scoring.rs, research.rs, army.rs) of HenBOMB/polyfish (Apache-2.0, commit
+  5ee3497; credited and the changes listed in both file headers; the repo has no third-party-notices file).
+  - Same priority bands as polyfish: city level-up rewards 200+ (by reward type), capture 100.1 (city) / 100 (ruin,
+    Tribes EXAMINE) / 99.8 (village), step onto the enemy capital 99 / an enemy city 96, kill 75, damage > 5 HP 50,
+    chip 30 (+15 on each when the target is on/next to our territory or a village/ruin), suicide attack 1, end turn 0.
+    Kill/suicide use Tribes' own damage formula (`AttackCommand.computeAttackResults`, retaliation rules included).
+  - Steps: 35 + 43 onto a village/ruin + 6 x regional openness (unexplored share of the 7x7 window) + resources
+    next to the destination on unowned ground (x openness, capped) + 4 per newly revealed tile (Tribes vision) +
+    20/up to 12 for approaching the nearest explored village/ruin + up to 6 pull to the centre.
+  - Summons: -10 on turns 0-1; 15, +15 if a visible enemy is within 3 tiles of one of our cities, army size vs city
+    count (+8 / -15), unit value x 10 (polyfish's table, mapped onto Tribes units), +15 for the super unit, screen /
+    ranged / mobility composition bonuses. Build/harvest 22 with polyfish's adjacency, clustering, road-connection
+    and level-up terms; research 8-18 from polyfish's tech-utility table (+5 when a unit stands on a village);
+    abilities (veteran 35, recover by HP and defence bonus, convert 20, clear forest, disband -50, destroy -10, ...).
+  - Turn: greedy argmax after every action (polyfish's greedy teacher at temperature threshold 0), seeded tie-break.
+    Polyfish never chooses EndTurn while another move exists; here the turn ends when no action scores above 0, so it
+    does not disband units, destroy buildings or buy units on turns 0-1 (all below 0 in polyfish too).
+  - Dropped (no Tribes rule or counterpart): Perfection-mode temple timing and Park preference, lighthouses, Market,
+    Scout skill vision (Tribes' own +1 for mountains, battleships and cloaks is used), Explode/Swarm/FreezeArea,
+    Starfish, the opening book, the hidden-resource terrain proxy (Tribes shows every resource on explored tiles),
+    Resign. Tribes diplomacy actions score -1 (never played); boat upgrades and heal-others score 10 (generic ability).
+  - Fog: it reads only explored tiles (the tribe's obs grid), and as an opponent it plays its own fogged view.
+- Java, `PythonEnv`: `setOpponentAgent("polyfish", seed)`. New `playsOwnView()` (MCTS, RHEA, polyfish): those turns
+  go through `playSearchOpponentTurn` (102): player ids set, a fresh `gs.copy(tribe)` per action with seeded copies,
+  100-action cap and infeasible-action counters. `setSearchOpponentFullInformation` also applies to polyfish.
+  `opponentConfigJson()` describes it. SimpleAgent, MCTS and RHEA are unchanged.
+- `tools/evaluate_combat.py --opponent polyfish` (ids `..._combat_eval_validation_polyfish_...`; canonical = the usual
+  rule and the fogged view; `--opponent-budget` refused for it, `--opponent-full-information` allowed). New
+  optional diagnostic policy `polyfish_agent`: the port plays our seat among the learner's legal actions, like
+  `simple_agent`. `cluster/eval_combat_farmshare.sbatch`: `OPPONENT=polyfish`.
+- League (`combat_selfplay.py`, only with `POLYVISION_COMBAT_LEAGUE=1`): `POLYVISION_COMBAT_LEAGUE_SCRIPTED=polyfish`
+  adds it as a fixed opponent, picked in `POLYVISION_COMBAT_LEAGUE_SCRIPTED_PROB` of games (default 0.25, drawn
+  first; SimpleAgent and the snapshots share the rest as before). Logged as `combat_league_opponent=polyfish`,
+  `end_raw/win_vs_polyfish`, and kept out of the PFSP snapshot weights. Unset (default), the league draws the
+  same random numbers as before. `cluster/combat_selfplay_v2.env`: `LEAGUE_SCRIPTED`, `LEAGUE_SCRIPTED_PROB`.
+- Builds on the MCTS/RHEA opponents (CHANGELOG 102), which come in the same pull request.
+
+### Validation (all diagnostics, NOT canonical: first 10 eval_validation maps x 5 repeats, seed 42, Mac)
+- Wins of each policy in our seat (tribe 0), out of 50:
+
+  | Our seat                    | vs SimpleAgent | vs Polyfish |
+  |-----------------------------|----------------|-------------|
+  | league 4M, ppo_argmax       | 50 (0 lost)    | 48 (2 lost) |
+  | league 4M, ppo_sampled      | -              | 46 (1 lost) |
+  | random_legal                | 1 (8 lost)     | 1 (38 lost) |
+  | simple_agent (SimpleAgent)  | 19 (4 lost)    | 8 (25 lost) |
+  | polyfish_agent (the port)   | 34 (1 lost)    | 11 (22 lost)|
+
+  Polyfish is clearly stronger than SimpleAgent: in our seat it wins 34/50 against SimpleAgent where SimpleAgent
+  wins 19/50, and as the opponent it beats SimpleAgent-in-our-seat 25 times to 8 (SimpleAgent: 4 to 19). It is the
+  first opponent the 4M model loses to (ppo_argmax on maps 030004 and 030005). simple_agent vs SimpleAgent = 19/50,
+  the same as in 102 (reproducible).
+- Speed (Mac, one process): the model's games against polyfish 0.23 s (4.3 games/s; 0.18 s vs SimpleAgent), random
+  0.12 s; polyfish_agent games are longer (more timeouts), about 1.3-2.1 s. No forced end turns or infeasible
+  actions in any game.
+- `tests/java/players/PolyfishAgentTest.java` (via `tools/tests/test_combat_polyfish_opponent.py`): captures the
+  enemy capital rather than killing; kills a 1-HP warrior rather than chipping a defender (75 > 30/50); steps onto
+  the enemy capital (99) before killing; ends the turn with nothing to do; an enemy on an unexplored tile is no
+  summon threat. Passes on all 50 training maps. Python: labels and canonical rule, budget refused, league share,
+  unchanged default stream, stats; live engine: reproducible games on the fogged view, league games in both seats,
+  evaluator smoke. `tools/run_core_ci_checks.py` passes, as do the live `_seat_swap` and `_search_opponents` tests.
+- Fixed-seed trajectory hashes (`tools/hash_env_trajectory.py --steps 3000 --seed 7`) identical between
+  `origin/main` (49e3097) and this branch, for Phase 1 and for default combat: no default run changes.
+
+## [Phase2-Combat_Eval_MCTS_RHEA_Opponents-102] - (2026-11-18)
+
+### Problem
+- The 4M seat-swap league model beats SimpleAgent in 600/600 canonical games, so the combat evaluation no longer
+  measures progress. The engine ships MCTS (`players/mcts`) and RHEA (`players/rhea`), but
+  `PythonEnv.setOpponentAgent` only knew `simple`, `random` and `donothing`.
+
+### Scope (evaluation only; training, Phase 1 and the default SimpleAgent evaluation unchanged)
+- Java, `PythonEnv`:
+  - `setOpponentAgent("mcts"|"rhea", seed)` builds them as `Run.getAgent` does with `tournament.json`: DIFF
+    heuristic, budget `STOP_FMCALLS` with the engine default of 2000 forward-model calls per move (reproducible,
+    independent of node speed; `setSearchOpponentBudget(n)`), search depth 20, MCTS without rollouts and with
+    `PRIORITIZE_ROOT`, RHEA population 1. Agent seeded with the episode seed.
+  - Their turns go through a new `playSearchOpponentTurn`, which plays them the way `core.game.Game` does:
+    player ids set (PythonEnv never set them, so a search would have evaluated tribe 0's position), and each
+    action chosen on a fresh copy of the state: `gs.copy(tribe)` by default, the fogged view (unseen tiles are FOG,
+    unseen enemy units and cities removed). `setSearchOpponentFullInformation(true)` gives the full state instead
+    (a privileged, harder setting; diagnostic only). For comparison, SimpleAgent is handed the live, unfogged state,
+    as it always has been. A turn ends when no unit or city has an action left. After 100 actions it is ended for
+    the bot (counted in `getSearchForcedEndTurns`). An action that is not feasible in the real state becomes
+    END_TURN (counted in `getSearchInfeasibleActions`). Both counts were 0 in every game below.
+  - Reproducibility: `GameState.copy` used an unseeded `new Random()` for every copy, and moves, pushes and
+    exploring draw from it, so a search could play differently on the same seed. `GameState.setCopyRandomSource`
+    (package-private) seeds every copy, and copies of copies, from one source. PythonEnv sets it only on the
+    search opponent's view, so the live game and every other copy are unchanged. Same seed → identical games
+    (tested).
+  - `opponentConfigJson()` describes the opponent (agent, heuristic, budget, visibility, seeding) for configs.
+- `SimpleAgent.actAmong(gs, candidates)`: `act()` restricted to a candidate list (`act` now calls it with every
+  available action; same scoring and RNG use, tested equal).
+- `tools/evaluate_combat.py`: `--opponent {simple,mcts,rhea}` (default simple), `--opponent-budget`,
+  `--opponent-full-information`. The opponent goes into the evaluation id (`..._combat_eval_validation_mcts_canonical`,
+  `_rhea_b500_full_...` for non-default settings; a custom `--evaluation-id` must contain it), into config and summary
+  (`opponent_type`, `opponent_config`), and into every episode (`opponent`, and for search opponents the forced-end
+  and infeasible counts). Canonical against MCTS/RHEA = the usual rule (120 maps, 5 repeats, seed 42, three
+  policies) plus the default budget and the fogged view. With `--opponent simple` ids, schedules and outcomes are
+  as before.
+- New optional, non-canonical policy `simple_agent`: SimpleAgent plays our seat, choosing among the learner's legal
+  actions (no tech research or diplomacy, as for our models). It shows how strong an opponent is.
+- `tools/compare_combat_evals.py` refuses to pair evaluations against different opponents (type, budget or
+  visibility); evaluations written before this change count as SimpleAgent.
+- `cluster/eval_combat_farmshare.sbatch`: `OPPONENT=simple|mcts|rhea`, optional `OPPONENT_BUDGET`.
+
+### Cost (Mac, M-series, one process per run, 2026-11-18)
+- About 15 µs per forward-model call: 2000 calls ≈ 30 ms per move. Seconds per game, league model (ppo_argmax /
+  ppo_sampled / random_legal): SimpleAgent 0.21 / 0.19 / 0.24, MCTS 0.38 / 0.41 / 1.36, RHEA 0.56 / 0.49 / 2.23.
+  The model wins by turn ~8, so its games are short. A canonical MCTS or RHEA evaluation (1800 games) takes about
+  20-30 minutes on the Mac. Budget 20000 is about 10x slower per opponent move.
+
+### Validation (all diagnostics, NOT canonical: first 10 eval_validation maps, seed 42)
+- 5 repeats per map, default budget, fogged. Win rates of each policy (tribe 0) against the opponent:
+
+  | Our seat                        | vs SimpleAgent | vs MCTS | vs RHEA |
+  |---------------------------------|----------------|---------|---------|
+  | league 4M, ppo_argmax           | 50/50          | 50/50   | 50/50   |
+  | league 4M, ppo_sampled          | 49/50          | 50/50   | 50/50   |
+  | random_legal                    | 1/50           | 2/50    | 1/50    |
+  | simple_agent (SimpleAgent)      | 19/50          | 20/50   | 27/50   |
+
+  Losses of random_legal: 8/50 vs SimpleAgent, 2/50 vs MCTS, 0/50 vs RHEA.
+- 2 repeats per map, ppo_argmax / simple_agent: MCTS budget 20000 20/20 / 9/20, RHEA budget 20000 20/20 / 15/20,
+  MCTS full information 20/20 / 5/20, RHEA full information 20/20 / 9/20.
+- So with the 20-turn CAPITALS setup, MCTS and RHEA are not stronger than SimpleAgent. SimpleAgent in our seat wins
+  as often or more often against them, and random play loses less to them. A 10x budget or full information does
+  not change that. Their DIFF heuristic scores the whole position (score, units, cities), not the capital race.
+- `tools/tests/test_combat_search_opponents.py`: id labels, the canonical rule, compare refusing different
+  opponents (legacy configs pair as SimpleAgent); live engine: MCTS and RHEA finish games with no forced or
+  infeasible moves and reproduce the same game from the same seed; SimpleAgent unchanged; `actAmong` = `act`.
+  `tools/run_core_ci_checks.py` passes, and so do the live-engine `test_combat_eval`, `_seat_swap`, `_h2h` and
+  `_integration` tests.
+## [Phase2-Kevinz_Bot_Opponent-106] - (2026-11-30)
+
+### Scope (combat only, opt-in: `--engine kevinz` / `POLYVISION_POLYBOTS_ENGINE_MODULE=tools.kevinz_bot.engine`)
+- New `tools/kevinz_bot/`. It plays kevinz917/superhuman-polytopia-bot's bots (Apache-2.0: champion, hero-1v1,
+  plato) against ours, on their Rust engine (the game's rules 2.17.3 = version 123, Bardur only, 11/14/18).
+  - `engine.py` presents one game as an `engine_fast.Batch`, so `arena_bot.translate`, `polybots_env.py` and the
+    scripted bots run on it unchanged. Its views come from their own fog-of-war observation; attack previews come
+    from playing each attack on a copy of the game.
+  - `server.py` runs only in their virtualenv and plays whole turns with their code: the raw argmax policy, or
+    their Studio's search (16 candidates, 64 replies, determinized).
+  - `client.py` (`KevinzClient`, `KevinzSeat`) replays those turns on our authoritative game.
+  - Their code and weights are read from a local clone at run time and never committed.
+- `tools/evaluate_polybots.py`:
+  - `--engine kevinz` and `--size`
+  - `kevinz:BOT[+search]` opponents, and `--learner kevinz:BOT` (their bot as the evaluated side, e.g. vs rush on
+    14×14)
+  - `--max-turns` overrides the game's turn limit, while the encoder keeps the checkpoint's horizon
+  - `--max-rounds` sets their engine's own round cap
+  - on their engine, rows also record the true end state: cities, scores, capitals held, rounds
+- `polybots_env.py`:
+  - `POLYVISION_POLYBOTS_OPPONENT=kevinz:BOT` makes their frozen bot the fixed opponent (an exploiter run)
+  - with the league, `POLYVISION_COMBAT_LEAGUE_SCRIPTED=kevinz:BOT` and `POLYVISION_COMBAT_LEAGUE_SCRIPTED_PROB`
+    (default 0.25) put it in that share of games instead of a snapshot; logged as `combat_end_raw_win_vs_kevinz`
+- Contract: checkpoints trained on their engine get `+kevinz_r123_v1` (instead of `+polybots_r124_v1`) in
+  `phase1_environment_version`. `checkpoint_origin` accepts the Tribes checkpoint and either engine's, and reports
+  which one. Observation and action layouts are unchanged.
+- `ppo.py` only prints which engine it trains on. The Tribes default and Phase 1 are untouched.
+- New `THIRD_PARTY_NOTICES.md` and `docs/kevinz-bot.md`: setup, audit, their observation, actions and rules, the
+  choice of shared game, 123 vs 124 (same rule data), techniques they report, results.
+
+### Validation
+- `tools/tests/test_kevinz_bot.py`:
+  - pure: view and catalog widths, spec parsing
+  - engine: rush games translate every turn, no fog leak, the attack previews' kill flags match the engine
+  - server, opt-in: the champion plays legal turns with no replans
+- Existing `test_polybots_env` (plus kevinz marker tests), `test_evaluate_polybots`, `test_arena_bot`, and core CI
+  (`tools/run_core_ci_checks.py`, JDK 11).
+- 2,048-step PPO smoke run against the frozen champion (`--init-from` the 4M checkpoint) trained and saved. It
+  needed `--old-logprob-recompute-tol 1e-4`; the default 1e-5 tripped on 6.6e-5 float noise.
+- Diagnostic matches (not canonical) are in `outputs/evaluations/kevinz_diag_*` and docs/kevinz-bot.md.
+- Checkpoints with another interface (Kevin's riders 8M: `+unit_status_v1`, extra actions, wrapper rules off) play on
+  their engine through main's adapter v3 and `checkpoint_interface`. The shim emits burn forest as a Build of
+  improvement 11 and the Destroy tile as the target, as polybots-engine does.
+- `cluster/kevinz_exploiter.sh`: exploiter runs against the frozen champion, with 25% league snapshots by default
+  (interface from the checkpoint's version; a fresh critic warmed up; old-logprob tolerance 1e-3). Main's marker
+  placement (before `+wrapper_rules_off_`) now applies to either engine's marker. First run: no gain against the champion and −18 points against rush (docs/experiments.md).
+- Results: riders 8M 0/100 vs the raw champion and 0/50 vs it with search; 4M league 1/100 and 0/50; the champion
+  beats rush 100% on 11×11 and 14×14.
 
 ## [Phase2-Polybots_Cloud_Learner-104] - (2026-11-30)
 

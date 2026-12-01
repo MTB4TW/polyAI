@@ -19,8 +19,8 @@ the opponents change, and the conditions are drawn by the arena.
 
 1. Register the bot in the PolyBots Discord: `/arena register name: <bot-name>`. The arena's Discord bot replies
    privately with a token. Keep it out of every file, commit and log.
-2. Install the client (Python 3.11+): `pip install git+https://github.com/polybots-dev/polybots-arena`
-   (into the repo's `.venv`).
+2. Install the client (Python 3.11+), version 0.3.0 or later (protocol 3; the arena refuses older clients):
+   `.venv/bin/pip install -U git+https://github.com/polybots-dev/polybots-arena`.
 3. Build the engine once (`.venv/bin/python local/playground.py build`, with JDK 11 on `PATH`). The bot starts the
    JVM at start-up for the wrapper's catalog and settings; it does not use it during games.
 4. Run, with both checkpoint files side by side:
@@ -28,15 +28,18 @@ the opponents change, and the conditions are drawn by the arena.
 ```bash
 export POLYBOTS_ARENA_TOKEN=...   # paste it in the shell only
 .venv/bin/python tools/arena_bot.py --model-path runs/riders8m/riders_final_4m.cleanrl_model \
-    --version riders8m-a1 --record arena_turns_riders8m-a1/
+    --version riders8m-open1 --record arena_turns_riders8m-open1/
 ```
+
+- The defaults put the bot on the **open table** ("Free tribe choice, any board size, any map type"): it
+  accepts the `open` tribe rule, every board size (11, 14, 16, 18, 20, 30) and every map type (1-6). The arena
+  lists a version on a table only if it accepts everything the table covers, so narrowing `--sizes` or `--maps`
+  takes it off that table. `--tribe-rules open mirror random` also enters the drawn-tribe tables.
+- Under the open rule the bot picks Bardur (`pick_tribe`, next section).
 
 - The adapter follows the checkpoint's `.action_interface.json`, as `tools/evaluate_combat.py` does (next
   section). Both interfaces in use work: the 4M league checkpoint and Kevin's riders 8M one.
 
-- `--sizes 11` and `--maps 1` (dryland) are the defaults: all our combat training maps are 11x11 Drylands, and the
-  adapter refuses any other size. `--maps 1 2 6` adds lakes and pangea. The tribe rule cannot narrow tribes
-  (only `mirror` or `random`), so every tribe can come up.
 - `--version` is the label on the arena table. What a version accepts is fixed once it has played, and a new
   label starts a fresh rating: change it whenever the checkpoint, the adapter or the accepted conditions change.
 - `--record DIR` saves every turn (all arrays, the names, our choice) as `.npz`; `arena_bot.load_turn` reads them
@@ -45,7 +48,61 @@ export POLYBOTS_ARENA_TOKEN=...   # paste it in the shell only
 - The bot prints a per-game summary when it stops: policy moves, heuristic moves, deferred village captures, the
   arena moves it could not express by kind, and the ids it did not recognise (`unit_N`, `tech_N`, `tribe_N`...).
 - Stop with Ctrl-C between matches. A bot gone for over 60 seconds forfeits its game.
-- Thinking time: about 5 ms per move on a Mac CPU and 1.4 s start-up, far inside the 10-minute bank.
+- Thinking time (Mac CPU, local engine_fast games): 5-8 ms per move at 11x11, 10-20 ms at 14-20, 28-42 ms at 30x30,
+  slowest single move 0.5 s; start-up 1.4 s, plus about 1 s the first time each larger size comes up. The clock
+  gives 10 minutes plus 0.5 s per move, so the bank grows. Below 90 s left in a game the heuristic plays every
+  move (about 1 ms), so the bot cannot lose on time. A turn ends after 200 of our moves at 11x11, scaled by the
+  board's area (1,487 at 30x30).
+
+## The open table: tribe, board sizes, map types
+
+**Tribe.** Under the open rule each bot picks its tribe for a match (`choose(pick)`, 30 s, not on the clock) and
+plays it in both games, once in each seat. `pick_tribe` takes the first offered of Bardur, Imperius, Xin-xi,
+Oumaji (`TRIBE_PREFERENCE`). Bardur is the learner's tribe in every training game; the seat-swap league added the
+other three as the second seat. In the riders 8M checkpoint's head-to-heads, Bardur won more often than the
+other three in every comparison but one: against the 12M league model the win rates were Imperius 71%, Xin-xi
+66%, Bardur 65%, Oumaji 35%; against the riders sweep runs, Bardur about 36%, Imperius about 25%, Xin-xi about
+20%, Oumaji about 16%. Bardur always moved first in those games, which helps it, so this is a choice and not a
+measurement. The four special tribes are never picked: our engine does not have them.
+
+**Board sizes above 11.** The riders network (`spatial_resnet_composed`) can run on any board: its weights are
+3x3 convolutions pooled to one embedding, an embedding per action type, and per-tile features read from the
+convolution grid at an action's tiles. No layer depends on the board size. Only three things in
+`SpatialResNetAgent` assume 11x11: the reshape of the spatial planes, the tile a normalised coordinate falls on,
+and the action-type table of the catalog. `SizedPolicy` redoes those three for n; on 11x11 it gives the agent's
+own logits (tested). Our wrapper is size-general too: for each board size the bot builds one more wrapper, reset
+on a plain n x n level with the checkpoint's settings, and checks that it differs from the checkpoint's interface
+only in geometry. The scalars stay 161; the spatial planes grow to 59 x n x n. On a large board the bot can own
+more than the 9 cities our observation has slots for: the capital, then the highest-level cities stay visible
+(ties: nearest the capital), and the actions of the others are not offered. A turn with more than 4,096 legal
+moves is played by the heuristic. Other architectures play only 11x11, and the heuristic plays every larger
+board.
+
+**How weak it is there.** The checkpoint never saw a board above 11x11, a game past turn 20, water to cross, or
+an opponent other than SimpleAgent and our own league. Expect it to be weak on large boards and much weaker on
+water maps. What we measured locally (engine_fast 0.2.0, against the scripted rush bot of
+`pol_env/Tribes/py/polybots_env.py`, which itself never beat even our heuristic-only bot; diagnostics):
+| Board | Dryland | Continents | Water world | Mean ms per move | Most thinking in one game |
+|---|---|---|---|---|---|
+| 11 | 2 wins | 1 win, 1 draw | 1 win, 1 draw | 5-8 | 22 s |
+| 14 | 2 wins | 2 draws | 2 draws | 12-15 | 54 s |
+| 16 | 2 wins | 2 draws | 1 win, 1 draw | 12-23 | 79 s |
+| 18 | 2 wins | 1 win, 1 draw | 1 win, 1 draw | 13-19 | 104 s |
+| 20 | 2 wins | 1 win, 1 draw | 2 draws | 14-22 | 105 s |
+| 30 | 2 wins | 2 draws | 2 draws | 19-38 | 326 s |
+
+Two full games per cell (one in each seat, to the arena's move limit, Bardur against Imperius or Xin-xi): 18 wins,
+18 draws, no losses in 36. The heuristic-only bot drew all 36 of the same games. On dryland the network wins at
+every size, up to 113 turns at 30x30. On water it mostly cannot reach the enemy. A separate run of one game per
+size and map type (36 games, all six types, opponents including the special tribes, cut at 1,500 moves) had no
+encoding error, and the heuristic played no move except the last EndMatch. The rush bot is a weak opponent, and
+the open table's leaders are far stronger, so these numbers only show that the bot plays sensibly on every board.
+They are not a strength estimate. Expect few wins outside 11x11 dryland.
+
+**Map types and water.** Our engine has no 2.8 naval rules: the arena's boats are shown as warriors, and
+Disembark and Upgrade are never offered, so a unit that embarks stays at sea. On continents, archipelago and
+water world the bot mostly cannot reach the enemy and plays out the move limit (a draw). It never stalls: every
+turn offers EndTurn, a turn that cannot be encoded is played by the heuristic, and the turn cap ends a loop.
 
 ## Checkpoint interfaces
 
@@ -169,8 +226,8 @@ whose rules equal 2.15 (2.16-2.18 have no balance changes). What is left:
 
 | Gap | Arena | Our training | Effect |
 |---|---|---|---|
-| Board size | 11, 14, 16, 18, 20, 30 | 11 only (the network's input is 11x11) | only 11x11 accepted; the 11x11 table only |
-| Map type | 6 types | Drylands only | dryland accepted by default; water maps need naval play we lack |
+| Board size | 11, 14, 16, 18, 20, 30 | 11 only | all accepted; larger boards run the same network on the larger grid (`SizedPolicy`), untrained there |
+| Map type | 6 types | Drylands only | all accepted; water maps need naval play we lack (mostly draws) |
 | Map generator | the game's own | Tribes `GenerateLevelCli` | different city spacing, terrain mix, village counts |
 | Tribes | 16, drawn by the arena | us Bardur, opponent Imperius, Xin-xi or Oumaji (seat swap: we play those too) | 12 of 16 tribes exist in our engine; Aquarion, Elyrion, Polaris and Cymanti do not (their terrain, units and abilities are unknown to the policy). In the first 215 arena games we were given one of them in 60 (28%), Aquarion alone in 27 |
 | Starting stars and capitals | per tribe (2.14.0) | per tribe under 2.15 rules | matches for the tribes we have |
@@ -234,4 +291,8 @@ village capture, recording and the CLI. With `POLYVISION_RUN_JAVA_TESTS=1` it al
 through the real wrapper, and checks that the bot's encoding path gives exactly the env's observation, legal ids
 and features on the env's own states: 25 states with the default interface, and 150 with the riders 8M
 interface (built from `tools/tests/data/riders8m_action_interface.json`, which needs no weights). Real
-recorded previews pin the attack outcome and the battle port. Nothing connects to the arena.
+recorded previews pin the attack outcome and the battle port. For the open table it also checks the tribe pick,
+the low-time fallback, the city cap, `SizedPolicy` against the agent on 11x11, encoding and playing 14x14 and
+30x30 turns, and (offline, against the installed polybots_arena) that main's hello passes the server's own
+parser with every size, map type and the open rule, and that a pick is answered with Bardur. Nothing connects
+to the arena.

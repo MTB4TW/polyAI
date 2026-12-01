@@ -372,6 +372,71 @@ class AttackOutcome(unittest.TestCase):
         self.assertEqual(units[str(ab.unit_id_at(4, 1, N))]["maxHP"], 10)   # a rider, from the rule data
 
 
+def sized_turn(n):
+    """An n x n arena turn, all explored field: our capital and warrior, theirs, a few moves."""
+    planes = {name: np.zeros((n, n), dtype=np.int16) for name in TILE_PLANES}
+    planes["explored"][:] = 1
+    planes["terrain"][:] = 3
+    planes["ruling_city"][:] = -1
+    planes["unit_home"][:] = -1
+
+    def city(x, y, owner):
+        planes["improvement"][y, x], planes["improvement_level"][y, x] = ab.IMPROVEMENT_CITY, 1
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                planes["owner"][y + dy, x + dx], planes["ruling_city"][y + dy, x + dx] = owner, y * n + x
+        planes["capital_of"][y, x] = owner
+        planes["city_population"][y, x] = 0
+
+    def unit(x, y, owner, home):
+        planes["unit_kind"][y, x], planes["unit_owner"][y, x], planes["unit_health"][y, x] = 2, owner, 10
+        planes["unit_home"][y, x] = home
+
+    city(2, 2, ME)
+    city(n - 3, n - 3, THEM)
+    unit(3, 3, ME, 2 * n + 2)
+    unit(4, 4, THEM, -1)
+    k = lambda x, y: y * n + x
+    moves = [move("EndTurn"), move("Move", k(3, 3), k(3, 4)), move("Attack", k(3, 3), k(4, 4)),
+             move("Train", k(2, 2), -1, 2, 2), move("Research", -1, -1, 1, 5)]
+    players = np.full((4, 4), -1, dtype=np.int64)
+    players[0], players[1] = [ME, 4, 0, 100], [THEM, 7, 0, 100]
+    return SimpleNamespace(
+        game=f"g{n}", seat=0, size=n, time_left=600.0, income=2, names=NAMES,
+        tiles=np.stack([planes[name].reshape(-1) for name in TILE_PLANES]),
+        scalars=np.array([ME, 3, 7], dtype=np.int32), players=players, tech=np.array([0], dtype=np.int16),
+        moves=np.array(moves, dtype=np.int32), previews=np.zeros((len(moves), 4), dtype=np.int16),
+        defence=np.full(n * n, -1, dtype=np.int16), max_health=np.full(n * n, -1, dtype=np.int16))
+
+
+class OwnedCityCap(unittest.TestCase):
+    def test_at_most_nine_of_our_cities_are_shown_and_offered(self):
+        n = 20
+        turn = sized_turn(n)
+        tiles = turn.tiles.reshape(len(TILE_PLANES), n, n)
+        ix = {name: TILE_PLANES.index(name) for name in TILE_PLANES}
+        extra = [(x, y) for y in (6, 10, 14) for x in (2, 6, 10, 14)][:11]  # 11 more cities of ours: 12 in all
+        moves = list(turn.moves)
+        for i, (x, y) in enumerate(extra):
+            tiles[ix["improvement"], y, x] = ab.IMPROVEMENT_CITY
+            tiles[ix["improvement_level"], y, x] = 3 if i == 10 else 1
+            tiles[ix["owner"], y, x], tiles[ix["ruling_city"], y, x] = ME, y * n + x
+            moves.append(move("Train", y * n + x, -1, 2, 2))
+        turn.tiles, turn.moves = tiles.reshape(len(TILE_PLANES), -1), np.array(moves, dtype=np.int32)
+        tr = ab.translate(turn)
+        mine = {int(k): c for k, c in tr.obs["city"].items() if c["tribeID"] == 0}
+        self.assertEqual(len(mine), ab.MAX_OWNED_CITIES)
+        self.assertIn(ab.city_id_at(2, 2, n), mine)                     # the capital
+        self.assertIn(ab.city_id_at(*extra[10], n), mine)               # the level-3 city
+        self.assertEqual(tr.notes["owned_city_over_cap"], 3)
+        spawns = {a["city_id"] for a in tr.legal if a["type"] == "SPAWN"}
+        self.assertTrue(spawns <= set(mine))
+        self.assertEqual(len(spawns), ab.MAX_OWNED_CITIES)
+        self.assertEqual([a["idx"] for a in tr.legal], list(range(len(tr.legal))))
+        flat = {v for row in tr.obs["board"]["cityID"] for v in row}
+        self.assertTrue(all(v in mine or v == -1 or str(v) in tr.obs["city"] for v in flat))
+
+
 # The game's ids (rule data v28), pinned: a change here must be checked against the game's rule data.
 PINNED_TECHS = {"riding": 1, "freespirit": 2, "chivalry": 3, "roads": 4, "trade": 5, "organization": 6,
                 "shields": 7, "farming": 8, "construction": 9, "fishing": 10, "aquatism": 12, "sailing": 13,
@@ -501,14 +566,55 @@ class Bot(unittest.TestCase):
             self.assertEqual((back.chosen, back.source, back.size), (3, "heuristic", N))
             self.assertEqual(ab.translate(back).arena_index, ab.translate(scenario()).arena_index)
 
-    def test_cli_refuses_other_sizes_and_needs_a_model(self):
+    def test_cli_accepts_what_the_open_table_needs_and_needs_a_model(self):
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
-                ab.parse_args(["--version", "v1", "--model-path", "x", "--sizes", "11", "14"])
+                ab.parse_args(["--version", "v1", "--model-path", "x", "--sizes", "11", "12"])  # not an arena size
             with self.assertRaises(SystemExit):
                 ab.parse_args(["--version", "v1"])
         args = ab.parse_args(["--version", "v1", "--heuristic-only"])
-        self.assertEqual((args.sizes, args.maps), ([11], [1]))
+        # The open table lists a bot only if it accepts the open tribe rule, every size and every map type.
+        self.assertEqual((args.sizes, args.maps, args.tribe_rules),
+                         ([11, 14, 16, 18, 20, 30], [1, 2, 3, 4, 5, 6], ["open"]))
+
+    def test_tribe_pick(self):
+        self.assertEqual(ab.pick_tribe(SimpleNamespace(tribes=list(range(2, 18)))), 4)   # Bardur
+        self.assertEqual(ab.pick_tribe(SimpleNamespace(tribes=[3, 13, 7])), 7)          # then Imperius
+        self.assertEqual(ab.pick_tribe(SimpleNamespace(tribes=[16, 17])), 16)           # none we trained: the first
+
+    def test_low_time_and_the_turn_cap_scale(self):
+        bot = ab.ArenaBot(lambda *a: self.fail("the policy must not be asked"), log=self.fail)
+        turn = scenario()
+        turn.time_left = ab.LOW_TIME_SECONDS - 1
+        self.assertEqual(bot.decide(turn), ab.heuristic_move(turn))
+        self.assertEqual(bot.games["g1"].low_time_moves, 1)
+        self.assertEqual((ab.turn_cap(11), ab.turn_cap(30)), (200, int(200 * (30 / 11) ** 2)))
+
+    def test_main_hands_the_arena_client_an_open_table_hello_and_our_tribe_pick(self):
+        """Offline, against the installed polybots_arena (0.3.0+): main's call builds a hello the server's own parser
+        takes, accepting every size, map type and the open tribe rule, and the pick answer names Bardur."""
+        try:
+            from polybots_arena import client, protocol
+        except ImportError:
+            self.skipTest("polybots_arena is not installed")
+        if int(getattr(protocol, "VERSION", 0)) < 3:
+            self.skipTest("polybots_arena older than 0.3.0")
+        calls = []
+
+        def fake_play(decide, url, token, version, games=1, **options):
+            calls.append(client.Client(decide, url, token, version, games, **options))
+
+        token = "t" * 20  # a well-formed fake: nothing connects
+        with unittest.mock.patch.dict(os.environ, {ab.TOKEN_ENV_VAR: token}), \
+                unittest.mock.patch.object(client, "play", fake_play), contextlib.redirect_stdout(io.StringIO()):
+            ab.main(["--version", "riders8m-open1", "--heuristic-only"])
+        hello = protocol.parse_hello(json.dumps(calls[0].entry))
+        self.assertEqual(protocol.accepts(hello), {"sizes": list(protocol.SIZES), "maps": sorted(protocol.MAPS),
+                                                   "tribe_rules": ["open"]})
+        pick = {"type": "pick", "match": "m1", "size": 16, "map": 4, "mode": 4, "tribes": list(protocol.TRIBES),
+                "opponent": ["someone", "v1"], "time": 30.0}
+        answer = protocol.parse_tribe(calls[0].pick(pick))
+        self.assertEqual((answer["match"], answer["tribe"], protocol.TRIBES[answer["tribe"]]), ("m1", 4, "bardur"))
 
     def test_token_comes_only_from_the_environment(self):
         env = {k: v for k, v in os.environ.items() if k != ab.TOKEN_ENV_VAR}
@@ -646,6 +752,68 @@ class EncodeRidersInterface(EnvParity, unittest.TestCase):
             u["currentHP"] = 1
         self.assertFalse(np.array_equal(self.encoder.encode(plain.obs, plain.legal, 3)[0], plain_vec))
 
+
+
+def random_composed_agent(meta, wrapper):
+    """The riders checkpoint's network with untrained weights (no weights file needed)."""
+    from py_rl.cleanrl.cleanrl.agent_factory import make_agent
+
+    adapter = SimpleNamespace(single_observation_space=wrapper.observation_space, single_action_space=wrapper.action_space)
+    return make_agent(adapter, network_arch=meta["network_arch"], actor_mode=meta["actor_mode"],
+                      max_legal_actions=int(meta["max_legal_actions"]),
+                      legal_action_feature_dim=int(meta["legal_action_feature_dim"])).eval()
+
+
+@unittest.skipUnless(os.environ.get("POLYVISION_RUN_JAVA_TESTS") == "1", "requires the local Java gateway")
+class LargerBoards(unittest.TestCase):
+    """The riders interface on boards above 11x11, with the riders network's architecture (untrained weights)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import torch
+
+        torch.manual_seed(0)
+        saved = dict(os.environ)
+        cls.addClassCleanup(lambda: (os.environ.clear(), os.environ.update(saved)))
+        cls.meta = json.loads(RIDERS_INTERFACE.read_text())
+        cls.encoder = ab.PolicyEncoder(None, agent=UniformAgent(), meta=cls.meta)
+        cls.addClassCleanup(cls.encoder.close)
+        cls.encoder.agent = random_composed_agent(cls.meta, cls.encoder.wrapper)
+
+    def test_sized_policy_is_the_agent_on_11x11(self):
+        import torch
+
+        tr = ab.translate(scenario(), turn_count=3)
+        vec, ids, valid, feats, _ = self.encoder.encode(tr.obs, tr.legal, 3)
+        own = self.encoder.logits(11, vec, ids, valid, feats)
+        sized = ab.SizedPolicy(self.encoder.agent, 11, int(self.encoder.wrapper.action_space.n),
+                               self.encoder.extra_actions, torch.device("cpu"))
+        with torch.inference_mode():
+            out = sized.logits(torch.as_tensor(vec).reshape(1, -1), torch.as_tensor(ids, dtype=torch.long).reshape(1, -1),
+                               torch.as_tensor(valid).reshape(1, -1), torch.as_tensor(feats).unsqueeze(0))[0].numpy()
+        out = out[valid] - np.log(np.exp(out[valid].astype(np.float64)).sum())  # Categorical normalises its logits
+        np.testing.assert_allclose(out, own[valid], rtol=0, atol=1e-5)
+        self.assertEqual(int(np.argmax(out)), int(np.argmax(own[valid])))
+
+    def test_larger_boards_encode_and_play(self):
+        for n in (14, 30):
+            self.assertTrue(self.encoder.supports_size(n))
+            tr = ab.translate(sized_turn(n), turn_count=3)
+            vec, ids, valid, feats, id_to_raw = self.encoder.encode(tr.obs, tr.legal, 3)
+            w = self.encoder.wrapper_for(n)
+            self.assertEqual(vec.shape, w.observation_space.shape)
+            c = self.encoder.agent.spatial_channels
+            self.assertEqual(vec.shape[0] - c * n * n, self.encoder.wrapper.observation_space.shape[0] - c * 121)
+            offered = {tr.legal[id_to_raw[int(g)]]["type"] for g in ids[valid]}
+            self.assertTrue({"END_TURN", "MOVE", "ATTACK", "SPAWN", "RESEARCH_TECH"} <= offered, offered)
+            logits = self.encoder.logits(n, vec, ids, valid, feats)
+            self.assertTrue(np.isfinite(logits[valid]).all())
+            self.assertIn(self.encoder.choose(tr.obs, tr.legal, 3), range(len(tr.legal)))
+
+    def test_other_architectures_leave_larger_boards_to_the_heuristic(self):
+        enc = SimpleNamespace(meta={"network_arch": "mlp"}, agent=None)
+        self.assertTrue(ab.PolicyEncoder.supports_size(enc, 11))
+        self.assertFalse(ab.PolicyEncoder.supports_size(enc, 14))
 
 if __name__ == "__main__":
     unittest.main()

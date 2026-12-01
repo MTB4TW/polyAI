@@ -16,6 +16,13 @@ Writes outputs/evaluations/<id>/: config.json, episodes.jsonl, summary.json (and
 
 These are diagnostics, not canonical results (CLAUDE.md rule 2): the canonical pool is the Tribes validation pool.
 Label them "polybots diagnostic" wherever they are reported. There is no test pool here.
+
+`--engine kevinz` plays the same schedule on kevinz917/superhuman-polytopia-bot's engine (the game's rules 2.17.3 =
+version 123, Bardur only, tools/kevinz_bot) instead, and adds their bots as players: `kevinz:champion`,
+`kevinz:champion+search` (their Studio's turn search), `kevinz:hero-1v1`, `kevinz:plato`, as opponents or as the
+evaluated side (`--learner kevinz:...` in place of --model-path, which also allows 14x14 with --size 14). Games end
+when a side has no city left (their rules) or at the turn limit (--max-turns, each side's own turns). Label these
+"kevinz diagnostic". See docs/kevinz-bot.md.
 """
 
 from __future__ import annotations
@@ -78,7 +85,9 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
     tribes = [g.learner_tribe, g.opponent_tribe] if g.seat == 1 else [g.opponent_tribe, g.learner_tribe]
     game.reset(g.seed, tribes, g.map, mode, action_limit)
     for seat_policy in (learner, opponent):
-        if hasattr(seat_policy, "reset"):
+        if hasattr(seat_policy, "move_game"):
+            seat_policy.reset(g.seed * 2 + g.seat)
+        elif hasattr(seat_policy, "reset"):
             seat_policy.reset()
     this_turn = 0
     last_state = None
@@ -91,6 +100,8 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
             last_state = pe.combat_state_from_views(turn, game.other_turn(), game.kills)
         if this_turn >= max_decisions_per_turn:
             index = pe.end_turn_index(turn)
+        elif hasattr(learner if mover == g.seat else opponent, "move_game"):  # their bot (tools/kevinz_bot)
+            index = (learner if mover == g.seat else opponent).move_game(game)
         elif mover == g.seat:
             index = learner.move(turn, game.turns_ended[mover])
         elif hasattr(opponent, "move"):
@@ -116,7 +127,21 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
            "enemy_cities": int(last_state["tribes"]["1"]["cities"]) if last_state else None,
            "stop_reason": game.reason()[:200] if outcome == "stopped" else "",
            "duration_seconds": round(time.perf_counter() - started, 3)}
-    if hasattr(learner, "counts"):
+    b = game.batch
+    if hasattr(b, "capitals_held"):  # their engine: the true end state (not just the learner's view)
+        held = b.capitals_held()
+        cities = b.city_counts()
+        scores = b.scores()
+        row.update({"rounds": int(b.turn_number()), "true_cities_ours": int(cities[g.seat - 1]),
+                    "true_cities_theirs": int(cities[other - 1]), "score_ours": int(scores[g.seat - 1]),
+                    "score_theirs": int(scores[other - 1]),
+                    "holds_enemy_capital": int(held.get(other) == g.seat),
+                    "lost_own_capital": int(held.get(g.seat) == other)})
+    for side, seat_policy in (("learner", learner), ("opponent", opponent)):
+        if hasattr(seat_policy, "move_game"):
+            row.update({f"{side}_kevinz_{k}": int(v) for k, v in seat_policy.counts.items()})
+            seat_policy.counts = {k: 0 for k in seat_policy.counts}
+    if hasattr(learner, "counts") and not hasattr(learner, "move_game"):
         row.update({f"learner_{k}_moves": int(v) for k, v in learner.counts.items()})
         for k in learner.counts:
             learner.counts[k] = 0
@@ -156,6 +181,16 @@ def paired(rows, baseline_rows) -> dict:
     return out
 
 
+def make_kevinz_seat(spec: str, size: int, max_rounds: int):
+    """`kevinz:champion[+search][:lanes=N:replies=N:sample]`: one of their bots on its own policy server."""
+    from tools.kevinz_bot.client import KevinzClient, KevinzSeat, parse_spec
+
+    opts = parse_spec(spec.split(":", 1)[1])
+    client = KevinzClient(opts.pop("bot"), size=size, search=opts.pop("search"), max_turns=max_rounds,
+                          lanes=opts.get("lanes"), replies=opts.get("replies"), sample=bool(opts.get("sample")))
+    return KevinzSeat(client)
+
+
 def make_opponent(spec: str, encoder, game_seed: int, sampled: bool = False):
     if spec in pe.SCRIPTED:
         rng = np.random.default_rng(game_seed)
@@ -169,9 +204,17 @@ def make_opponent(spec: str, encoder, game_seed: int, sampled: bool = False):
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("--model-path", type=Path, required=True, help="X.cleanrl_model (its sidecar beside it)")
+    p.add_argument("--model-path", type=Path, default=None, help="X.cleanrl_model (its sidecar beside it)")
+    p.add_argument("--learner", default=None, help="instead of --model-path, with --engine kevinz: kevinz:BOT[+search]")
     p.add_argument("--opponents", nargs="+", default=["rush", "heuristic"],
-                   help="rush | heuristic | random | snapshot:PATH (each plays every seed in both seats)")
+                   help="rush | heuristic | random | snapshot:PATH | kevinz:BOT[+search] (--engine kevinz) "
+                        "(each plays every seed in both seats)")
+    p.add_argument("--engine", choices=["polybots", "kevinz"], default="polybots",
+                   help="polybots-engine (rules 124) or kevinz917's engine-rs (rules 123, Bardur only)")
+    p.add_argument("--size", type=int, default=11, help="board size (our checkpoints: 11 only)")
+    p.add_argument("--max-turns", type=int, default=None,
+                   help="each side's turn limit (default: the checkpoint's training horizon, 20; kevinz learner: 30)")
+    p.add_argument("--max-rounds", type=int, default=200, help="--engine kevinz: their engine's own round cap")
     p.add_argument("--seeds", type=int, default=100, help="map seeds 1..N")
     p.add_argument("--seats", type=int, nargs="+", default=[1, 2], choices=[1, 2])
     p.add_argument("--map", type=int, default=1, choices=sorted(pe.MAP_PRESETS), help="map preset (1 drylands)")
@@ -184,7 +227,16 @@ def parse_args(argv=None):
     p.add_argument("--output-root", type=Path, default=REPO_ROOT / "outputs/evaluations")
     p.add_argument("--baseline", type=Path, default=None, help="an earlier polybots evaluation folder to pair with")
     p.add_argument("--device", default="cpu")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if (args.model_path is None) == (args.learner is None):
+        p.error("give exactly one of --model-path and --learner")
+    if args.learner is not None and (args.engine != "kevinz" or not args.learner.startswith("kevinz:")):
+        p.error("--learner takes kevinz:BOT and needs --engine kevinz")
+    if any(o.startswith("kevinz:") for o in args.opponents) and args.engine != "kevinz":
+        p.error("kevinz:BOT opponents need --engine kevinz")
+    if args.model_path is not None and args.size != 11:
+        p.error("our checkpoints are 11x11")
+    return args
 
 
 def main(argv=None):
@@ -192,34 +244,51 @@ def main(argv=None):
     from pol_env.Tribes.py.environment_contract import read_checkpoint_metadata
     from tools.evaluate_combat import clear_training_only_environment, environment_settings
 
-    rules_path = os.environ.get(pe.RULES_ENV_VAR) or None  # None: the rules engine_fast carries (0.2.0+)
-    model = args.model_path.resolve()
-    meta = read_checkpoint_metadata(str(model))
-    rules, max_turns, max_legal = environment_settings(meta, "polytopia_2_15", 20)
+    kevinz = args.engine == "kevinz"
+    if kevinz:
+        os.environ["POLYVISION_POLYBOTS_ENGINE_MODULE"] = "tools.kevinz_bot.engine"
+        os.environ["KEVINZ_BOT_MAX_ROUNDS"] = str(args.max_rounds)
+    rules_path = None if kevinz else (os.environ.get(pe.RULES_ENV_VAR) or None)  # None: engine_fast's own rules
+    model = args.model_path.resolve() if args.model_path else None
+    meta = read_checkpoint_metadata(str(model)) if model else None
+    rules, max_turns, max_legal = environment_settings(meta, "polytopia_2_15", 20) if meta else (None, 30, None)
+    horizon = max_turns  # the encoder's turn horizon is part of the checkpoint's contract; the game limit is not
+    if args.max_turns is not None:
+        max_turns = int(args.max_turns)
     removed = clear_training_only_environment(os.environ)
     os.environ.update({"POLYVISION_PHASE": "2", "POLYVISION_COMBAT_MODE": "1", "POLYVISION_FOG_MEMORY": "0"})
     ef = pe.import_engine()
-    id_changes = pe.use_rule_ids(rules_path) if args.ids == "rules" else {}
-    encoder = pe.WrapperEncoder(pe.start_tribes_wrapper(rules=rules, max_turns=max_turns, max_legal_actions=max_legal,
-                                                          meta=meta))
-    learner_snap = pe.load_snapshot(str(model), encoder)
-    learner_snap.deterministic = args.policy == "argmax"
-    learner = pe.PolicySeat(encoder.copy(), learner_snap.act)
-    origin = pe.checkpoint_origin(meta, encoder.metadata(actor_mode=meta["actor_mode"],
-                                                        max_legal_actions=meta["max_legal_actions"]))
-    game = pe.EngineGame(pe.make_batch(ef, 11, rules=rules_path), ef)
-    games = schedule(args.opponents, range(1, args.seeds + 1), tuple(args.seats), args.map)
-    eval_id = args.eval_id or f"polybots_{model.stem}_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+    id_changes = pe.use_rule_ids(rules_path) if args.ids == "rules" and not kevinz else {}
+    needs_encoder = model is not None or any(o.startswith("snapshot:") for o in args.opponents)
+    encoder = (pe.WrapperEncoder(pe.start_tribes_wrapper(rules=rules, max_turns=horizon, max_legal_actions=max_legal,
+                                                           meta=meta))
+               if needs_encoder else None)
+    if model is not None:
+        learner_snap = pe.load_snapshot(str(model), encoder)
+        learner_snap.deterministic = args.policy == "argmax"
+        learner = pe.PolicySeat(encoder.copy(), learner_snap.act)
+        origin = pe.checkpoint_origin(meta, encoder.metadata(actor_mode=meta["actor_mode"],
+                                                            max_legal_actions=meta["max_legal_actions"]))
+    else:
+        learner_snap, origin = None, "kevinz"
+        learner = make_kevinz_seat(args.learner, args.size, args.max_rounds)
+    game = pe.EngineGame(pe.make_batch(ef, args.size, rules=rules_path), ef)
+    tribes = dict(learner_tribe=4, opponent_tribes=(4,)) if kevinz else {}  # their engine: Bardur only
+    games = schedule(args.opponents, range(1, args.seeds + 1), tuple(args.seats), args.map, **tribes)
+    stem = model.stem if model else args.learner.replace(":", "_").replace("+", "_")
+    eval_id = args.eval_id or f"{args.engine}_{stem}_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     out_dir = args.output_root / eval_id
     out_dir.mkdir(parents=True, exist_ok=False)
-    config = {"schema_version": SCHEMA_VERSION, "label": "polybots diagnostic (not canonical)",
-              "model_path": str(model), "checkpoint_origin": origin,
-              "checkpoint_environment_version": meta.get("phase1_environment_version"),
-              "environment_version": encoder.metadata()["phase1_environment_version"],
-              "engine_rules_version": pe.ENGINE_RULES_VERSION, "adapter_version": pe.ab.ADAPTER_VERSION,
+    config = {"schema_version": SCHEMA_VERSION, "label": f"{args.engine} diagnostic (not canonical)",
+              "engine": args.engine, "size": args.size, "max_rounds": args.max_rounds if kevinz else None,
+              "model_path": str(model) if model else None, "learner": args.learner, "checkpoint_origin": origin,
+              "checkpoint_environment_version": meta.get("phase1_environment_version") if meta else None,
+              "environment_version": encoder.metadata()["phase1_environment_version"] if encoder else None,
+              "engine_rules_version": ef.RULES if kevinz else pe.ENGINE_RULES_VERSION,
+              "adapter_version": pe.ab.ADAPTER_VERSION,
               "opponents": args.opponents, "seeds": [1, args.seeds], "seats": args.seats, "map": args.map,
-              "policy": args.policy, "seed": args.seed, "max_turns": max_turns, "ids": args.ids,
-              "id_changes_from_rule_data": id_changes, "removed_training_settings": removed,
+              "policy": args.policy, "seed": args.seed, "max_turns": max_turns, "encoder_horizon": horizon, "ids": args.ids,
+              "id_changes_from_rule_data": id_changes, "interface": pe.checkpoint_interface(meta) if meta else {}, "removed_training_settings": removed,
               "started": datetime.now(timezone.utc).isoformat()}
     (out_dir / "config.json").write_text(json.dumps(config, indent=2, sort_keys=True, default=str) + "\n")
     rows, opponents = [], {}
@@ -228,12 +297,16 @@ def main(argv=None):
             if g.opponent.startswith("snapshot:") and g.opponent not in opponents:
                 snap = make_opponent(g.opponent, encoder, g.seed, args.opponent_sampled)
                 opponents[g.opponent] = (snap, pe.PolicySeat(encoder.copy(), snap.act))
+            if g.opponent.startswith("kevinz:") and g.opponent not in opponents:
+                opponents[g.opponent] = (None, make_kevinz_seat(g.opponent, args.size, args.max_rounds))
             if g.opponent in opponents:
                 snap, opp = opponents[g.opponent]
-                snap.reseed(args.seed * 100_003 + g.index)
+                if snap is not None:
+                    snap.reseed(args.seed * 100_003 + g.index)
             else:
                 opp = make_opponent(g.opponent, encoder, g.seed)
-            learner_snap.reseed(args.seed * 1_000_003 + g.index)
+            if learner_snap is not None:
+                learner_snap.reseed(args.seed * 1_000_003 + g.index)
             row = play_game(game, g, learner, opp, max_turns)
             rows.append(row)
             fh.write(json.dumps(row, sort_keys=True) + "\n")
@@ -250,7 +323,11 @@ def main(argv=None):
         print(json.dumps(pair, indent=2))
     print(json.dumps(summary, indent=2))
     print(f"wrote {out_dir}")
-    encoder.wrapper.close()
+    for seat_policy in [learner] + [o for _, o in opponents.values()]:
+        if hasattr(seat_policy, "client"):
+            seat_policy.client.close()
+    if encoder is not None:
+        encoder.wrapper.close()
 
 
 if __name__ == "__main__":
