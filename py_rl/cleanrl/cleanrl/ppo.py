@@ -499,7 +499,55 @@ class SPSProfiler:
         return out
 
 
+# Combat on polybots-engine (POLYVISION_ENGINE=polybots): gym.make loads the env's module itself in each worker.
+POLYBOTS_ENV_ID = "PolybotsCombat-v0"
+
+
+def _gym_make_id(env_id):
+    return f"pol_env.Tribes.py.polybots_env:{POLYBOTS_ENV_ID}" if env_id == POLYBOTS_ENV_ID else env_id
+
+
+def _polybots_interface_from_init(args):
+    """POLYVISION_ENGINE=polybots with --init-from: the env takes the init checkpoint's interface (unit status, the
+    wrapper rules it trained without, its extra actions), set before any worker starts its wrapper. On Tribes these
+    stay whatever the environment says, as before."""
+    if not args.init_from or str(os.environ.get("POLYVISION_ENGINE", "") or "").strip().lower() != "polybots":
+        return None
+    from pol_env.Tribes.py.environment_contract import read_checkpoint_metadata
+    from pol_env.Tribes.py.polybots_env import use_checkpoint_interface
+
+    return use_checkpoint_interface(read_checkpoint_metadata(args.init_from), source="--init-from checkpoint")
+
+
+def _configure_polybots_engine(args):
+    """POLYVISION_ENGINE=polybots: train combat on polybots-engine (pol_env/Tribes/py/polybots_env.py) instead of
+    the Tribes engine. Tribes stays the default; nothing changes unless the variable is set."""
+    if str(os.environ.get("POLYVISION_ENGINE", "") or "").strip().lower() in ("", "tribes"):
+        return False
+    from pol_env.Tribes.py.polybots_env import combat_mode_enabled, polybots_enabled
+
+    if not polybots_enabled():
+        return False
+    if not combat_mode_enabled():
+        raise SystemExit("POLYVISION_ENGINE=polybots is combat-only: set POLYVISION_COMBAT_MODE=1 / POLYVISION_PHASE=2")
+    if args.actor_mode == "dense_debug":
+        raise SystemExit("POLYVISION_ENGINE=polybots supports --actor-mode legal_only and legal_features")
+    if args.teacher:
+        raise SystemExit("--teacher searches the Tribes engine's game; it is not available with POLYVISION_ENGINE=polybots")
+    if args.capture_video:
+        raise SystemExit("--capture-video is not available with POLYVISION_ENGINE=polybots")
+    args.env_id = POLYBOTS_ENV_ID
+    if args.validate_action_interface:
+        # The validator samples the Tribes engine's own states; the polybots env encodes with the same wrapper code.
+        print("[POLYBOTS] skipping --validate-action-interface (it validates the Tribes engine)")
+        args.validate_action_interface = False
+    print(f"[POLYBOTS] combat on polybots-engine (rules version 124): env {POLYBOTS_ENV_ID}")
+    return True
+
+
 def make_env(env_id, idx, capture_video, run_name, startup_jitter_min_s=0.1, startup_jitter_max_s=2.0):
+    env_id = _gym_make_id(env_id)
+
     def thunk():
         # Spread out JVM launches to avoid a process-creation boot storm.
         startup_delay = random.uniform(startup_jitter_min_s, startup_jitter_max_s)
@@ -1615,6 +1663,7 @@ if __name__ == "__main__":
         raise RuntimeError("--max-legal-actions must be > 0.")
     if int(args.legal_action_feature_dim) <= 0:
         raise RuntimeError("--legal-action-feature-dim must be > 0.")
+    _polybots_interface_from_init(args)
     from pol_env.Tribes.py.environment_contract import UNIT_STATUS_ACTION_FEATURES, resolve_unit_status
     if resolve_unit_status() and int(args.legal_action_feature_dim) == int(TribesGymWrapper.ACTION_FEATURE_DIM):
         # POLYVISION_UNIT_STATUS=1 appends the attack-outcome features (environment_contract.UNIT_STATUS_ACTION_FEATURES).
@@ -1624,6 +1673,7 @@ if __name__ == "__main__":
         raise RuntimeError("--step-diagnostics-log-every must be > 0.")
     os.environ.setdefault("POLYVISION_SOLO_NO_OPPONENT_MODE", "1")
     os.environ["POLYVISION_MAX_LEGAL_ACTIONS"] = str(int(args.max_legal_actions))
+    _configure_polybots_engine(args)
     args.batch_size = int(args.num_envs * args.num_steps)
     args.minibatch_size = int(args.batch_size // args.num_minibatches)
     args.num_iterations = args.total_timesteps // args.batch_size
@@ -3103,7 +3153,7 @@ if __name__ == "__main__":
         log_scalar("losses/value_std", float(np.std(y_pred)), global_step)
         log_scalar("losses/return_std", float(np.std(y_true)), global_step)
         if privileged_critic is not None:
-            # Critic health (CHANGELOG 071): feature spread, tanh saturation, grad norm, return statistics.
+            # Critic health (CHANGELOG 080): feature spread, tanh saturation, grad norm, return statistics.
             pc_diag = privileged_critic.diagnostics(b_priv_obs[: min(4096, b_priv_obs.shape[0])])
             for k, v in pc_diag.items():
                 log_scalar(f"privileged_critic/{k}", v, global_step)
