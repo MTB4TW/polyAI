@@ -18,6 +18,14 @@
 #   EVAL_ID=20261114_NAME_combat_eval_validation_canonical \
 #   sbatch cluster/eval_combat_farmshare.sbatch
 #
+# Against the engine's MCTS or RHEA instead of SimpleAgent (2000 forward-model calls per move, fogged view; the
+# evaluation id must name the opponent, and only same-opponent evaluations are paired):
+#   MODEL_PATH=... OPPONENT=mcts EVAL_ID=20261118_NAME_combat_eval_validation_mcts_canonical \
+#   sbatch cluster/eval_combat_farmshare.sbatch
+# OPPONENT_BUDGET=N (forward-model calls per move) gives a non-canonical diagnostic. 06:00 covers all three
+# opponents (measured on a Mac, 2026-11-18: about 1-2.5 s per game against MCTS/RHEA, 1800 games).
+# OPPONENT=polyfish: the greedy port of HenBOMB/polyfish's move scorer (fogged view, no budget).
+#
 # The held-out eval_test pool is refused here on purpose; run it by hand with --confirm-test, and only when a
 # person asks. No partition is set, so SLURM uses the cluster default; override with -p.
 # ==============================================================================
@@ -50,6 +58,15 @@ source .venv/bin/activate
 export PYTHONUNBUFFERED="1"
 
 EVAL_ARGS=(--model-path "$MODEL_PATH" --pool eval_validation --repeats-per-map 5 --seed 42)
+OPPONENT="${OPPONENT:-simple}"
+case "$OPPONENT" in
+    simple|mcts|rhea|polyfish) ;;
+    *) echo "OPPONENT must be simple, mcts, rhea or polyfish (got $OPPONENT)" >&2; exit 1 ;;
+esac
+EVAL_ARGS+=(--opponent "$OPPONENT")
+if [ -n "${OPPONENT_BUDGET:-}" ]; then
+    EVAL_ARGS+=(--opponent-budget "$OPPONENT_BUDGET")
+fi
 if [ -n "${EVAL_ID:-}" ]; then
     EVAL_ARGS+=(--evaluation-id "$EVAL_ID")
 fi

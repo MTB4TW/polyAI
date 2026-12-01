@@ -6,6 +6,7 @@
 Both evaluations must use the same pool manifest, seed and replicate count, so they played the same games
 (map and episode seed). Reports candidate minus baseline for win, loss and timeout rates with bootstrap CIs over
 maps. Different rule sets are allowed but flagged: the maps and opponent seeds match, the games do not.
+Evaluations against different opponents (SimpleAgent, MCTS, RHEA, or another search budget/visibility) are refused.
 """
 
 from __future__ import annotations
@@ -29,17 +30,27 @@ def load(folder: Path):
     return config, per_map_rates(episodes)
 
 
+def opponent_of(config: dict) -> dict:
+    """What the evaluation played against. Evaluations from before `--opponent` existed played SimpleAgent."""
+    oc = config.get("opponent_config") or {}
+    return {"type": config.get("opponent_type", "simple"), "budget": oc.get("budget"),
+            "full_information": oc.get("full_information")}
+
+
 def compare(baseline: Path, candidate: Path, policy: str) -> dict:
     base_cfg, base_rates = load(baseline)
     cand_cfg, cand_rates = load(candidate)
     for key in ("pool", "manifest_sha256", "evaluation_seed", "repeats_per_map", "max_turns"):
         if base_cfg.get(key) != cand_cfg.get(key):
             raise SystemExit(f"Not pairable: {key} differs ({base_cfg.get(key)!r} vs {cand_cfg.get(key)!r})")
+    if opponent_of(base_cfg) != opponent_of(cand_cfg):
+        raise SystemExit(f"Not pairable: different opponents ({opponent_of(base_cfg)} vs {opponent_of(cand_cfg)})")
     if policy not in base_rates or policy not in cand_rates:
         raise SystemExit(f"Policy {policy!r} missing from one of the evaluations")
     seed = int(base_cfg["evaluation_seed"])
     return {
         "baseline": str(baseline), "candidate": str(candidate), "policy": policy,
+        "opponent": opponent_of(base_cfg),
         "same_rules": base_cfg.get("rules") == cand_cfg.get("rules"),
         "rules": {"baseline": base_cfg.get("rules"), "candidate": cand_cfg.get("rules")},
         "differences": {k: paired_difference(cand_rates[policy], base_rates[policy], k, seed) for k in OUTCOMES},
