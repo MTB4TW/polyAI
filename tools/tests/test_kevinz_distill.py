@@ -139,3 +139,26 @@ class RidersInterfaceNetworkTest(unittest.TestCase):
         obs = torch.zeros(2, int(meta["observation_dim"]))
         self.assertEqual(agent.encode_state(obs, return_grid=True)[0].shape[0], 2)
         self.assertIsNone(critic)
+
+
+class PairAfterTheFactTest(unittest.TestCase):
+    def test_pairs_two_folders(self):
+        import json
+        import tempfile
+        from tools import pair_polybots_evals
+
+        def write(folder, wins):
+            folder.mkdir()
+            with open(folder / "episodes.jsonl", "w") as fh:
+                for seed, win in enumerate(wins, 1):
+                    fh.write(json.dumps({"opponent": "kevinz:champion", "seed": seed, "seat": 1, "map": 1,
+                                         "win": win}) + "\n")
+
+        with tempfile.TemporaryDirectory() as d:
+            cand, base = Path(d) / "cand", Path(d) / "base"
+            write(cand, [1, 1, 0, 0])
+            write(base, [0, 1, 0, 0])
+            out = pair_polybots_evals.main([str(cand), str(base)])["by_opponent"]["kevinz:champion"]
+            self.assertEqual((out["games"], out["candidate_only_wins"], out["baseline_only_wins"]), (4, 1, 0))
+            self.assertAlmostEqual(out["difference"], 0.25)
+            self.assertTrue((cand / "paired.json").is_file())

@@ -257,6 +257,38 @@ Planned: two students on the riders interface (fresh, and initialised from the r
 round with the better one. 200-seed champion diagnostics of riders 8M, `d332k_sp` and Devin's Azure run 1 final
 (`polybots_az_cpu_oumaji_s1`) are queued, to pair everything on the same 400 games.
 
+**Jobs submitted 2026-12-01 (Kevin's Farmshare account, worktree `.claude/worktrees/distill`), and how to finish:**
+
+| Job | What | Writes |
+|---|---|---|
+| 2049994 (array 100–131) | champion self-play data, riders interface | `runs/distill_data/riders_selfplay/` |
+| 2050045 / 2050046 (after 2049994) | students `riders_sp_fresh` / `riders_sp_riders_init`, 6 epochs | `runs/distill/riders_sp_*.cleanrl_model` |
+| 2050051 / 2050052 (after each student) | 200-seed champion + rush diagnostic of each student | `outputs/evaluations/kevinz_diag_distill_riders_sp_*_vs_champion_raw_11_s200` |
+| 2050004 / 2050011 / 2050012 | the same for riders 8M, `d332k_sp`, Azure run 1's final | `outputs/evaluations/kevinz_diag_{riders8m,distill_d332k_sp,polybots_az_cpu_oumaji_s1}_vs_champion_raw_11_s200` |
+
+1. Check every job finished (`sacct -u kevlai -S 2026-12-01 -X -o jobid,jobname,state,elapsed | grep kz_`); logs in
+   `logs/`. If a generation task failed, the students still train on the shards that exist (`afterany`).
+2. `python tools/kevinz_distill/summarize.py runs/distill_data/riders_selfplay`: positions, unexpressed mass.
+3. Pair on the same games, after the fact: `python tools/pair_polybots_evals.py CANDIDATE BASELINE`, with each
+   student and run 1 against riders 8M and against `d332k_sp`, and each student against run 1.
+4. Commit the evaluation folders (CLAUDE.md rule 3), add `outputs/experiments/distill_riders_sp_*.json` and a
+   results table here and in `docs/experiments.md` (label: kevinz diagnostic, not canonical).
+5. Upload the better student: `python tools/wandb_checkpoint.py --entity polyai-stanford upload ...` (all three
+   files: model, sidecar, privileged critic).
+6. DAgger round with it (the champion labels the positions the student reaches), then retrain on both:
+
+   ```bash
+   INTERFACE=runs/init/riders_final_4m.cleanrl_model OUT=runs/distill_data/riders_dagger1 GAMES=50 \
+       ARGS="--mode student --student runs/distill/riders_sp_BEST.cleanrl_model --student-sampled" \
+       sbatch -A operator --array=200-231 cluster/kevinz_distill_generate.sbatch
+   DATA="runs/distill_data/riders_selfplay runs/distill_data/riders_dagger1" INTERFACE=runs/init/riders_final_4m.cleanrl_model \
+       OUT=runs/distill/riders_dagger1 INIT_FROM=runs/distill/riders_sp_BEST.cleanrl_model ARGS="--epochs 3" \
+       sbatch -A operator --dependency=afterany:GEN_JOB cluster/kevinz_distill_train.sbatch
+   ```
+7. Hand the result to Devin as an `INIT_FROM` for RL. It is a riders-interface checkpoint, so it can't be paired
+   or anchored against his 4M-interface ones (the evaluators and the anchor KL refuse a different interface); its
+   league snapshots must be riders-interface too.
+
 ## Reproduce
 
 ```bash
