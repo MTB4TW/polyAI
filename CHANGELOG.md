@@ -2,6 +2,56 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Polybots_Cloud_Learner-104] - (2026-11-30)
+
+### Scope (training speed and cloud tooling; no change to what a checkpoint sees or does; no version moves)
+- `ppo.py` runs the rollout inference and the PPO update on `--cuda` or `--mps` end to end. The MPS crash was a
+  float64 tensor in the privileged critic's return statistics (`update_return_stats`), now computed in float64 on
+  the CPU (the same computation as before on the CPU). On a GPU device `torch.distributions` argument checks are
+  off (they only raise, and cost a device sync per check); the CPU path keeps them.
+- `--async-update` (off by default): the PPO update of rollout k runs in a learner thread (on its own CUDA stream)
+  while the envs collect rollout k+1 with the parameters from before that update, a policy lag of exactly one
+  update. Two sets of rollout buffers; the rollout acts with a copy of the policy refreshed after every update; the
+  old-logprob check recomputes with the parameters that collected the rollout. PPO's ratio uses the stored
+  behaviour log-probabilities, so the update stays valid; `losses/first_minibatch_abs_logratio` shows the lag.
+  Periodic checkpoints are written once the in-flight update is done; SIGTERM and STOP wait for it. Recorded in
+  the sidecar as `training_async_update: {version: async_update_v1, policy_lag_updates: 1}` (informational).
+- `--trim-legal-padding` (off by default): the network sees the legal slots up to the largest legal count of the
+  step (rollout) or minibatch (update), rounded up to `--trim-legal-padding-multiple` (32; MPS compiles kernels per
+  shape), instead of all 512. The buffers hold exactly what full-width writes would. Same distribution;
+  log-probabilities equal to float noise. Sampling draws from fewer slots, so seeded runs differ from untrimmed
+  ones. Sidecar: `training_legal_padding: trimmed_to_batch_max_v1` (informational).
+- `--update-precision fp32|bf16|fp16` (fp32 default): autocast for the update's forward pass (fp16 with a gradient
+  scaler); rollout inference and the old-logprob check stay fp32, and the policy's distribution is float32
+  (`logits.float()`, a no-op in fp32). Sidecar: `training_update_precision` when not fp32.
+- `--shm-privileged-obs` (off by default): with `--privileged-critic`, env workers pass the 27 KB privileged
+  observation (nine tenths of a polybots step's pickled info) through a shared-memory row each
+  (`shared_rows.py`) instead of their pipe; the trainer reads the same float32 values.
+- The per-iteration `SPS:` line adds the rollout's wall time and main-thread CPU, the update's time, the wait for
+  the learner and the iteration's own SPS (`sps_now`); also logged as `perf/*`. `tools/speed_report.py` summarises
+  a log and prices it.
+- The rollout checks `selected_global_id` against the host copy of the actions (one device sync per step instead
+  of one per env) and the learning rate is set in the update (same value, it depends on the iteration only).
+- New `cluster/cloud/` (any Ubuntu VM: bootstrap, `train.sh` with the init checkpoint and an optional `RECIPE`
+  file as parameters, tmux launcher with automatic resume after a Spot eviction, eviction watcher, 20-minute
+  benchmark with $/M steps, budget cap, finish: evaluation, W&B upload, deallocation; code push and results fetch)
+  and `cluster/azure/` (VM creation, budget alert, price lookup, Spot restarter; each takes `--subscription`;
+  default size Standard_NC36ds_xl_RTXPRO6000BSE_v6 in West US 2), `docs/azure.md` and the per-account runbook
+  `docs/final-runs.md`. Budget cap: `BUDGET_USD` + `PRICE_PER_HOUR` + `BENCH_SPS` give the step target that fits
+  90% of the budget (`tools/budget_plan.py`), and `cluster/cloud/budget_guard.sh` stops training with a checkpoint
+  once the counted training time has cost that much, then evaluates, uploads and deallocates. `tools/prune_checkpoints.py` keeps a long run's
+  disk bounded. `tools/wandb_checkpoint.py` also uploads (and verifies) a checkpoint's privileged critic when there
+  is one. `tools/bench_polybots_vector.py --trainer-wrappers [--shm]` measures the trainer's main-process CPU per
+  env step.
+
+### Validation
+- Default path bit-identical: 8 updates (2 envs, 2,048 steps, privileged critic, the 4M checkpoint on polybots, CPU)
+  with the previous `ppo.py` and this one give identical policy and critic weights.
+- `tools/tests/test_learner_speed.py`: trimmed legal tensors equal the full ones without their all-padding columns
+  (compact and padded infos); trimmed log-probabilities and entropies equal the full-width ones within 1e-5 and the
+  sampled ids and values are identical (composed, spatial and MLP networks); a bf16-autocast PPO gradient has
+  cosine similarity > 0.98 with the fp32 one; checkpoint pruning keeps the newest and the milestones.
+
 ## [Phase2-Polybots_Training_Speed-099] - (2026-11-30)
 
 ### Scope (no change to what a checkpoint sees or does; no version moves)

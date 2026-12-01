@@ -355,6 +355,13 @@ does the network 10–20× faster than 4 Air CPU threads; `ppo.py` alternates ro
 - Beyond that the main process becomes the limit: every env ships a 512 × 47 float32 legal-feature array (~100 KB)
   through a pipe each step, nine tenths of it padding (10–35 legal actions on average).
 
+### GPU learner and cloud runs (CHANGELOG 104)
+
+`ppo.py` now runs on `--cuda`/`--mps` end to end, with `--async-update` (update overlapped with the next rollout,
+one-update policy lag), `--trim-legal-padding` and `--shm-privileged-obs`. On the Mac the MPS learner is 3× the CPU
+learner (360 vs 122 SPS, 8 envs, idle), and the asynchronous update hides it behind the rollout. One cloud VM with
+a GPU: docs/azure.md (scripts in `cluster/azure/`, Mac measurements and the cloud projection there).
+
 ### What would need Rust to go further
 
 At ~0.9 ms of Python per env step, one core gives ~1k steps/s; 120k samples/s would need ~120 cores of Python.

@@ -184,10 +184,12 @@ class PrivilegedCritic(nn.Module):
         V(s) is unchanged (PopArt's "preserving outputs"). Call once per rollout, before the PPO update."""
         if not self.value_norm:
             return
-        r = returns.detach().reshape(-1).double()
+        # float64 on the CPU (MPS has no float64; on the CPU this is the same computation as before).
+        r = returns.detach().reshape(-1).cpu().double()
         if r.numel() == 0:
             return
-        b_mean, b_sq = r.mean().float(), (r ** 2).mean().float()
+        dev = self.return_mean.device
+        b_mean, b_sq = r.mean().float().to(dev), (r ** 2).mean().float().to(dev)
         old_mean, old_std = self.return_mean.clone(), self.return_std().clone()
         if float(self.return_stats_initialised) == 0.0:
             # First rollout: take its statistics as they are, without preserving outputs. The fresh head's outputs
@@ -289,6 +291,18 @@ def extract_privileged_obs(infos, num_envs: int, obs_dim: int, device) -> torch.
     """Stack info["privileged_obs"] from a vector-env info dict into [num_envs, obs_dim]. Every env must send it."""
     from pol_env.Tribes.py.environment_contract import PRIVILEGED_OBS_INFO_KEY
 
+    from py_rl.cleanrl.cleanrl.shared_rows import SHARED_ROW_SUFFIX, read_shared_rows
+
+    shm_key = PRIVILEGED_OBS_INFO_KEY + SHARED_ROW_SUFFIX
+    if isinstance(infos, dict) and shm_key in infos and PRIVILEGED_OBS_INFO_KEY not in infos:
+        # --shm-privileged-obs: every env wrote its row into its shared-memory segment (shared_rows.py).
+        present = infos.get("_" + shm_key, None)
+        if present is not None and not np.asarray(present, dtype=bool).all():
+            raise RuntimeError("--privileged-critic: some envs sent no privileged_obs this step")
+        arr = read_shared_rows(infos[shm_key])
+        if arr.shape != (int(num_envs), int(obs_dim)):
+            raise RuntimeError(f"--privileged-critic: privileged_obs batch shape {arr.shape} != {(num_envs, obs_dim)}")
+        return torch.from_numpy(arr).to(device)
     if not isinstance(infos, dict) or PRIVILEGED_OBS_INFO_KEY not in infos:
         raise RuntimeError(
             "--privileged-critic: the env info has no 'privileged_obs' (POLYVISION_PRIVILEGED_OBS=1 not reaching the env?)"
