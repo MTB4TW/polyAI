@@ -1,0 +1,747 @@
+{
+ "positions": 24502,
+ "games": 20,
+ "size": 11,
+ "catalog": {
+  "positions_exact": 24502,
+  "positions_different": 0,
+  "examples": []
+ },
+ "features": {
+  "board_max_abs": 1.0,
+  "global_max_abs": 0.0,
+  "board_positions_different": 3805,
+  "global_positions_different": 0,
+  "board_channels_different": {
+   "8": 2260,
+   "13": 492,
+   "128": 100,
+   "110": 2076,
+   "126": 7,
+   "132": 7,
+   "133": 7,
+   "14": 1334,
+   "9": 520
+  }
+ },
+ "decisions": {
+  "same": 24459,
+  "different": 43,
+  "examples": [
+   {
+    "game": 0,
+    "turn": 14,
+    "theirs": [
+     1,
+     29,
+     18
+    ],
+    "ours": [
+     2,
+     41,
+     2
+    ]
+   },
+   {
+    "game": 0,
+    "turn": 25,
+    "theirs": [
+     0,
+     82,
+     72
+    ],
+    "ours": [
+     0,
+     105,
+     95
+    ]
+   },
+   {
+    "game": 0,
+    "turn": 25,
+    "theirs": [
+     0,
+     82,
+     72
+    ],
+    "ours": [
+     0,
+     105,
+     95
+    ]
+   },
+   {
+    "game": 0,
+    "turn": 26,
+    "theirs": [
+     0,
+     27,
+     39
+    ],
+    "ours": [
+     0,
+     106,
+     96
+    ]
+   },
+   {
+    "game": 1,
+    "turn": 37,
+    "theirs": [
+     0,
+     82,
+     72
+    ],
+    "ours": [
+     0,
+     67,
+     78
+    ]
+   },
+   {
+    "game": 1,
+    "turn": 49,
+    "theirs": [
+     0,
+     45,
+     24
+    ],
+    "ours": [
+     0,
+     96,
+     95
+    ]
+   },
+   {
+    "game": 3,
+    "turn": 28,
+    "theirs": [
+     0,
+     45,
+     34
+    ],
+    "ours": [
+     0,
+     45,
+     56
+    ]
+   },
+   {
+    "game": 3,
+    "turn": 28,
+    "theirs": [
+     0,
+     45,
+     34
+    ],
+    "ours": [
+     0,
+     45,
+     56
+    ]
+   },
+   {
+    "game": 4,
+    "turn": 15,
+    "theirs": [
+     0,
+     114,
+     104
+    ],
+    "ours": [
+     0,
+     114,
+     103
+    ]
+   },
+   {
+    "game": 4,
+    "turn": 15,
+    "theirs": [
+     0,
+     114,
+     104
+    ],
+    "ours": [
+     0,
+     114,
+     103
+    ]
+   }
+  ],
+  "share_same": 0.9982450412211248
+ },
+ "network": {
+  "labelled": 6125,
+  "max_abs_logp": 2.878614109036448e-05,
+  "mean_abs_logp": 1.1652565007009048e-06,
+  "argmax_same": 6125,
+  "argmax_different": 0,
+  "entries": 415769
+ },
+ "outcomes": [
+  {
+   "game": 0,
+   "seed": 1,
+   "status": 2,
+   "winner": 1,
+   "rounds": 51,
+   "decisions": 1239
+  },
+  {
+   "game": 1,
+   "seed": 2,
+   "status": 1,
+   "winner": 0,
+   "rounds": 51,
+   "decisions": 1500
+  },
+  {
+   "game": 2,
+   "seed": 3,
+   "status": 1,
+   "winner": 0,
+   "rounds": 49,
+   "decisions": 1500
+  },
+  {
+   "game": 3,
+   "seed": 4,
+   "status": 1,
+   "winner": 0,
+   "rounds": 50,
+   "decisions": 1500
+  },
+  {
+   "game": 4,
+   "seed": 5,
+   "status": 1,
+   "winner": 0,
+   "rounds": 50,
+   "decisions": 1500
+  },
+  {
+   "game": 5,
+   "seed": 6,
+   "status": 1,
+   "winner": 0,
+   "rounds": 46,
+   "decisions": 1500
+  },
+  {
+   "game": 6,
+   "seed": 7,
+   "status": 1,
+   "winner": 0,
+   "rounds": 53,
+   "decisions": 1500
+  },
+  {
+   "game": 7,
+   "seed": 8,
+   "status": 1,
+   "winner": 0,
+   "rounds": 45,
+   "decisions": 1500
+  },
+  {
+   "game": 8,
+   "seed": 9,
+   "status": 1,
+   "winner": 0,
+   "rounds": 48,
+   "decisions": 1500
+  },
+  {
+   "game": 9,
+   "seed": 10,
+   "status": 1,
+   "winner": 0,
+   "rounds": 40,
+   "decisions": 1500
+  },
+  {
+   "game": 10,
+   "seed": 11,
+   "status": 1,
+   "winner": 0,
+   "rounds": 44,
+   "decisions": 1500
+  },
+  {
+   "game": 11,
+   "seed": 12,
+   "status": 1,
+   "winner": 0,
+   "rounds": 48,
+   "decisions": 1500
+  },
+  {
+   "game": 12,
+   "seed": 13,
+   "status": 1,
+   "winner": 0,
+   "rounds": 50,
+   "decisions": 1500
+  },
+  {
+   "game": 13,
+   "seed": 14,
+   "status": 1,
+   "winner": 0,
+   "rounds": 46,
+   "decisions": 1500
+  },
+  {
+   "game": 14,
+   "seed": 15,
+   "status": 2,
+   "winner": 1,
+   "rounds": 24,
+   "decisions": 634
+  },
+  {
+   "game": 15,
+   "seed": 16,
+   "status": 2,
+   "winner": 2,
+   "rounds": 21,
+   "decisions": 496
+  },
+  {
+   "game": 16,
+   "seed": 17,
+   "status": 2,
+   "winner": 1,
+   "rounds": 26,
+   "decisions": 687
+  },
+  {
+   "game": 17,
+   "seed": 18,
+   "status": 2,
+   "winner": 2,
+   "rounds": 14,
+   "decisions": 230
+  },
+  {
+   "game": 18,
+   "seed": 19,
+   "status": 2,
+   "winner": 1,
+   "rounds": 14,
+   "decisions": 216
+  },
+  {
+   "game": 19,
+   "seed": 20,
+   "status": 1,
+   "winner": 0,
+   "rounds": 44,
+   "decisions": 1500
+  }
+ ],
+ "fields": {
+  "capital": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "detect": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "embassies_received": {
+   "entries": 49004,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "embassies_sent": {
+   "entries": 49004,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "explored": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "known_players": {
+   "entries": 49004,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "own_built": {
+   "entries": 3136256,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "own_city_connected": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "own_city_level": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "own_city_population": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "own_city_production": {
+   "entries": 2964742,
+   "different": 7,
+   "positions_different": 7,
+   "examples": [
+    {
+     "index": 85,
+     "theirs": 4,
+     "ours": 5
+    },
+    {
+     "index": 85,
+     "theirs": 5,
+     "ours": 6
+    },
+    {
+     "index": 81,
+     "theirs": 3,
+     "ours": 4
+    }
+   ],
+   "share_different": 2.3610823471317235e-06,
+   "share_positions_different": 0.0002856909640029385
+  },
+  "own_city_progress": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "own_city_rewards": {
+   "entries": 26682678,
+   "different": 14,
+   "positions_different": 7,
+   "examples": [
+    {
+     "index": 768,
+     "theirs": 0,
+     "ours": 1
+    },
+    {
+     "index": 768,
+     "theirs": 0,
+     "ours": 1
+    },
+    {
+     "index": 732,
+     "theirs": 0,
+     "ours": 1
+    }
+   ],
+   "share_different": 5.246849660292719e-07,
+   "share_positions_different": 0.0002856909640029385
+  },
+  "own_city_riot": {
+   "entries": 2964742,
+   "different": 130,
+   "positions_different": 100,
+   "examples": [
+    {
+     "index": 41,
+     "theirs": 1,
+     "ours": 0
+    },
+    {
+     "index": 41,
+     "theirs": 1,
+     "ours": 0
+    },
+    {
+     "index": 41,
+     "theirs": 1,
+     "ours": 0
+    }
+   ],
+   "share_different": 4.384867216101772e-05,
+   "share_positions_different": 0.004081299485756265
+  },
+  "own_monuments": {
+   "entries": 3136256,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "own_unit_attacked": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "own_unit_boosted": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "own_unit_frozen": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "own_unit_home": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "own_unit_invisible": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "own_unit_kills": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "own_unit_moved": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "own_unit_passenger": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "own_unit_poison": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "owner": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "peace": {
+   "entries": 49004,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "peace_offers": {
+   "entries": 49004,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "player": {
+   "entries": 24502,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "resource": {
+   "entries": 2964742,
+   "different": 2633,
+   "positions_different": 2260,
+   "examples": [
+    {
+     "index": 72,
+     "theirs": 5,
+     "ours": 0
+    },
+    {
+     "index": 72,
+     "theirs": 5,
+     "ours": 0
+    },
+    {
+     "index": 72,
+     "theirs": 5,
+     "ours": 0
+    }
+   ],
+   "share_different": 0.0008881042599996897,
+   "share_positions_different": 0.09223736837809159
+  },
+  "road": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "stars": {
+   "entries": 24502,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "structure": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "structure_level": {
+   "entries": 2964742,
+   "different": 2539,
+   "positions_different": 2076,
+   "examples": [
+    {
+     "index": 75,
+     "theirs": 4,
+     "ours": 5
+    },
+    {
+     "index": 75,
+     "theirs": 4,
+     "ours": 5
+    },
+    {
+     "index": 75,
+     "theirs": 4,
+     "ours": 5
+    }
+   ],
+   "share_different": 0.0008563982970524923,
+   "share_positions_different": 0.08472777732430006
+  },
+  "tech": {
+   "entries": 3136256,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "terrain": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "turn": {
+   "entries": 24502,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "unit_health": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "unit_owner": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "unit_type": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  },
+  "unit_veteran": {
+   "entries": 2964742,
+   "different": 0,
+   "positions_different": 0,
+   "examples": [],
+   "share_different": 0.0,
+   "share_positions_different": 0.0
+  }
+ },
+ "seconds": 124.5
+}
