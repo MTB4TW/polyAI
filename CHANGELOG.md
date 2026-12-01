@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented in this file.
 
-## [Tools-Play_Fixes_Pushed_Units_And_Level_Up-093] - (2026-11-20)
+## [Tools-Play_Fixes_Pushed_Units_And_Level_Up-100] - (2026-11-20)
 
 ### Fixes from human games
 - **"Watch the replay" did nothing.** Its click handler had been lost in an earlier edit of `play_vs_agent.html`;
@@ -32,7 +32,7 @@ All notable changes to this project are documented in this file.
 - **Saved games recorded against a checkpoint with unit status, optional rules or extra actions failed
   `--verify-record`.** The replay environment ignored those settings; it now restores them from the record.
 
-## [Tools-Play_Current_Models-092] - (2026-11-20)
+## [Tools-Play_Current_Models-099] - (2026-11-20)
 
 ### Scope
 - `tools/play_vs_agent.py` and its page, replay viewer, search variants and tests are brought onto the league code:
@@ -50,6 +50,191 @@ All notable changes to this project are documented in this file.
   - The four curated checkpoints (`runs/play_models/`) load and play legal moves.
   - A full game per checkpoint in each human seat.
   - The play-tool, search-variant, optional-rules and self-play tests (29) pass.
+
+## [Phase2-Polybots_Engine_Training-098] - (2026-11-23)
+
+### Scope (combat only, opt-in: `POLYVISION_ENGINE=polybots` with `POLYVISION_COMBAT_MODE=1`; Tribes stays the default)
+- New `pol_env/Tribes/py/polybots_env.py`: gym env `PolybotsCombat-v0` that plays combat on polybots-engine
+  (`engine_fast`, the real rules, version 124) instead of the Tribes engine. Each worker holds a one-game
+  `engine_fast.Batch`. The learner's view and legal moves are translated by the arena adapter
+  (`tools/arena_bot.translate`) and encoded by the Tribes wrapper's own code (started once per worker for its
+  catalog; the JVM plays no game), so the observation layout, action catalog and legal-action features are those of
+  Tribes-trained combat checkpoints and `--init-from` works unchanged. Default game: 11x11 Drylands, mode Might
+  (capitals), learner Bardur against Imperius / Xin-xi / Oumaji, 20 turns per side. The other seat is a scripted bot
+  (`rush` by default, `heuristic` = the adapter's fallback, `random`) or, with `POLYVISION_COMBAT_LEAGUE=1`, a
+  snapshot (Tribes checkpoints included).
+- Reward: the Tribes combat reward (outcome, potential, opt-in events) through the wrapper's own `_combat_phi_terms`
+  and `_combat_event_rewards`, on a `combatStateJson`-format state rebuilt from the learner's view plus the
+  opponent's own view (`other_view`). Kills come from the attack previews of played moves; unit identity is followed
+  through played moves so `damage_trade` and `capital_region_kill` do not mistake a move for a death. `embassy` is
+  never paid (embassy moves are not offered). docs/polybots-engine.md has the table.
+- Contract: polybots checkpoints get `phase1_environment_version` with `+polybots_r124_v1` inserted before `+rules_`
+  (e.g. `combat_v5_scaled_scalars_horizon_20+polybots_r124_v1+rules_polytopia_2_15_r2`). The Tribes tools refuse
+  them; the polybots env and evaluator explicitly accept the Tribes checkpoint whose version is the same string
+  without the marker (`checkpoint_origin`). Observation and action layouts are unchanged, so no layout version moves.
+- polybots-engine 0.2.0 (`73c9bc3`) carries the rules of version 124, so no copy of the game is needed;
+  `ENGINE_FAST_RULES` is optional. With a rule file present (`ENGINE_FAST_RULES`, or `POLYVISION_POLYBOTS_RULES_JSON`
+  for the engine clone's `rules/rules-124.json`), the adapter's unit / tech / resource / tribe ids are rebuilt from
+  its names (`POLYVISION_POLYBOTS_IDS=rules`, default; the game's format and the engine's are both read) and unit
+  cost, health, movement and range come from it. Without one the adapter's tables are used: on top of the arena
+  adapter's `v28.json` ids (096) they agree with rules-124.json in every table (`tools/check_polybots_ids.py`).
+- Arena adapter (`tools/arena_bot.py`, `ADAPTER_VERSION` `arena_adapter_v3`): city rewards. The engine puts a
+  CityReward's city in the move's target (source -1, `src/menu.rs`); the adapter read the source, so on the real
+  engine a city reward was never offered (a turn with a pending reward had no legal action). It now reads the
+  target and maps the option id exactly (3 workshop, 4 explorer, 1 city wall, 7 resources, 8 population growth,
+  5 border growth, 2 park, 6 super unit); the previous pair guess had the level-4 pair reversed. `hasWalls` now
+  shows rivals' walls (engine_fast 0.2.0's `city_wall` plane has them, and Tribes' city JSON does too); neither the
+  observation vector nor the reward reads it. This changes what the arena bot does (it can take city rewards), so
+  restart it under a new version label.
+- `ppo.py`: `_configure_polybots_engine` switches `--env-id` to `PolybotsCombat-v0` when `POLYVISION_ENGINE=polybots`
+  (combat mode required; `dense_debug`, `--teacher` and `--capture-video` refused; the Tribes action-interface
+  validator is skipped). Nothing changes when the variable is unset.
+- Checkpoint interfaces (on top of the arena adapter's 097): `ppo.py --init-from X` and `tools/evaluate_polybots.py`
+  set unit status, the wrapper rules off and the extra action families from X's environment version
+  (`polybots_env.use_checkpoint_interface`; a conflicting explicit setting is refused), so Kevin's riders 8M
+  checkpoint (7,300 observations, 51 features, 108,881 actions, every wrapper rule off) trains and evaluates here.
+  `cluster/train_polybots_combat.sbatch` gives a fresh privileged critic 20k warm-up steps when the checkpoint has
+  no saved one. No version changes: the env reports the wrapper's version for that interface plus the marker.
+- `combat_selfplay.CombatLeague` takes an optional snapshot `loader` (default `SnapshotOpponent`, unchanged) and
+  shortens `PolybotsCombat-v0__...` run names in league labels as it does `Tribes-v0__...`.
+- New tools: `tools/evaluate_polybots.py` (fixed engine seeds 1..N below the training seeds, both seats, against
+  rush / heuristic / random / a fixed snapshot; paired difference with `--baseline`; diagnostics, never canonical),
+  `tools/check_polybots_ids.py` (adapter ids vs the rule data, starting unit and tech of our four tribes),
+  `tools/polybots_first_run.sh` (the first run in one command), `cluster/train_polybots_combat.sbatch`.
+- The rule values belong to Midjiwan: `rules.json`, `rules-*.json` and `GameLogicData*` are git-ignored and any copy
+  stays outside the repository; the engine is cloned outside it. Phase 1 is untouched.
+
+### Validation
+- `tools/tests/test_polybots_env.py` and `tools/tests/test_evaluate_polybots.py` (44 tests, scripted fake engine
+  and encoder, no rule data or JVM): turn packing, scripted bots, two-view state and merged privileged view, reward
+  terms, unit identity, wins / losses / turn-limit truncation in both seats, deferred village captures, league
+  snapshot seat, refused games, versions and checkpoint acceptance, rule-data id derivation, the ppo hook, evaluator
+  schedule / games / summary / pairing. With `POLYVISION_RUN_JAVA_TESTS=1` the real Tribes wrapper encodes the fake
+  engine's turns (observation and privileged observation have the checkpoint's shape; the capital capture is
+  offered). With engine_fast 0.2.0 installed (it carries rules version 124): real engine games and a short real
+  training rollout pass. `tools/check_polybots_ids.py` on `rules-124.json`: the adapter's ids match.
+- Real engine, Mac (diagnostics, not canonical): the 4M checkpoint against the scripted bots (100 seeds × 2 seats)
+  wins rush 0.895, heuristic 1.0, random 1.0 (`outputs/evaluations/polybots_diag_league4m_scripted_20261123`; the
+  rerun under adapter v3, `..._v3_20261123`, is identical game for game). A 400k-step Mac fine-tune from it
+  (`polybots_ft_league4m_400k_mac`, 8 envs, about 104 steps/s) wins rush 0.92: paired +2.5 ± 2.6 points
+  (16 games only it won, 11 only the 4M won), heuristic and random unchanged at 1.0.
+- Riders 8M (Kevin, `riders_final_4m`) with its own interface: rush 0.90, heuristic 1.0, random 0.995
+  (`polybots_diag_riders8m_scripted_20261123`). The same 400k fine-tune from it, with a fresh privileged critic
+  (none saved; 20k warm-up), is worse: rush 0.79, paired −11.0 ± 3.2 points (timeouts 0.10 → 0.205)
+  (`polybots_diag_ft_riders8m_400k_mac_scripted_20261123`).
+- Marker position: the first riders fine-tune could not be loaded back (`SnapshotOpponent` re-inserts the rules-off
+  part just before `+rules_`, after the marker). The marker now goes before `+wrapper_rules_off_` when there is one
+  (versions without rules off, such as the 4M line, are unchanged); that fine-tune's sidecars were rewritten to the
+  new position (same interface). Test: `test_marker_survives_a_snapshot_reload`.
+- `ppo.py` smoke on the fake engine (`POLYVISION_POLYBOTS_ENGINE_MODULE=tools.tests.polybots_fakes`, 256 steps, 2
+  envs, `--privileged-critic --init-from combat_pcritic_t1_league_swap_4m`): policy copied (33 tensors), privileged
+  critic loaded, the saved sidecar carries the polybots version. `tools/evaluate_polybots.py` ran on the fake engine
+  with the 4M checkpoint as learner and as snapshot opponent.
+
+## [Eval-Arena_Adapter_Checkpoint_Interfaces-097] - (2026-11-23)
+
+### Problem
+- The arena adapter could only play checkpoints with the default interface (the 4M league). Kevin's riders 8M
+  checkpoint has unit status (PR #32: 7,300 observations, 51 features), every wrapper rule off and the extra
+  action families of PR #34 (108,881 actions), so the wrapper the bot built rejected it.
+
+### Scope (tools/arena_bot.py; merges `feat/combat-optional-rules`; no environment change of our own)
+- Merges Kevin's `feat/combat-optional-rules` (PRs #30-#32, #34: unit status, optional wrapper rules and
+  extra actions, map pool versions, resumable training), resolving its conflicts with main: the CHANGELOG and
+  docs keep both sides, `COMBAT_EVENT_TERMS` has `riding_tech`, `roads_tech` and `star_hoard`, and
+  `tools/evaluate_combat.py` keeps main's `clear_training_only_environment` with Kevin's rules and unit-status
+  settings.
+- The bot builds the wrapper with the checkpoint's unit status, wrapper rules and extra actions, read from its
+  `.action_interface.json`, as `tools/evaluate_combat.py` does, and validates the interface before playing.
+- Unit status: max HP from the arena's `max_health` output (rule data health, +5 if veteran, when absent).
+- Attack outcome: damage, retaliation, kill and attacker-dies from the arena's attack preview. When the preview
+  hides a number (a kill), a port of polybots-engine's `battle` formula fills it in, as our engine reports it
+  (uncapped).
+- New move mappings: Build road (3) and burn forest (11) to BUILD_ROAD and BURN_FOREST; Destroy, Disband and
+  HealOthers to their own actions; a mind bender's Attack to CONVERT; BreakPeace to BREAK_PEACE. A checkpoint
+  without a family never sees it (the wrapper's mask drops it). DECLARE_WAR and SEND_STARS have no move in the real
+  game.
+- City rewards (found on polybots-engine 0.2.0 by the polybots training session, `feat/polybots-engine-training`):
+  the engine puts the city tile in the move's target with source -1 (`src/menu.rs`), so earlier adapters never
+  offered a city reward. The option ids are now an exact table from `menu.rs` (1 city wall, 2 park, 3 workshop,
+  4 explorer, 5 border growth, 6 super unit, 7 resources, 8 population growth), replacing the pair guess, which
+  had the level-4 pair reversed. `hasWalls` is read for every city, not only ours (the arena hides rivals' walls
+  as -1; engine_fast 0.2.0 shows them).
+- `ADAPTER_VERSION` is `arena_adapter_v3`.
+
+### Validation
+- `tools/tests/test_arena_bot.py` (34 tests, all passing with `POLYVISION_RUN_JAVA_TESTS=1`): the bot's encoding
+  path equals the env's on its own states with the riders 8M interface (150 steps, built from
+  `tools/tests/data/riders8m_action_interface.json`; no weights) as well as the default one. Every extra move
+  carries the keys PythonEnv.java writes and gets a global id in the riders catalog. Real recorded previews pin the
+  attack outcome (shown, kill, attacker dies, no retaliation). The tables and `UNIT_STATS` are checked against
+  `v28.json`.
+- The battle port reproduces every number the recorded previews show (1,575 / 1,575 damages, 968 / 968
+  retaliations) and puts every kill at or above the target's health.
+- All 119,731 recorded arena turns through the riders 8M checkpoint: no error. 114,864 turns had a legal action,
+  and 28,226 of 28,244 attacks carried an outcome (18 had no preview). Offered: BUILD_ROAD 155,869, CONVERT 1,119,
+  HEAL_OTHERS 766, LEVEL_UP 330 (never offered before), CAPTURE 5,654 with the wrapper rules off. 29 minutes on a
+  Mac CPU, about 15 ms per turn including encoding.
+- 4M league checkpoint, adapter v2 against v3 on 2,873 recorded turns: the same move in 2,871. The two others are
+  mind-bender attacks, now CONVERT, which the 4M's catalog lacks (our engine never offers a mind bender ATTACK).
+- After the merge: 156 tests pass (arena, unit status, optional rules, selfplay, shaping terms, resume, combat
+  eval environment, h2h, Phase 1 contract and parity tests), on an engine rebuilt with JDK 11.
+
+## [Eval-Arena_Adapter_Game_Ids-096] - (2026-11-22)
+
+### Problem
+- The first arena adapter (095, `arena_adapter_v1`) used assumed game ids. The techs were off by one from id 7
+  upwards (hunting is 15, not 14; climbing 20, not 19; shields 7; diplomacy 38), and the resources were wrong
+  (1 game, 2 crop, 3 fish, 4 whale, 5 metal, 6 fruit). The policy saw the wrong techs (Bardur's hunting read as
+  forestry), researched the wrong ones, and was never offered a fruit harvest. Games played as `league4m-a1` do
+  not measure the checkpoint.
+
+### Scope (tools/arena_bot.py only; no environment, observation or training change)
+- Every id table now comes from the game's rule data for rules version 28 (GameLogicData28, the asset
+  polybots-engine reads), as bundled with Kenzim/polytopia-sim (`data/rules/v28.json`). Unit and terrain ids were
+  already right.
+- Checked three ways: every constant in polybots-engine's source agrees; the 215 arena games the bot recorded
+  (all 16 tribes) start with exactly each tribe's starting techs and unit from the rule data, Train prices match,
+  and every harvest Build sits on its resource; the parsed human games (Kenzim/polytopia-matches, v120-124) agree.
+- With the improvement ids known: harvests are mapped by improvement (hunting 9, harvest fruit 15, fishing 7)
+  instead of by price, buildings we have (farm, mine, lumber hut, sawmill, windmill, forge, port, temples; the
+  market as our Customs House) fill the building channels and are offered as BUILD. Monuments stay unmapped.
+- The heuristic declines a peace request and confirms EndMatch explicitly (it already did, by move order).
+- `ADAPTER_VERSION` is `arena_adapter_v2`: restart the bot under a new version label.
+
+### Validation
+- `tools/tests/test_arena_bot.py`: the tables are pinned, and checked against `v28.json` when a polytopia-sim
+  clone is present; builds, harvests, building channels and the peace/EndMatch answers are tested. 21 tests pass,
+  with `POLYVISION_RUN_JAVA_TESTS=1` too (BUILD and RESOURCE_GATHERING reach the policy through the env's filter).
+- All 23,771 recorded arena turns translate without an error. What is still unknown is the special tribes' own
+  units, techs and improvements, and the techs and units we lack.
+
+## [Eval-Arena_Adapter-095] - (2026-11-22)
+
+### Scope
+- New `tools/arena_bot.py`: plays a combat checkpoint on PolyBot Arena (polybots-arena), the rated bot
+  leaderboard that runs every game on the real rules (polybots-engine, rules version 124). It rebuilds our
+  combat observation dict and Java-format legal actions from the arena's `turn`, encodes them with the wrapper's
+  own methods (`_build_action_mask_and_mapping`, `_build_legal_slot_tensors`, `_build_legal_action_features_padded`,
+  `_dict_to_array`, as `combat_selfplay.OpponentView` does), and plays the highest-logit legal slot. Arena moves
+  we cannot express (most Builds, naval and tribe-special units and techs, diplomacy, Resign) are never offered;
+  a turn that cannot be encoded falls back to a heuristic (capture, killing attack, end turn). Village captures
+  held back by the env's filter (fewer than 2 cities) are played before the policy's END_TURN, as in the env.
+- Accepts only 11x11 (`sizes=[11]`) and by default only dryland (`maps=[1]`); refuses fog-memory and non-11x11
+  checkpoints. The token is read from `POLYBOTS_ARENA_TOKEN` only. `--record DIR` saves every turn as `.npz`.
+- The game's unit, tech, resource and city-reward ids are not published; the adapter's tables mark which are
+  confirmed by polybots-engine's source and which are assumed. `docs/arena.md` covers running it, the id tables,
+  how to check them, and the gap list between our engine and the real game.
+- Tooling only: no environment, reward, observation, action or training change; Phase 1 is untouched.
+
+### Validation
+- `tools/tests/test_arena_bot.py` (hand-built 11x11 turns, no network): board orientation and fog, cities,
+  villages inside borders, territory, units, techs, every move mapping, the heuristic, turn counting, the
+  deferred village capture, record/load and the CLI. With `POLYVISION_RUN_JAVA_TESTS=1`: a translated turn
+  encodes to the checkpoint layout through the real wrapper, and on 25 of the env's own states the bot's
+  encoding path equals the env's observation, legal ids, mask and features exactly.
+- Manual: `combat_pcritic_t1_league_swap_4m` loads and plays a hand-built turn, 1.4 s start-up and about 5 ms
+  per move on a Mac CPU. Not yet run against the live arena.
 
 ## [Phase2-Combat_Roads_Reward-091] - (2026-11-19)
 
@@ -323,7 +508,7 @@ All notable changes to this project are documented in this file.
 - Smoke training run with the flag on, warm-started from `combat_pcritic_t1_league_swap_4m` with the privileged
   critic: observation remapped 6,695 → 7,300, features 47 → 51, critic channels 54 → 59. It ran to the end and saved.
 
-## [Phase2-Combat_League_Seat_Swap-072] - (2026-11-16)
+## [Phase2-Combat_League_Seat_Swap-094] - (2026-11-16)
 
 ### Problem
 - In the 2M league run `combat_pcritic_s2_league_warm_2m` (job 1989784) the learner beat its frozen opponents
@@ -366,7 +551,7 @@ All notable changes to this project are documented in this file.
   every `LEAGUE_GLOB` opponent stays in the pool and only the newest N own checkpoints are kept.
 - `tools/evaluate_combat.py` now clears `POLYVISION_COMBAT_LEAGUE*` (as the head-to-head evaluator does), so an
   evaluation launched from a shell with league settings is still the learner as tribe 0 against SimpleAgent.
-- `--init-from` with `--privileged-critic`: a critic saved before value normalisation (CHANGELOG 071; every run so
+- `--init-from` with `--privileged-critic`: a critic saved before value normalisation (CHANGELOG 080; every run so
   far, including the teacher seeds) now loads into a normalised critic with statistics mean 0, std 1 marked as
   initialised, so V(s) is exactly as saved and PopArt rescales from there. The reverse folds the statistics into
   the output layer.
@@ -389,11 +574,89 @@ All notable changes to this project are documented in this file.
   pcritic seed 1 snapshot (10 of 12 from seat 0) and 6 of 12 against SimpleAgent (11 of 12 from seat 0).
 - Smoke league on the Mac (diagnostic; 49k steps, 8 envs, swap 0.5, warm from the 2M league model, opponents:
   pcritic seed 1 plus the run's own snapshots every 8k steps; `--old-logprob-recompute-tol 1e-3` because the Mac
-  fails the 1e-5 recompute check at the first update, as in CHANGELOG 071). It ran to the end. Over the last 100
+  fails the 1e-5 recompute check at the first update, as in CHANGELOG 080). It ran to the end. Over the last 100
   games: win rate against snapshots 0.66 (0.98 from seat 0, 0.25 from seat 1), against SimpleAgent 0.85 (0.95 /
   0.70), learner in seat 1 in 48% of games. `league/*` and `league_stats.json` were written.
 
-## [Train-Privileged_Critic_Value_Norm-071] - (2026-11-16)
+## [Eval-Combat_Head_To_Head-093] - (2026-11-16)
+
+### Scope
+- New `tools/evaluate_combat_h2h.py` (+ `cluster/eval_combat_h2h_farmshare.sbatch`): checkpoint A against
+  checkpoint B, for when SimpleAgent no longer separates models (the privileged-critic runs win 95%+ against it).
+  Every `eval_validation` map is played `--repeats-per-map` times in both seat orders (A as tribe 0 with B as
+  tribe 1, and the reverse) with the canonical evaluator's episode seeds. Reported from A's point of view: win /
+  loss / timeout per seat and overall, the margin (A's win rate minus B's) and the seat gap, with bootstrap CIs
+  over maps. Writes `outputs/evaluations/<id>/` (config, episodes, per-map rates, summary). A full run (120 maps,
+  5 replicates, 2 seats, seed 42, `--mode sampled`) is labelled `h2h-canonical`; `eval_test` needs
+  `--confirm-test`.
+- The tribe-1 player is driven like a self-play league snapshot (CHANGELOG 074: external opponent hook,
+  relabelled own-POV observation). `SnapshotOpponent` gains a `deterministic` attribute (default False, so the
+  league is unchanged) for `--mode argmax`.
+- Caveat: every eval map has Bardur as tribe 0, so in the swapped seat A plays the opponent's tribe and moves
+  second, which no model was trained for. Both models face this equally; the per-seat rates show its size.
+- Evaluation tooling only: no environment, reward, observation, action or training change.
+
+### Validation
+- `tools/tests/test_combat_h2h.py`: schedule (both seats, canonical episode seeds), outcome flipping, summary and
+  margin, canonical label, test-pool refusal, and a live run of a tiny checkpoint against itself (league
+  environment variables are ignored). `tools/run_core_ci_checks.py` passes.
+
+## [Train-Privileged_Critic_Warm_Start-092] - (2026-11-15)
+
+### Scope
+- `ppo.py --privileged-critic --init-from X` now loads the privileged critic saved next to the source checkpoint
+  (`X.privileged_critic.pt`, `load_privileged_critic_for_init` in `privileged_critic.py`) instead of always
+  starting a fresh one. It prints `[PRIVILEGED_CRITIC] init: loaded saved critic from ...`; if the file is
+  missing, the critic starts fresh as before and a line says so. Loading is strict: missing or unexpected keys
+  (e.g. `--norm-obs` differing from the source run) and mismatched shapes raise an error.
+- The sidecar records `"privileged_critic_init": "loaded" | "fresh"` on warm starts with the flag.
+- Why: earlier warm starts needed `--critic-warmup-steps 150000` only because the critic was new; a warm start
+  from a privileged-critic run can now use `--critic-warmup-steps 0`.
+- No contract version change: the policy checkpoint keys and what the policy sees and does are unchanged.
+
+### Validation
+- `tools/tests/test_privileged_critic.py`: loader unit test (missing file stays fresh; saved critic loaded exactly,
+  normaliser included; missing keys and mismatched shapes raise) and a tiny warm-start training run from a
+  privileged-critic checkpoint (loaded) and from a plain one (fresh).
+
+## [Phase2-Combat_Star_Hoard_Penalty-081] - (2026-11-15)
+
+### Scope
+- New opt-in combat event term `POLYVISION_COMBAT_REWARD_STAR_HOARD` (default 0 = off; combat only, Phase 1 never
+  reads combat reward weights): at each END_TURN, minus this weight per star above
+  `POLYVISION_COMBAT_REWARD_STAR_HOARD_THRESHOLD` (default 10) that we still hold. Stars come from the observation
+  before END_TURN (our own stars are never fogged). Logged as the episode component `star_hoard`.
+  `STAR_HOARD_THRESHOLD` is a parameter, not a weight: `SHAPING_SCALE` leaves it alone
+  (`TribesGymWrapper.COMBAT_REWARD_PARAMETERS`).
+- `cluster/combat_star_hoard_v2.env`: the v2 weights plus `STAR_HOARD=0.02`, threshold 10.
+- Why: the privileged-critic reference (`combat_v2b_pcritic_2m`, seed 2) researches about one tech per game and
+  ends turns 13-17 holding 35-45 stars. A local diagnostic (seed-2 checkpoint, argmax, 4 validation games) found
+  no action-space cause: every RESEARCH_TECH except FISHING (masked on Drylands by design) is legal and affordable
+  every turn from turn 3, and SPAWN is legal whenever a city has a free slot and an empty city tile. Training is
+  blocked by the engine rules (a city holds level + 1 units, and nothing can be trained while a unit stands on the
+  city tile; the bot often parks units there). The reward explains the rest: v2 charges research
+  (`TECH_COST` 0.05 per star, `UNUSED_TECH` 0.5 per tech not used the same turn) and nothing charges unspent
+  stars, since stars are not part of the potential.
+- Form: a per-turn holding cost, not a potential on stars. A potential -k * excess telescopes: over a game it pays
+  only the final excess (times `TERMINAL_POTENTIAL`), so holding 30 stars for ten turns would cost the same as
+  holding them for one. The threshold leaves room to save for a Swordsman, Knight or a tier-1 tech.
+- Size (0.02): with `--gamma-per-turn` (0.99 per turn) a charge on every later turn counts almost in full.
+  Holding 30 stars costs 0.4 per turn; a heavy hoarding game (~250 star-turns above 10) costs ~5, against win 60,
+  loss -15, timeout -10 and a typical potential lead of ~20, so it cannot outweigh the outcome. Researching an
+  8-star tech costs 0.4 (`TECH_COST`), plus 0.5 if it is not used that turn, and saves 0.16 per later turn the
+  stars would otherwise have sat above 10: a used tech pays back in ~3 turns, an unused one in ~6, so junk
+  research is only preferred to doing nothing for most of the rest of the game. A 3-star Rider saves 0.06 per turn
+  on top of its existing +0.55 potential. The `AVOID_*` penalties on junk techs still apply.
+- No contract version change: reward only; what a checkpoint sees and does is unchanged.
+
+### Validation
+- `tools/tests/test_combat_shaping_terms.py`: off by default, threshold, END_TURN only, own stars only, validation
+  of negative values, `SHAPING_SCALE` leaves the threshold alone, and the env file sources to the expected weights.
+- Live local game (seed-2 checkpoint, map_2p_030048, replicate 0, `STAR_HOARD=0.02`; diagnostic): the term fires on
+  every END_TURN with more than 10 stars, e.g. 12 stars -> -0.04, 22 -> -0.24, 29 -> -0.38; nothing at 8 or fewer;
+  -1.96 over that game (a loss on turn 16).
+
+## [Train-Privileged_Critic_Value_Norm-080] - (2026-11-16)
 
 ### Problem
 - 3 of the 17 `--privileged-critic` runs on W&B had the critic collapse early and stay flat for the rest of the run:
@@ -446,48 +709,7 @@ All notable changes to this project are documented in this file.
   | 6144 | 0.07 / 1.53 | 42%, 0.008 | 1.82 / 2.45 | 11%, 0.185 |
   | 8192 | (v1 run crashed at ~7k on an unrelated old-logprob tolerance check) | | 2.03 / 2.23 | 11%, 0.185 |
 
-## [Eval-Combat_Head_To_Head-070] - (2026-11-16)
-
-### Scope
-- New `tools/evaluate_combat_h2h.py` (+ `cluster/eval_combat_h2h_farmshare.sbatch`): checkpoint A against
-  checkpoint B, for when SimpleAgent no longer separates models (the privileged-critic runs win 95%+ against it).
-  Every `eval_validation` map is played `--repeats-per-map` times in both seat orders (A as tribe 0 with B as
-  tribe 1, and the reverse) with the canonical evaluator's episode seeds. Reported from A's point of view: win /
-  loss / timeout per seat and overall, the margin (A's win rate minus B's) and the seat gap, with bootstrap CIs
-  over maps. Writes `outputs/evaluations/<id>/` (config, episodes, per-map rates, summary). A full run (120 maps,
-  5 replicates, 2 seats, seed 42, `--mode sampled`) is labelled `h2h-canonical`; `eval_test` needs
-  `--confirm-test`.
-- The tribe-1 player is driven like a self-play league snapshot (CHANGELOG 064: external opponent hook,
-  relabelled own-POV observation). `SnapshotOpponent` gains a `deterministic` attribute (default False, so the
-  league is unchanged) for `--mode argmax`.
-- Caveat: every eval map has Bardur as tribe 0, so in the swapped seat A plays the opponent's tribe and moves
-  second, which no model was trained for. Both models face this equally; the per-seat rates show its size.
-- Evaluation tooling only: no environment, reward, observation, action or training change.
-
-### Validation
-- `tools/tests/test_combat_h2h.py`: schedule (both seats, canonical episode seeds), outcome flipping, summary and
-  margin, canonical label, test-pool refusal, and a live run of a tiny checkpoint against itself (league
-  environment variables are ignored). `tools/run_core_ci_checks.py` passes.
-
-## [Train-Privileged_Critic_Warm_Start-069] - (2026-11-15)
-
-### Scope
-- `ppo.py --privileged-critic --init-from X` now loads the privileged critic saved next to the source checkpoint
-  (`X.privileged_critic.pt`, `load_privileged_critic_for_init` in `privileged_critic.py`) instead of always
-  starting a fresh one. It prints `[PRIVILEGED_CRITIC] init: loaded saved critic from ...`; if the file is
-  missing, the critic starts fresh as before and a line says so. Loading is strict: missing or unexpected keys
-  (e.g. `--norm-obs` differing from the source run) and mismatched shapes raise an error.
-- The sidecar records `"privileged_critic_init": "loaded" | "fresh"` on warm starts with the flag.
-- Why: earlier warm starts needed `--critic-warmup-steps 150000` only because the critic was new; a warm start
-  from a privileged-critic run can now use `--critic-warmup-steps 0`.
-- No contract version change: the policy checkpoint keys and what the policy sees and does are unchanged.
-
-### Validation
-- `tools/tests/test_privileged_critic.py`: loader unit test (missing file stays fresh; saved critic loaded exactly,
-  normaliser included; missing keys and mismatched shapes raise) and a tiny warm-start training run from a
-  privileged-critic checkpoint (loaded) and from a plain one (fresh).
-
-## [Train-Combat_Privileged_Critic-068] - (2026-11-14)
+## [Train-Combat_Privileged_Critic-079] - (2026-11-14)
 
 ### Scope
 - `ppo.py --privileged-critic` (default off, combat only): advantages come from a separate critic that sees the
@@ -519,7 +741,27 @@ All notable changes to this project are documented in this file.
 - `tools/run_core_ci_checks.py` and all `tools/tests` pass. Default runs unchanged (flag off: no env var, no extra
   info, no extra parameters).
 
-## [Train-Critic_Warmup_Warm_Start-067] - (2026-11-15)
+## [Fix-Combat_Evaluation_Training_Settings-078] - (2026-11-17)
+
+### Scope
+- `tools/evaluate_combat.py` now clears every training-only setting before it builds the environment, not just the
+  reward weights: `POLYVISION_COMBAT_LEAGUE*` (the league is forced off with `POLYVISION_COMBAT_LEAGUE=0`),
+  `POLYVISION_TEACHER`, `POLYVISION_PRIVILEGED_OBS` and `POLYVISION_FOG_MEMORY_SEE_MOVES` (evaluation uses its default,
+  on). Before, an evaluation started from a shell that had sourced `cluster/combat_selfplay_v2.env` played some games
+  against league snapshots instead of SimpleAgent. The evaluator prints what it ignored and refuses to play if the
+  wrapper still has a league, a teacher or privileged observations.
+- `register_env.__init__`: the combat trackers (`_combat_prev_potential`, turn trackers, episode components) are set
+  for every combat run again; the league change (074) had moved them under the league `if`. `reset()` sets them
+  as well, so default runs were unaffected.
+- No change to observations, actions, rewards or checkpoints; no contract bump. Earlier canonical combat
+  evaluations were run without league or teacher settings and stand.
+
+### Validation
+- `tools/tests/test_combat_eval_environment.py`: the settings are removed and the league forced off; the guard
+  rejects a league, a teacher and privileged observations; with Java, a wrapper built from an environment that had
+  `POLYVISION_COMBAT_LEAGUE=1` has no league before or after reset.
+
+## [Train-Critic_Warmup_Warm_Start-077] - (2026-11-15)
 
 ### Scope
 - `ppo.py --critic-warmup-steps N` (default 0, off): for the first N environment steps only the critic head is
@@ -536,7 +778,7 @@ All notable changes to this project are documented in this file.
 - Local warm start with the warm-up covering the whole run: every non-critic tensor identical to the source
   checkpoint (33/33); with a shorter warm-up the policy trains afterwards. Default runs unchanged (option off).
 
-## [Phase2-Combat_Fog_Memory-066] - (2026-11-14)
+## [Phase2-Combat_Fog_Memory-076] - (2026-11-14)
 
 ### Scope
 - Combat fog memory (opt-in, `POLYVISION_FOG_MEMORY=1`, combat only; `core/game/FogMemory.java`): each tribe
@@ -577,7 +819,7 @@ All notable changes to this project are documented in this file.
 - Fixed-seed trajectory hashes (Phase 1, combat 2020 and combat 2.15; seed 7, 3,000 steps) identical to
   6e693b8: default runs are unchanged. Not trained or run on Farmshare.
 
-## [Phase2-Combat_Tactical_Search_Teacher-065] - (2026-11-14)
+## [Phase2-Combat_Tactical_Search_Teacher-075] - (2026-11-14)
 
 ### Scope
 - `players/heuristics/CombatTactics.java`: within-turn tactical beam search for combat (depth 3, beam 8, on a copy
@@ -590,7 +832,7 @@ All notable changes to this project are documented in this file.
   allowed in combat only, labels only tactical decisions (-1 elsewhere), and `--teacher` with `--overlap-rollout`
   is refused.
 - `tools/evaluate_combat.py --policy ppo_search`: search where it applies, else ppo_argmax (opt-in, not canonical).
-- `cluster/combat_teacher_v2.env`; `docs/combat-next-steps.md` (how to run 063-065).
+- `cluster/combat_teacher_v2.env`; `docs/combat-next-steps.md` (how to run 073-075).
 
 ### Validation
 - `tests/java/players/CombatTacticsTest.java` (via `tools/tests/test_combat_tactics.py`): the archer attacks before
@@ -599,9 +841,9 @@ All notable changes to this project are documented in this file.
 - A barely trained checkpoint on 4 eval maps: ppo_search won 3 of 4 games, ppo_argmax 0 of 4 (diagnostic only),
   at about 2.1 s per game against 0.7 s. A short PPO run with the teacher labelled, decayed and switched off.
 - Fixed-seed trajectory hashes (Phase 1 seed 7, combat seed 7, 3,000 steps) identical between e612943 (before
-  063-065) and this commit: none of the three features changes a default run. Not run on Farmshare.
+  073-075) and this commit: none of the three features changes a default run. Not run on Farmshare.
 
-## [Phase2-Combat_Selfplay_League-064] - (2026-11-14)
+## [Phase2-Combat_Selfplay_League-074] - (2026-11-14)
 
 ### Scope
 - Self-play opponents (opt-in, `POLYVISION_COMBAT_LEAGUE=1`; `pol_env/Tribes/py/combat_selfplay.py`): in some games
@@ -627,7 +869,7 @@ All notable changes to this project are documented in this file.
   3 games: it moved, trained units and grew its score; its view was relabelled to tribe 0 on every decision).
 - Default runs are unchanged: no league unless `POLYVISION_COMBAT_LEAGUE=1`. Not run on Farmshare yet.
 
-## [Phase2-Combat_Outcome_Finetune-063] - (2026-11-14)
+## [Phase2-Combat_Outcome_Finetune-073] - (2026-11-14)
 
 ### Scope
 - `POLYVISION_COMBAT_REWARD_SHAPING_SCALE` (default 1, so no run changes) scales every combat reward term except
@@ -645,7 +887,7 @@ All notable changes to this project are documented in this file.
   checkpoint) all trained and saved.
 - Not run on Farmshare: it fine-tunes the v2b runs once they finish.
 
-## [Eval-Canonical_Combat_Evaluation-062] - (2026-11-14)
+## [Eval-Canonical_Combat_Evaluation-072] - (2026-11-14)
 
 ### Scope
 - New canonical combat evaluator `tools/evaluate_combat.py` (pure helpers in `tools/combat_eval_core.py`), paired
@@ -665,7 +907,7 @@ All notable changes to this project are documented in this file.
   refuses `eval_test` without `--confirm-test`. About 0.4 s per game for a weak policy.
 - No model evaluated canonically yet.
 
-## [Phase2-Combat_Cap_All_v2_Rules_2_15_Composed-061] - (2026-11-14)
+## [Phase2-Combat_Cap_All_v2_Rules_2_15_Composed-071] - (2026-11-14)
 
 ### Scope
 - Composed network under the 2.15 rules: `action_types.py` rebuilds the catalog for the active
@@ -701,7 +943,246 @@ All notable changes to this project are documented in this file.
 - No model trained or evaluated. Kevin's cap_all checkpoints were not uploaded to W&B; upload one before using
   `INIT_FROM`.
 
-## [Env-Rules_Polytopia_2_15_Diplomacy_Step2-053] - (2026-11-14)
+## [Train-Init_From_Checkpoint-070] - (2026-11-13)
+
+### Scope
+- New `ppo.py --init-from PATH`: warm-start a fresh run from an existing `.cleanrl_model` (its sidecar is
+  required). Weights only; the optimizer, learning-rate schedule and step counter start fresh. Intended for
+  starting combat (Phase 2) runs from a trained Phase 1 economy policy.
+- Strict checks: same `network_arch`, `actor_mode`, `observation_dim`, `legal_action_feature_dim`,
+  `legal_action_feature_version` and board size, and both or neither using `--norm-obs`.
+- Action-indexed tensors (the per-id action embedding, a dense actor head, a composed action-type table) copy
+  their first rows when the run's catalog extends the checkpoint's. The combat catalog is the Phase 1 catalog
+  with ATTACK and RECOVER appended, so all 63,913 Phase 1 ids keep their meaning among combat's 78,675; this is
+  verified by rebuilding both catalogs, and anything else is rejected.
+- `--init-from-reset` (default `auto`): re-initialise the critic when the environment version differs
+  (Phase 1 -> combat values are in different rewards). Accepts `none` or a comma list of key prefixes.
+- `--init-from-fold-scalars` (default on): combat divides the six legacy scalars (flat indices 6292..6297) by
+  (50, 1000, 6, 10, MAX_TURNS, 1) while Phase 1 keeps raw values. The scale is folded into the copied
+  first-layer weights that read those inputs (or into the observation-normalisation statistics), so the
+  copied network computes the same function of the game state.
+- The report (copied, extended, reset, folded, kept fresh, unused) is printed and recorded under `init_from`
+  in every saved checkpoint's sidecar, with the source path and SHA-256.
+- No contract change: what a checkpoint sees and does is unchanged; only the starting weights differ.
+
+### Validation
+- `tools/tests/test_init_from.py` (12 tests): the combat catalog extends Phase 1 and not the reverse; the warm-started policy gives the same move probabilities as the checkpoint on Phase 1 actions for the same game state; scale
+  constants match `register_env.py`; Phase 1 -> combat transfer for `spatial_resnet_local` (prefix rows,
+  fresh combat rows, critic reset, exact copies elsewhere); folding preserves the scalar branch's output for
+  the ResNet and the MLP; folding goes into the normaliser stats for `--norm-obs` checkpoints; mismatched
+  architecture, catalog, normalisation and a missing sidecar are rejected.
+- Combat smoke run warm-started from `farmshare_resnet_5m` (Phase 1, 5M steps): see the PR.
+
+## [Phase2-Combat_Tech_Logging_After_Loss-069] - (2026-11-13)
+
+### Scope
+- Logging fix only (no reward, observation or action change): in a lost game the final observation carries no tech
+  tree for our tribe, so `combat_end_raw_tech_*` logged every tech as 0. These metrics now use the last tech tree
+  seen in the game (filled at reset, refreshed every step). Before the fix every `tech_*` rate was understated by
+  exactly the loss rate (e.g. Hunting, which Bardur always starts with, read 1 − loss rate: 62% when the loss rate
+  was 38%, 97% at 3%). `combat_tech_turn/*` was not affected.
+
+### Validation
+- The live capital-loss test now checks that Hunting is logged as researched; the 39 combat tests pass (live engine).
+
+## [Phase2-Combat_Capital_Terms_and_Unit_Breakdown-068] - (2026-11-13)
+
+### Scope
+- Opt-in combat terms (default 0):
+  - `capital_hold`: per unit of ours on an enemy capital at the start of our turn (the state after END_TURN, once
+    the opponent has moved). A capture needs a unit there at turn start; in the first sweep 30–43% of timeouts
+    ended with a unit next to the capital and enemy units were outnumbered 5:1, but the capital was not taken.
+  - `capital_region_kill`: per enemy unit killed inside an enemy capital's territory.
+  - `avoid_whaling`: penalty for researching Whaling (reachable only for tribes that start with Fishing).
+- End-of-game unit counts by type, ours and theirs (`combat_end_raw_units_<TYPE>_{ours,theirs}`, 12 types).
+- Trainer: `combat_outcome/{win,loss,timeout}_rate_last500`. The 100-game rolling rate swings about ±4 points
+  from binomial sampling alone at a ~20% win rate (√(0.2·0.8/100)), which is what the "oscillation" in the first
+  sweep amounted to (measured swing ±3.8–6.4 points around the trend).
+
+### Validation
+- Unit tests for the capital terms and unit-type counts; the live all-terms test covers the new terms.
+  `tools/run_core_ci_checks.py` and all `tools/tests` (107) pass; trainer smoke run logs the new metrics; Phase 1
+  hashes unchanged.
+
+## [Phase2-Combat_Optional_Shaping_Terms-067] - (2026-11-13)
+
+### Scope
+- New `PythonEnv.combatStateJson()` returns the full true combat state in one call per step (per-tribe totals,
+  every unit with type/position/HP/movement/range/cost, every city with level/population, and the territory and
+  road grids). Combat only, never part of the observation. The potential's totals now come from it.
+- Fourteen opt-in reward terms, all default 0 (reward unchanged unless set), set with
+  `POLYVISION_COMBAT_REWARD_<NAME>`; computed in the new `pol_env/Tribes/py/combat_shaping.py`:
+
+  | Term | Kind | What it pays |
+  |---|---|---|
+  | `capital_proximity` | Φ | per unit, proximity to the enemy capital's starting tile (1 on it, 0 across the board) |
+  | `capital_proximity_late` | Φ | the same, scaled by turn / MAX_TURNS |
+  | `zone_of_control` | Φ | per tile in or next to enemy territory that one of our units can reach (Chebyshev ≤ movement; terrain ignored) |
+  | `regional_attack` | event | per attack where, in the target's city/village region (or a 5×5 window), we have more units or more unit value |
+  | `role_positioning` | event | warriors near the nearest enemy unit and city, riders 3–4 tiles and catapults 3 tiles from the nearest enemy (−1 if closer) at end of turn; −2 for an archer attack from within the target's range; +1 for attacking riders/archers; +0.5 for moving onto a road |
+  | `damage_trade` | event | per HP of (enemy HP lost − our HP lost) each step |
+  | `hanging_population` | event | penalty per population gained this turn without a level-up |
+  | `early_win` | outcome | extra win reward × max(0, 1 − turns / MAX_TURNS) |
+  | `tech_order` | event | per star of tech cost saved by researching before a capture in the same turn, or wasted by researching after one (tech cost rises by tier per city) |
+  | `pop_tech` | event | for population techs, population unlocked inside our borders minus the best other population tech on offer; non-population techs 0 |
+  | `unused_tech` | event | penalty per tech researched this turn and not used before END_TURN (techs without a defined use, e.g. Climbing, are exempt) |
+  | `tech_cost` | event | penalty per star spent on research |
+  | `avoid_fishing` | event | penalty for researching Fishing (already masked on Drylands maps, i.e. the whole combat pool) |
+  | `avoid_philosophy_meditation` | event | penalty for researching Philosophy or Meditation |
+
+- Every game's last step reports `combat_end_raw_<total>_{ours,theirs}` and `combat_end_component_<name>` (that
+  game's summed reward per component; they add up exactly to the game's reward). The trainer logs each as a
+  100-game rolling mean (`combat_<group>/<name>_last100`) and an exponential moving average over games
+  (`_ema`, alpha 2/101), plus `combat_reward_share/<name>`, the component's share of the game's total |reward|,
+  and `combat_outcome/{win,loss,timeout}_rate` in both forms.
+- Reward-only change; combat environment version unchanged.
+- Every active component starts each game at 0, so `combat_reward_component/*` and `combat_reward_share/*`
+  average over all games. (The first sweep, jobs 1980020–1980029, logged event components only in games where
+  they fired, which overstates rare ones such as `avoid_philosophy_meditation`.)
+
+### Validation
+- `tools/tests/test_combat_shaping_terms.py` (11 unit tests of the terms); a live test plays full random games
+  with every term on and checks the components sum to the episode reward.
+- Random play, every term on: each new Φ/event term contributes 0.2–1.6 per game; the tech penalties are larger
+  (about −12 per game) because random play researches constantly. Single-env speed 39 vs 41 steps/s before.
+- `tools/run_core_ci_checks.py` and all `tools/tests` (105, with live JVM tests) pass; Phase 1 observation and
+  reward hashes unchanged.
+
+## [Phase2-Combat_Win_Reward_30-066] - (2026-11-12)
+
+### Scope
+- Default combat win reward 10 → **30** (`POLYVISION_COMBAT_REWARD_WIN`); loss stays −10, timeout 0. Winning is
+  the objective, and at +10 a safe timeout lead (about +3, up to roughly +6 with the extended potential) was
+  worth a third or more of a win while a failed attack risked −10. Against a safe +3 lead, an attack now pays
+  off above about a 33% success rate (p·30 − (1−p)·10 > 3), down from about 65% at +10.
+- Reward-only change; combat environment version unchanged. The W&B run config records the weights
+  (`combat_reward_win`), so runs on either side of this entry can be told apart.
+
+### Validation
+- `tools/tests` (with live JVM tests) and `tools/run_core_ci_checks.py` pass.
+
+## [Phase2-Combat_Extended_Potential-065] - (2026-11-12)
+
+### Scope
+- The combat potential Φ gains five terms, each ours minus theirs from the engine's true game state
+  (weights via `POLYVISION_COMBAT_REWARD_<NAME>`):
+
+  | Term | Default weight | Counts |
+  |---|---:|---|
+  | `unit` | 0.1 | units on the board |
+  | `unit_value` | 0.05 | sum of unit star costs (warrior 2, archer/defender/rider 3, swordsman 5, knight/catapult 8, giant 10) |
+  | `giant` | 0.5 | giants (super units), on top of their unit value |
+  | `tile` | 0.05 | territory tiles owned through cities |
+  | `road` | 0.05 | road tiles inside own territory |
+
+- New Java method `PythonEnv.combatTotalsJson()` returns all per-tribe totals in one call; combat only, never
+  part of the observation. `_combat_engine_totals` uses it.
+- The trainer now records the combat reward weights and turn limit in the W&B run config
+  (`combat_reward_*`, `combat_max_turns`); before, they were only in the job log.
+- Reward-only change: what a checkpoint observes and does is unchanged, so the combat environment version stays
+  `combat_v5_scaled_scalars_horizon_<T>`. Runs before this entry used the three-term potential.
+
+### Validation
+- 12 random-play games: the new terms contribute on average |0.55| (units), |0.87| (unit value), |0.25| (giants)
+  and |1.13| (tiles) to the final Φ, against |1.75| (cities) and |1.18| (score). Roads stayed 0 (random play
+  never built one). Φ at reset is within ±0.06 of 0. Engine unit count matched the observation's own units at
+  all 1,334 steps.
+- New tests: term arithmetic and overrides (`test_combat_reward_shaping.py`), engine totals at reset (live).
+  `tools/run_core_ci_checks.py`, all `tools/tests` with live JVM tests, and a trainer smoke run pass. Phase 1
+  observation and reward hashes unchanged.
+
+## [Phase2-Combat_Timeout_Reward_Options-064] - (2026-11-12)
+
+### Scope
+- Two combat reward options, defaults unchanged (behaviour identical unless set):
+  - `POLYVISION_COMBAT_REWARD_TIMEOUT` (default 0): outcome reward on a turn-limit timeout; must satisfy
+    loss < timeout < win.
+  - `POLYVISION_COMBAT_REWARD_TERMINAL_POTENTIAL` (default 1, range 0–1): share of the final potential paid out
+    at game end. 0 treats Φ as 0 at game end, so the shaping nets about 0 over a game and only the outcome
+    remains (textbook potential shaping, apart from discounting).
+- Trainer logs the closest unit's distance to the enemy capital split by result
+  (`combat/{win,loss,timeout}_min_dist_to_enemy_capital_last100`) and
+  `combat/timeout_within_1_tile_of_enemy_capital_rate_last100`. The pooled mean hid that wins end on the capital.
+
+### Validation
+- `tools/tests/test_combat_reward_shaping.py` rejects out-of-range values; new live test class reruns all combat
+  live tests with timeout −3 and terminal potential 0 and checks the timeout step pays −3 − Φ(before).
+- `tools/run_core_ci_checks.py` and all `tools/tests` (with live JVM tests) pass; trainer smoke run logs the
+  new metrics.
+
+## [Phase2-Combat_Scaled_Legacy_Scalars-063] - (2026-11-12)
+
+### Scope
+- Combat divides the six legacy scalars of the observation (stars, Tribes score, cities, kills, tick, active
+  tribe) by `(50, 1000, 6, 10, MAX_TURNS, 1)`. Raw score (about 500–3,000), stars and tick drove the value
+  head's first tanh layer into saturation: 98% of its units were at ±1 on a freshly initialised network,
+  and 100% in the trained combat checkpoints, so the critic output one constant for every state (explained
+  variance exactly 0 in runs `s2ccxirq`, `lg0047jk`, `4jek7992`, `txiwiofg`). Value clipping and a lower
+  learning rate did not help, because the inputs, not the weights (max |W| about 0.4), were the problem.
+- Phase 1 keeps the raw values, so its observation contract is unchanged. Note: the Phase 1 ResNet
+  checkpoint `farmshare_resnet_5m` shows the same saturation (its critic outputs 90.88 for every state);
+  the Phase 1 MLP critic also takes the raw observation through tanh and is probably affected. Not fixed here.
+- Combat environment version → `combat_v5_scaled_scalars_horizon_<T>`.
+
+### Validation
+- Fresh network on combat observations: largest input 2,875 → 5; first critic layer saturation 98% → 17%;
+  value std across 300 states 0.003 → 0.126.
+- Phase 1 observations and rewards hash identically before and after (151 random-play steps, 3 maps).
+- New live test `test_legacy_scalars_are_scaled_in_combat`; `tools/run_core_ci_checks.py` and all
+  `tools/tests` (with live JVM tests) pass.
+
+## [Phase2-Combat_Capitals_Win_and_Engine_Potential-062] - (2026-11-12)
+
+### Scope
+- **Win condition:** combat resets the engine in CAPITALS mode (`TribesGymWrapper._engine_game_mode`). A tribe
+  wins as soon as it holds every capital; in 1v1 that is taking the enemy capital while keeping its own, and
+  losing its own capital is a loss. SCORE mode, used before, required taking every enemy city, so an enemy
+  that had captured villages could not be beaten by taking its capital. Phase 1 stays in SCORE mode.
+- **Potential uses engine totals:** Φ (cities, Tribes score, kills) now reads the engine's game state
+  (`_combat_engine_totals`) instead of the policy observation. The observation is fog-limited: in random games
+  the observed enemy city count was below the true count at 90–100% of steps (one game showed 1 of 4), and
+  enemy kills differed at 223 of 538 steps. So discovering an enemy city cost −1.0 reward, penalizing scouting.
+  Enemy score was already exact.
+- **Episode-end diagnostics** in `info` on a game's last step: `combat_end_enemy_cities`,
+  `combat_end_own_cities`, `combat_end_enemy_capitals_held`, `combat_end_min_unit_dist_to_enemy_capital`,
+  `combat_first_contact_tick`. The trainer logs rolling 100-game means (`combat/end_*_last100`,
+  `combat/enemy_contact_rate_last100`, `combat/first_contact_tick_last100`).
+- **Trainer diagnostics** (all runs, logging only): `losses/value_mean`, `losses/value_std`,
+  `losses/return_std`, `losses/epochs_completed` (target-KL early stopping), `charts/max_legal_action_count`
+  and `charts/max_legal_action_fraction` per rollout. Motivated by run `s2ccxirq`, whose explained variance
+  sat at exactly 0 (a constant critic) from ~10k steps on.
+- Corrected the claim that the combat shaping leaves the optimal policy unchanged: it telescopes to
+  Φ(final) − Φ(start), so the agent optimizes `outcome + Φ(final)`.
+- Combat environment version → `combat_v4_capitals_engine_potential_horizon_<T>`, so `combat_v3` checkpoints
+  are rejected. No combat checkpoint had been saved yet.
+
+### Validation
+- Live tests (`POLYVISION_RUN_JAVA_TESTS=1`, `tools/tests/test_combat_integration.py`): capturing the enemy
+  capital while it keeps a second city wins; losing our capital loses; Φ counts an enemy city hidden by fog;
+  turn-limit timeouts unchanged. The win/loss tests now capture capitals instead of forcing `setWinner`, which
+  only ends a game in SCORE mode.
+- `tools/tests/test_combat_reward_shaping.py` passes unchanged.
+
+## [Phase2-Combat_Legal_Capacity-061] - (2026-11-12)
+
+### Scope
+- Both combat training jobs (`cluster/train_combat_cpu.sbatch`, `cluster/train_farmshare_combat.sbatch`) now pass
+  `--max-legal-actions "$MAX_LEGAL_ACTIONS"`, default **512**. A 1M-step CPU combat run (job 1977872) crashed at
+  ~110k steps with `legal_action_count=257 exceeded max_legal_actions=256`: combat boards with many units exceed
+  the Phase 1 capacity.
+- The trainer exports the value to the environment as `POLYVISION_MAX_LEGAL_ACTIONS` and records it in the
+  checkpoint sidecar, so environment, trainer and checkpoint agree (`docs/troubleshooting.md`). The capacity only
+  pads per-step legal-action tensors; no network weights depend on it.
+- Phase 1 is unchanged: its jobs and the trainer default stay at 256.
+
+### Validation
+- Probe of legal-action counts in combat (11x11 1v1 vs SimpleAgent, 20 turns): 40 random-legal games peaked at
+  118 (p99 81); 20 games that take every non-END_TURN action before ending a turn peaked at 153 (p99 95).
+  Neither reached 256, so the 257 seen in training comes from states a learning agent reaches and random play
+  does not. 512 is about twice the largest count observed; it is a margin, not a proven bound.
+- `bash -n` on both scripts; `tools/run_core_ci_checks.py` passes.
+
+## [Env-Rules_Polytopia_2_15_Diplomacy_Step2-060] - (2026-11-14)
 
 ### Scope
 Every remaining item of `docs/rules-parity.md` except the 2.8 naval rework, all behind
@@ -755,7 +1236,7 @@ Every remaining item of `docs/rules-parity.md` except the 2.8 naval rework, all 
   saves a 6,695-dim checkpoint.
 - No model trained or evaluated.
 
-## [Env-Rules_Version_Switch_Polytopia_2_15-052] - (2026-11-13)
+## [Env-Rules_Version_Switch_Polytopia_2_15-059] - (2026-11-13)
 
 ### Scope
 - New gap analysis `docs/rules-parity.md`: the Tribes engine follows Polytopia as of 2020 (before 2.0.31); it
@@ -807,80 +1288,68 @@ Every remaining item of `docs/rules-parity.md` except the 2.8 naval rework, all 
 - No model trained or evaluated: Phase 1 references (24.5 SPT, 20.52) are `tribes_2020` results and must be
   re-run before any comparison under `polytopia_2_15`.
 
-## [Phase2-Combat_Tech_Logging_After_Loss-060] - (2026-11-13)
+## [Phase1-Search_Teacher_Heuristic_and_MCTS-058] - (2026-11-12)
 
 ### Scope
-- Logging fix only (no reward, observation or action change): in a lost game the final observation carries no tech
-  tree for our tribe, so `combat_end_raw_tech_*` logged every tech as 0. These metrics now use the last tech tree
-  seen in the game (filled at reset, refreshed every step). Before the fix every `tech_*` rate was understated by
-  exactly the loss rate (e.g. Hunting, which Bardur always starts with, read 1 − loss rate: 62% when the loss rate
-  was 38%, 97% at 3%). `combat_tech_turn/*` was not affected.
+- New Phase 1 state heuristic `players/heuristics/Phase1SptHeuristic.java`: a weighted sum of SPT, population
+  progress, usable stars, village capture/proximity, techs, cities, vision, units, population unlocked by researched
+  techs, and proximity to the fog frontier. Weights are passed in from Python.
+- New within-turn MCTS `players/heuristics/Phase1TurnMCTS.java`: searches the current turn's action sequence,
+  values leaves with the heuristic, max-backup, greedy leaf rollouts.
+- `PythonEnv` gains search-only bridge methods (`heuristicFeatures`, `lookaheadScores`, `mctsChooseIndex`). They act
+  on copies of the state; `stepByIndex`, observations, actions and rewards are unchanged, so no contract bump.
+  `fullInformation=false` copies with the player's fog applied (`GameState.copy(player)`); `true` is a privileged oracle.
+  `PLAY_WITH_FULL_OBS` is untouched.
+- `tools/evaluate_search_policy.py`: runs lookahead or MCTS through the canonical episode runner (same scripted
+  opening, legal set, `env.step(global_id)`, Turn-10 checks); outputs are always labelled diagnostics, and the test
+  pool is not offered. `tools/tune_search_heuristic.py`: parallel coordinate-ascent weight tuning on training maps.
 
-### Validation
-- The live capital-loss test now checks that Hunting is logged as researched; the 39 combat tests pass (live engine).
+### Validation (diagnostics, not canonical)
+- Weights tuned on 60 training maps only. On all 250 validation maps, paired against the v5 PPO reference (20.52):
+  visible-information lookahead 21.84 (+1.33 [+0.69, +1.96], 136 W / 30 T / 84 L,
+  `20261112_lookahead_visible_tuned_validation250_visible-search-diagnostic`); privileged lookahead 27.51
+  (+6.99 [+6.40, +7.57], `20261112_lookahead_full_tuned_validation250_oracle-diagnostic`).
+- Visible-information MCTS (200 iterations, depth 8) on the first 50 validation maps: 22.32 vs lookahead 20.70
+  (+1.62 [+0.20, +3.08]) and PPO 19.26 on the same maps. About 21 s per map on a Mac.
 
-## [Phase2-Combat_Capital_Terms_and_Unit_Breakdown-059] - (2026-11-13)
-
-### Scope
-- Opt-in combat terms (default 0):
-  - `capital_hold`: per unit of ours on an enemy capital at the start of our turn (the state after END_TURN, once
-    the opponent has moved). A capture needs a unit there at turn start; in the first sweep 30–43% of timeouts
-    ended with a unit next to the capital and enemy units were outnumbered 5:1, but the capital was not taken.
-  - `capital_region_kill`: per enemy unit killed inside an enemy capital's territory.
-  - `avoid_whaling`: penalty for researching Whaling (reachable only for tribes that start with Fishing).
-- End-of-game unit counts by type, ours and theirs (`combat_end_raw_units_<TYPE>_{ours,theirs}`, 12 types).
-- Trainer: `combat_outcome/{win,loss,timeout}_rate_last500`. The 100-game rolling rate swings about ±4 points
-  from binomial sampling alone at a ~20% win rate (√(0.2·0.8/100)), which is what the "oscillation" in the first
-  sweep amounted to (measured swing ±3.8–6.4 points around the trend).
-
-### Validation
-- Unit tests for the capital terms and unit-type counts; the live all-terms test covers the new terms.
-  `tools/run_core_ci_checks.py` and all `tools/tests` (107) pass; trainer smoke run logs the new metrics; Phase 1
-  hashes unchanged.
-
-## [Phase2-Combat_Optional_Shaping_Terms-058] - (2026-11-13)
+## [Perf-Overlapped_Rollout-057] - (2026-11-13)
 
 ### Scope
-- New `PythonEnv.combatStateJson()` returns the full true combat state in one call per step (per-tribe totals,
-  every unit with type/position/HP/movement/range/cost, every city with level/population, and the territory and
-  road grids). Combat only, never part of the observation. The potential's totals now come from it.
-- Fourteen opt-in reward terms, all default 0 (reward unchanged unless set), set with
-  `POLYVISION_COMBAT_REWARD_<NAME>`; computed in the new `pol_env/Tribes/py/combat_shaping.py`:
-
-  | Term | Kind | What it pays |
-  |---|---|---|
-  | `capital_proximity` | Φ | per unit, proximity to the enemy capital's starting tile (1 on it, 0 across the board) |
-  | `capital_proximity_late` | Φ | the same, scaled by turn / MAX_TURNS |
-  | `zone_of_control` | Φ | per tile in or next to enemy territory that one of our units can reach (Chebyshev ≤ movement; terrain ignored) |
-  | `regional_attack` | event | per attack where, in the target's city/village region (or a 5×5 window), we have more units or more unit value |
-  | `role_positioning` | event | warriors near the nearest enemy unit and city, riders 3–4 tiles and catapults 3 tiles from the nearest enemy (−1 if closer) at end of turn; −2 for an archer attack from within the target's range; +1 for attacking riders/archers; +0.5 for moving onto a road |
-  | `damage_trade` | event | per HP of (enemy HP lost − our HP lost) each step |
-  | `hanging_population` | event | penalty per population gained this turn without a level-up |
-  | `early_win` | outcome | extra win reward × max(0, 1 − turns / MAX_TURNS) |
-  | `tech_order` | event | per star of tech cost saved by researching before a capture in the same turn, or wasted by researching after one (tech cost rises by tier per city) |
-  | `pop_tech` | event | for population techs, population unlocked inside our borders minus the best other population tech on offer; non-population techs 0 |
-  | `unused_tech` | event | penalty per tech researched this turn and not used before END_TURN (techs without a defined use, e.g. Climbing, are exempt) |
-  | `tech_cost` | event | penalty per star spent on research |
-  | `avoid_fishing` | event | penalty for researching Fishing (already masked on Drylands maps, i.e. the whole combat pool) |
-  | `avoid_philosophy_meditation` | event | penalty for researching Philosophy or Meditation |
-
-- Every game's last step reports `combat_end_raw_<total>_{ours,theirs}` and `combat_end_component_<name>` (that
-  game's summed reward per component; they add up exactly to the game's reward). The trainer logs each as a
-  100-game rolling mean (`combat_<group>/<name>_last100`) and an exponential moving average over games
-  (`_ema`, alpha 2/101), plus `combat_reward_share/<name>`, the component's share of the game's total |reward|,
-  and `combat_outcome/{win,loss,timeout}_rate` in both forms.
-- Reward-only change; combat environment version unchanged.
-- Every active component starts each game at 0, so `combat_reward_component/*` and `combat_reward_share/*`
-  average over all games. (The first sweep, jobs 1980020–1980029, logged event components only in games where
-  they fired, which overstates rare ones such as `avoid_philosophy_meditation`.)
+- New opt-in trainer flag `--overlap-rollout` (default off): the N envs are split into two halves
+  (A = first ceil(N/2), B = the rest), each its own SAME_STEP `AsyncVectorEnv`
+  (`py_rl/cleanrl/cleanrl/overlapped_vector_env.py`). Per rollout step the policy forward for B runs while A
+  steps, and A's next action is sampled and sent while B steps, so policy time and slow workers (episode-end
+  resets, end turns) overlap with the other half's env work. A is not sent ahead on the last step of a
+  rollout (the update changes the policy).
+- Rollout buffers keep the same (step, env) layout and contents; the merged step result (observations,
+  rewards, flags, Gymnasium infos including `final_info`, masks and dtypes) equals what one vector env over
+  all N envs returns for the same actions, and reset seeds are unchanged (env i gets seed + i). The PPO
+  update is unchanged. A prefetched half's policy inputs are checked against the trainer's tensors.
+- Flag on is deterministic for a fixed seed but does not reproduce a flag-off run: actions are sampled in
+  two batches per step, so the policy RNG is consumed in a different order. Needs N >= 2; odd N works.
+- Profiling with the flag: `trainer/envs_step_wall` is the time blocked waiting for a half,
+  `trainer/overlap_step_wall` the whole pipelined step, `trainer/policy_forward_action_selection` per half.
+- New diagnostic `tools/profile_vector_step.py`: per vector step, each worker's busy time (step plus
+  autoreset), the slowest worker, IPC overhead (vector wall - slowest worker) and what the slowest worker was
+  doing (ordinary step, end turn, episode end).
+- No environment, observation, action or checkpoint change; no contract version change.
 
 ### Validation
-- `tools/tests/test_combat_shaping_terms.py` (11 unit tests of the terms); a live test plays full random games
-  with every term on and checks the components sum to the episode reward.
-- Random play, every term on: each new Φ/event term contributes 0.2–1.6 per game; the tech penalties are larger
-  (about −12 per game) because random play researches constantly. Single-env speed 39 vs 41 steps/s before.
-- `tools/run_core_ci_checks.py` and all `tools/tests` (105, with live JVM tests) pass; Phase 1 observation and
-  reward hashes unchanged.
+- Flag off: a 1,024-step run (spatial_resnet, 8 envs x 64 steps, seed 1, `--validation-states 100
+  --force-revalidate-action-interface`) gives parameters identical to the base branch (torch.save files are
+  byte-identical when saved under the same file name; the zip record name follows the file name).
+- Flag on: two identical runs give identical parameters, for spatial_resnet `legal_features` (8 envs and
+  3 envs), `legal_only` (3 envs) and mlp `dense_debug` (3 envs); `POLYVISION_PROFILE_SPS=1` works.
+- New `tools/tests/test_overlapped_vector_env.py`: info merge equals one vector env for N = 2, 3, 5, 6 on a
+  fake env with keys in only some envs, nested dicts, arrays, objects and SAME_STEP final_info; with a fixed
+  action table the default loop and the stepper write identical buffers; prefetch check; real spawn
+  `AsyncVectorEnv`s; opt-in live test (`POLYVISION_RUN_JAVA_TESTS=1`) compares 3 real envs over 200 steps
+  with episode ends (observations, rewards, flags, non-timing infos, legal id/mask/feature tensors).
+- Mac (shared M-series, noisy), 8 envs, spatial_resnet CPU, 8,192 steps, two runs each: rollout collection
+  ~760 -> ~885 steps/s (+16%); whole run including startup, validation and the CPU PPO update 152-156 ->
+  160-161 steps/s (+4%), because the update is ~80% of wall time on this machine. Policy forward per step
+  3.9 ms (one batch of 8) vs 2 x 2.3 ms (two batches of 4); time blocked on envs 6.2 -> 3.1 ms per step.
+
 ## [Phase1-Lookahead_Teacher_Kickstarting-056] - (2026-11-13)
 
 ### Scope
@@ -944,6 +1413,22 @@ Every remaining item of `docs/rules-parity.md` except the 2.8 naval rework, all 
   The sidecar records `training_teacher`; `tools/evaluate_phase1.py` loaded the composed checkpoint and played
   2 validation maps (1 repeat): ppo_argmax 9.5, ppo_sampled 7.5 SPT (untrained smoke model; not a result, not
   committed). No model was trained for comparison, so there is no `docs/experiments.md` entry.
+
+## [Fix-Validator_RNG_Isolation-055] - (2026-11-12)
+
+### Scope
+- `ppo.py` snapshots the Python, NumPy and torch global RNG states before the action-interface
+  validator and restores them afterwards. The validator samples from `np.random` only when it actually
+  runs, not on a cache hit, so PPO minibatch shuffles (and other draws) used to depend on whether
+  `.cache/action_validator/` held a matching entry. Fresh worktrees or a `--force-revalidate-action-interface`
+  run therefore trained differently from a cached run with the same `--seed`.
+- Validation itself is unchanged. Training with the same seed now matches a cache-hit run from before
+  this fix; a run that previously re-validated will follow a different (now seed-only) random stream.
+
+### Validation
+- `tools/tests/test_validator_rng_isolation.py`: restoring the snapshot returns all three streams to
+  their seeded state.
+- 512-step mlp run (2 envs, seed 5) with forced revalidation and with a cache hit: identical checkpoints.
 
 ## [Net-Composed_Action_Representation-054] - (2026-11-12)
 
@@ -1023,59 +1508,6 @@ Every remaining item of `docs/rules-parity.md` except the 2.8 naval rework, all 
   updates; raw feature means up to ~1,400) and whose sidecar records both fields; `tools/evaluate_phase1.py`
   loads it through the sidecar and completes a 2-map, 1-repeat validation diagnostic (not committed).
 
-## [Perf-Overlapped_Rollout-057] - (2026-11-13)
-
-### Scope
-- New opt-in trainer flag `--overlap-rollout` (default off): the N envs are split into two halves
-  (A = first ceil(N/2), B = the rest), each its own SAME_STEP `AsyncVectorEnv`
-  (`py_rl/cleanrl/cleanrl/overlapped_vector_env.py`). Per rollout step the policy forward for B runs while A
-  steps, and A's next action is sampled and sent while B steps, so policy time and slow workers (episode-end
-  resets, end turns) overlap with the other half's env work. A is not sent ahead on the last step of a
-  rollout (the update changes the policy).
-- Rollout buffers keep the same (step, env) layout and contents; the merged step result (observations,
-  rewards, flags, Gymnasium infos including `final_info`, masks and dtypes) equals what one vector env over
-  all N envs returns for the same actions, and reset seeds are unchanged (env i gets seed + i). The PPO
-  update is unchanged. A prefetched half's policy inputs are checked against the trainer's tensors.
-- Flag on is deterministic for a fixed seed but does not reproduce a flag-off run: actions are sampled in
-  two batches per step, so the policy RNG is consumed in a different order. Needs N >= 2; odd N works.
-- Profiling with the flag: `trainer/envs_step_wall` is the time blocked waiting for a half,
-  `trainer/overlap_step_wall` the whole pipelined step, `trainer/policy_forward_action_selection` per half.
-- New diagnostic `tools/profile_vector_step.py`: per vector step, each worker's busy time (step plus
-  autoreset), the slowest worker, IPC overhead (vector wall - slowest worker) and what the slowest worker was
-  doing (ordinary step, end turn, episode end).
-- No environment, observation, action or checkpoint change; no contract version change.
-
-### Validation
-- Flag off: a 1,024-step run (spatial_resnet, 8 envs x 64 steps, seed 1, `--validation-states 100
-  --force-revalidate-action-interface`) gives parameters identical to the base branch (torch.save files are
-  byte-identical when saved under the same file name; the zip record name follows the file name).
-- Flag on: two identical runs give identical parameters, for spatial_resnet `legal_features` (8 envs and
-  3 envs), `legal_only` (3 envs) and mlp `dense_debug` (3 envs); `POLYVISION_PROFILE_SPS=1` works.
-- New `tools/tests/test_overlapped_vector_env.py`: info merge equals one vector env for N = 2, 3, 5, 6 on a
-  fake env with keys in only some envs, nested dicts, arrays, objects and SAME_STEP final_info; with a fixed
-  action table the default loop and the stepper write identical buffers; prefetch check; real spawn
-  `AsyncVectorEnv`s; opt-in live test (`POLYVISION_RUN_JAVA_TESTS=1`) compares 3 real envs over 200 steps
-  with episode ends (observations, rewards, flags, non-timing infos, legal id/mask/feature tensors).
-- Mac (shared M-series, noisy), 8 envs, spatial_resnet CPU, 8,192 steps, two runs each: rollout collection
-  ~760 -> ~885 steps/s (+16%); whole run including startup, validation and the CPU PPO update 152-156 ->
-  160-161 steps/s (+4%), because the update is ~80% of wall time on this machine. Policy forward per step
-  3.9 ms (one batch of 8) vs 2 x 2.3 ms (two batches of 4); time blocked on envs 6.2 -> 3.1 ms per step.
-
-## [Fix-Validator_RNG_Isolation-055] - (2026-11-12)
-
-### Scope
-- `ppo.py` snapshots the Python, NumPy and torch global RNG states before the action-interface
-  validator and restores them afterwards. The validator samples from `np.random` only when it actually
-  runs, not on a cache hit, so PPO minibatch shuffles (and other draws) used to depend on whether
-  `.cache/action_validator/` held a matching entry. Fresh worktrees or a `--force-revalidate-action-interface`
-  run therefore trained differently from a cached run with the same `--seed`.
-- Validation itself is unchanged. Training with the same seed now matches a cache-hit run from before
-  this fix; a run that previously re-validated will follow a different (now seed-only) random stream.
-
-### Validation
-- `tools/tests/test_validator_rng_isolation.py`: restoring the snapshot returns all three streams to
-  their seeded state.
-- 512-step mlp run (2 envs, seed 5) with forced revalidation and with a cache hit: identical checkpoints.
 ## [Perf-Vectorized_Features_Compact_IPC-052] - (2026-11-12)
 
 ### Scope
@@ -1120,193 +1552,6 @@ Every remaining item of `docs/rules-parity.md` except the 2.8 naval rework, all 
   single-env step over the 3,000-step trajectories 5.0-5.6 ms -> 3.9-4.3 ms. Synthetic 2-env
   `AsyncVectorEnv` step plus trainer extraction 0.97 -> 0.67-0.84 ms.
 
-## [Phase1-Search_Teacher_Heuristic_and_MCTS-052] - (2026-11-12)
-
-### Scope
-- New Phase 1 state heuristic `players/heuristics/Phase1SptHeuristic.java`: a weighted sum of SPT, population
-  progress, usable stars, village capture/proximity, techs, cities, vision, units, population unlocked by researched
-  techs, and proximity to the fog frontier. Weights are passed in from Python.
-- New within-turn MCTS `players/heuristics/Phase1TurnMCTS.java`: searches the current turn's action sequence,
-  values leaves with the heuristic, max-backup, greedy leaf rollouts.
-- `PythonEnv` gains search-only bridge methods (`heuristicFeatures`, `lookaheadScores`, `mctsChooseIndex`). They act
-  on copies of the state; `stepByIndex`, observations, actions and rewards are unchanged, so no contract bump.
-  `fullInformation=false` copies with the player's fog applied (`GameState.copy(player)`); `true` is a privileged oracle.
-  `PLAY_WITH_FULL_OBS` is untouched.
-- `tools/evaluate_search_policy.py`: runs lookahead or MCTS through the canonical episode runner (same scripted
-  opening, legal set, `env.step(global_id)`, Turn-10 checks); outputs are always labelled diagnostics, and the test
-  pool is not offered. `tools/tune_search_heuristic.py`: parallel coordinate-ascent weight tuning on training maps.
-
-### Validation (diagnostics, not canonical)
-- Weights tuned on 60 training maps only. On all 250 validation maps, paired against the v5 PPO reference (20.52):
-  visible-information lookahead 21.84 (+1.33 [+0.69, +1.96], 136 W / 30 T / 84 L,
-  `20261112_lookahead_visible_tuned_validation250_visible-search-diagnostic`); privileged lookahead 27.51
-  (+6.99 [+6.40, +7.57], `20261112_lookahead_full_tuned_validation250_oracle-diagnostic`).
-- Visible-information MCTS (200 iterations, depth 8) on the first 50 validation maps: 22.32 vs lookahead 20.70
-  (+1.62 [+0.20, +3.08]) and PPO 19.26 on the same maps. About 21 s per map on a Mac.
-
-## [Train-Init_From_Checkpoint-058] - (2026-11-13)
-
-### Scope
-- New `ppo.py --init-from PATH`: warm-start a fresh run from an existing `.cleanrl_model` (its sidecar is
-  required). Weights only; the optimizer, learning-rate schedule and step counter start fresh. Intended for
-  starting combat (Phase 2) runs from a trained Phase 1 economy policy.
-- Strict checks: same `network_arch`, `actor_mode`, `observation_dim`, `legal_action_feature_dim`,
-  `legal_action_feature_version` and board size, and both or neither using `--norm-obs`.
-- Action-indexed tensors (the per-id action embedding, a dense actor head, a composed action-type table) copy
-  their first rows when the run's catalog extends the checkpoint's. The combat catalog is the Phase 1 catalog
-  with ATTACK and RECOVER appended, so all 63,913 Phase 1 ids keep their meaning among combat's 78,675; this is
-  verified by rebuilding both catalogs, and anything else is rejected.
-- `--init-from-reset` (default `auto`): re-initialise the critic when the environment version differs
-  (Phase 1 -> combat values are in different rewards). Accepts `none` or a comma list of key prefixes.
-- `--init-from-fold-scalars` (default on): combat divides the six legacy scalars (flat indices 6292..6297) by
-  (50, 1000, 6, 10, MAX_TURNS, 1) while Phase 1 keeps raw values. The scale is folded into the copied
-  first-layer weights that read those inputs (or into the observation-normalisation statistics), so the
-  copied network computes the same function of the game state.
-- The report (copied, extended, reset, folded, kept fresh, unused) is printed and recorded under `init_from`
-  in every saved checkpoint's sidecar, with the source path and SHA-256.
-- No contract change: what a checkpoint sees and does is unchanged; only the starting weights differ.
-
-### Validation
-- `tools/tests/test_init_from.py` (12 tests): the combat catalog extends Phase 1 and not the reverse; the warm-started policy gives the same move probabilities as the checkpoint on Phase 1 actions for the same game state; scale
-  constants match `register_env.py`; Phase 1 -> combat transfer for `spatial_resnet_local` (prefix rows,
-  fresh combat rows, critic reset, exact copies elsewhere); folding preserves the scalar branch's output for
-  the ResNet and the MLP; folding goes into the normaliser stats for `--norm-obs` checkpoints; mismatched
-  architecture, catalog, normalisation and a missing sidecar are rejected.
-- Combat smoke run warm-started from `farmshare_resnet_5m` (Phase 1, 5M steps): see the PR.
-
-## [Phase2-Combat_Win_Reward_30-057] - (2026-11-12)
-
-### Scope
-- Default combat win reward 10 → **30** (`POLYVISION_COMBAT_REWARD_WIN`); loss stays −10, timeout 0. Winning is
-  the objective, and at +10 a safe timeout lead (about +3, up to roughly +6 with the extended potential) was
-  worth a third or more of a win while a failed attack risked −10. Against a safe +3 lead, an attack now pays
-  off above about a 33% success rate (p·30 − (1−p)·10 > 3), down from about 65% at +10.
-- Reward-only change; combat environment version unchanged. The W&B run config records the weights
-  (`combat_reward_win`), so runs on either side of this entry can be told apart.
-
-### Validation
-- `tools/tests` (with live JVM tests) and `tools/run_core_ci_checks.py` pass.
-
-## [Phase2-Combat_Extended_Potential-056] - (2026-11-12)
-
-### Scope
-- The combat potential Φ gains five terms, each ours minus theirs from the engine's true game state
-  (weights via `POLYVISION_COMBAT_REWARD_<NAME>`):
-
-  | Term | Default weight | Counts |
-  |---|---:|---|
-  | `unit` | 0.1 | units on the board |
-  | `unit_value` | 0.05 | sum of unit star costs (warrior 2, archer/defender/rider 3, swordsman 5, knight/catapult 8, giant 10) |
-  | `giant` | 0.5 | giants (super units), on top of their unit value |
-  | `tile` | 0.05 | territory tiles owned through cities |
-  | `road` | 0.05 | road tiles inside own territory |
-
-- New Java method `PythonEnv.combatTotalsJson()` returns all per-tribe totals in one call; combat only, never
-  part of the observation. `_combat_engine_totals` uses it.
-- The trainer now records the combat reward weights and turn limit in the W&B run config
-  (`combat_reward_*`, `combat_max_turns`); before, they were only in the job log.
-- Reward-only change: what a checkpoint observes and does is unchanged, so the combat environment version stays
-  `combat_v5_scaled_scalars_horizon_<T>`. Runs before this entry used the three-term potential.
-
-### Validation
-- 12 random-play games: the new terms contribute on average |0.55| (units), |0.87| (unit value), |0.25| (giants)
-  and |1.13| (tiles) to the final Φ, against |1.75| (cities) and |1.18| (score). Roads stayed 0 (random play
-  never built one). Φ at reset is within ±0.06 of 0. Engine unit count matched the observation's own units at
-  all 1,334 steps.
-- New tests: term arithmetic and overrides (`test_combat_reward_shaping.py`), engine totals at reset (live).
-  `tools/run_core_ci_checks.py`, all `tools/tests` with live JVM tests, and a trainer smoke run pass. Phase 1
-  observation and reward hashes unchanged.
-
-## [Phase2-Combat_Timeout_Reward_Options-055] - (2026-11-12)
-
-### Scope
-- Two combat reward options, defaults unchanged (behaviour identical unless set):
-  - `POLYVISION_COMBAT_REWARD_TIMEOUT` (default 0): outcome reward on a turn-limit timeout; must satisfy
-    loss < timeout < win.
-  - `POLYVISION_COMBAT_REWARD_TERMINAL_POTENTIAL` (default 1, range 0–1): share of the final potential paid out
-    at game end. 0 treats Φ as 0 at game end, so the shaping nets about 0 over a game and only the outcome
-    remains (textbook potential shaping, apart from discounting).
-- Trainer logs the closest unit's distance to the enemy capital split by result
-  (`combat/{win,loss,timeout}_min_dist_to_enemy_capital_last100`) and
-  `combat/timeout_within_1_tile_of_enemy_capital_rate_last100`. The pooled mean hid that wins end on the capital.
-
-### Validation
-- `tools/tests/test_combat_reward_shaping.py` rejects out-of-range values; new live test class reruns all combat
-  live tests with timeout −3 and terminal potential 0 and checks the timeout step pays −3 − Φ(before).
-- `tools/run_core_ci_checks.py` and all `tools/tests` (with live JVM tests) pass; trainer smoke run logs the
-  new metrics.
-
-## [Phase2-Combat_Scaled_Legacy_Scalars-054] - (2026-11-12)
-
-### Scope
-- Combat divides the six legacy scalars of the observation (stars, Tribes score, cities, kills, tick, active
-  tribe) by `(50, 1000, 6, 10, MAX_TURNS, 1)`. Raw score (about 500–3,000), stars and tick drove the value
-  head's first tanh layer into saturation: 98% of its units were at ±1 on a freshly initialised network,
-  and 100% in the trained combat checkpoints, so the critic output one constant for every state (explained
-  variance exactly 0 in runs `s2ccxirq`, `lg0047jk`, `4jek7992`, `txiwiofg`). Value clipping and a lower
-  learning rate did not help, because the inputs, not the weights (max |W| about 0.4), were the problem.
-- Phase 1 keeps the raw values, so its observation contract is unchanged. Note: the Phase 1 ResNet
-  checkpoint `farmshare_resnet_5m` shows the same saturation (its critic outputs 90.88 for every state);
-  the Phase 1 MLP critic also takes the raw observation through tanh and is probably affected. Not fixed here.
-- Combat environment version → `combat_v5_scaled_scalars_horizon_<T>`.
-
-### Validation
-- Fresh network on combat observations: largest input 2,875 → 5; first critic layer saturation 98% → 17%;
-  value std across 300 states 0.003 → 0.126.
-- Phase 1 observations and rewards hash identically before and after (151 random-play steps, 3 maps).
-- New live test `test_legacy_scalars_are_scaled_in_combat`; `tools/run_core_ci_checks.py` and all
-  `tools/tests` (with live JVM tests) pass.
-
-## [Phase2-Combat_Capitals_Win_and_Engine_Potential-053] - (2026-11-12)
-
-### Scope
-- **Win condition:** combat resets the engine in CAPITALS mode (`TribesGymWrapper._engine_game_mode`). A tribe
-  wins as soon as it holds every capital; in 1v1 that is taking the enemy capital while keeping its own, and
-  losing its own capital is a loss. SCORE mode, used before, required taking every enemy city, so an enemy
-  that had captured villages could not be beaten by taking its capital. Phase 1 stays in SCORE mode.
-- **Potential uses engine totals:** Φ (cities, Tribes score, kills) now reads the engine's game state
-  (`_combat_engine_totals`) instead of the policy observation. The observation is fog-limited: in random games
-  the observed enemy city count was below the true count at 90–100% of steps (one game showed 1 of 4), and
-  enemy kills differed at 223 of 538 steps. So discovering an enemy city cost −1.0 reward, penalizing scouting.
-  Enemy score was already exact.
-- **Episode-end diagnostics** in `info` on a game's last step: `combat_end_enemy_cities`,
-  `combat_end_own_cities`, `combat_end_enemy_capitals_held`, `combat_end_min_unit_dist_to_enemy_capital`,
-  `combat_first_contact_tick`. The trainer logs rolling 100-game means (`combat/end_*_last100`,
-  `combat/enemy_contact_rate_last100`, `combat/first_contact_tick_last100`).
-- **Trainer diagnostics** (all runs, logging only): `losses/value_mean`, `losses/value_std`,
-  `losses/return_std`, `losses/epochs_completed` (target-KL early stopping), `charts/max_legal_action_count`
-  and `charts/max_legal_action_fraction` per rollout. Motivated by run `s2ccxirq`, whose explained variance
-  sat at exactly 0 (a constant critic) from ~10k steps on.
-- Corrected the claim that the combat shaping leaves the optimal policy unchanged: it telescopes to
-  Φ(final) − Φ(start), so the agent optimizes `outcome + Φ(final)`.
-- Combat environment version → `combat_v4_capitals_engine_potential_horizon_<T>`, so `combat_v3` checkpoints
-  are rejected. No combat checkpoint had been saved yet.
-
-### Validation
-- Live tests (`POLYVISION_RUN_JAVA_TESTS=1`, `tools/tests/test_combat_integration.py`): capturing the enemy
-  capital while it keeps a second city wins; losing our capital loses; Φ counts an enemy city hidden by fog;
-  turn-limit timeouts unchanged. The win/loss tests now capture capitals instead of forcing `setWinner`, which
-  only ends a game in SCORE mode.
-- `tools/tests/test_combat_reward_shaping.py` passes unchanged.
-
-## [Phase2-Combat_Legal_Capacity-052] - (2026-11-12)
-
-### Scope
-- Both combat training jobs (`cluster/train_combat_cpu.sbatch`, `cluster/train_farmshare_combat.sbatch`) now pass
-  `--max-legal-actions "$MAX_LEGAL_ACTIONS"`, default **512**. A 1M-step CPU combat run (job 1977872) crashed at
-  ~110k steps with `legal_action_count=257 exceeded max_legal_actions=256`: combat boards with many units exceed
-  the Phase 1 capacity.
-- The trainer exports the value to the environment as `POLYVISION_MAX_LEGAL_ACTIONS` and records it in the
-  checkpoint sidecar, so environment, trainer and checkpoint agree (`docs/troubleshooting.md`). The capacity only
-  pads per-step legal-action tensors; no network weights depend on it.
-- Phase 1 is unchanged: its jobs and the trainer default stay at 256.
-
-### Validation
-- Probe of legal-action counts in combat (11x11 1v1 vs SimpleAgent, 20 turns): 40 random-legal games peaked at
-  118 (p99 81); 20 games that take every non-END_TURN action before ending a turn peaked at 153 (p99 95).
-  Neither reached 256, so the 257 seen in training comes from states a learning agent reaches and random play
-  does not. 512 is about twice the largest count observed; it is a margin, not a proven bound.
-- `bash -n` on both scripts; `tools/run_core_ci_checks.py` passes.
 ## [Perf-MPS_Learner_Device-051] - (2026-11-12)
 
 ### Scope

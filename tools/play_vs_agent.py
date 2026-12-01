@@ -276,7 +276,7 @@ def make_env(model_path: Optional[Path], pool: str, rules: str, max_turns: int, 
                                                   "unit_status", "wrapper_rules_off", "extra_actions") if k in recorded})
     from pol_env.Tribes.py.register_env import TribesGymWrapper
     env = TribesGymWrapper()
-    # As in the game, a unit pushed off a tile moves normally on its next turn (CHANGELOG 093). Records made before
+    # As in the game, a unit pushed off a tile moves normally on its next turn (CHANGELOG 100). Records made before
     # this replay without it.
     fresh = bool(recorded.get("pushed_units_start_fresh", False)) if recorded else True
     env.tribes_env._env.setPushedUnitsStartFresh(fresh)

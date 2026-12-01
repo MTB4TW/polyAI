@@ -18,6 +18,14 @@ Current reference: **v5 PARITY002 MLP, 16M, seed 3** (validation 20.52, test 20.
 
 | Date | Name | Arch | Steps | Seed | Ran by | Validation SPT | Δ vs reference (95% CI) | Test SPT | Evaluation | Notes |
 |---|---|---|---:|---:|---|---:|---|---:|---|---|
+| 2026-11-13 | combined-ep2-local-1m-cpu-seed1 | spatial_resnet_local | 1M | 1 | Devin (Claude agent) | 25.05 | +4.54 [+3.96, +5.14], 205 W / 11 T / 34 L | — | `20261113_combined-ep2-local-1m-cpu-seed1_validation_canonical` | Combined winners `--norm-obs --no-clip-vloss --norm-returns --gamma-per-turn` `--update-epochs 2`; `--torch-threads 6`, 8 envs, CPU. Commit `fe641b7`. Budget 1/16 of the reference's. |
+| 2026-11-13 | combined-ep2-local-1m-cpu-seed2 | spatial_resnet_local | 1M | 2 | Devin (Claude agent) | 24.84 | +4.32 [+3.71, +4.90], 187 W / 18 T / 45 L | — | `20261113_combined-ep2-local-1m-cpu-seed2_validation_canonical` | Combined winners `--norm-obs --no-clip-vloss --norm-returns --gamma-per-turn` `--update-epochs 2`; `--torch-threads 6`, 8 envs, CPU. Commit `fe641b7`. Budget 1/16 of the reference's. |
+| 2026-11-13 | combined-ep2-local-1m-cpu-seed3 | spatial_resnet_local | 1M | 3 | Devin (Claude agent) | 24.94 | +4.43 [+3.84, +5.00], 198 W / 11 T / 41 L | — | `20261113_combined-ep2-local-1m-cpu-seed3_validation_canonical` | Combined winners `--norm-obs --no-clip-vloss --norm-returns --gamma-per-turn` `--update-epochs 2`; `--torch-threads 6`, 8 envs, CPU. Commit `fe641b7`. Budget 1/16 of the reference's. |
+| 2026-11-13 | combined-mb2-local-1m-cpu-seed1 | spatial_resnet_local | 1M | 1 | Devin (Claude agent) | 24.72 | +4.21 [+3.63, +4.78], 189 W / 15 T / 46 L | — | `20261113_combined-mb2-local-1m-cpu-seed1_validation_canonical` | Combined winners `--norm-obs --no-clip-vloss --norm-returns --gamma-per-turn` `--num-minibatches 2`; `--torch-threads 6`, 8 envs, CPU. Commit `fe641b7`. Budget 1/16 of the reference's. |
+| 2026-11-13 | combined-mb2-local-1m-cpu-seed2 | spatial_resnet_local | 1M | 2 | Devin (Claude agent) | 25.11 | +4.60 [+3.99, +5.20], 201 W / 12 T / 37 L | — | `20261113_combined-mb2-local-1m-cpu-seed2_validation_canonical` | Combined winners `--norm-obs --no-clip-vloss --norm-returns --gamma-per-turn` `--num-minibatches 2`; `--torch-threads 6`, 8 envs, CPU. Commit `fe641b7`. Budget 1/16 of the reference's. |
+| 2026-11-13 | combined-mb2-local-1m-cpu-seed3 | spatial_resnet_local | 1M | 3 | Devin (Claude agent) | 23.67 | +3.15 [+2.57, +3.74], 180 W / 17 T / 53 L | — | `20261113_combined-mb2-local-1m-cpu-seed3_validation_canonical` | Combined winners `--norm-obs --no-clip-vloss --norm-returns --gamma-per-turn` `--num-minibatches 2`; `--torch-threads 6`, 8 envs, CPU. Commit `fe641b7`. Budget 1/16 of the reference's. |
+| 2026-11-13 | combined-local-1m-cpu-seed1 | spatial_resnet_local | 1M | 1 | Devin (Claude agent) | 24.76 | +4.25 [+3.63, +4.86], 195 W / 8 T / 47 L | — | `20261113_combined-local-1m-cpu-seed1_validation_canonical` | Combined winners `--norm-obs --no-clip-vloss --norm-returns --gamma-per-turn`; `--torch-threads 6`, 8 envs, CPU. Commit `fe641b7`. Budget 1/16 of the reference's. |
+| 2026-11-13 | combined-local-1m-cpu-seed2 | spatial_resnet_local | 1M | 2 | Devin (Claude agent) | 24.33 | +3.81 [+3.22, +4.41], 183 W / 18 T / 49 L | — | `20261113_combined-local-1m-cpu-seed2_validation_canonical` | Combined winners `--norm-obs --no-clip-vloss --norm-returns --gamma-per-turn`; `--torch-threads 6`, 8 envs, CPU. Commit `fe641b7`. Budget 1/16 of the reference's. |
 | 2026-11-13 | normobs-local-1m-cpu-seed1 | spatial_resnet_local | 1M | 1 | Devin (Claude agent) | 21.74 | +1.23 [+0.64, +1.82], 130 W / 27 T / 93 L | — | `20261113_normobs-local-1m-cpu-seed1_validation_canonical` | 1M CPU matched-budget sweep (`--norm-obs`; all runs `--torch-threads 6`, 8 envs, JVM limits). vs baseline seed 1: +5.35 [+4.82, +5.88]. Commit `fe641b7` (exp/phase1-cpu-matched). Budget is 1/16 of the reference's. |
 | 2026-11-13 | normobs-local-1m-cpu-seed2 | spatial_resnet_local | 1M | 2 | Devin (Claude agent) | 21.60 | +1.08 [+0.49, +1.68], 122 W / 35 T / 93 L | — | `20261113_normobs-local-1m-cpu-seed2_validation_canonical` | 1M CPU matched-budget sweep (`--norm-obs`; all runs `--torch-threads 6`, 8 envs, JVM limits). vs baseline seed 2: +5.24 [+4.66, +5.78]. Commit `fe641b7` (exp/phase1-cpu-matched). Budget is 1/16 of the reference's. |
 | 2026-11-13 | normobs-local-1m-cpu-seed3 | spatial_resnet_local | 1M | 3 | Devin (Claude agent) | 21.93 | +1.41 [+0.81, +2.01], 140 W / 28 T / 82 L | — | `20261113_normobs-local-1m-cpu-seed3_validation_canonical` | 1M CPU matched-budget sweep (`--norm-obs`; all runs `--torch-threads 6`, 8 envs, JVM limits). vs baseline seed 3: +4.63 [+4.07, +5.17]. Commit `fe641b7` (exp/phase1-cpu-matched). Budget is 1/16 of the reference's. |
@@ -44,6 +52,23 @@ Current reference: **v5 PARITY002 MLP, 16M, seed 3** (validation 20.52, test 20.
 | 2026-08-23 | Seed 2 | mlp | — | 2 | PolyVision upstream | 15.34 | — | 15.28 | `20260823T161131Z_validation_canonical` | Corrected two-unit opening. |
 | 2026-08-14 | Seed 1 | mlp | — | 1 | PolyVision upstream | 14.58 | — | — | `20260814T110912Z_validation_canonical` | Older mixed opening; shelved. |
 
+### 2026-11-13: combined winners at 1M steps, plus PPO update size
+
+Combined `--norm-obs --no-clip-vloss --norm-returns --gamma-per-turn` on `spatial_resnet_local`, 1M steps, CPU.
+Seed-pooled paired differences (per-map SPT averaged over seeds; 95% bootstrap CI over maps):
+
+| Config | Seeds | Mean SPT | Δ vs 1M baseline (16.68) | Δ vs combined |
+|---|---:|---:|---|---|
+| combined (4 minibatches × 4 epochs) | 2 | 24.55 | +7.86 [+7.43, +8.28], 247/1/2 maps | — |
+| combined, `--update-epochs 2` | 3 | 24.94 | +8.26 [+7.85, +8.67] | +0.40 [−0.01, +0.81] |
+| combined, `--num-minibatches 2` | 3 | 24.50 | +7.82 [+7.44, +8.19] | −0.04 [−0.41, +0.32] |
+
+Every finished combined run beats the 16M reference (+3.15 to +4.60, all CIs above zero). The gains stack:
+combined beats the best single change (`--norm-obs`, +5.07). Two epochs match four and trained ~9% faster.
+
+`combined-local-1m-cpu-seed3` crashed at 43 min with `legal_action_count=261 exceeded max_legal_actions=256`
+(no evaluation; its `outputs/experiments` record is kept). Stronger policies reach positions with more than
+256 legal actions; use `--max-legal-actions 512` for new runs.
 
 ### 2026-11-13: 1M-step CPU PPO sweep (3 seeds each, diagnostic budget)
 
@@ -66,11 +91,31 @@ Baselines on the same 250 validation maps: visible greedy 7.93, random legal 6.6
 
 ## Combat (Phase 2)
 
+### Combat on polybots-engine (diagnostics, real rules version 124)
+
+`tools/evaluate_polybots.py` (docs/polybots-engine.md): 100 engine seeds × 2 seats against each scripted bot
+(rush, heuristic, random), drylands map, 20 turns, argmax. **Diagnostics, not canonical**: there is no canonical
+polybots evaluation yet. Paired by game (same seed, seat and opponent); ± is one standard error.
+
+| Date | Name | Steps | Ran by | Evaluation | rush win | heuristic | random | Paired vs | rush Δ | Notes |
+|---|---|---:|---|---|---:|---:|---:|---|---|---|
+| 2026-11-23 | polybots_ft_riders8m_400k_mac | 400k | Devin (Claude agent, Mac) | `outputs/evaluations/polybots_diag_ft_riders8m_400k_mac_scripted_20261123` | 0.79 (seat 1 0.77, seat 2 0.81) | 1.0 | 1.0 | riders8m (below) | **−11.0 ± 3.2** (10 / 32 games only one won) | Fine-tune of Kevin's riders 8M on polybots-engine 0.2.0, same settings as the 4M fine-tune, with the checkpoint's interface. The checkpoint has no saved privileged critic, so the critic started fresh with `--critic-warmup-steps 20000`. **Worse**: timeouts against rush rise 0.10 → 0.205 and wins come later (15.8 learner turns against 14.2); loss 0.005. Likely cause: the fresh critic's advantages (the 4M fine-tune kept its trained critic and did not degrade); not tested. About 60 steps/s (shared CPU). Commit `f3ea220`. |
+| 2026-11-23 | riders8m (`riders_final_4m`) on polybots | (Tribes 8M) | Devin (Claude agent, Mac) | `outputs/evaluations/polybots_diag_riders8m_scripted_20261123` | 0.90 (seat 1 0.85, seat 2 0.95) | 1.0 | 0.995 | | | Kevin's riders 8M checkpoint, transferred without training, with its own interface (unit status, 9 extra action families, every wrapper rule off). Loss 0.0, timeout 0.10 against rush (14.2 learner turns on average, slower than the 4M's 12.3); one random-bot game timed out. Commit after merge `3cf3085`. |
+| 2026-11-23 | polybots_ft_league4m_400k_mac | 400k | Devin (Claude agent, Mac) | `outputs/evaluations/polybots_diag_ft_league4m_400k_mac_scripted_20261123` | 0.92 (seat 1 0.91, seat 2 0.93) | 1.0 | 1.0 | league_swap_4m (below) | +2.5 ± 2.6 (16 / 11 games only one won) | Fine-tune of `combat_pcritic_t1_league_swap_4m` (policy and privileged critic) on polybots-engine 0.2.0 against the rush bot, seat swap 0.5, 8 envs, `--learning-rate 2.5e-4 --target-kl 0.02 --ent-coef 0.01`, about 104 steps/s. No measurable change. Loss 0.01, timeout 0.07. Commit `8a42e32`. |
+| 2026-11-23 | combat_pcritic_t1_league_swap_4m on polybots | (Tribes 4M) | Devin (Claude agent, Mac) | `outputs/evaluations/polybots_diag_league4m_scripted_20261123` | 0.895 (0.88, 0.91) | 1.0 | 1.0 | | | The best Tribes combat model, transferred without training. Loss 0.025, timeout 0.08, 12.3 learner turns on average against rush. Rerun under adapter v3 (`polybots_diag_league4m_scripted_v3_20261123`): identical game for game. |
+
 ### Canonical combat results (eval_validation, 120 maps × 5 replicates, seed 42, vs SimpleAgent)
 
 | Date | Name | Steps | Seeds | Ran by | Evaluation | argmax win (per seed) | Loss | Timeout | sampled win (per seed) | Notes |
 |---|---|---:|---|---|---|---|---:|---:|---|---|
-| 2026-11-15 | combat_v2b_pcritic_2m | 2M | 1, 2, 3 | Devin (Claude agent) | `outputs/evaluations/20261115_combat_v2b_pcritic_2m_seed{1,2,3}_combat_eval_validation_canonical` | **95.1%** (93.7 [90.7, 96.2], 96.3 [94.3, 98.0], 95.2 [93.2, 97.0]) | 1.9% | 3.0% | 94.3% (93.8, 95.5, 93.5) | **Current combat reference.** As v2b plus `--privileged-critic` (CHANGELOG 068: advantages from a full-information critic during training; the policy still plays from the fogged observation, and its checkpoint is unchanged). Paired vs v2b, same seed: win +9.2 [+4.2, +14.5], +22.8 [+17.3, +28.7], +25.0 [+19.3, +30.7] points; seeds pooled (per-map mean over 3 seeds each): win +19.0 [+15.4, +22.8] (89 maps better / 23 equal / 8 worse), loss −3.3 [−5.1, −1.7], timeout −15.7 [−18.5, −12.9]. Median win turn 9 (v2b seed 1: 10). Training-game diagnostic (second half of training): 93 / 95 / 91% win. Commit `11bcd1c`, jobs 1986031–1986033 (~16 h each), W&B `trmzxmtv`, `pth1oqsc`, `n41c36ge`. |
+| 2026-11-18 | combat_pcritic_t1_league8m_seg1..4 | 4 × 2M (12M total) | 1 | Devin (Claude agent) | `outputs/evaluations/20261118_combat_pcritic_t1_league8m_seg{1,2,3,4}_combat_eval_validation_canonical` | 99.7 [99.2, 100.0], 99.8 [99.5, 100.0], 98.3 [97.3, 99.2], 99.3 [98.7, 99.8] (seg 1–4) | 0.0–0.2% | 0.0–1.5% | 98.3, 99.3, 96.8, 96.7 | 8M continuation of `combat_pcritic_t1_league_swap_4m`: four chained 2M segments, each `--init-from` the previous final model with `--no-anneal-lr`, league games only (`LEAGUE_SIMPLE_PROB=0`), and fixed opponents: the 9 of the 4M run plus the 4M final model and its 2M checkpoint, plus every earlier segment's final model and 1M checkpoint (`cluster/combat_league_segment.sh`). Paired vs the 4M league: win −0.3 [−0.8, +0.0], −0.2 [−0.5, +0.0], −1.7 [−2.7, −0.8], −0.7 [−1.3, −0.2] points. **No measurable gain against SimpleAgent** (the 4M model is already at 100%); mean win turn rises 8.8 (4M) → 9.2, 9.0, 9.5, 10.2. **Head-to-head it is weaker than the 4M model**: seg4 (A) vs 4M (B) A wins 43.7% [41.9, 45.3], B 50.0%, margin −6.3 [−9.3, −3.6] (4M vs itself control: −1.0 [−3.8, +1.7]); see below. Not a new best model. Commit `fa32201`, jobs 1995229/1995231/1995233/1995235 (~12 h each), evals 1995237–1995240, W&B `yc4lvjuc`, `my78e11z`, `mpjhan02`, `408y4599`. |
+| 2026-11-17 | combat_pcritic_t1_league_swap_4m | 4M | 1 | Devin (Claude agent) | `outputs/evaluations/20261117_combat_pcritic_t1_league_swap_4m_combat_eval_validation_canonical` | **100.0%** [100.0, 100.0] (600/600) | 0.0% | 0.0% | 99.0% | Self-play league with seat swap (CHANGELOG 094), warm-started from `combat_pcritic_teacher_2m` seed 1 (policy and its pre-PopArt privileged critic). 9 fixed opponents (3 v2b, 3 `combat_v2b_pcritic_2m`, 3 `combat_pcritic_teacher_2m` seeds) plus the newest 20 of its own snapshots (every 200k), PFSP; SimpleAgent in half the games; learner plays tribe 1 in half the games (`LEAGUE_SWAP_PROB=0.5`). `--privileged-critic --critic-warmup-steps 0 --learning-rate 2.5e-4 --target-kl 0.02 --ent-coef 0.01`. Paired vs its init (teacher seed 1, 97.3%): win +2.7 [+1.2, +4.5] (11 maps better / 109 equal / 0 worse), loss −1.2 [−2.5, −0.2], timeout −1.5 [−3.0, −0.3]. Paired vs `combat_v2b_pcritic_2m` seed 2: win +3.7 [+2.0, +5.7] (17 / 103 / 0). One seed. Median win turn 9. Commit `fa32201`, job 1991618 (20.7 h), eval 1991619, W&B `xas5c932`. |
+| 2026-11-16 | combat_v2b_pcritic_hoard_2m (diagnostic) | 2M | 1 (2, 3 not run) | Devin (Claude agent) | `outputs/evaluations/20261116_combat_v2b_pcritic_hoard_2m_seed1_combat_eval_validation_canonical` | 96.0% [93.8, 97.8] | 2.2% | 1.8% | 94.8% | **Diagnostic: one seed.** Seeds 2 and 3 were not run, by choice. `combat_v2b_pcritic_2m` plus the star-hoarding penalty (`cluster/combat_star_hoard_v2.env`, CHANGELOG 081: −0.02 per star above 10 at END_TURN). Paired vs `combat_v2b_pcritic_2m` seed 1: win +2.3 [−1.2, +6.0] (19 / 87 / 14), loss +0.3 [−1.3, +2.0], timeout −2.7 [−5.7, −0.0]. No clear win gain. Commit `9ebae6c` (PR #26), job 1991346, eval 1991347, W&B `2q00gp87`. |
+| 2026-11-16 | combat_pcritic_s2_league_warm_2m | 2M | 1 | Devin (Claude agent) | `outputs/evaluations/20261116_combat_pcritic_s2_league_warm_2m_combat_eval_validation_canonical` | 96.8% [94.3, 98.8] | 0.7% | 2.5% | 96.7% | First privileged-critic league run, before the seat swap: warm start from `combat_v2b_pcritic_2m` seed 2 (policy and critic, CHANGELOG 092); fixed opponents 3 v2b + critic seeds 1 and 3, own snapshots every 100k, SimpleAgent in half the games. Paired vs its init (critic seed 2): win +0.5 [−2.5, +3.3] (17 / 93 / 10), loss −1.8 [−3.5, −0.2], timeout +1.3 [−0.5, +3.3], so no change. The diagnosis found the snapshots weak: a snapshot always played tribe 1 (moving second, a tribe it never trained as), so training games against them were won ~97%. This led to the seat swap (CHANGELOG 094). Commit `fd9704a`, job 1989784 (12.3 h), eval 1989786, W&B `tshecpce`. |
+| 2026-11-16 | combat_pcritic_teacher_2m | 2M | 1, 2, 3 | Devin (Claude agent) | `outputs/evaluations/20261115_combat_pcritic_teacher_2m_seed{1,2,3}_combat_eval_validation_canonical` | **98.2%** (97.3 [95.5, 98.8], 99.0 [98.2, 99.7], 98.3 [97.2, 99.3]) | 0.8% | 1.0% | 96.6% (97.2, 96.3, 96.2) | From scratch: `combat_v2b_pcritic_2m` plus the tactical-search teacher (`cluster/combat_teacher_v2.env`: `--teacher tactical_search --teacher-coef 1.0 --teacher-decay-frac 0.3`; coefficient reached 0 at 602k steps). Paired vs `combat_v2b_pcritic_2m`, same seed: win +3.7 [+0.5, +7.0], +2.7 [+0.8, +4.8], +3.2 [+1.2, +5.3] points; seeds pooled (per-map mean over 3 seeds each): win +3.2 [+1.7, +4.8] (42 maps better / 67 equal / 11 worse), loss −1.2 [−2.2, −0.3], timeout −2.0 [−3.3, −0.8]. Better on every seed; sampled play pooled +2.3 [+0.8, +3.8]. Median win turn 9. Not slower: 78 / 74 / 45 mean steps/s (the 45 is node-dependent; reference 40–42), 8.5–14.6 h. Training-game diagnostic (last 500 games): 96 / 98 / 96% win. Commit `11bcd1c`, jobs 1989754/1989756/1989758, W&B `a83f75kt`, `xcxe4wf6`, `kbe2gtqy`. |
+| 2026-11-16 | combat_pcritic_fogmem_2m | 2M | 1, 2, 3 | Devin (Claude agent) | `outputs/evaluations/20261115_combat_pcritic_fogmem_2m_seed{1,2,3}_combat_eval_validation_canonical` | 91.5% (89.3 [85.3, 93.0], 97.8 [96.2, 99.2], 87.3 [83.2, 91.0]) | 1.3% | 7.2% | 82.7% (92.3, 95.8, 59.8) | From scratch: `combat_v2b_pcritic_2m` plus fog memory (`cluster/combat_fog_memory_v2.env`, CHANGELOG 076; privileged observation checked to keep the same shape, with its memory block zero). Paired vs `combat_v2b_pcritic_2m`, same seed: win −4.3 [−8.3, −0.3], +1.5 [−0.8, +3.8], −7.8 [−11.8, −4.0] points; seeds pooled: win −3.6 [−5.8, −1.4] (22 / 58 / 40), loss −0.6 [−1.7, +0.4], timeout +4.2 [+2.4, +6.0]. **Seed 3's privileged critic collapsed to a constant** (`losses/value_std` ≈ 0, explained variance 0) from about 61k steps and never recovered, so that seed trained without a useful baseline; seeds 1–2 only: win −1.4 [−3.9, +1.1] (27 / 67 / 26), so no measurable gain from fog memory. Commit `11bcd1c`, jobs 1989748/1989750/1989752, W&B `hy7tx9zf`, `t99syeep`, `r9x3itdh`. |
+| 2026-11-16 | combat_pcritic_outcome_2m | 2M | 1, 2, 3 | Devin (Claude agent) | `outputs/evaluations/20261115_combat_pcritic_outcome_2m_seed{1,2,3}_combat_eval_validation_canonical` | 62.8% (84.7 [80.7, 88.2], 89.8 [85.7, 93.5], 14.0 [10.5, 17.8]) | 5.1% | 32.1% | 51.9% (57.8, 88.3, 9.5) | From scratch: `combat_v2b_pcritic_2m` with the outcome-only reward of `cluster/combat_outcome_finetune.env` (shaping × 0, terminal potential 0; that file needs INIT_FROM, so set by hand, learning rate kept at 5e-4). Paired vs `combat_v2b_pcritic_2m`, same seed: win −9.0 [−12.8, −5.3], −6.5 [−11.0, −2.5], −81.2 [−85.0, −77.0] points; seeds pooled: win −32.2 [−34.5, −29.8] (1 / 2 / 117), loss +3.1 [+1.7, +4.4], timeout +29.1 [+26.9, +31.4]. **Seed 3's privileged critic collapsed to a constant** from about 131k steps (training win rate stayed below 10%); seed 1 learned slowly (13% training wins at 1M steps, against 87–92% for the reference). Seeds 1–2 only: win −7.8 [−10.5, −5.2] (12 / 53 / 55): win-only reward is worse from scratch even without the collapse. Commit `11bcd1c`, jobs 1989742/1989744/1989746, W&B `d7xy5ds4`, `robeqffm`, `omomgom8`. |
+| 2026-11-15 | combat_v2b_pcritic_2m | 2M | 1, 2, 3 | Devin (Claude agent) | `outputs/evaluations/20261115_combat_v2b_pcritic_2m_seed{1,2,3}_combat_eval_validation_canonical` | **95.1%** (93.7 [90.7, 96.2], 96.3 [94.3, 98.0], 95.2 [93.2, 97.0]) | 1.9% | 3.0% | 94.3% (93.8, 95.5, 93.5) | **Current combat reference.** As v2b plus `--privileged-critic` (CHANGELOG 079: advantages from a full-information critic during training; the policy still plays from the fogged observation, and its checkpoint is unchanged). Paired vs v2b, same seed: win +9.2 [+4.2, +14.5], +22.8 [+17.3, +28.7], +25.0 [+19.3, +30.7] points; seeds pooled (per-map mean over 3 seeds each): win +19.0 [+15.4, +22.8] (89 maps better / 23 equal / 8 worse), loss −3.3 [−5.1, −1.7], timeout −15.7 [−18.5, −12.9]. Median win turn 9 (v2b seed 1: 10). Training-game diagnostic (second half of training): 93 / 95 / 91% win. Commit `11bcd1c`, jobs 1986031–1986033 (~16 h each), W&B `trmzxmtv`, `pth1oqsc`, `n41c36ge`. |
 | 2026-11-15 | combat_v2b_s1_pcritic_warm_2m | 2M | 1, 2 (3 pending) | Devin (Claude agent) | `outputs/evaluations/20261115_combat_v2b_s1_pcritic_warm_2m_seed{1,2}_combat_eval_validation_canonical` | 84.3% (80.0 [74.7, 85.0], 88.5 [84.0, 92.5]) | 3.5% | 12.3% | 84.3% (81.0, 87.7) | Warm start from v2b seed 1 with `--privileged-critic --critic-warmup-steps 150000 --learning-rate 1e-4 --target-kl 0.015 --ent-coef 0.005`. Paired vs v2b seed 1: win −4.5 [−10.5, +1.3] and +4.0 [−1.3, +9.3] points, so no measurable change; the warm start keeps the policy near its source. Seed 3 trained (job 1986036) but its evaluation (job 1987832) had not run when this was recorded. Commit `11bcd1c`, W&B `ewyc9la3`, `ywdiu3qi` (seed 3 `4cll3jee`). |
 | 2026-11-14 | combat_cap_all_v2b_2m | 2M | 1, 2, 3 | Devin | `outputs/evaluations/20261114_combat_cap_all_v2b_2m_seed{1,2,3}_combat_eval_validation_canonical` | **76.1%** (84.5 [79.5, 89.3], 73.5 [67.7, 79.2], 70.2 [64.3, 75.7]) | 5.3% | 18.7% | 48.7% (65.3, 40.0, 40.8) | 2.15 rules, `spatial_resnet_composed`, `cluster/combat_cap_all_v2.env` (win 60, loss −15, timeout −10, early win 60, rider potential). First canonical combat result; no earlier checkpoint exists to pair against (Kevin's cap_all checkpoints are not shared; the 2.15 cap_all runs saved none). Paired vs `random_legal` (0.3%): +84.2, +73.2, +69.8 points, no map worse. Training-game diagnostic (last 500 games, final 250k steps): 60.2 / 37.0 / 37.2% win. W&B `eeocxup2`, `97zognmo`, `5m7758zh`. |
 
@@ -96,6 +141,53 @@ final (480 games, sampled, wiki pool; score counts a timeout as ½; margin is A'
 - `sweep_norules_t13` improved in its second million (0.484 → 0.512) and has the fewest timeouts; it is playable
   in the play tool as "No rules, timeout −13: final".
 - Folders: `outputs/evaluations/20261122_sweep_*_final_vs_riders_final_wiki_h2h_diagnostic`.
+
+### 2026-11-20: league with seat swap, 4M and a 12M continuation
+
+The 4M seat-swap league (`combat_pcritic_t1_league_swap_4m`) is the first combat model to win all 600 canonical
+games. Its 8M continuation (`combat_pcritic_t1_league8m_seg1..4`) measured no gain against SimpleAgent:
+
+| Candidate | Baseline | win Δ (95% CI) | maps better / equal / worse | loss Δ | timeout Δ |
+|---|---|---|---|---|---|
+| league_swap_4m | pcritic_teacher_2m seed 1 (its init) | +2.7 [+1.2, +4.5] | 11 / 109 / 0 | −1.2 [−2.5, −0.2] | −1.5 [−3.0, −0.3] |
+| league_swap_4m | v2b_pcritic_2m seed 2 | +3.7 [+2.0, +5.7] | 17 / 103 / 0 | −2.5 [−4.0, −1.2] | −1.2 [−2.5, −0.2] |
+| league8m_seg1 | league_swap_4m | −0.3 [−0.8, +0.0] | 0 / 118 / 2 | +0.0 [+0.0, +0.0] | +0.3 [+0.0, +0.8] |
+| league8m_seg2 | league_swap_4m | −0.2 [−0.5, +0.0] | 0 / 119 / 1 | +0.2 [+0.0, +0.5] | +0.0 [+0.0, +0.0] |
+| league8m_seg3 | league_swap_4m | −1.7 [−2.7, −0.8] | 0 / 110 / 10 | +0.2 [+0.0, +0.5] | +1.5 [+0.7, +2.5] |
+| league8m_seg4 | league_swap_4m | −0.7 [−1.3, −0.2] | 0 / 116 / 4 | +0.2 [+0.0, +0.5] | +0.5 [+0.0, +1.2] |
+| pcritic_s2_league_warm_2m | v2b_pcritic_2m seed 2 (its init) | +0.5 [−2.5, +3.3] | 17 / 93 / 10 | −1.8 [−3.5, −0.2] | +1.3 [−0.5, +3.3] |
+| v2b_pcritic_hoard_2m seed 1 (diagnostic) | v2b_pcritic_2m seed 1 | +2.3 [−1.2, +6.0] | 19 / 87 / 14 | +0.3 [−1.3, +2.0] | −2.7 [−5.7, −0.0] |
+
+All from `tools/compare_combat_evals.py BASELINE CANDIDATE` (ppo_argmax, bootstrap CI over the 120 maps).
+
+- **Segments.** Driver: `cluster/combat_league_segment.sh` (from Farmshare `~/polyAI-wt/league3/logs/league8m_segment.sh`;
+  settings from that worktree's `logs/league_env.sh`, quoted in the 4M row). Chained with `--dependency=afterok`.
+  What does not carry over between segments: Adam state, PFSP counts (in memory per env worker), own snapshots
+  (each segment's run directory starts empty, hence the earlier models as fixed opponents), the W&B run.
+- **League win rate is not a strength measure.** `runs/<run>/league_stats.json` (all league games of the run,
+  both seats mixed): win against all league opponents 0.79 (4M), then 0.82, 0.81, 0.83, 0.80 for segments 1–4,
+  with no trend. Each segment beat its own 200k snapshot 0.75–0.82 of the time, and every opponent, old or new,
+  falls in the same band (lowest per-opponent rates 0.71–0.77).
+- **Head-to-head** (`tools/evaluate_combat_h2h.py`, CHANGELOG 093; 120 eval_validation maps, 5 games per seat
+  order, seed 42, both sides sampled; A's point of view; CIs over maps):
+
+  | A vs B | Evaluation | A win | B win | Timeout | A win as tribe 0 / tribe 1 | Margin A − B (maps A ahead / level / B ahead) |
+  |---|---|---|---|---|---|---|
+  | seg4 vs league_swap_4m | `outputs/evaluations/20261120_combat_pcritic_t1_league8m_seg4_vs_league_swap_4m_combat_h2h_eval_validation` | 43.7% [41.9, 45.3] | 50.0% | 6.3% | 85.5% (B 8.0%) / 1.8% (B 92.0%) | −6.3 [−9.3, −3.6] (16 / 61 / 43) |
+  | league_swap_4m vs itself (control) | `outputs/evaluations/20261120_combat_pcritic_t1_league_swap_4m_vs_itself_combat_h2h_eval_validation` | 48.1% [46.6, 49.5] | 49.1% | 2.8% | 90.8% / 5.3% | −1.0 [−3.8, +1.7] (24 / 69 / 27) |
+
+  The control's margin is zero within its CI, so the evaluator is unbiased. Jobs 2000912 and 2000913.
+- **Conclusion.** Against SimpleAgent the 4M model is saturated (100%), and 8M more league steps did not
+  improve it; seg3 and seg4 are slightly worse and win later (mean win turn 8.8 → 10.2). Head-to-head, the 8M
+  continuation (SimpleAgent games off) is **weaker** than its 4M starting point (−6.3 points), so it is not a
+  new best model; **`combat_pcritic_t1_league_swap_4m` stays the best combat model.**
+- **The seat decides most games.** Between equal models the first mover (tribe 0) wins about 90% and the second
+  about 5% (seat gap +85.5 points, every map favours tribe 0).
+- **Unexplained: training league win rate.** In training the learner beats league opponents 0.77–0.83 of the
+  time, even near-copies of itself (its own 200k snapshot), with seats mixed 50/50. Here an equal opponent
+  in mixed seats gets about 0.5. The two disagree, and the cause is not known. One possibility is that league
+  opponents play worse during training than in the h2h evaluator (e.g. how they are loaded, observed or
+  sampled in `combat_selfplay.py`). Worth checking before trusting any league-internal statistic.
 
 ### Overnight sweep from the riders final, halfway (1.0M of 2M; 2026-11-22, Kevin's Claude agent; diagnostic)
 
@@ -218,7 +310,7 @@ player loses 6.7 points more often ([+2.5, +11.2]): the rules mainly protect wea
 ### Training-game diagnostics (before the canonical evaluation)
 
 Combat is judged by win rate against SimpleAgent (11×11, 1v1, CAPITALS mode, 20 turns). The canonical combat
-evaluation (`tools/evaluate_combat.py`, docs/evaluation.md, CHANGELOG 062) was added on 2026-11-14; the rows below
+evaluation (`tools/evaluate_combat.py`, docs/evaluation.md, CHANGELOG 072) was added on 2026-11-14; the rows below
 predate it and are **diagnostics from training games** (rate over the last 500 games, averaged over each run's final
 250k steps; about 9,000 games per run), not canonical results.
 
@@ -232,5 +324,5 @@ predate it and are **diagnostics from training games** (rate over the last 500 g
 All four: commit `64c8095`, `spatial_resnet_local`, 16 envs, seeded-random maps from `phase2_pool_1v1/train`.
 In `cap_all`, 47% of timeouts end with one of our units within 1 tile of the enemy capital; the army is mostly
 warriors (12.6 of 15.9 units), and the tech terms cut Philosophy/Meditation from 64%/80% (`none`) to about 1%.
-Tech-researched rates from these runs undercount by the loss rate (fixed in CHANGELOG 060).
+Tech-researched rates from these runs undercount by the loss rate (fixed in CHANGELOG 069).
 

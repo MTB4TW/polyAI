@@ -13,6 +13,8 @@ work on it (Kevin and Devin), each with their own agent, sharing the GitHub repo
 - Environment wrapper and contract: `pol_env/Tribes/py/register_env.py`, `pol_env/Tribes/py/environment_contract.py`
 - Canonical evaluator: `tools/evaluate_phase1.py`; paired comparison: `tools/compare_evals.py`
 - Cluster jobs: `cluster/` (see `cluster/FARMSHARE-GUIDE.md`); experiment record: `docs/experiments.md`
+- Combat on the real rules (polybots-engine, opt-in `POLYVISION_ENGINE=polybots`): `pol_env/Tribes/py/polybots_env.py`,
+  `docs/polybots-engine.md`. Its rule data (`rules.json`) belongs to Midjiwan: never commit, upload or share it.
 
 ## Running things
 

@@ -151,7 +151,7 @@ nohup .venv/bin/python tools/play_vs_agent.py --player human1 --only-models \
 ## 7. Open threads
 
 - Merge the PR stack in order (§1) and renumber CHANGELOG entries.
-- The engine flag `GameState.pushedUnitsStartFresh` (093) is on only in the play tool. Making it the training
+- The engine flag `GameState.pushedUnitsStartFresh` (CHANGELOG 100) is on only in the play tool. Making it the training
   default is a rules revision (`polytopia_2_15` r3) that would invalidate current checkpoints. That is a decision to
   make.
 - The no-rules agents sometimes choose DECLARE_WAR, which is harmless but useless. Consider dropping DECLARE_WAR and
