@@ -120,6 +120,29 @@ polybots evaluation yet. Paired by game (same seed, seat and opponent); ± is on
 | 2026-11-15 | combat_v2b_s1_pcritic_warm_2m | 2M | 1, 2 (3 pending) | Devin (Claude agent) | `outputs/evaluations/20261115_combat_v2b_s1_pcritic_warm_2m_seed{1,2}_combat_eval_validation_canonical` | 84.3% (80.0 [74.7, 85.0], 88.5 [84.0, 92.5]) | 3.5% | 12.3% | 84.3% (81.0, 87.7) | Warm start from v2b seed 1 with `--privileged-critic --critic-warmup-steps 150000 --learning-rate 1e-4 --target-kl 0.015 --ent-coef 0.005`. Paired vs v2b seed 1: win −4.5 [−10.5, +1.3] and +4.0 [−1.3, +9.3] points, so no measurable change; the warm start keeps the policy near its source. Seed 3 trained (job 1986036) but its evaluation (job 1987832) had not run when this was recorded. Commit `11bcd1c`, W&B `ewyc9la3`, `ywdiu3qi` (seed 3 `4cll3jee`). |
 | 2026-11-14 | combat_cap_all_v2b_2m | 2M | 1, 2, 3 | Devin | `outputs/evaluations/20261114_combat_cap_all_v2b_2m_seed{1,2,3}_combat_eval_validation_canonical` | **76.1%** (84.5 [79.5, 89.3], 73.5 [67.7, 79.2], 70.2 [64.3, 75.7]) | 5.3% | 18.7% | 48.7% (65.3, 40.0, 40.8) | 2.15 rules, `spatial_resnet_composed`, `cluster/combat_cap_all_v2.env` (win 60, loss −15, timeout −10, early win 60, rider potential). First canonical combat result; no earlier checkpoint exists to pair against (Kevin's cap_all checkpoints are not shared; the 2.15 cap_all runs saved none). Paired vs `random_legal` (0.3%): +84.2, +73.2, +69.8 points, no map worse. Training-game diagnostic (last 500 games, final 250k steps): 60.2 / 37.0 / 37.2% win. W&B `eeocxup2`, `97zognmo`, `5m7758zh`. |
 
+### Overnight sweep from the riders final, final (2.0M; 2026-11-22, Kevin's Claude agent; diagnostic)
+
+Same eight runs as the halfway table below, at their final 2M checkpoints, each head to head against the riders
+final (480 games, sampled, wiki pool; score counts a timeout as ½; margin is A's win rate minus B's, 95% CI over maps).
+
+| Run (final, 2.0M) | Change | Win | Timeout | Loss | Score | Margin |
+|---|---|---:|---:|---:|---:|---|
+| `sweep_norules_t13` | t13, from no-rules final | 30.0% | 42.5% | 27.5% | 0.512 | [−0.03, +0.08] |
+| `sweep_riders_t13_lr1e4` | t13, LR 1e-4 | 28.5% | 44.8% | 26.7% | 0.509 | [−0.04, +0.08] |
+| `sweep_riders_t13` | t13 | 26.5% | 46.3% | 27.3% | 0.496 | [−0.07, +0.05] |
+| `sweep_riders_t14` | t14 | 25.2% | 47.9% | 26.9% | 0.492 | [−0.08, +0.05] |
+| `sweep_riders_t13_seed2` | t13, seed 2 | 22.9% | 51.9% | 25.2% | 0.489 | [−0.08, +0.03] |
+| `sweep_riders_t13_city2` | t13, city reward 2 | 22.7% | 47.3% | 30.0% | 0.464 | [−0.14, −0.01] |
+| `sweep_riders_control` | none | 19.6% | 52.1% | 28.3% | 0.456 | [−0.14, −0.03] |
+| `sweep_riders_t13_ent02` | t13, entropy 0.02 | 18.1% | 46.0% | 35.8% | 0.411 | [−0.23, −0.12] |
+
+- No run beats the riders final after 2M more steps; every margin crosses zero or is negative.
+- The unchanged control got worse (0.522 at 1M → 0.456), so more of the same league training does not help.
+- Timeouts stay at 42–52%. The timeout penalty (−13/−14) does not remove them.
+- `sweep_norules_t13` improved in its second million (0.484 → 0.512) and has the fewest timeouts; it is playable
+  in the play tool as "No rules, timeout −13: final".
+- Folders: `outputs/evaluations/20261122_sweep_*_final_vs_riders_final_wiki_h2h_diagnostic`.
+
 ### 2026-11-20: league with seat swap, 4M and a 12M continuation
 
 The 4M seat-swap league (`combat_pcritic_t1_league_swap_4m`) is the first combat model to win all 600 canonical
