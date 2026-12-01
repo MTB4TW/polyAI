@@ -213,6 +213,50 @@ On the GPU/Azure path:
 SHA-256 `acef01a7…4a877`):
 `python tools/wandb_checkpoint.py --entity polyai-stanford download distill_d332k_sp:latest --dest runs/init`.
 
+## The riders 8M interface, on Farmshare (Kevin, 2026-12-01; in progress)
+
+The students above use the 4M interface, which cannot express 5.5% of the teacher's mass (10–13% on DAgger
+positions). The riders 8M interface (unit status, attack outcomes, extra actions, wrapper rules off; see
+docs/kevinz-bot.md, "Running other interfaces") expresses most of it. With adapter v5 (CHANGELOG 111), the kevinz
+engine's clear and grow forest moves map too.
+
+**Unexpressed mass with the riders interface** (smoke runs, 4 self-play games, 3,246 positions; a diagnostic):
+
+| | 4M interface (436k positions, above) | riders interface + adapter v5 |
+|---|---:|---:|
+| mean per position | 5.5% | **0.8–0.9%** |
+| what is left | ClearForest, Promote, Research, Build, ... | Build (buildings outside our catalog) ~0.6%, Research ~0.25%, diplomacy < 0.01% |
+
+**Running it on Farmshare** (free CPUs; their clone and venv at `~/kevinz-bot`, built as in docs/kevinz-bot.md with
+`~/.cargo/bin` first on `PATH`, since the system cargo 1.75 cannot read their lock file):
+
+```bash
+# data: one worker per array task, 100 games each (worker ids 100+ keep the seeds apart from the Mac data)
+INTERFACE=runs/init/riders_final_4m.cleanrl_model OUT=runs/distill_data/riders_selfplay GAMES=100 \
+    sbatch -A operator --array=100-131 cluster/kevinz_distill_generate.sbatch
+# training on one GPU (INIT_FROM optional, same architecture)
+DATA=runs/distill_data/riders_selfplay INTERFACE=runs/init/riders_final_4m.cleanrl_model OUT=runs/distill/riders_sp \
+    INIT_FROM=runs/init/riders_final_4m.cleanrl_model sbatch -A operator cluster/kevinz_distill_train.sbatch
+# kevinz diagnostic of a path or a W&B artifact, 200 seeds by default
+MODEL_PATH=runs/distill/riders_sp.cleanrl_model EVAL_ID=kevinz_diag_distill_riders_sp_vs_champion_raw_11_s200 \
+    sbatch -A operator cluster/kevinz_eval.sbatch
+```
+
+- Speed on a Farmshare login node: about 30 positions/s per worker, with 20–22 ms of it the teacher's label (10 ms
+  on the Mac). About 570 bytes per position on disk.
+- `-A operator` is needed since 2026-12-01: submissions without an account are refused.
+- Two fixes were needed before any of this ran:
+  - `generate.py` called `polybots_env.checkpoint_wrapper_settings`, which main does not have (it is
+    `checkpoint_interface`), so every `generate.py` run failed at start;
+  - `train.py` applied only the rules, not the interface, before building the network, so only default-interface
+    data could be trained.
+
+  Both have tests in `tools/tests/test_kevinz_distill.py`.
+
+Planned: two students on the riders interface (fresh, and initialised from the riders 8M's weights), then a DAgger
+round with the better one. 200-seed champion diagnostics of riders 8M, `d332k_sp` and Devin's Azure run 1 final
+(`polybots_az_cpu_oumaji_s1`) are queued, to pair everything on the same 400 games.
+
 ## Reproduce
 
 ```bash

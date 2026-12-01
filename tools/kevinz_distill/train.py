@@ -172,7 +172,12 @@ def make_networks(args, meta, torch):
     from py_rl.cleanrl.cleanrl.agent_factory import make_agent
     from py_rl.cleanrl.cleanrl.init_from import rules_of_version
 
+    from pol_env.Tribes.py.polybots_env import checkpoint_interface
+
     os.environ["POLYVISION_RULES"] = rules_of_version(str(meta["phase1_environment_version"]))
+    # unit status, extra actions and wrapper rules off decide the observation layout (the riders 8M's 7,300
+    # values); without them only the default interface could be trained
+    os.environ.update({"POLYVISION_PHASE": "2", "POLYVISION_COMBAT_MODE": "1", **checkpoint_interface(meta)})
     adapter = SimpleNamespace(
         single_observation_space=gym.spaces.Box(-np.inf, np.inf, (int(meta["observation_dim"]),), np.float32),
         single_action_space=gym.spaces.Discrete(int(meta["action_space_n"])))

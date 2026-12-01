@@ -120,3 +120,22 @@ class SetupEncoderTest(unittest.TestCase):
             self.assertEqual(len(settings[COMBAT_RULES_OFF_ENV_VAR].split(",")), 6)
             self.assertEqual(os.environ[UNIT_STATUS_ENV_VAR], "1")
         self.assertEqual(meta["phase1_environment_version"], json.loads(sidecar.read_text())["phase1_environment_version"])
+
+
+class RidersInterfaceNetworkTest(unittest.TestCase):
+    def test_make_networks_builds_the_riders_8m_network(self):
+        # The riders 8M's observation has unit-status planes (7,300 values); make_networks once applied only the
+        # rules, so the network expected the default layout and refused it.
+        import json
+        import torch
+        from unittest import mock
+        from tools.kevinz_distill import train
+
+        meta = json.loads((Path(__file__).resolve().parent / "data" / "riders8m_action_interface.json").read_text())
+        args = SimpleNamespace(network_arch="spatial_resnet_composed", init_from=None, no_priv_critic=True)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            agent, critic = train.make_networks(args, meta, torch)
+        self.assertEqual(agent.spatial_channels * 121, int(meta["observation_dim"]) - 161)  # 161 scalars (2.15 rules)
+        obs = torch.zeros(2, int(meta["observation_dim"]))
+        self.assertEqual(agent.encode_state(obs, return_grid=True)[0].shape[0], 2)
+        self.assertIsNone(critic)
