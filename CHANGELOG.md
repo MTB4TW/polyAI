@@ -2,6 +2,28 @@
 
 All notable changes to this project are documented in this file.
 
+## [Train-Anchor_KL_Teacher-101] - (2026-11-30)
+
+### Scope (training only, opt-in: `--teacher checkpoint:PATH`; the default path is unchanged)
+- `ppo.py --teacher checkpoint:PATH` (`py_rl/cleanrl/cleanrl/anchor_kl.py`) adds coef(t) × KL(anchor ‖ policy)
+  over the legal slots to the PPO loss, with the existing `--teacher-coef` / `--teacher-decay-frac` schedule.
+  - The anchor is a frozen checkpoint, normally the distilled start of a run (docs/distillation.md on
+    `feat/kevinz-distill`): AlphaStar-style regularisation towards the supervised policy while RL takes over.
+  - It runs in the learner only, one forward pass without gradients per minibatch, so it works on any engine
+    (allowed with `POLYVISION_ENGINE=polybots`) and with `--async-update`. It reads the minibatch's own, possibly
+    `--trim-legal-padding` trimmed, legal tensors and computes the KL in float32 (`--update-precision`).
+  - The anchor is loaded once before training and is read-only.
+- Recorded in the sidecar as `training_teacher` (mode `checkpoint`, loss `anchor_kl_v1`). Logged as
+  `losses/anchor_kl` with the update's scalars, and `charts/teacher_coef`. What a checkpoint sees or does is
+  unchanged, so no contract bump.
+
+### Validation
+- `tools/tests/test_anchor_kl.py`: path parsing; KL of a policy against itself = 0, positive against another
+  network; gradients reach only the policy.
+- Smoke: 1,024 steps on polybots-engine with `--async-update --trim-legal-padding` and the 4M league as anchor and
+  init (anchor KL 0.081 → 0.065, coefficient 1.0 → 0).
+- `test_learner_speed`, `test_teacher_kickstart`, `test_ppo_experiment_options`, `test_polybots_env` pass.
+
 ## [Phase2-Polybots_Cloud_Learner-100] - (2026-11-30)
 
 ### Scope (training speed and cloud tooling; no change to what a checkpoint sees or does; no version moves)
