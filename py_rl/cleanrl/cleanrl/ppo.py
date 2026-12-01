@@ -43,6 +43,7 @@ from py_rl.cleanrl.cleanrl.obs_normalization import OBS_NORMALIZATION_VERSION, O
 from py_rl.cleanrl.cleanrl.privileged_critic import privileged_critic_path
 from py_rl.cleanrl.cleanrl import resume as resume_lib
 from py_rl.cleanrl.cleanrl.return_normalization import ReturnNormalizer
+from py_rl.cleanrl.cleanrl.anchor_kl import anchor_kl, anchor_path, load_anchor
 from py_rl.cleanrl.cleanrl.teacher_kickstart import (
     TEACHER_ENV_VAR, TEACHER_SLOT_INFO_KEY, extract_teacher_slots, kickstart_cross_entropy, teacher_coef_at,
     validate_teacher_args,
@@ -551,8 +552,9 @@ def _configure_polybots_engine(args):
         raise SystemExit("POLYVISION_ENGINE=polybots is combat-only: set POLYVISION_COMBAT_MODE=1 / POLYVISION_PHASE=2")
     if args.actor_mode == "dense_debug":
         raise SystemExit("POLYVISION_ENGINE=polybots supports --actor-mode legal_only and legal_features")
-    if args.teacher:
-        raise SystemExit("--teacher searches the Tribes engine's game; it is not available with POLYVISION_ENGINE=polybots")
+    if args.teacher and anchor_path(args.teacher) is None:
+        raise SystemExit("--teacher searches the Tribes engine's game; it is not available with POLYVISION_ENGINE=polybots "
+                         "(--teacher checkpoint:PATH, a frozen anchor policy, is)")
     if args.capture_video:
         raise SystemExit("--capture-video is not available with POLYVISION_ENGINE=polybots")
     args.env_id = POLYBOTS_ENV_ID
@@ -1864,8 +1866,12 @@ if __name__ == "__main__":
         str(os.environ.get("POLYVISION_PHASE", "1")).strip() == "2"
         or str(os.environ.get("POLYVISION_COMBAT_MODE", "0")).strip() in ("1", "true")
     )
-    teacher_mode = validate_teacher_args(
+    # --teacher checkpoint:PATH: KL to a frozen anchor policy in the learner (anchor_kl.py), no env-side teacher.
+    anchor_teacher = anchor_path(args.teacher)
+    teacher_mode = None if anchor_teacher else validate_teacher_args(
         args.teacher, float(args.teacher_coef), float(args.teacher_decay_frac), args.actor_mode, _combat_run)
+    if anchor_teacher and args.actor_mode == "dense_debug":
+        raise SystemExit("--teacher checkpoint:PATH needs a legal actor mode")
     if teacher_mode is not None and args.overlap_rollout:
         raise SystemExit("--teacher does not support --overlap-rollout (teacher labels are recorded on the plain path)")
     if os.environ.pop(TEACHER_ENV_VAR, None) is not None and teacher_mode is None:
@@ -2271,6 +2277,10 @@ if __name__ == "__main__":
             "mode": teacher_mode, "coef": float(args.teacher_coef), "decay_frac": float(args.teacher_decay_frac),
             "loss": "kickstart_cross_entropy_v1",
         }
+    if anchor_teacher:
+        action_interface_meta["training_teacher"] = {
+            "mode": "checkpoint", "path": anchor_teacher, "coef": float(args.teacher_coef),
+            "decay_frac": float(args.teacher_decay_frac), "loss": "anchor_kl_v1"}
     for k in [
         "catalog_version",
         "phase1_opening_version",
@@ -2295,6 +2305,9 @@ if __name__ == "__main__":
                 f"Reported global_action_space_n={action_interface_meta['global_action_space_n']} "
                 f"does not match env action space n={envs.single_action_space.n}"
             )
+    # Loaded before any update (also --async-update's learner thread): frozen, no gradients, read only. Refused if
+    # its action interface differs from this run's (its embeddings would read the wrong slots).
+    anchor_agent = load_anchor(anchor_teacher, envs, device, expected_meta=action_interface_meta) if anchor_teacher else None
     info_mode_values = _extract_vector_field(reset_infos, "info_mode", args.num_envs, default_value=None)
     detected_info_mode = next((str(v).strip().lower() for v in info_mode_values if v is not None), "fast")
     debug_chart_mode = detected_info_mode == "debug"
@@ -2438,6 +2451,9 @@ if __name__ == "__main__":
         critic_warmup_now = rollout_step <= int(args.critic_warmup_steps)
         use_teacher_loss = (not critic_warmup_now and b_teacher_slots is not None and teacher_coef_now > 0.0
                             and bool((b_teacher_slots >= 0).any()))
+        use_anchor_loss = anchor_agent is not None and not critic_warmup_now and teacher_coef_now > 0.0
+        # Both losses go through teacher_ce: the modes are exclusive (an anchor run has no teacher_mode / labels).
+        assert not (use_anchor_loss and use_teacher_loss), "--teacher checkpoint: and a kickstart teacher are exclusive"
         teacher_ce_sum, teacher_ce_n, teacher_argmax_agree, teacher_argmax_n = 0.0, 0, 0, 0
         b_legal_global_ids = R["legal_global_ids"].reshape((-1, int(args.max_legal_actions)))
         b_legal_action_valid_mask = R["legal_action_valid_mask"].reshape((-1, int(args.max_legal_actions)))
@@ -2528,7 +2544,7 @@ if __name__ == "__main__":
                             legal_action_valid_mask=mb_legal_valid,
                             legal_action_features=mb_legal_features,
                             selected_slot=mb_slots,
-                            return_distribution=use_teacher_loss,
+                            return_distribution=use_teacher_loss or use_anchor_loss,
                         )
                     if privileged_critic is not None and privileged_critic.value_norm:
                         pc_newvalue = privileged_critic.normalized(b_priv_obs[mb_inds])
@@ -2539,6 +2555,12 @@ if __name__ == "__main__":
                     newlogprob, entropy, newvalue = newlogprob.float(), entropy.float(), newvalue.float()
                     if privileged_critic is not None:
                         pc_newvalue = pc_newvalue.float()
+                if args.actor_mode != "dense_debug" and use_anchor_loss:
+                    # KL(anchor || policy) over the same (possibly trimmed) legal slots, in float32 (anchor_kl.py)
+                    teacher_ce = anchor_kl(anchor_agent, mb_dist[0], b_obs[mb_inds], mb_legal_ids, mb_legal_valid,
+                                           mb_legal_features)
+                    teacher_ce_sum += float(teacher_ce.item()) * len(mb_inds)
+                    teacher_ce_n += len(mb_inds)
                 if args.actor_mode != "dense_debug" and use_teacher_loss:
                     mb_teacher = b_teacher_slots[mb_inds]
                     teacher_ce, n_lab = kickstart_cross_entropy(mb_dist[0], mb_teacher)
@@ -2693,6 +2715,8 @@ if __name__ == "__main__":
             learner_stream.synchronize()
         profiler.add("trainer/update_total", time.perf_counter() - t0_update)
         out.append(("perf/update_s", time.perf_counter() - t0_update))
+        if use_anchor_loss and teacher_ce_n > 0:  # logged with the update's scalars (also under --async-update)
+            out.append(("losses/anchor_kl", teacher_ce_sum / teacher_ce_n))
         teacher_stats = (teacher_ce_sum, teacher_ce_n, teacher_argmax_agree, teacher_argmax_n)
         return out, teacher_stats
 
@@ -2738,7 +2762,7 @@ if __name__ == "__main__":
         teacher_coef_now = 0.0
         iter_teacher_labelled = 0
         iter_teacher_agree = 0
-        if teacher_mode is not None:
+        if teacher_mode is not None or anchor_agent is not None:
             teacher_coef_now = teacher_coef_at(iteration, args.num_iterations, args.teacher_coef, args.teacher_decay_frac)
             if teacher_coef_now <= 0.0 and teacher_workers_enabled and args.teacher_disable_after_decay:
                 envs.call("set_teacher_enabled", False)
@@ -3488,6 +3512,8 @@ if __name__ == "__main__":
             log_scalar("charts/return_norm_scale", return_normalizer.scale, global_step)
         log_scalar("charts/max_legal_action_count", rollout_max_legal, global_step)
         log_scalar("charts/max_legal_action_fraction", rollout_max_legal / float(args.max_legal_actions), global_step)
+        if anchor_agent is not None:
+            log_scalar("charts/teacher_coef", teacher_coef_now, global_step)
         if teacher_mode is not None:
             log_scalar("charts/teacher_coef", teacher_coef_now, global_step)
             if teacher_ce_n > 0:
