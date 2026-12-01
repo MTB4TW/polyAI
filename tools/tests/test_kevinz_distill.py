@@ -89,3 +89,34 @@ class NetworkTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class SetupEncoderTest(unittest.TestCase):
+    def test_interface_settings_come_from_the_checkpoint(self):
+        # setup_encoder with the JVM stubbed out. It once called a polybots_env helper that does not exist
+        # (checkpoint_wrapper_settings), which only failed when real data generation started.
+        import json
+        import shutil
+        import tempfile
+        from unittest import mock
+        from pol_env.Tribes.py import polybots_env as pe
+        from pol_env.Tribes.py.environment_contract import (
+            COMBAT_EXTRA_ACTIONS_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR, UNIT_STATUS_ENV_VAR,
+        )
+        from tools.kevinz_distill import generate
+
+        sidecar = Path(__file__).resolve().parent / "data" / "riders8m_action_interface.json"
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=False), \
+                mock.patch.object(pe, "start_tribes_wrapper", return_value="wrapper") as start, \
+                mock.patch.object(pe, "WrapperEncoder", side_effect=lambda w: ("encoder", w)):
+            model = Path(d) / "riders.cleanrl_model"
+            shutil.copy(sidecar, str(model) + ".action_interface.json")
+            encoder, meta, settings, horizon = generate.setup_encoder(model)
+            self.assertEqual(encoder, ("encoder", "wrapper"))
+            self.assertEqual(start.call_count, 1)
+            self.assertEqual(settings[UNIT_STATUS_ENV_VAR], "1")
+            self.assertIn("BUILD_ROAD", settings[COMBAT_EXTRA_ACTIONS_ENV_VAR])
+            self.assertEqual(len(settings[COMBAT_RULES_OFF_ENV_VAR].split(",")), 6)
+            self.assertEqual(os.environ[UNIT_STATUS_ENV_VAR], "1")
+        self.assertEqual(meta["phase1_environment_version"], json.loads(sidecar.read_text())["phase1_environment_version"])

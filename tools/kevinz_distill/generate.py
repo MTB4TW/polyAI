@@ -288,7 +288,7 @@ def setup_encoder(interface: Path):
     rules, horizon, max_legal = environment_settings(meta, "polytopia_2_15", 20)
     clear_training_only_environment(os.environ)
     os.environ.update({"POLYVISION_PHASE": "2", "POLYVISION_COMBAT_MODE": "1", "POLYVISION_FOG_MEMORY": "0"})
-    settings = pe.checkpoint_wrapper_settings(meta)
+    settings = pe.checkpoint_interface(meta)
     os.environ.update(settings)
     encoder = pe.WrapperEncoder(pe.start_tribes_wrapper(rules=rules, max_turns=horizon, max_legal_actions=max_legal))
     return encoder, meta, settings, horizon

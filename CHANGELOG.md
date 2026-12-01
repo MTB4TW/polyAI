@@ -29,6 +29,30 @@ All notable changes to this project are documented in this file.
 - `tools/tests/test_arena_bot.py`: the moves map with the Java keys and fields, an out-of-city tile is skipped, and
   with `POLYVISION_RUN_JAVA_TESTS=1` both get global ids in the riders 8M catalog.
 
+## [Fix-Kevinz_League_Scripted-110] - (2026-12-01)
+
+### Problem
+- With the league, `POLYVISION_COMBAT_LEAGUE_SCRIPTED=kevinz:champion` (kevinz917's champion in a share of the
+  games, the exploiter recipe) stopped every env worker at start: "POLYVISION_COMBAT_LEAGUE_SCRIPTED must be one
+  of ('polyfish',)". #44 (kevinz) and #45 (polyfish) both use that variable. In #45 the Tribes league
+  (`combat_selfplay.CombatLeague`) reads it as a Java opponent and refuses anything else. In #44 the polybots env
+  reads it itself. On main, with both merged, the polybots env's league read the kevinz spec too and refused it.
+
+### Fix (polybots env only; Tribes and Phase 1 unchanged)
+- `polybots_env.league_environ`: the league the polybots env builds no longer sees a `kevinz:` spec, which the
+  env still plays itself. A polyfish setting is passed on as before (the env refuses it, as on main).
+- Nothing a checkpoint sees or does changes, so no contract bump.
+- `cluster/cloud/recipes/kevinz_champion.env`: the recipe for training against the frozen champion on a cloud
+  VM (docs/azure.md "Run 2").
+
+### Validation
+- `tools/tests/test_kevinz_bot.py` `test_league_leaves_the_champion_to_the_env`: the league refuses the spec when
+  given it directly and accepts it through `league_environ`, with no scripted opponent. The polyfish setting is
+  passed through unchanged.
+- `test_kevinz_bot`, `test_polybots_env`, `test_combat_polyfish_opponent` and `test_combat_selfplay` pass.
+- Smoke test on the Azure VM: training against the champion and the league, then a checkpoint save and resume
+  (docs/azure.md "Run 2").
+
 ## [Phase2-Kevinz_Distillation-109] - (2026-11-30)
 
 ### Scope (combat only, opt-in; Phase 1 and the Tribes default are untouched)

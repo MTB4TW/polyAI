@@ -107,7 +107,7 @@ Storage is about 650 bytes per position compressed (observations are 3% non-zero
 | Student | Arch | Params | Epochs | Held-out KL(teacher ‖ ours) | Top-1 agreement | Value MSE (actor / privileged) | Checkpoint |
 |---|---|---:|---:|---:|---:|---|---|
 | `d332k_sp` | `spatial_resnet_composed` (the 4M's network) | 331,682 | 3.5 | 0.292 | 52.4% | 0.071 / 0.091 | `runs/distill/final/d332k_sp.cleanrl_model` |
-| `dwide_sp` | `spatial_resnet_composed_wide` (new, CHANGELOG 101) | 2,064,226 | 2.5 | 0.290 | 52.1% | 0.094 / 0.097 | `runs/distill/final/dwide_sp.cleanrl_model` |
+| `dwide_sp` | `spatial_resnet_composed_wide` (new, CHANGELOG 109) | 2,064,226 | 2.5 | 0.290 | 52.1% | 0.094 / 0.097 | `runs/distill/final/dwide_sp.cleanrl_model` |
 
 Both were stopped before their planned 6 epochs, to hand off to RL sooner. **Capacity made no difference**:
 held-out KL reached about 0.29 by epoch 2 for both and stayed there.
