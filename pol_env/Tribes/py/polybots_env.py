@@ -1,0 +1,1281 @@
+"""Combat (Phase 2) training on polybots-engine: the real Polytopia rules (rules version 124) instead of Tribes.
+
+polybots-engine (https://github.com/polybots-dev/polybots-engine, Apache-2.0) is a Rust simulator of the real game,
+exposed as the numpy package `engine_fast`. Since 0.2.0 the package carries the rules of version 124 (Midjiwan's
+rule values, in the engine's format), so no copy of the game is needed; `ENGINE_FAST_RULES` may name another rule
+file. See docs/polybots-engine.md.
+
+How a decision is made
+- `engine_fast.Batch` holds the game. For the player to move it gives a view (tile planes, scalars, players, techs)
+  and the legal moves; the same arrays the PolyBot Arena sends a bot, because the arena runs this engine.
+- `tools/arena_bot.translate` turns that view into our combat observation dict and legal-action dicts (Tribes
+  format), and the Tribes wrapper's own code encodes them (`WrapperEncoder`), so a policy sees exactly the inputs
+  it was trained with on Tribes: same observation layout, action catalog and legal-action features. That is what
+  lets `--init-from` fine-tune a Tribes-trained combat checkpoint on the real rules.
+- The Tribes wrapper is started once per process, on a Tribes level, only for its catalog and settings; the JVM
+  plays no game.
+- The learner is one seat; the other seat is a scripted bot (`rush`, the default, or the adapter's fallback
+  `heuristic`) or, with the self-play league (POLYVISION_COMBAT_LEAGUE=1), a checkpoint snapshot.
+
+Reward: the Tribes combat reward (win/loss/timeout outcome + the "who is ahead" potential + opt-in events), with the
+true per-side totals rebuilt from the learner's view and the opponent's own view (`other_view`). See
+`combat_state_from_views` for what is exact and what is approximate.
+
+Switch: POLYVISION_ENGINE=polybots together with combat mode (POLYVISION_COMBAT_MODE=1 / POLYVISION_PHASE=2).
+The default engine stays Tribes; Phase 1 never imports this module.
+
+Settings (environment variables; defaults in brackets):
+  POLYVISION_POLYBOTS_SIZE [11]            board side (the network and the Tribes catalog must have the same size)
+  POLYVISION_POLYBOTS_MAP [1]              map preset: 1 drylands, 2 lakes, 3 continents, 4 archipelago,
+                                           5 water world, 6 pangea; several with commas (drawn per game)
+  POLYVISION_POLYBOTS_MODE [4]             game mode: 4 might (win by capturing the capitals, our CAPITALS mode)
+  POLYVISION_POLYBOTS_LEARNER_TRIBES [4]   game tribe ids for the learner (4 Bardur), drawn per game
+  POLYVISION_POLYBOTS_OPPONENT_TRIBES [7,13,10]  the opponent's (Imperius, Xin-xi, Oumaji: our training mix)
+  POLYVISION_POLYBOTS_OPPONENT [rush]      rush | heuristic | random (league games replace it by snapshots)
+  POLYVISION_POLYBOTS_SWAP_PROB [0]        share of games where the learner is seat 2 (without the league; with
+                                           it, POLYVISION_COMBAT_LEAGUE_SWAP_PROB decides)
+  POLYVISION_POLYBOTS_ACTION_LIMIT [3000]  engine decisions (both seats) before a game is truncated
+  POLYVISION_POLYBOTS_MAX_DECISIONS [1000] learner decisions per game before it is truncated (Tribes: 1000)
+  POLYVISION_POLYBOTS_IDS [rules]          rules: derive unit/tech/resource/tribe ids from the rule data's names
+                                           (fixes the adapter's assumed ids); adapter: keep the adapter's tables
+  POLYVISION_MAX_TURNS [20]                learner turns per game (each side plays at most this many)
+  POLYVISION_POLYBOTS_ENGINE_MODULE [engine_fast]  the engine module (tools.tests.polybots_fakes: a scripted fake
+                                           game, to smoke-test the trainer without rule data)
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Callable, Dict, List, NamedTuple, Optional, Sequence
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools import arena_bot as ab  # noqa: E402
+
+ENGINE_ENV_VAR = "POLYVISION_ENGINE"
+ENV_ID = "PolybotsCombat-v0"
+GYM_MAKE_ID = f"pol_env.Tribes.py.polybots_env:{ENV_ID}"  # importable from spawned vector-env workers
+RULES_ENV_VAR = "ENGINE_FAST_RULES"  # optional since engine_fast 0.2.0, which carries rules version 124
+RULES_JSON_ENV_VAR = "POLYVISION_POLYBOTS_RULES_JSON"  # a rule file read only for ids (never passed to the engine)
+# Inserted into the Tribes environment version (before "+rules_..."): checkpoints trained here are refused by the
+# Tribes tools, and the Tribes checkpoint with the same version minus this marker is accepted here on purpose.
+VERSION_MARKER = "+polybots_r124_v1"
+ENGINE_RULES_VERSION = 124
+
+# Game ids (polybots-engine src/mapgen.rs, src/reset.rs, arena README).
+MAP_PRESETS = {1: "drylands", 2: "lakes", 3: "continents", 4: "archipelago", 5: "water_world", 6: "pangea"}
+MODE_MIGHT = 4
+TRIBE_BARDUR, TRIBE_IMPERIUS, TRIBE_XIN_XI, TRIBE_OUMAJI = 4, 7, 13, 10
+# Training seeds start here; evaluation uses seeds below it (tools/evaluate_polybots.py), so they never overlap.
+TRAINING_SEED_BASE = 1_000_000
+STATUS_EMPTY, STATUS_PLAYING, STATUS_ENDED, STATUS_TRUNCATED, STATUS_REFUSED, STATUS_FAILED = range(6)
+APPLIED_TAKEN = 1
+PREVIEW_KILLS, PREVIEW_ATTACKER_DIES, PREVIEW_RETALIATION = 1, 2, 4
+
+# Real-game unit statistics by our unit name: (cost, max health, movement, range). Used for the reward's unit
+# value and the opt-in shaping terms; replaced by the rule data's own numbers when it is loaded (`apply_rule_ids`).
+UNIT_STATS = {"WARRIOR": (2, 10, 1, 1), "RIDER": (3, 10, 2, 1), "DEFENDER": (3, 15, 1, 1),
+              "SWORDMAN": (5, 15, 1, 1), "ARCHER": (3, 10, 1, 2), "CATAPULT": (8, 10, 1, 3),
+              "KNIGHT": (8, 10, 3, 1), "MIND_BENDER": (5, 10, 1, 1), "SUPERUNIT": (10, 40, 1, 1),
+              "CLOAK": (8, 5, 2, 1), "DAGGER": (2, 10, 1, 1)}
+VETERAN_HEALTH = 5
+
+
+def polybots_enabled(environ=None) -> bool:
+    """POLYVISION_ENGINE: "tribes" (default) or "polybots"."""
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(ENGINE_ENV_VAR, "") or "").strip().lower()
+    if raw in ("", "tribes"):
+        return False
+    if raw == "polybots":
+        return True
+    raise ValueError(f"{ENGINE_ENV_VAR}={raw!r}: expected tribes or polybots")
+
+
+def combat_mode_enabled(environ=None) -> bool:
+    environ = os.environ if environ is None else environ
+    return (str(environ.get("POLYVISION_PHASE", "1")).strip() == "2"
+            or str(environ.get("POLYVISION_COMBAT_MODE", "0")).strip().lower() in ("1", "true"))
+
+
+# --- versions and checkpoints ---------------------------------------------------------------------------------
+
+def polybots_environment_version(tribes_version: str) -> str:
+    """The polybots environment version for a Tribes combat environment version: the marker goes before the
+    wrapper-rules-off part if there is one, else before "+rules_". environment_contract.with_rules_off (used when a
+    snapshot is loaded) re-inserts the rules-off part just before "+rules_", so only this place keeps the string the
+    same when a polybots checkpoint is loaded back."""
+    from pol_env.Tribes.py.environment_contract import COMBAT_RULES_OFF_PREFIX
+
+    v = str(tribes_version)
+    if VERSION_MARKER in v:
+        v = v.replace(VERSION_MARKER, "")
+    cut = [i for i in (v.find(COMBAT_RULES_OFF_PREFIX), v.find("+rules_")) if i >= 0]
+    i = min(cut) if cut else len(v)
+    return v[:i] + VERSION_MARKER + v[i:]
+
+
+def tribes_base_version(version: str) -> str:
+    return str(version).replace(VERSION_MARKER, "")
+
+
+def checkpoint_origin(meta: dict, env_meta: dict) -> str:
+    """"polybots" for a checkpoint trained here, "tribes" for the Tribes checkpoint of the same interface (the
+    transfer case); raises CheckpointCompatibilityError otherwise."""
+    from pol_env.Tribes.py.environment_contract import validate_checkpoint_compatibility
+
+    try:
+        validate_checkpoint_compatibility(meta, env_meta)
+        return "polybots"
+    except Exception:
+        tribes_meta = dict(env_meta, phase1_environment_version=tribes_base_version(env_meta["phase1_environment_version"]))
+        validate_checkpoint_compatibility(meta, tribes_meta)
+        return "tribes"
+
+
+def checkpoint_interface(meta: Optional[dict]) -> dict:
+    """The wrapper settings a checkpoint was trained with, read from its environment version: unit status
+    (observation planes and attack-outcome features), the optional wrapper rules it trained without, and its extra
+    action families (environment_contract). Empty strings / "0" for a checkpoint with the default interface."""
+    from pol_env.Tribes.py.environment_contract import (
+        COMBAT_EXTRA_ACTIONS_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR, UNIT_STATUS_ENV_VAR, extra_actions_of_version,
+        rules_off_of_version, unit_status_of_version,
+    )
+
+    version = str((meta or {}).get("phase1_environment_version", "") or "")
+    return {UNIT_STATUS_ENV_VAR: "1" if unit_status_of_version(version) else "0",
+            COMBAT_RULES_OFF_ENV_VAR: ",".join(sorted(rules_off_of_version(version))),
+            COMBAT_EXTRA_ACTIONS_ENV_VAR: ",".join(extra_actions_of_version(version))}
+
+
+def use_checkpoint_interface(meta: Optional[dict], environ=None, source: str = "checkpoint") -> dict:
+    """Set the checkpoint's interface (`checkpoint_interface`) in `environ` (default os.environ), so the wrapper
+    every worker starts encodes exactly what the checkpoint saw. A setting given explicitly with another value is
+    refused: the checkpoint's own interface is the only one it can be loaded into."""
+    environ = os.environ if environ is None else environ
+    wanted = checkpoint_interface(meta)
+    for key, value in wanted.items():
+        given = str(environ.get(key, "") or "").strip()
+        same = given == value or (given in ("", "0", "none") and value in ("", "0"))
+        if given and not same:
+            raise SystemExit(f"{key}={given!r} differs from the {source}'s interface ({value!r}); unset it")
+        environ[key] = value
+    print(f"[POLYBOTS] interface from the {source}: " + ", ".join(f"{k}={v or '(none)'}" for k, v in wanted.items()))
+    return wanted
+
+
+# --- the engine ---------------------------------------------------------------------------------------------
+
+def import_engine():
+    """engine_fast, or the module POLYVISION_POLYBOTS_ENGINE_MODULE names (an engine_fast-compatible module: another
+    build, or tools.tests.polybots_fakes for a trainer smoke test without rule data)."""
+    import importlib
+
+    name = str(os.environ.get("POLYVISION_POLYBOTS_ENGINE_MODULE", "") or "engine_fast").strip()
+    try:
+        return importlib.import_module(name)
+    except ImportError as exc:
+        raise SystemExit(f"{name} is not installed: build polybots-engine into this venv "
+                         "(docs/polybots-engine.md, 'Build')") from exc
+
+
+def engine_names(ef) -> dict:
+    """The names a turn carries (the arena's welcome message): plane, field and move-kind names."""
+    return {"tile_planes": list(ef.TILE_PLANES), "scalar_fields": list(ef.SCALAR_FIELDS),
+            "player_fields": list(ef.PLAYER_FIELDS), "move_fields": list(ef.MOVE_FIELDS),
+            "preview_fields": list(ef.PREVIEW_FIELDS), "kinds": {str(k): int(v) for k, v in dict(ef.KINDS).items()}}
+
+
+def make_batch(ef, size: int, games: int = 1, workers: int = 1, rules: Optional[str] = None):
+    """A Batch with the outputs the env reads: attack previews (kills, the rush bot) and the other seat's view
+    (the reward's true totals and the privileged critic's input)."""
+    return ef.Batch(games=games, size=size, workers=workers, outputs=("previews", "other_view"), rules=rules)
+
+
+class EngineGame:
+    """One game in slot `slot` of an engine_fast.Batch: its turn (the view and moves of the player to move, as the
+    arena's `turn`), the other seat's view, and the moves played (kills from the attack previews, turns ended)."""
+
+    def __init__(self, batch, ef, slot: int = 0):
+        self.batch, self.ef, self.slot = batch, ef, int(slot)
+        self.names = engine_names(ef)
+        self.size = int(batch.size)
+        self.seats: List[int] = []
+        self.kills: Dict[int, int] = {}
+        self.turns_ended: Dict[int, int] = {}
+        self.decisions = 0
+        self._turn = None
+        self._other = None
+        self._ids: Dict[int, int] = {}   # tile -> id of the unit there, where it differs from the tile's own id
+        self._fresh = 0
+
+    def reset(self, seed: int, tribes: Sequence[int], map_preset: int = 1, mode: int = MODE_MIGHT,
+              action_limit: int = 3000):
+        self.batch.reset([self.slot], seeds=[int(seed)], tribes=[int(t) for t in tribes], map=int(map_preset),
+                         mode=int(mode), action_limit=int(action_limit))
+        self.seats = list(range(1, len(tribes) + 1))
+        self.kills = {s: 0 for s in self.seats}
+        self.turns_ended = {s: 0 for s in self.seats}
+        self.decisions = 0
+        self._turn = self._other = None
+        self.snapshot_ids()
+
+    # Unit identity. The view has no unit ids, so a unit's id is its tile's (as in tools/arena_bot, whose legal
+    # actions name units by tile). Between two snapshots the game follows each unit through the moves played (a Move,
+    # and an Attack whose attacker steps into the target's tile), so reward terms that compare two states by unit id
+    # (damage_trade, capital_region_kill) see a unit that moved as the same unit, and a unit that appears on a tile
+    # another one left as a new one.
+
+    def snapshot_ids(self):
+        """Every unit's id is its tile's id again (call at each decision: the legal actions refer to these)."""
+        self._ids = {}
+
+    def unit_id(self, x: int, y: int) -> int:
+        return self._ids.get(y * self.size + x, ab.unit_id_at(x, y, self.size))
+
+    def _carry_id(self, src: int, dst: int):
+        uid = self._ids.pop(src, ab.unit_id_at(src % self.size, src // self.size, self.size))
+        self._ids[dst] = uid
+        self._fresh += 1
+        self._ids[src] = 10 * self.size * self.size + ab.UNIT_ID_BASE + self._fresh  # whoever arrives here later
+
+    @property
+    def status(self) -> int:
+        return int(np.asarray(self.batch.status())[self.slot])
+
+    def playing(self) -> bool:
+        return self.status == STATUS_PLAYING
+
+    def winner(self) -> int:
+        return int(np.asarray(self.batch.winner())[self.slot])
+
+    def reason(self) -> str:
+        return str(self.batch.reason(self.slot))
+
+    def turn(self) -> SimpleNamespace:
+        """The player to move's view and legal moves, as tools/arena_bot reads them."""
+        if self._turn is None:
+            offsets, moves = self.batch.moves()
+            a, b = int(offsets[self.slot]), int(offsets[self.slot + 1])
+            previews = np.asarray(self.batch.previews())[a:b]
+            tiles, scalars, players, tech = self.batch.views()
+            self._turn = SimpleNamespace(
+                game=f"slot{self.slot}", seat=int(scalars[self.slot][0]), size=self.size,
+                tiles=np.asarray(tiles[self.slot]), scalars=np.asarray(scalars[self.slot]),
+                players=np.asarray(players[self.slot]), tech=np.asarray(tech[self.slot]),
+                moves=np.asarray(moves[a:b]), previews=previews, names=self.names)
+        return self._turn
+
+    def other_turn(self) -> SimpleNamespace:
+        """The other seat's own view (no moves): for the reward and the privileged critic only, never the actor."""
+        if self._other is None:
+            tiles, scalars, players, tech = self.batch.other_views()
+            self._other = SimpleNamespace(
+                game=f"slot{self.slot}", seat=int(scalars[self.slot][0]), size=self.size,
+                tiles=np.asarray(tiles[self.slot]), scalars=np.asarray(scalars[self.slot]),
+                players=np.asarray(players[self.slot]), tech=np.asarray(tech[self.slot]),
+                moves=np.zeros((0, len(self.names["move_fields"])), dtype=np.int32),
+                previews=np.zeros((0, 4), dtype=np.int16), names=self.names)
+        return self._other
+
+    def mover(self) -> int:
+        return int(self.turn().scalars[self.names["scalar_fields"].index("viewer")])
+
+    def kind(self, index: int) -> str:
+        return move_kind(self.turn(), index)
+
+    def play(self, index: int) -> str:
+        """Play legal move `index` for the player to move; returns its kind."""
+        t = self.turn()
+        if not 0 <= int(index) < len(t.moves):
+            raise RuntimeError(f"move {index} is not among the {len(t.moves)} legal moves")
+        mover = self.mover()
+        kind = move_kind(t, index)
+        if kind == "Attack" and len(t.previews) > index and int(t.previews[index][3]) & PREVIEW_KILLS:
+            self.kills[mover] = self.kills.get(mover, 0) + 1
+        choice = np.full(len(self.batch), self.ef.SKIP, dtype=np.int32)
+        choice[self.slot] = int(index)
+        applied = np.asarray(self.batch.step(choice))
+        if int(applied[self.slot]) != APPLIED_TAKEN:
+            raise RuntimeError(f"engine rejected move {index} ({kind}) of {len(t.moves)}")
+        if kind == "EndTurn":
+            self.turns_ended[mover] = self.turns_ended.get(mover, 0) + 1
+        self.decisions += 1
+        self._turn = self._other = None
+        src, dst = int(t.moves[index][1]), int(t.moves[index][2])
+        if kind == "Move" and src >= 0 and dst >= 0:
+            self._carry_id(src, dst)
+        elif kind == "Attack" and src >= 0 and dst >= 0 and self.playing() and self.mover() == mover:
+            p = ab.Planes(self.turn())  # did the attacker step into the target's tile?
+            sx, sy, dx, dy = src % self.size, src // self.size, dst % self.size, dst // self.size
+            if int(p["unit_owner"][dx, dy]) == mover and int(p["unit_owner"][sx, sy]) != mover:
+                self._carry_id(src, dst)
+        return kind
+
+
+def move_kind(turn, index: int) -> str:
+    kinds = {int(v): str(k) for k, v in turn.names["kinds"].items()}
+    return kinds.get(int(turn.moves[index][0]), "")
+
+
+def move_kinds(turn) -> List[str]:
+    kinds = {int(v): str(k) for k, v in turn.names["kinds"].items()}
+    return [kinds.get(int(m[0]), "") for m in turn.moves]
+
+
+def end_turn_index(turn) -> int:
+    names = move_kinds(turn)
+    if "EndTurn" in names:
+        return names.index("EndTurn")
+    return ab.heuristic_move(turn)
+
+
+# --- scripted opponents ---------------------------------------------------------------------------------------
+
+def _cheb(a, b, size):
+    ax, ay = a % size, a // size
+    bx, by = b % size, b // size
+    return max(abs(ax - bx), abs(ay - by))
+
+
+def rush_move(turn, rng: Optional[np.random.Generator] = None) -> int:
+    """A scripted attacker, stronger than the adapter's fallback and never resigning: capture; a killing attack it
+    survives; an attack that deals at least what it takes; train the cheapest unit; move toward the nearest known
+    village, enemy city or enemy unit (else toward unexplored tiles); end the turn."""
+    p = ab.Planes(turn)
+    size = p.size
+    names = move_kinds(turn)
+    moves = np.asarray(turn.moves)
+    previews = np.asarray(turn.previews) if getattr(turn, "previews", None) is not None else np.zeros((0, 4))
+    me = int(ab._field(turn, "scalar_fields", turn.scalars, "viewer"))
+    order = list(range(len(names)))
+    if rng is not None:
+        rng.shuffle(order)  # ties broken at random, reproducibly per game
+
+    for i in order:
+        if names[i] == "Capture":
+            return i
+    has_preview = previews.ndim == 2 and len(previews) == len(names)
+    if has_preview:
+        for i in order:
+            f = int(previews[i][3]) if names[i] == "Attack" else 0
+            if names[i] == "Attack" and f & PREVIEW_KILLS and not f & PREVIEW_ATTACKER_DIES:
+                return i
+        for i in order:
+            if names[i] != "Attack":
+                continue
+            f, dealt, taken = int(previews[i][3]), int(previews[i][1]), int(previews[i][2])
+            if not f & PREVIEW_ATTACKER_DIES and (not f & PREVIEW_RETALIATION or dealt >= taken):
+                return i
+    trains = [i for i in order if names[i] == "Train" and int(moves[i][3]) in ab.UNIT_TO_OURS]
+    if trains:
+        return min(trains, key=lambda i: int(moves[i][5]))
+
+    explored = p["explored"].T.reshape(-1) == 1          # tile index y * size + x
+    imp = p["improvement"].T.reshape(-1)
+    owner = p["owner"].T.reshape(-1)
+    ukind = p["unit_kind"].T.reshape(-1)
+    uowner = p["unit_owner"].T.reshape(-1)
+    targets = [t for t in range(size * size) if explored[t] and (
+        (imp[t] == ab.IMPROVEMENT_CITY and owner[t] != me) or (ukind[t] > 0 and uowner[t] not in (me, -1)))]
+    frontier = [t for t in range(size * size) if not explored[t]]
+    goal = targets or frontier
+    best, best_gain = None, 0
+    for i in order:
+        if names[i] != "Move":
+            continue
+        src, dst = int(moves[i][1]), int(moves[i][2])
+        if src < 0 or dst < 0 or not goal:
+            continue
+        gain = min(_cheb(src, g, size) for g in goal) - min(_cheb(dst, g, size) for g in goal)
+        if gain > best_gain:
+            best, best_gain = i, gain
+    if best is not None:
+        return best
+    return end_turn_index(turn)
+
+
+def random_move(turn, rng: np.random.Generator) -> int:
+    """A random legal move other than Resign / EndMatch (a floor for evaluations)."""
+    names = move_kinds(turn)
+    ok = [i for i, n in enumerate(names) if n not in ab.NEVER]
+    return int(rng.choice(ok)) if ok else 0
+
+
+SCRIPTED = {"rush": lambda turn, rng: rush_move(turn, rng),
+            "heuristic": lambda turn, rng: ab.heuristic_move(turn),
+            "random": lambda turn, rng: random_move(turn, rng)}
+
+
+# --- policies on a seat ---------------------------------------------------------------------------------------
+
+class Encoded(NamedTuple):
+    vec: np.ndarray
+    ids: np.ndarray
+    valid: np.ndarray
+    feats: np.ndarray
+    id_to_raw: dict
+    queued: set
+
+
+def deferred_capture_index(turn, turns_ended: int, pending: set) -> Optional[int]:
+    """The Tribes env's END_TURN with village captures held back (fewer than 2 cities): the arena index of the
+    next held-back capture still legal, or None."""
+    tr = ab.translate(turn, turns_ended)
+    cities = sum(1 for c in tr.obs["city"].values() if c["tribeID"] == 0)
+    if cities >= 2:
+        return None
+    for raw, a in enumerate(tr.legal):
+        if a["type"] == "CAPTURE" and a.get("capture_type") == "VILLAGE" and int(a["unit_id"]) in pending:
+            pending.discard(int(a["unit_id"]))
+            return int(tr.arena_index[raw])
+    return None
+
+
+class PolicySeat:
+    """A checkpoint playing one seat: translate the turn, encode it with the wrapper's code, ask `act` for a global
+    action id, and play the arena move it stands for (with the env's deferred village captures)."""
+
+    def __init__(self, encoder, act: Callable):
+        self.encoder, self.act = encoder, act
+        self.pending: Optional[set] = None
+        self.counts = {"policy": 0, "deferred_capture": 0, "heuristic": 0}
+
+    def reset(self):
+        self.pending = None
+
+    def move(self, turn, turns_ended: int) -> int:
+        index, source = self._move(turn, turns_ended)
+        self.counts[source] = self.counts.get(source, 0) + 1
+        return index
+
+    def _move(self, turn, turns_ended):
+        if self.pending is not None:
+            i = deferred_capture_index(turn, turns_ended, self.pending)
+            if i is not None:
+                return i, "deferred_capture"
+            self.pending = None
+            return end_turn_index(turn), "policy"
+        tr = ab.translate(turn, turns_ended)
+        if not tr.legal:
+            return ab.heuristic_move(turn), "heuristic"
+        enc = self.encoder.encode(tr.obs, tr.legal, turns_ended)
+        if not enc.valid.any():
+            return ab.heuristic_move(turn), "heuristic"
+        gid = int(self.act(enc.vec, enc.ids, enc.valid, enc.feats))
+        raw = enc.id_to_raw.get(gid)
+        if raw is None:
+            raise RuntimeError(f"policy chose global id {gid} with no legal action")
+        index = int(tr.arena_index[int(raw)])
+        if move_kind(turn, index) == "EndTurn" and enc.queued:
+            self.pending = set(enc.queued)
+            i = deferred_capture_index(turn, turns_ended, self.pending)
+            if i is not None:
+                return i, "deferred_capture"
+            self.pending = None
+        return index, "policy"
+
+
+# --- the true per-side state, from the two views ------------------------------------------------------------
+
+def _side_records(turn, side: int, stats: dict, unit_id=None) -> dict:
+    """One seat's own units, cities, territory and score from its own view (all exact: a player sees its own)."""
+    p = ab.Planes(turn)
+    size = p.size
+    me = int(ab._field(turn, "scalar_fields", turn.scalars, "viewer"))
+    units, cities, tiles = [], [], []
+    for x in range(size):
+        for y in range(size):
+            if int(p["unit_kind"][x, y]) > 0 and int(p["unit_owner"][x, y]) == me:
+                name = ab.UNIT_TO_OURS.get(int(p["unit_kind"][x, y]), "WARRIOR")
+                cost, hp, mov, rng = stats.get(name, UNIT_STATS["WARRIOR"])
+                vet = int(p["unit_veteran"][x, y]) == 1
+                uid = unit_id(x, y) if unit_id is not None else ab.unit_id_at(x, y, size)
+                units.append({"id": uid, "tribe": side, "type": name, "x": x, "y": y,
+                              "hp": int(p["unit_health"][x, y]), "maxHp": hp + (VETERAN_HEALTH if vet else 0),
+                              "mov": mov, "range": rng, "cost": cost})
+            if ab.is_city(p, x, y) and int(p["owner"][x, y]) == me:
+                level = max(1, int(p["improvement_level"][x, y]))
+                cities.append({"id": ab.city_id_at(x, y, size), "tribe": side, "x": x, "y": y,
+                               "capital": int(p["capital_of"][x, y]) == me, "level": level,
+                               "population": max(0, int(p["city_population"][x, y])), "populationNeed": level + 1})
+    city_ids = {c["id"] for c in cities}
+    for x in range(size):
+        for y in range(size):
+            ruling = int(p["ruling_city"][x, y])
+            if int(p["owner"][x, y]) == me and ruling >= 0:
+                cx, cy = p.xy(ruling)
+                cid = ab.city_id_at(cx, cy, size)
+                if cid in city_ids:
+                    tiles.append((x, y, cid, int(p["road"][x, y]) > 0))
+    rows = np.asarray(turn.players)
+    score = next((int(ab._field(turn, "player_fields", r, "score")) for r in rows
+                  if int(ab._field(turn, "player_fields", r, "seat")) == me), 0)
+    return {"units": units, "cities": cities, "tiles": tiles, "score": max(0, score), "seat": me}
+
+
+def combat_state_from_views(learner_turn, opponent_turn, kills: Dict[int, int], tick: int = 0,
+                            stats: Optional[dict] = None, unit_id=None) -> dict:
+    """The combat state dict of combat_shaping.py (`PythonEnv.combatStateJson` on Tribes), learner = tribe 0.
+
+    Exact from the engine: each side's cities, units (kind, tile, health), territory, roads in territory and
+    score, read from that side's own view (the opponent's through `other_view`). Kills are counted by the env
+    from the attack previews of the moves played (exact for ordinary attacks; splash, explosions and conversions
+    are not counted). Unit cost, max health, movement and range come from the rule data (or UNIT_STATS). Unit ids
+    come from `unit_id(x, y)` (EngineGame.unit_id: tile ids at a decision, followed through the moves since), else
+    tile ids."""
+    stats = stats or UNIT_STATS
+    me = _side_records(learner_turn, 0, stats, unit_id)
+    them = _side_records(opponent_turn, 1, stats, unit_id) if opponent_turn is not None else {
+        "units": [], "cities": [], "tiles": [], "score": 0, "seat": -1}
+    size = int(learner_turn.size)
+    tile_city = [[-1] * size for _ in range(size)]
+    road = [[False] * size for _ in range(size)]
+    for side in (me, them):
+        for x, y, cid, has_road in side["tiles"]:
+            tile_city[x][y] = cid
+            road[x][y] = bool(has_road)
+    return {
+        "size": size, "tick": int(tick),
+        "tribes": {"0": {"cities": len(me["cities"]), "score": me["score"], "kills": int(kills.get(me["seat"], 0))},
+                   "1": {"cities": len(them["cities"]), "score": them["score"],
+                         "kills": int(kills.get(them["seat"], 0))}},
+        "units": me["units"] + them["units"], "cities": me["cities"] + them["cities"],
+        "tileCity": tile_city, "road": road,
+    }
+
+
+def merge_views(learner_turn, opponent_turn) -> SimpleNamespace:
+    """The learner's turn with the opponent's own view filled in where the learner cannot see (tiles it has not
+    explored, units hidden from it): the privileged critic's input. Never given to the actor."""
+    names = list(learner_turn.names["tile_planes"])
+    tiles = np.array(learner_turn.tiles, copy=True)
+    other = np.asarray(opponent_turn.tiles)
+    ex = names.index("explored")
+    unit_planes = [i for i, n in enumerate(names) if n.startswith("unit_")]
+    hidden = (tiles[ex] != 1) & (other[ex] == 1)
+    tiles[:, hidden] = other[:, hidden]
+    tiles[ex, hidden] = 1
+    kind, owner = names.index("unit_kind"), names.index("unit_owner")
+    their_seat = int(opponent_turn.scalars[0])
+    unseen_units = (other[kind] > 0) & (other[owner] == their_seat) & (tiles[kind] <= 0)
+    for i in unit_planes:
+        tiles[i, unseen_units] = other[i, unseen_units]
+    return SimpleNamespace(**{**vars(learner_turn), "tiles": tiles})
+
+
+# --- reward ----------------------------------------------------------------------------------------------------
+
+def _reward_host_class():
+    """A small object carrying the Tribes wrapper's own reward methods (pure functions of states and actions)."""
+    from pol_env.Tribes.py.register_env import TribesGymWrapper as W
+
+    class RewardHost:
+        _combat_phi_terms = W._combat_phi_terms
+        _combat_event_rewards = W._combat_event_rewards
+        _combat_reset_turn_trackers = W._combat_reset_turn_trackers
+        _get_tribe_stars = W._get_tribe_stars
+
+        def __init__(self, weights, max_turns):
+            self._combat_reward_weights = dict(weights)
+            self.MAX_TURNS = int(max_turns)
+            self._turn_count = 0
+            self._combat_ep_research_turn = {}
+            self._combat_turn_start_state = None
+            self._combat_enemy_capital_tiles = None
+            self._combat_reset_turn_trackers()
+
+    return RewardHost
+
+
+def load_combat_reward_weights(environ=None) -> dict:
+    from pol_env.Tribes.py.register_env import TribesGymWrapper
+
+    return TribesGymWrapper._load_combat_reward_weights(environ)
+
+
+class CombatReward:
+    """The Tribes combat reward (register_env.py, step): outcome + early win + change in the weighted potential
+    (paid out at `terminal_potential` at game end) + opt-in per-step events, on states from the two views."""
+
+    def __init__(self, weights: dict, max_turns: int):
+        self.weights = dict(weights)
+        self.host = _reward_host_class()(weights, max_turns)
+        self.prev_terms: dict = {}
+        self.prev_state: Optional[dict] = None
+        self.components: Dict[str, float] = {}
+
+    def reset(self, state: dict):
+        h = self.host
+        h._turn_count = 0
+        h._combat_ep_research_turn = {}
+        h._combat_reset_turn_trackers()
+        h._combat_turn_start_state = state
+        self.prev_terms = h._combat_phi_terms(state)
+        self.prev_state = state
+        self.components = {}
+
+    def step(self, post: dict, action: dict, legal: List[dict], start_obs: dict, outcome: str, terminated: bool,
+             truncated: bool, turns_ended: int, next_pre: Optional[dict] = None) -> dict:
+        """`post`: the state after the action (and the opponent's reply), unit ids followed from the decision state;
+        `next_pre`: the same state with the ids the next decision's actions use (default `post`)."""
+        w, h = self.weights, self.host
+        if outcome == "win":
+            outcome_reward = w["win"]
+        elif outcome == "loss":
+            outcome_reward = w["loss"]
+        else:
+            outcome_reward = w["timeout"] if truncated else 0.0
+        game_over = bool(terminated or truncated)
+        h._turn_count = int(turns_ended)
+        early_win = w["early_win"] * max(0.0, 1.0 - float(turns_ended) / float(h.MAX_TURNS)) if outcome == "win" else 0.0
+        terms = h._combat_phi_terms(post)
+        tp = w["terminal_potential"] if game_over else 1.0
+        shaping_terms = {k: tp * v - self.prev_terms.get(k, 0.0) for k, v in terms.items()}
+        action_type = str(action.get("type"))
+        events = h._combat_event_rewards(self.prev_state, post, action, action_type, legal, start_obs)
+        self.prev_terms, self.prev_state = terms, (next_pre if next_pre is not None else post)
+        if action_type == "END_TURN":
+            h._combat_turn_start_state = self.prev_state
+            h._combat_reset_turn_trackers()
+        parts = {"outcome": float(outcome_reward), "early_win": float(early_win)}
+        parts.update({f"phi_{k}": float(v) for k, v in shaping_terms.items()})
+        parts.update({k: float(v) for k, v in events.items()})
+        for k, v in parts.items():
+            self.components[k] = self.components.get(k, 0.0) + v
+        return {"reward": float(outcome_reward + early_win + sum(shaping_terms.values()) + sum(events.values())),
+                "outcome_reward": float(outcome_reward), "shaping": float(sum(shaping_terms.values())),
+                "events": float(sum(events.values())), "potential": float(sum(terms.values()))}
+
+
+# --- the rule data's ids --------------------------------------------------------------------------------------
+
+def _norm(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(name).lower())
+
+
+# Our names -> the rule data's names (normalised), where they differ from our name lowercased.
+UNIT_RULE_NAMES = {"SWORDMAN": ("swordsman",), "SUPERUNIT": ("giant",), "MIND_BENDER": ("mindbender",)}
+TECH_RULE_NAMES = {"FREE_SPIRIT": ("freespirit",)}
+RESOURCE_RULE_NAMES = {"ANIMAL": ("game",), "CROPS": ("crop",), "ORE": ("metal",), "FISH": ("fish",), "WHALES": ("whale", "whales"),
+                       "FRUIT": ("fruit",)}
+TRIBE_RULE_NAMES = {0: ("xinxi",), 1: ("imperius",), 2: ("bardur",), 3: ("oumaji",), 4: ("kickoo",),
+                    5: ("hoodrick",), 6: ("luxidoor",), 7: ("vengir",), 8: ("zebasi",), 9: ("aimo",),
+                    10: ("quetzali",), 11: ("yadakk",)}
+
+
+def rules_json_path(path: Optional[str] = None) -> Optional[str]:
+    """The rule file to read ids from: `path`, else ENGINE_FAST_RULES, else POLYVISION_POLYBOTS_RULES_JSON (e.g. the
+    engine clone's rules/rules-124.json), else None. engine_fast 0.2+ carries the rules itself but does not hand
+    the text to Python, so without a file the adapter's tables (checked against rules-124.json) are used."""
+    return path or os.environ.get(RULES_ENV_VAR) or os.environ.get(RULES_JSON_ENV_VAR) or None
+
+
+def load_rules(path: Optional[str] = None) -> dict:
+    path = rules_json_path(path)
+    if not path:
+        raise FileNotFoundError(f"no rule file: set {RULES_ENV_VAR} or {RULES_JSON_ENV_VAR}")
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+# Section names in the game's asset (extract_rules.py input) and in the engine's own format (rules-124.json).
+_RULE_SECTIONS = {"units": ("unitData", "units"), "techs": ("techData", "techs"),
+                  "resources": ("resourceData", "resources"), "tribes": ("tribeData", "tribes")}
+
+
+def rule_section(rules: dict, section: str) -> Dict[str, dict]:
+    """{name: entry} of one section in either format; each entry gets "idx" (the game id) and, for tribes,
+    "startingUnit" / "startingTech"."""
+    game, engine = _RULE_SECTIONS[section]
+    raw = rules.get(game) if isinstance(rules.get(game), dict) else rules.get(engine)
+    out = {}
+    for name, v in (raw or {}).items():
+        if not isinstance(v, dict) or ("idx" not in v and "id" not in v):
+            continue
+        e = dict(v)
+        e["idx"] = int(v.get("idx", v.get("id")))
+        if "starting_unit" in v:
+            e.setdefault("startingUnit", v["starting_unit"])
+        if "starting_tech" in v:
+            e.setdefault("startingTech", v["starting_tech"])
+        out[name] = e
+    return out
+
+
+def _ids_by_name(section: dict) -> Dict[str, int]:
+    return {_norm(k): int(v["idx"]) for k, v in (section or {}).items()}
+
+
+def ids_from_rules(rules: dict) -> dict:
+    """The adapter's id tables rebuilt from the rule data's names: {table: {game id: our name or key}}, plus
+    unit statistics by our unit name."""
+    sections = {k: rule_section(rules, k) for k in _RULE_SECTIONS}
+    units, techs = _ids_by_name(sections["units"]), _ids_by_name(sections["techs"])
+    resources, tribes = _ids_by_name(sections["resources"]), _ids_by_name(sections["tribes"])
+
+    def find(table, ours, aliases):
+        for n in aliases.get(ours, (_norm(ours),)):
+            if n in table:
+                return table[n]
+        return None
+
+    out = {"units": {}, "techs": {}, "resources": {}, "tribes": {}, "unit_stats": {}}
+    unit_entries = {int(v["idx"]): v for v in sections["units"].values()}
+    # Health may be stored in tenths (a warrior 100) while the view shows 10 per warrior: scale to the view's units.
+    warrior = unit_entries.get(units.get("warrior", -1), {})
+    hp_scale = 10 if int(warrior.get("health", 10)) >= 50 else 1
+    for ours in ab.OUR_UNIT_KEYS:
+        if ours in ("BOAT", "SHIP", "BATTLESHIP"):  # our pre-2.8 naval units are not the game's
+            continue
+        gid = find(units, ours, UNIT_RULE_NAMES)
+        if gid is not None:
+            out["units"][gid] = ours
+            raw = unit_entries[gid]
+            out["unit_stats"][ours] = (int(raw.get("cost", 0)), int(raw.get("health", 10 * hp_scale)) // hp_scale,
+                                       int(raw.get("movement", 1)), int(raw.get("range", 1)))
+    for ours in ab.OUR_TECH_ORDER:
+        gid = find(techs, ours, TECH_RULE_NAMES)
+        if gid is not None:
+            out["techs"][gid] = ours
+    for ours in ab.OUR_RESOURCE_KEYS:
+        gid = find(resources, ours, RESOURCE_RULE_NAMES)
+        if gid is not None:
+            out["resources"][gid] = ours
+    for key, aliases in TRIBE_RULE_NAMES.items():
+        gid = next((tribes[a] for a in aliases if a in tribes), None)
+        if gid is not None:
+            out["tribes"][gid] = key
+    return out
+
+
+ADAPTER_TABLES = {"units": "UNIT_TO_OURS", "techs": "TECH_TO_OURS", "resources": "RESOURCE_TO_OURS",
+                  "tribes": "TRIBE_TO_OURS"}
+
+
+def compare_ids(derived: dict) -> Dict[str, List[str]]:
+    """Differences between the adapter's tables and the ids derived from the rule data, by table."""
+    out = {}
+    for table, attr in ADAPTER_TABLES.items():
+        have = getattr(ab, attr)
+        want = derived[table]
+        rows = []
+        for gid in sorted(set(have) | set(want)):
+            a, b = have.get(gid), want.get(gid)
+            if a != b:
+                rows.append(f"{gid}: adapter {a!r}, rule data {b!r}")
+        if rows:
+            out[table] = rows
+    return out
+
+
+def apply_rule_ids(rules: dict) -> Dict[str, List[str]]:
+    """Replace the adapter's id tables (in this process) by the ids derived from the rule data; returns what
+    changed. Resource ids keep only the resources the adapter maps (HARVESTABLE etc. use our names)."""
+    derived = ids_from_rules(rules)
+    diff = compare_ids(derived)
+    for table, attr in ADAPTER_TABLES.items():
+        if derived[table]:
+            have = getattr(ab, attr)
+            keep = {k: v for k, v in derived[table].items() if table != "resources" or v in ab.RESOURCE_TO_OURS.values()}
+            have.clear()
+            have.update(keep)
+    UNIT_STATS.update(derived["unit_stats"])
+    return diff
+
+
+def use_rule_ids(engine_rules: Optional[str] = None) -> Dict[str, List[str]]:
+    """Apply the ids of the rule file `rules_json_path` finds; without one, keep the adapter's tables, which
+    tools/check_polybots_ids.py found identical to rules-124.json (engine_fast 0.2.0's carried rules)."""
+    path = rules_json_path(engine_rules)
+    if not path:
+        print(f"[POLYBOTS] no rule file ({RULES_ENV_VAR} / {RULES_JSON_ENV_VAR} unset): the adapter's ids, "
+              "which match rules version 124")
+        return {}
+    return apply_rule_ids(load_rules(path))
+
+
+# --- the encoder ------------------------------------------------------------------------------------------------
+
+class WrapperEncoder:
+    """Encodes translated turns with a TribesGymWrapper's own code (tools/arena_bot.PolicyEncoder.encode)."""
+
+    def __init__(self, wrapper):
+        self.wrapper = wrapper
+
+    @property
+    def observation_space(self):
+        return self.wrapper.observation_space
+
+    @property
+    def action_space(self):
+        return self.wrapper.action_space
+
+    def encode(self, obs: dict, legal: List[dict], turns_ended: int) -> Encoded:
+        w = self.wrapper
+        w._turn_count = int(turns_ended)
+        w._controlled_tribe_id = 0
+        mask, id_to_raw, _diag = w._build_action_mask_and_mapping(legal, obs=obs)
+        ids, valid, _n = w._build_legal_slot_tensors(mask)
+        feats = w._build_legal_action_features_padded(ids, valid, id_to_raw, legal, obs)
+        vec = w._dict_to_array(obs)
+        queued = {int(u) for u in getattr(w, "_queued_village_capture_unit_ids", set()) or set()}
+        return Encoded(np.asarray(vec, dtype=np.float32), np.asarray(ids, dtype=np.int64),
+                       np.asarray(valid, dtype=bool), np.asarray(feats, dtype=np.float32),
+                       {int(k): int(v) for k, v in dict(id_to_raw).items()}, queued)
+
+    def array(self, obs: dict, turns_ended: int) -> np.ndarray:
+        self.wrapper._turn_count = int(turns_ended)
+        return np.asarray(self.wrapper._dict_to_array(obs), dtype=np.float32)
+
+    def copy(self) -> "WrapperEncoder":
+        """An encoder with its own per-game state (for the other seat), sharing the catalog."""
+        from pol_env.Tribes.py.combat_selfplay import OpponentView
+
+        return WrapperEncoder(OpponentView(self.wrapper).view)
+
+    def metadata(self, actor_mode: str = "legal_features", max_legal_actions: Optional[int] = None) -> dict:
+        from pol_env.Tribes.py.environment_contract import environment_compatibility_metadata
+
+        meta = environment_compatibility_metadata(self.wrapper, actor_mode=actor_mode,
+                                                  max_legal_actions=max_legal_actions)
+        meta["phase1_environment_version"] = polybots_environment_version(meta["phase1_environment_version"])
+        return meta
+
+    def info_metadata(self) -> dict:
+        """The contract fields the env reports in every info (ppo.py records them in the checkpoint sidecar)."""
+        w = self.wrapper
+        return {"catalog_version": w.CATALOG_VERSION, "canonicalizer_version": w.CANONICALIZER_VERSION,
+                "phase1_opening_version": w.PHASE1_OPENING_VERSION,
+                "phase1_environment_version": polybots_environment_version(w.PHASE1_ENVIRONMENT_VERSION),
+                "map_width": int(w._catalog.width), "map_height": int(w._catalog.height),
+                "observation_dim": int(w.observation_space.shape[0]), "global_action_space_n": int(w.action_space.n),
+                "action_space_n": int(w.action_space.n), "action_offset_table_hash": w._catalog_fingerprint,
+                "action_catalog_fingerprint": w._catalog_fingerprint, "max_legal_actions": int(w._max_legal_actions),
+                "legal_action_feature_dim": int(w.ACTION_FEATURE_DIM),
+                "legal_action_feature_version": str(w.LEGAL_ACTION_FEATURE_VERSION)}
+
+
+# Settings the encoder's one Tribes reset must not see: it plays no game, so no league, teacher or privileged obs.
+_ENCODER_SUPPRESSED = ("POLYVISION_COMBAT_LEAGUE", "POLYVISION_TEACHER", "POLYVISION_PRIVILEGED_OBS")
+
+
+def start_tribes_wrapper(rules: Optional[str] = None, max_turns: Optional[int] = None,
+                         max_legal_actions: Optional[int] = None, meta: Optional[dict] = None):
+    """Start the Tribes wrapper once (JVM), in combat mode, for its catalog and encoding code. With `meta` (a
+    checkpoint's .action_interface.json contents) the wrapper takes that checkpoint's interface."""
+    ab._use_bundled_jdk()
+    if meta is not None:
+        use_checkpoint_interface(meta)
+    saved = {k: os.environ.get(k) for k in _ENCODER_SUPPRESSED}
+    for k in _ENCODER_SUPPRESSED:
+        os.environ.pop(k, None)
+    os.environ["POLYVISION_COMBAT_LEAGUE"] = "0"
+    os.environ.setdefault("POLYVISION_RULES", "polytopia_2_15")  # the real game has 2.15's units and diplomacy
+    if rules:
+        os.environ["POLYVISION_RULES"] = rules
+    if max_turns:
+        os.environ["POLYVISION_MAX_TURNS"] = str(int(max_turns))
+    if max_legal_actions:
+        os.environ["POLYVISION_MAX_LEGAL_ACTIONS"] = str(int(max_legal_actions))
+    os.environ.setdefault("POLYVISION_LEVEL_POOL_GLOB", "levels/phase2_pool_1v1/validation/*.csv")
+    os.environ.setdefault("POLYVISION_SOLO_NO_OPPONENT_MODE", "0")
+    if str(os.environ.get("POLYVISION_FOG_MEMORY", "0")).strip() not in ("", "0"):
+        raise SystemExit("polybots-engine does not support POLYVISION_FOG_MEMORY=1 (the fog memory is not rebuilt)")
+    from pol_env.Tribes.py.register_env import TribesGymWrapper
+
+    cwd = os.getcwd()
+    os.chdir(REPO_ROOT)  # the level pool glob is relative to the repository
+    try:
+        wrapper = TribesGymWrapper()
+        wrapper.reset(seed=0)
+    finally:
+        os.chdir(cwd)
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    wrapper._controlled_tribe_id = 0
+    return wrapper
+
+
+def load_snapshot(path: str, encoder: WrapperEncoder):
+    """A SnapshotOpponent for a checkpoint trained here or on Tribes (same interface; see checkpoint_origin)."""
+    from pol_env.Tribes.py.combat_selfplay import SnapshotOpponent
+    from pol_env.Tribes.py.environment_contract import read_checkpoint_metadata
+
+    meta = read_checkpoint_metadata(path)
+    checkpoint_origin(meta, encoder.metadata(actor_mode=meta["actor_mode"],
+                                             max_legal_actions=meta["max_legal_actions"]))
+    view = copy.copy(encoder.wrapper)  # metadata only: SnapshotOpponent validates against the checkpoint's version
+    view.PHASE1_ENVIRONMENT_VERSION = str(meta["phase1_environment_version"])
+    return SnapshotOpponent(path, view)
+
+
+# --- configuration ----------------------------------------------------------------------------------------------
+
+def _ints(raw, default):
+    raw = str(raw if raw is not None else "").strip()
+    return tuple(int(x) for x in raw.split(",") if x.strip()) if raw else tuple(default)
+
+
+@dataclass
+class PolybotsConfig:
+    size: int = 11
+    maps: tuple = (1,)
+    mode: int = MODE_MIGHT
+    learner_tribes: tuple = (TRIBE_BARDUR,)
+    opponent_tribes: tuple = (TRIBE_IMPERIUS, TRIBE_XIN_XI, TRIBE_OUMAJI)
+    opponent: str = "rush"
+    swap_prob: float = 0.0
+    max_turns: int = 20
+    action_limit: int = 3000
+    max_decisions: int = 1000
+    max_decisions_per_turn: int = ab.MAX_DECISIONS_PER_TURN
+    ids: str = "rules"
+    rules_path: Optional[str] = None
+
+    @classmethod
+    def from_environ(cls, environ=None) -> "PolybotsConfig":
+        e = os.environ if environ is None else environ
+        g = lambda k, d=None: e.get(f"POLYVISION_POLYBOTS_{k}", d)  # noqa: E731
+        c = cls(size=int(g("SIZE", 11)), maps=_ints(g("MAP"), (1,)), mode=int(g("MODE", MODE_MIGHT)),
+                learner_tribes=_ints(g("LEARNER_TRIBES"), cls.learner_tribes),
+                opponent_tribes=_ints(g("OPPONENT_TRIBES"), cls.opponent_tribes),
+                opponent=str(g("OPPONENT", "rush")).strip().lower(), swap_prob=float(g("SWAP_PROB", 0.0)),
+                max_turns=int(e.get("POLYVISION_MAX_TURNS", 20)), action_limit=int(g("ACTION_LIMIT", 3000)),
+                max_decisions=int(g("MAX_DECISIONS", 1000)), ids=str(g("IDS", "rules")).strip().lower(),
+                rules_path=e.get(RULES_ENV_VAR) or None)
+        c.validate()
+        return c
+
+    def validate(self):
+        if not (self.size == 8 or 11 <= self.size <= 30):
+            raise ValueError(f"POLYVISION_POLYBOTS_SIZE={self.size}: the engine takes 8 or 11 to 30")
+        if any(m not in MAP_PRESETS for m in self.maps):
+            raise ValueError(f"POLYVISION_POLYBOTS_MAP={self.maps}: presets are 1 to 6")
+        for t in self.learner_tribes + self.opponent_tribes:
+            if not 2 <= t <= 17:
+                raise ValueError(f"tribe id {t}: the game's tribe ids are 2 to 17")
+        if self.opponent not in SCRIPTED:
+            raise ValueError(f"POLYVISION_POLYBOTS_OPPONENT={self.opponent!r}: expected one of {sorted(SCRIPTED)}")
+        if not 0.0 <= self.swap_prob <= 1.0:
+            raise ValueError("POLYVISION_POLYBOTS_SWAP_PROB must be between 0 and 1")
+        if self.ids not in ("rules", "adapter"):
+            raise ValueError("POLYVISION_POLYBOTS_IDS must be rules or adapter")
+        if self.max_turns <= 0 or self.max_decisions <= 0:
+            raise ValueError("POLYVISION_MAX_TURNS and POLYVISION_POLYBOTS_MAX_DECISIONS must be positive")
+
+
+# --- the gym env --------------------------------------------------------------------------------------------------
+
+try:
+    import gymnasium as gym
+    from gymnasium.envs.registration import register
+except ImportError:  # pragma: no cover
+    gym = None
+
+
+class PolybotsCombatEnv(gym.Env if gym is not None else object):
+    """Combat on polybots-engine with the Tribes combat env's observation, legal-action info and reward.
+
+    `engine` (an engine_fast-like module), `batch`, `encoder` and `config` can be injected (tests); by default the
+    real package, a one-game Batch, a Tribes wrapper started once, and settings from the environment."""
+
+    metadata = {"render_modes": []}
+
+    def __init__(self, engine=None, batch=None, encoder=None, config: Optional[PolybotsConfig] = None,
+                 league=None, reward_weights: Optional[dict] = None, privileged_obs: Optional[bool] = None):
+        from pol_env.Tribes.py.environment_contract import PRIVILEGED_OBS_ENV_VAR
+
+        if engine is None and not combat_mode_enabled():
+            raise SystemExit("polybots-engine is combat-only: set POLYVISION_COMBAT_MODE=1 / POLYVISION_PHASE=2")
+        self.config = config or PolybotsConfig.from_environ()
+        self.ef = engine or import_engine()
+        if getattr(self.ef, "FAKE_ENGINE", False):
+            print("[POLYBOTS] WARNING: the scripted fake engine (tools.tests.polybots_fakes) plays, not the real game")
+            self.config.ids = "adapter"
+        if self.config.ids == "rules" and engine is None:
+            changed = use_rule_ids(self.config.rules_path)
+            if changed:
+                print(f"[POLYBOTS] ids from the rule data replace the adapter's: {json.dumps(changed)}")
+        self.encoder = encoder or WrapperEncoder(start_tribes_wrapper(max_turns=self.config.max_turns))
+        self.opponent_encoder = self.encoder.copy()
+        width = int(self.encoder.info_metadata()["map_width"])
+        if width != self.config.size:
+            raise SystemExit(f"POLYVISION_POLYBOTS_SIZE={self.config.size} but the Tribes catalog is {width}x{width}: "
+                             "point POLYVISION_LEVEL_POOL_GLOB at Tribes levels of that size (and train a network "
+                             "of that size)")
+        self.observation_space = self.encoder.observation_space
+        self.action_space = self.encoder.action_space
+        self.batch = batch or make_batch(self.ef, self.config.size, rules=self.config.rules_path)
+        self.game = EngineGame(self.batch, self.ef)
+        weights = reward_weights or load_combat_reward_weights()
+        self.reward = CombatReward(weights, self.config.max_turns)
+        if privileged_obs is None:
+            privileged_obs = str(os.environ.get(PRIVILEGED_OBS_ENV_VAR, "0")).strip() not in ("", "0")
+        self.privileged_obs = bool(privileged_obs)
+        if league is None and engine is None and str(os.environ.get("POLYVISION_COMBAT_LEAGUE", "0")).strip() in ("1", "true"):
+            from pol_env.Tribes.py.combat_selfplay import CombatLeague
+
+            league = CombatLeague(loader=lambda path, _w: load_snapshot(path, self.encoder))
+        self.league = league
+        self._meta = self.encoder.info_metadata()
+        self._rng = np.random.default_rng()
+        self._episode = 0
+
+    # -- episode setup ----------------------------------------------------------------------------------------
+
+    def reset(self, seed=None, options=None):
+        if seed is not None:
+            self._rng = np.random.default_rng(int(seed))
+        options = dict(options or {})
+        cfg = self.config
+        self._episode += 1
+        self.snapshot = None
+        if self.league is not None:
+            self.snapshot = self.league.choose(getattr(self.encoder, "wrapper", None))
+            learner_seat = 1 + int(self.league.choose_seat())
+        else:
+            learner_seat = 2 if self._rng.random() < cfg.swap_prob else 1
+        learner_seat = int(options.get("learner_seat", learner_seat))
+        for attempt in range(1 if "map_seed" in options else self.RESET_ATTEMPTS):
+            map_seed = int(options.get("map_seed", TRAINING_SEED_BASE + int(self._rng.integers(0, 2**30))))
+            if self._start_game(map_seed, learner_seat, options):
+                break
+            print(f"[POLYBOTS] game refused at the start ({self.stop_reason}); seed {map_seed}, attempt {attempt + 1}")
+        else:
+            raise RuntimeError(f"polybots game did not start for the learner: {self.stop_reason} "
+                               f"({self.episode_info})")
+        self.episode_info["polybots_reset_attempts"] = attempt + 1
+        self._observe()
+        self.game.snapshot_ids()
+        self._state = self._combat_state()
+        self.reward.reset(self._state)
+        return self._obs_vec, self._info(reset=True)
+
+    RESET_ATTEMPTS = 5
+
+    def _start_game(self, map_seed: int, learner_seat: int, options: dict) -> bool:
+        """Start one game and play the opponent up to the learner's first decision; False if it stopped first."""
+        cfg = self.config
+        map_preset = int(options.get("map", cfg.maps[int(self._rng.integers(0, len(cfg.maps)))]))
+        mine = int(options.get("learner_tribe", cfg.learner_tribes[int(self._rng.integers(0, len(cfg.learner_tribes)))]))
+        theirs = int(options.get("opponent_tribe",
+                                 cfg.opponent_tribes[int(self._rng.integers(0, len(cfg.opponent_tribes)))]))
+        tribes = [mine, theirs] if learner_seat == 1 else [theirs, mine]
+        self.learner_seat, self.opponent_seat = learner_seat, 3 - learner_seat
+        self.episode_info = {"polybots_map_seed": map_seed, "polybots_map": map_preset, "polybots_learner_tribe": mine,
+                             "polybots_opponent_tribe": theirs, "polybots_learner_seat": learner_seat}
+        self.game.reset(map_seed, tribes, map_preset, cfg.mode, cfg.action_limit)
+        if self.snapshot is not None:
+            self.snapshot.reseed(map_seed * 31 + 7)
+            self.opponent_seat_policy = PolicySeat(self.opponent_encoder, self.snapshot.act)
+        else:
+            self.opponent_seat_policy = None
+        self._opp_rng = np.random.default_rng(map_seed)
+        self.decisions = 0
+        self.decisions_this_turn = 0
+        self.counts = {"auto_end_turn": 0, "deferred_capture": 0, "opponent_moves": 0}
+        self.unmapped: Dict[str, int] = {}
+        self.stop_reason = ""
+        self._first_contact = -1
+        self._play_opponent()
+        if not self.game.playing():  # refused at the start (a rule or setting outside the engine), or failed
+            self.stop_reason = self.game.reason() or f"status {self.game.status}"
+            return False
+        return True
+
+    # -- one learner decision ---------------------------------------------------------------------------------
+
+    def step(self, action):
+        gid = int(action)
+        raw = self._enc.id_to_raw.get(gid)
+        if raw is None:
+            raise RuntimeError(f"global action id {gid} is not legal in this state")
+        chosen = dict(self._tr.legal[raw])
+        index = int(self._tr.arena_index[raw])
+        start_obs, legal = self._tr.obs, self._tr.legal
+        learner_turns = self.game.turns_ended[self.learner_seat]
+        if chosen["type"] == "END_TURN" and self._enc.queued:
+            pending = set(self._enc.queued)
+            while self.game.playing() and self.game.mover() == self.learner_seat:
+                i = deferred_capture_index(self.game.turn(), learner_turns, pending)
+                if i is None:
+                    break
+                self.game.play(i)
+                self.counts["deferred_capture"] += 1
+            index = end_turn_index(self.game.turn()) if self.game.playing() else None
+        if index is not None and self.game.playing():
+            self.game.play(index)
+        self.decisions += 1
+        self.decisions_this_turn = 0 if chosen["type"] == "END_TURN" else self.decisions_this_turn + 1
+        if (self.game.playing() and self.game.mover() == self.learner_seat
+                and self.decisions_this_turn >= self.config.max_decisions_per_turn):
+            self.game.play(end_turn_index(self.game.turn()))  # a policy loop: end the turn for it
+            self.counts["auto_end_turn"] += 1
+            self.decisions_this_turn = 0
+        self._play_opponent()
+        while self.game.playing() and self.game.mover() == self.learner_seat:
+            self._observe()
+            if self._enc.valid.any() or self._turn_limit_reached():
+                break
+            self.game.play(end_turn_index(self.game.turn()))  # nothing the policy can express: end the turn
+            self.counts["auto_end_turn"] += 1
+            self._play_opponent()
+
+        status = self.game.status
+        terminated = status == STATUS_ENDED
+        truncated = not terminated and (status != STATUS_PLAYING or self._turn_limit_reached()
+                                        or self.decisions >= self.config.max_decisions)
+        if status in (STATUS_REFUSED, STATUS_FAILED):
+            self.stop_reason = self.game.reason() or f"status {status}"
+        outcome = self._outcome(terminated)
+        post = self._state  # an ended game has no views: the last state stands
+        if self.game.playing():
+            post = self._combat_state()           # unit ids followed since the decision
+            self.game.snapshot_ids()
+            self._state = self._combat_state()    # tile ids: what the next decision's actions refer to
+        r = self.reward.step(post, chosen, legal, start_obs, outcome, terminated, truncated,
+                             self.game.turns_ended[self.learner_seat], next_pre=self._state)
+        info = self._info()
+        info.update({"combat_event_reward": r["events"], "combat_outcome_reward": r["outcome_reward"],
+                     "combat_shaping_reward": r["shaping"], "combat_potential": r["potential"],
+                     "combat_outcome": outcome if terminated else ("timeout" if truncated else "ongoing"),
+                     "combat_win": int(outcome == "win"), "combat_loss": int(outcome == "loss")})
+        if terminated or truncated:
+            info.update(self._end_info(outcome))
+        return self._obs_vec, float(r["reward"]), bool(terminated), bool(truncated), info
+
+    # -- internals -------------------------------------------------------------------------------------------
+
+    def _turn_limit_reached(self) -> bool:
+        return self.game.turns_ended.get(self.learner_seat, 0) >= self.config.max_turns
+
+    def _outcome(self, terminated: bool) -> str:
+        if not terminated:
+            return "ongoing"
+        w = self.game.winner()
+        return "win" if w == self.learner_seat else ("loss" if w > 0 else "ongoing")
+
+    def _play_opponent(self):
+        """Every decision of the other seat until the learner is to move, the game stops, or both sides have played
+        their turns."""
+        decisions_this_turn = 0
+        while self.game.playing() and self.game.mover() != self.learner_seat:
+            seat = self.game.mover()
+            if self.game.turns_ended.get(seat, 0) >= self.config.max_turns:
+                return  # each side plays at most max_turns turns; the learner's turn limit ends the game
+            turn = self.game.turn()
+            if decisions_this_turn >= self.config.max_decisions_per_turn:
+                index = end_turn_index(turn)
+            elif self.opponent_seat_policy is not None:
+                index = self.opponent_seat_policy.move(turn, self.game.turns_ended.get(seat, 0))
+            else:
+                index = SCRIPTED[self.config.opponent](turn, self._opp_rng)
+            kind = self.game.play(index)
+            self.counts["opponent_moves"] += 1
+            decisions_this_turn = 0 if kind == "EndTurn" else decisions_this_turn + 1
+
+    def _observe(self):
+        """Translate and encode the learner's turn (the learner is to move)."""
+        turns = self.game.turns_ended[self.learner_seat]
+        self._turn = self.game.turn()
+        self._tr = ab.translate(self._turn, turns)
+        for k, v in self._tr.unmapped.items():
+            self.unmapped[k] = self.unmapped.get(k, 0) + v
+        self._enc = self.encoder.encode(self._tr.obs, self._tr.legal, turns)
+        self._obs_vec = self._enc.vec
+        if self._first_contact < 0 and any(u["tribeId"] == 1 for u in self._tr.obs["unit"].values()):
+            self._first_contact = turns
+
+    def _combat_state(self) -> dict:
+        """From the mover's view and the other seat's (with two seats, one of them is the learner's)."""
+        mover, other = self.game.turn(), self.game.other_turn()
+        mine, theirs = (mover, other) if self.game.mover() == self.learner_seat else (other, mover)
+        return combat_state_from_views(mine, theirs, self.game.kills, self.game.turns_ended[self.learner_seat],
+                                       unit_id=self.game.unit_id)
+
+    def _info(self, reset: bool = False) -> dict:
+        e = self._enc
+        n = int(e.valid.sum())
+        info = dict(self._meta)
+        info.update({"legal_global_ids_padded": e.ids, "legal_action_valid_mask": e.valid, "legal_action_count": n,
+                     "legal_action_features_padded": e.feats, "turn_count": int(self.game.turns_ended[self.learner_seat]),
+                     "stars": int(self._tr.obs["tribes"]["0"]["star"]),
+                     "city_count": sum(1 for c in self._tr.obs["city"].values() if c["tribeID"] == 0),
+                     "unit_count": sum(1 for u in self._tr.obs["unit"].values() if u["tribeId"] == 0),
+                     "engine": "polybots"})
+        if self.privileged_obs:
+            from pol_env.Tribes.py.environment_contract import PRIVILEGED_OBS_INFO_KEY
+
+            if self.game.playing() and self.game.mover() == self.learner_seat:
+                merged = merge_views(self._turn, self.game.other_turn())
+                full = ab.translate(merged, self.game.turns_ended[self.learner_seat]).obs
+                self._priv_vec = self.encoder.array(full, self.game.turns_ended[self.learner_seat])
+            info[PRIVILEGED_OBS_INFO_KEY] = getattr(self, "_priv_vec", self._obs_vec)
+        if reset:
+            info.update(self.episode_info)
+        return info
+
+    def _end_info(self, outcome: str) -> dict:
+        s = self._state
+        mine = [u for u in s["units"] if u["tribe"] == 0]
+        theirs = [u for u in s["units"] if u["tribe"] == 1]
+        enemy_capitals = [c for c in s["cities"] if c["tribe"] == 1 and c["capital"]]
+        dist = min((max(abs(u["x"] - c["x"]), abs(u["y"] - c["y"])) for u in mine for c in enemy_capitals), default=-1)
+        info = dict(self.episode_info)
+        info.update({
+            "combat_end_own_cities": int(s["tribes"]["0"]["cities"]), "combat_end_enemy_cities": int(s["tribes"]["1"]["cities"]),
+            "combat_end_enemy_capitals_held": len(enemy_capitals), "combat_end_min_unit_dist_to_enemy_capital": int(dist),
+            "combat_first_contact_tick": int(self._first_contact),
+            "combat_end_raw_units_ours": float(len(mine)), "combat_end_raw_units_theirs": float(len(theirs)),
+            "combat_end_raw_nKills_ours": float(s["tribes"]["0"]["kills"]),
+            "combat_end_raw_nKills_theirs": float(s["tribes"]["1"]["kills"]),
+            "combat_end_raw_score_ours": float(s["tribes"]["0"]["score"]),
+            "combat_end_raw_score_theirs": float(s["tribes"]["1"]["score"]),
+            "polybots_engine_stopped": int(bool(self.stop_reason)), "polybots_stop_reason": self.stop_reason[:200],
+            "polybots_decisions": int(self.game.decisions), "polybots_auto_end_turns": int(self.counts["auto_end_turn"]),
+            "polybots_deferred_captures": int(self.counts["deferred_capture"]),
+            "polybots_unmapped_moves": int(sum(self.unmapped.values())),
+        })
+        for name in ("RIDER", "WARRIOR", "SWORDMAN"):
+            info[f"combat_end_raw_units_{name}_ours"] = float(sum(u["type"] == name for u in mine))
+        for k, v in self.reward.components.items():
+            info[f"combat_end_component_{k}"] = float(v)
+        if self.league is not None:
+            path = self.snapshot.path if self.snapshot is not None else None
+            won = float(outcome == "win")
+            seat = self.learner_seat - 1  # 0: moves first, as the Tribes league's learner_seat
+            kind = "snapshot" if path else "simple"
+            self.league.record(path, outcome == "win")
+            info.update({"combat_end_raw_opponent_snapshot": float(path is not None),
+                         "combat_end_raw_league_pool_size": float(len(self.league.pool)),
+                         "combat_end_raw_learner_seat": float(seat), f"combat_end_raw_win_vs_{kind}": won,
+                         f"combat_end_raw_win_seat{seat}": won, "combat_league_opponent": self.league.label(path),
+                         "combat_league_learner_won": won})
+        return info
+
+    def close(self):
+        enc = getattr(self, "encoder", None)
+        if enc is not None and hasattr(enc, "wrapper") and hasattr(enc.wrapper, "close"):
+            enc.wrapper.close()
+
+
+if gym is not None:
+    try:
+        register(id=ENV_ID, entry_point="pol_env.Tribes.py.polybots_env:PolybotsCombatEnv")
+    except Exception:  # already registered (module imported twice under different names)
+        pass
