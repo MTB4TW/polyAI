@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented in this file.
 
-## [Train-Anchor_KL_Teacher-105] - (2026-11-30)
+## [Train-Anchor_KL_Teacher-108] - (2026-11-30)
 
 ### Scope (training only, opt-in: `--teacher checkpoint:PATH`; the default path is unchanged)
 - `ppo.py --teacher checkpoint:PATH` (`py_rl/cleanrl/cleanrl/anchor_kl.py`) adds coef(t) × KL(anchor ‖ policy)
