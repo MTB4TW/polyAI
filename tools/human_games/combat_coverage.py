@@ -10,7 +10,7 @@ abilities) is not.
 
 The ids below are the game's own for versions 120 to 124 (rules data ``v28`` of Kenzim/polytopia-sim). The script
 checks them against the games themselves: each tribe's starting tech and starting unit, and the resource under each
-harvest. The results are in ``docs/human-games.md``.
+harvest. The results are in ``docs/human-games-dataset.md``.
 """
 
 from __future__ import annotations
