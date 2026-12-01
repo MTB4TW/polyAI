@@ -1,0 +1,46 @@
+{
+  "baseline": "outputs/evaluations/kevinz_diag_riders8m_vs_champion_raw_11",
+  "by_opponent": {
+    "kevinz:champion": {
+      "baseline_only_wins": 0,
+      "baseline_win_rate": 0.0,
+      "candidate_only_wins": 9,
+      "candidate_win_rate": 0.09,
+      "difference": 0.09,
+      "games": 100,
+      "standard_error": 0.028762349126466143
+    },
+    "rush": {
+      "baseline_only_wins": 1,
+      "baseline_win_rate": 1.0,
+      "candidate_only_wins": 0,
+      "candidate_win_rate": 0.99,
+      "difference": -0.01,
+      "games": 100,
+      "standard_error": 0.009999999999999998
+    }
+  },
+  "vs_league4m": {
+    "baseline": "outputs/evaluations/kevinz_diag_league4m_vs_champion_raw_11",
+    "by_opponent": {
+      "kevinz:champion": {
+        "baseline_only_wins": 1,
+        "baseline_win_rate": 0.01,
+        "candidate_only_wins": 9,
+        "candidate_win_rate": 0.09,
+        "difference": 0.08,
+        "games": 100,
+        "standard_error": 0.03074824459143229
+      },
+      "rush": {
+        "baseline_only_wins": 1,
+        "baseline_win_rate": 0.9,
+        "candidate_only_wins": 10,
+        "candidate_win_rate": 0.99,
+        "difference": 0.09,
+        "games": 100,
+        "standard_error": 0.03208259542638235
+      }
+    }
+  }
+}

@@ -13,4 +13,9 @@ observation and action catalog (`engine-rs/src/kernels.rs`, `src/polytopia_bot/r
 formula, and the search settings their Studio serves (`src/polytopia_bot/studio/service.py`). Their engine was in
 turn derived from Polyfish (https://github.com/HenBOMB/Polyfish, Apache-2.0), as their THIRD_PARTY_NOTICES.md says.
 
+`tools/kevinz_distill/` distils their champion into PolyAI checkpoints (docs/distillation.md): their policy labels
+positions with its move probabilities and value at run time, and our network is trained on those labels. A
+distilled checkpoint (and anything trained from it) owes its starting strength to their model; records of such
+checkpoints say so. Their weights are still never copied into this repository, and the label data stays out of it.
+
 *The Battle of Polytopia* is © Midjiwan AB. Neither project is affiliated with or endorsed by Midjiwan.

@@ -1,0 +1,91 @@
+"""Distillation of kevinz917's bots (tools/kevinz_distill): the pure pieces. Their engine is not needed."""
+
+import os
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.kevinz_distill.generate import greedy_row, teacher_over_slots  # noqa: E402
+from tools.kevinz_distill.train import CSR  # noqa: E402
+
+
+class CSRTest(unittest.TestCase):
+    def test_rows_round_trip(self):
+        rng = np.random.default_rng(0)
+        a = rng.random((50, 30)).astype(np.float32)
+        a[a < 0.9] = 0
+        b = rng.random((20, 30)).astype(np.float32)
+        b[b < 0.8] = 0
+        c = CSR(30)
+        c.add(a)
+        c.add(b)
+        c.finish()
+        full = np.concatenate([a, b])
+        rows = np.array([0, 69, 3, 50, 3])
+        np.testing.assert_array_equal(c.dense(rows), full[rows])
+
+
+class TeacherSlotsTest(unittest.TestCase):
+    def test_mass_and_unexpressed(self):
+        # four move rows; our three legal actions translate rows 2, 0 and 3 (row 1 is a kind we cannot express)
+        p_rows = np.array([0.1, 0.3, 0.4, 0.2])
+        tr = SimpleNamespace(arena_index=[2, 0, 3])
+        enc = SimpleNamespace(valid=np.array([True, True, False, True]), ids=np.array([7, 5, 0, 9]),
+                              id_to_raw={7: 0, 5: 1, 9: 2})
+        p, unexpressed, by_kind, rows = teacher_over_slots(np.log(p_rows), tr, enc, ["Move", "ClearForest", "Attack", "End"])
+        np.testing.assert_allclose(p, [0.4, 0.1, 0.2], rtol=1e-6)
+        np.testing.assert_array_equal(rows, [2, 0, 3])
+        self.assertAlmostEqual(unexpressed, 0.3, places=6)
+        self.assertEqual(list(by_kind), ["ClearForest"])
+
+    def test_greedy_is_sequential(self):
+        # family 0 has more total mass (0.55) than family 1 (0.45) though family 1 holds the single largest move
+        fam = np.array([0, 0, 0, 1])
+        src = np.array([0, 1, 1, 0])
+        lp = np.log(np.array([0.15, 0.2, 0.2, 0.45]))
+        self.assertIn(greedy_row(fam, src, lp), (1, 2))  # source 1 (0.4) beats source 0 (0.15)
+
+
+class NetworkTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("POLYVISION_RULES", "polytopia_2_15")
+
+    def _agent(self, arch):
+        import gymnasium as gym
+        from py_rl.cleanrl.cleanrl.agent_factory import make_agent
+        from py_rl.cleanrl.cleanrl.spatial_agent import observation_sizes
+
+        ch, sc = observation_sizes()
+        ad = SimpleNamespace(single_observation_space=gym.spaces.Box(-1, 1, (ch * 121 + sc,)),
+                             single_action_space=gym.spaces.Discrete(93454))
+        return make_agent(ad, network_arch=arch, actor_mode="legal_features", max_legal_actions=512,
+                          legal_action_feature_dim=47), ch * 121 + sc
+
+    def test_default_keys_unchanged_and_wide_runs(self):
+        import torch
+
+        small, dim = self._agent("spatial_resnet_composed")
+        self.assertEqual(sum(p.numel() for p in small.parameters()), 331682)  # the 4M checkpoints' network
+        self.assertIn("spatial_backbone.res3.conv2.weight", small.state_dict())
+        wide, _ = self._agent("spatial_resnet_composed_wide")
+        self.assertIn("spatial_backbone.res6.conv2.weight", wide.state_dict())
+        x = torch.zeros(2, dim)
+        ids = torch.tensor([[0, 5, 0], [1, 2, 3]])
+        valid = torch.tensor([[True, True, False], [True, True, True]])
+        feats = torch.rand(2, 3, 47)
+        for agent in (small, wide):
+            d = agent.get_action_distribution(x, legal_global_ids=ids, legal_action_valid_mask=valid,
+                                              legal_action_features=feats)
+            self.assertEqual(tuple(d.logits.shape), (2, 3))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -4,6 +4,10 @@ tools/kevinz_bot/client.py as `KEVINZ_BOT_PYTHON -I server.py --checkpoint ... -
 Protocol (stdin -> stdout, binary frames: 4-byte big-endian length, then an .npz without pickles):
   request  {"cmd": json {"op": "turn", "seed": int}, every field of `GameBatch.export()` for one game}
   response {"actions": int32 [k, 3] (family, source, target) of the mover's turn, "info": json}
+  request  {"cmd": json {"op": "label"}, the same state fields}
+  response {"index": int32 [k] flat catalog indices of every legal entry, "logp": float32 [k] their policy's
+            log-probability of each (the product of the family, source and target softmaxes), "value": float32
+            (the value head, the mover's side), "info": json}
   request  {"cmd": json {"op": "quit"}}
 The server loads the state into its own engine-rs game, plays the mover's whole turn with their code (the raw
 policy, or `TurnSearcher` with the settings their Studio serves) and returns the sub-actions it played. Their
@@ -96,6 +100,57 @@ def main():
                 break
         return actions, {}
 
+    # -- teacher labels (op "label", tools/kevinz_distill): their policy's probability of every legal catalog entry --
+    from polytopia_bot.rl.actions import shapes as catalog_shapes
+    widths = np.array([b for _, b in catalog_shapes(args.size)], np.int64)
+    offsets = np.cumsum([0] + [a * b for a, b in catalog_shapes(args.size)])
+    encode = jax.jit(jax.vmap(lambda p, x: network.trunk(p, x), in_axes=(None, 0)))
+    heads = jax.jit(lambda p, tiles, g: (network.dense(g, p["family"]), network.dense(tiles, p["source"])))
+    targets = jax.jit(jax.vmap(lambda p, tiles, g, f, s: network.target_logits(p, tiles, g, f, s),
+                               in_axes=(None, None, None, 0, 0)))
+
+    def log_softmax(x):
+        x = np.asarray(x, np.float64)
+        m = x.max()
+        return x - (m + np.log(np.exp(x - m).sum()))
+
+    def label():
+        """(flat catalog indices of every legal entry, log-probability of each under their policy, the value).
+        The head is autoregressive, so log p(f, s, t) = log p(f) + log p(s | f) + log p(t | f, s), each a softmax
+        over the legal entries at that level (network.sample_from's masks). The value is the value head's output
+        (the mover's side, the champion's fog-of-war value: it reads the same view as the policy)."""
+        prepared = games._prepare()
+        tiles, g, value = encode(params, prepared.features)
+        tiles, g = tiles[0], g[0]
+        flat = np.asarray(games.batch.legal_masks())[0].astype(bool)
+        idx = np.flatnonzero(flat)
+        if len(idx) == 0:
+            return idx.astype(np.int32), np.zeros(0, np.float32), float(np.asarray(value)[0])
+        fam = np.searchsorted(offsets, idx, side="right") - 1
+        src, tgt = np.divmod(idx - offsets[fam], widths[fam])
+        fam_logits, src_logits = (np.asarray(a) for a in heads(params, tiles, g))
+        lp_f = np.full(len(fam_logits), -np.inf)
+        families = np.unique(fam)
+        lp_f[families] = log_softmax(fam_logits[families])
+        pairs = sorted(set(zip(fam.tolist(), src.tolist())))
+        k = len(pairs)
+        bucket = 1 << max(4, (k - 1).bit_length())  # padded to a power of two: a handful of compiled shapes
+        pf = np.zeros(bucket, np.int32)
+        ps = np.zeros(bucket, np.int32)
+        pf[:k], ps[:k] = zip(*pairs)
+        tl = np.asarray(targets(params, tiles, g, pf, ps))[:k]
+        pair_row = {p: i for i, p in enumerate(pairs)}
+        out = np.empty(len(idx), np.float64)
+        for f in families:
+            in_f = fam == f
+            rows = np.unique(src[in_f])
+            lp_s = dict(zip(rows.tolist(), log_softmax(src_logits[rows, f])))
+            for s in rows:
+                sel = np.flatnonzero(in_f & (src == s))
+                lp_t = log_softmax(tl[pair_row[(int(f), int(s))]][tgt[sel]])
+                out[sel] = lp_f[f] + lp_s[int(s)] + lp_t
+        return idx.astype(np.int32), out.astype(np.float32), float(np.asarray(value)[0])
+
     def search_turn(key):
         state = jax.tree.map(lambda x: np.asarray(x)[0], games.states())
         if not getattr(search_turn, "warm", False):  # compile on the first real state
@@ -117,6 +172,17 @@ def main():
             state = {k: data[k] for k in data.files if k != "cmd"}
         t0 = time.time()
         games.batch.import_(state)
+        if cmd.get("op") == "label":
+            try:
+                idx, logp, value = label()
+                err = ""
+            except Exception as e:
+                idx, logp, value, err = np.zeros(0, np.int32), np.zeros(0, np.float32), 0.0, repr(e)[:500]
+            buf = io.BytesIO()
+            np.savez(buf, index=idx, logp=logp, value=np.float32(value),
+                     info=np.array(json.dumps({"error": err, "seconds": round(time.time() - t0, 4)})))
+            write_frame(out, buf.getvalue())
+            continue
         key = jax.random.key(int(cmd.get("seed", 0)))
         try:
             actions, info = (search_turn if searcher is not None else raw_turn)(key)

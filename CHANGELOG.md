@@ -2,29 +2,52 @@
 
 All notable changes to this project are documented in this file.
 
-## [Fix-Kevinz_League_Scripted-110] - (2026-12-01)
+## [Phase2-Kevinz_Distillation-109] - (2026-11-30)
 
-### Problem
-- With the league, `POLYVISION_COMBAT_LEAGUE_SCRIPTED=kevinz:champion` (kevinz917's champion in a share of the
-  games, the exploiter recipe) stopped every env worker at start: "POLYVISION_COMBAT_LEAGUE_SCRIPTED must be one
-  of ('polyfish',)". #44 (kevinz) and #45 (polyfish) both use that variable. In #45 the Tribes league
-  (`combat_selfplay.CombatLeague`) reads it as a Java opponent and refuses anything else. In #44 the polybots env
-  reads it itself. On main, with both merged, the polybots env's league read the kevinz spec too and refused it.
-
-### Fix (polybots env only; Tribes and Phase 1 unchanged)
-- `polybots_env.league_environ`: the league the polybots env builds no longer sees a `kevinz:` spec, which the
-  env still plays itself. A polyfish setting is passed on as before (the env refuses it, as on main).
-- Nothing a checkpoint sees or does changes, so no contract bump.
-- `cluster/cloud/recipes/kevinz_champion.env`: the recipe for training against the frozen champion on a cloud
-  VM (docs/azure.md "Run 2").
+### Scope (combat only, opt-in; Phase 1 and the Tribes default are untouched)
+- New `tools/kevinz_distill/` distils kevinz917/superhuman-polytopia-bot's champion (Apache-2.0) into our combat
+  policy (docs/distillation.md). **The starting strength of a distilled checkpoint comes from their model.**
+  - `generate.py`: games on their engine, either champion self-play, or a student checkpoint against the champion
+    (DAgger). It records every decision: our observation and legal slots, the champion's probability of each slot,
+    the mass on moves we cannot express, the champion's value, the privileged observation and the outcome.
+    Shards go under `runs/`, never into git.
+  - `train.py`: cross-entropy to the teacher's distribution; the actor's critic and a privileged critic regress
+    on teacher value + outcome. It writes a normal checkpoint, its sidecar (with a `distillation` record) and the
+    privileged critic.
+  - `summarize.py`: data statistics.
+- `tools/kevinz_bot/server.py`: new op `label`. It returns their policy's log-probability of every legal catalog
+  entry (the product of the family, source and target softmaxes) and the value head. Client side:
+  `KevinzClient.teacher_label`.
+- New network architecture `spatial_resnet_composed_wide`:
+  - 2,064,226 parameters: 128 channels, 6 residual blocks, 256 spatial, 128 state and scorer
+  - new arguments `SpatialResNetAgent(widths=...)` and `SpatialResNetBackbone(blocks=...)`
+  - the defaults build exactly the earlier network (same keys, 331,682 parameters), so every existing checkpoint
+    loads unchanged
+  - the sidecar records the architecture as `network_arch`, so older code refuses the unknown name and no
+    contract bump is needed
+- `cluster/kevinz_distill_rl.sh`: RL from a distilled checkpoint on their engine. The champion plays 50% of the
+  games and the league the rest; the anchor KL (`--teacher checkpoint:INIT`, CHANGELOG 108) decays over half of
+  training; the reward is outcome-only by default.
+- Distilled checkpoints carry the kevinz engine marker (`+kevinz_r123_v1`), like any checkpoint trained there.
+  Observation and action layouts are unchanged. Such a checkpoint initialises a polybots-engine run as it is.
+- Records:
+  - `d332k_sp`: 9/100 against the raw champion (riders 8M 0/100, paired +9.0 ± 2.9); polybots diagnostic vs rush
+    0.93 (riders 0.90, +3.0 ± 2.5)
+  - W&B `polyai-stanford/polyAI/distill_d332k_sp:v0`
+  - details in docs/experiments.md
+  - THIRD_PARTY_NOTICES.md credits their model for the distilled strength
 
 ### Validation
-- `tools/tests/test_kevinz_bot.py` `test_league_leaves_the_champion_to_the_env`: the league refuses the spec when
-  given it directly and accepts it through `league_environ`, with no scripted opponent. The polyfish setting is
-  passed through unchanged.
-- `test_kevinz_bot`, `test_polybots_env`, `test_combat_polyfish_opponent` and `test_combat_selfplay` pass.
-- Smoke test on the Azure VM: training against the champion and the league, then a checkpoint save and resume
-  (docs/azure.md "Run 2").
+- `tools/tests/test_kevinz_distill.py` (pure):
+  - sparse observation rows
+  - the teacher's mass per slot and the unexpressed mass
+  - sequential greedy
+  - the default network's keys and parameter count
+  - the wide network
+- `tools/tests/test_kevinz_bot.py` (server, opt-in `KEVINZ_RUN_SERVER_TESTS=1`): the labels sum to 1 and cover
+  exactly the shim's legal moves, and their sequential argmax is the move their policy plays (50/50 positions).
+- `cluster/cloud/train.sh` on main from `d332k_sp`: 5,120 steps (polybots-engine, league, MPS), policy and
+  privileged critic loaded.
 
 ## [Train-Anchor_KL_Teacher-108] - (2026-11-30)
 

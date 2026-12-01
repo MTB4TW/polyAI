@@ -155,6 +155,39 @@ class ServerTest(unittest.TestCase):
         finally:
             client.close()
 
+    def test_labels_are_a_distribution_whose_greedy_move_is_their_move(self):
+        """op "label": the product of their three conditionals sums to 1 over the legal catalog, and the sequential
+        argmax of it (tools/kevinz_distill.generate.greedy_row) is the move their deterministic policy plays."""
+        from tools.kevinz_bot.client import KevinzClient
+        from tools.kevinz_distill.generate import greedy_row
+
+        client = KevinzClient("champion", size=11, max_turns=30)
+        try:
+            b = ke.Batch(size=11)
+            agree = total = 0
+            for seed in (3, 4):
+                b.reset(seeds=(seed,))
+                for _ in range(25):
+                    if b.status()[0] != ke.STATUS_PLAYING:
+                        break
+                    state = b.export_state()
+                    idx, logp, value, _ = client.teacher_label(state)
+                    self.assertAlmostEqual(float(np.exp(logp.astype(np.float64)).sum()), 1.0, places=4)
+                    self.assertTrue(-1.5 < value < 1.5)
+                    triples = np.asarray(b.move_triples(), np.int64).reshape(-1, 3)
+                    widths = np.array([w for _, w in ke.family_shapes(11)])
+                    flat = b._offsets[triples[:, 0]] + triples[:, 1] * widths[triples[:, 0]] + triples[:, 2]
+                    self.assertEqual(sorted(flat.tolist()), sorted(idx.tolist()))  # the same legal entries
+                    lp = dict(zip(idx.tolist(), logp.tolist()))
+                    row = greedy_row(triples[:, 0], triples[:, 1], np.array([lp[int(f)] for f in flat]))
+                    actions, _ = client.turn(state, seed=0)
+                    total += 1
+                    agree += tuple(actions[0]) == tuple(int(v) for v in triples[row])
+                    self.assertTrue(b.step_triple(*actions[0]))
+            self.assertEqual(agree, total)
+        finally:
+            client.close()
+
 
 if __name__ == "__main__":
     unittest.main()
