@@ -1198,8 +1198,8 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             self.opponent_seat_policy = self._kevinz
         else:
             self.opponent_seat_policy = None
-        self.episode_info["polybots_opponent"] = (self.snapshot.path if self.snapshot is not None else
-                                                  self.kevinz_spec if self.kevinz_game else cfg.opponent)
+        if self.kevinz_game:  # only then: every other game's info stays as it was (tools/tests polybots golden traces)
+            self.episode_info["polybots_opponent"] = self.kevinz_spec
         self._opp_rng = np.random.default_rng(map_seed)
         self.decisions = 0
         self.decisions_this_turn = 0

@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented in this file.
 
+## [Fix-Polybots_Golden_After_Kevinz-107] - (2026-11-30)
+
+### Problem
+- Since #44 (Kevinz bot opponent, CHANGELOG 106), `tools/tests/test_polybots_speed.py` GoldenTraceTest failed on
+  main for both interfaces from the first step: `want 2436451aa7785ae1df04, got fe13aed4325b4712e85e` (default).
+- Cause: `PolybotsCombatEnv._start_game` added `polybots_opponent` to every game's `episode_info`, which is part of
+  the info returned at reset. Observation, reward and legal features were unchanged, but the info was not, and the
+  golden traces hash every info entry.
+
+### Fix
+- `polybots_opponent` is set only for games against kevinz917's bot (where it names the bot). Every other game's info
+  is what it was before #44 again.
+
+### Validation
+- With a fresh JDK 11 build and `POLYVISION_RUN_JAVA_TESTS=1`, GoldenTraceTest passes for both interfaces, with the
+  goldens unchanged.
+- Also passing: `test_polybots_speed`, `test_kevinz_bot` (server tests on), `test_arena_bot`, `test_polybots_env`,
+  `test_evaluate_polybots` (99 tests), and core CI.
+
 ## [Phase2-Combat_Polyfish_Opponent-103] - (2026-11-20)
 
 ### Problem
