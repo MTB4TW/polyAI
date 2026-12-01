@@ -119,6 +119,50 @@ polybots evaluation yet. Paired by game (same seed, seat and opponent); ± is on
 | 2026-11-15 | combat_v2b_s1_pcritic_warm_2m | 2M | 1, 2 (3 pending) | Devin (Claude agent) | `outputs/evaluations/20261115_combat_v2b_s1_pcritic_warm_2m_seed{1,2}_combat_eval_validation_canonical` | 84.3% (80.0 [74.7, 85.0], 88.5 [84.0, 92.5]) | 3.5% | 12.3% | 84.3% (81.0, 87.7) | Warm start from v2b seed 1 with `--privileged-critic --critic-warmup-steps 150000 --learning-rate 1e-4 --target-kl 0.015 --ent-coef 0.005`. Paired vs v2b seed 1: win −4.5 [−10.5, +1.3] and +4.0 [−1.3, +9.3] points, so no measurable change; the warm start keeps the policy near its source. Seed 3 trained (job 1986036) but its evaluation (job 1987832) had not run when this was recorded. Commit `11bcd1c`, W&B `ewyc9la3`, `ywdiu3qi` (seed 3 `4cll3jee`). |
 | 2026-11-14 | combat_cap_all_v2b_2m | 2M | 1, 2, 3 | Devin | `outputs/evaluations/20261114_combat_cap_all_v2b_2m_seed{1,2,3}_combat_eval_validation_canonical` | **76.1%** (84.5 [79.5, 89.3], 73.5 [67.7, 79.2], 70.2 [64.3, 75.7]) | 5.3% | 18.7% | 48.7% (65.3, 40.0, 40.8) | 2.15 rules, `spatial_resnet_composed`, `cluster/combat_cap_all_v2.env` (win 60, loss −15, timeout −10, early win 60, rider potential). First canonical combat result; no earlier checkpoint exists to pair against (Kevin's cap_all checkpoints are not shared; the 2.15 cap_all runs saved none). Paired vs `random_legal` (0.3%): +84.2, +73.2, +69.8 points, no map worse. Training-game diagnostic (last 500 games, final 250k steps): 60.2 / 37.0 / 37.2% win. W&B `eeocxup2`, `97zognmo`, `5m7758zh`. |
 
+### 2026-11-23: exploiter of the riders 8M against kevinz917's frozen champion (diagnostic)
+
+Ran by Devin (Claude agent), on the Mac. Run `kevinz_exploiter_riders8m_450k`: 449,280 steps in 2h17. That is 55
+steps/s with 6 envs and 2 learner threads, while the polybots fine-tune shared the CPU. Not a new reference.
+
+- **Setup.** `cluster/kevinz_exploiter.sh`, from branch `feat/kevinz-bot-riders`:
+  - `--init-from runs/riders8m/riders_final_4m.cleanrl_model` (Kevin's riders final, 8M total)
+  - a fresh privileged critic warmed up for 20k steps, because the checkpoint has none
+  - `--old-logprob-recompute-tol 1e-3`
+  - on their engine (rules 123), 11×11 Drylands, Bardur mirror, both seats
+- **Opponents.** 75% the raw champion. The rest league snapshots: the frozen starting point plus the run's own
+  checkpoints every 75k.
+- **Reward.** The league recipe's combat reward (`cluster/combat_selfplay_v2.env`), with their engine's
+  last-city outcome; 20 learner turns per game.
+- **Training games.** 5,612 against the champion, **0 won**. Against the starting point, 29 of 721 won.
+- **Evaluation** (kevinz diagnostic, not canonical): map seeds 1–50 in both seats, 30 turns per side. Paired with
+  `kevinz_diag_riders8m_vs_champion_raw_11` (`--baseline`).
+
+| Checkpoint | vs champion (W / L / T) | Mean rounds | Paired Δ vs start | Evaluation |
+|---|---|---:|---|---|
+| start (riders 8M) | 0 / 96 / 4 | 16.5 | — | `outputs/evaluations/kevinz_diag_riders8m_vs_champion_raw_11` |
+| 75k | 0 / 95 / 5 | 16.6 | 0.0 (0 / 0 maps) | `outputs/evaluations/kevinz_diag_exploiter450k_75000_vs_champion_raw_11` |
+| 150k | 0 / 99 / 1 | 16.1 | 0.0 | `outputs/evaluations/kevinz_diag_exploiter450k_150000_vs_champion_raw_11` |
+| 225k | 0 / 100 / 0 | 9.8 | 0.0 | `outputs/evaluations/kevinz_diag_exploiter450k_225000_vs_champion_raw_11` |
+| 300k | 0 / 100 / 0 | 8.8 | 0.0 | `outputs/evaluations/kevinz_diag_exploiter450k_300000_vs_champion_raw_11` |
+| 375k | 0 / 99 / 1 | 10.8 | 0.0 | `outputs/evaluations/kevinz_diag_exploiter450k_375000_vs_champion_raw_11` |
+| final (449k) | 0 / 100 / 0 | 13.5 | 0.0 | `outputs/evaluations/kevinz_diag_exploiter450k_final_vs_champion_rush_riders_11` |
+
+The final checkpoint also played:
+- **vs rush:** 82 / 6 / 12. The starting point won 100 / 0 / 0 on the same seeds, so the paired difference is
+  **−18.0 ± 3.9 points** (18 maps-seats lost, none gained).
+- **vs its own starting point:** 6 / 77 / 17.
+
+**Conclusion.** The run did not exploit the champion and made the model worse everywhere else. It never won a
+training game against the champion, so the outcome reward never paid, and the shaping alone moved the policy to
+die faster: from 16.5 rounds down to 9 to 13.
+
+Not worth repeating as is. What might give a learning signal:
+- a reward the learner can earn while losing (rounds survived, cities held, damage traded)
+- a weaker champion first (sampled, or a temperature schedule)
+- a larger league share
+
+The Farmshare commands for longer runs are in docs/kevinz-bot.md.
+
 ### 2026-11-20: league with seat swap, 4M and a 12M continuation
 
 The 4M seat-swap league (`combat_pcritic_t1_league_swap_4m`) is the first combat model to win all 600 canonical

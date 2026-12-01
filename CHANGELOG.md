@@ -2,6 +2,55 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Kevinz_Bot_Opponent-099] - (2026-11-30)
+
+### Scope (combat only, opt-in: `--engine kevinz` / `POLYVISION_POLYBOTS_ENGINE_MODULE=tools.kevinz_bot.engine`)
+- New `tools/kevinz_bot/`. It plays kevinz917/superhuman-polytopia-bot's bots (Apache-2.0: champion, hero-1v1,
+  plato) against ours, on their Rust engine (the game's rules 2.17.3 = version 123, Bardur only, 11/14/18).
+  - `engine.py` presents one game as an `engine_fast.Batch`, so `arena_bot.translate`, `polybots_env.py` and the
+    scripted bots run on it unchanged. Its views come from their own fog-of-war observation; attack previews come
+    from playing each attack on a copy of the game.
+  - `server.py` runs only in their virtualenv and plays whole turns with their code: the raw argmax policy, or
+    their Studio's search (16 candidates, 64 replies, determinized).
+  - `client.py` (`KevinzClient`, `KevinzSeat`) replays those turns on our authoritative game.
+  - Their code and weights are read from a local clone at run time and never committed.
+- `tools/evaluate_polybots.py`:
+  - `--engine kevinz` and `--size`
+  - `kevinz:BOT[+search]` opponents, and `--learner kevinz:BOT` (their bot as the evaluated side, e.g. vs rush on
+    14×14)
+  - `--max-turns` overrides the game's turn limit, while the encoder keeps the checkpoint's horizon
+  - `--max-rounds` sets their engine's own round cap
+  - on their engine, rows also record the true end state: cities, scores, capitals held, rounds
+- `polybots_env.py`:
+  - `POLYVISION_POLYBOTS_OPPONENT=kevinz:BOT` makes their frozen bot the fixed opponent (an exploiter run)
+  - with the league, `POLYVISION_COMBAT_LEAGUE_SCRIPTED=kevinz:BOT` and `POLYVISION_COMBAT_LEAGUE_SCRIPTED_PROB`
+    (default 0.25) put it in that share of games instead of a snapshot; logged as `combat_end_raw_win_vs_kevinz`
+- Contract: checkpoints trained on their engine get `+kevinz_r123_v1` (instead of `+polybots_r124_v1`) in
+  `phase1_environment_version`. `checkpoint_origin` accepts the Tribes checkpoint and either engine's, and reports
+  which one. Observation and action layouts are unchanged.
+- `ppo.py` only prints which engine it trains on. The Tribes default and Phase 1 are untouched.
+- New `THIRD_PARTY_NOTICES.md` and `docs/kevinz-bot.md`: setup, audit, their observation, actions and rules, the
+  choice of shared game, 123 vs 124 (same rule data), techniques they report, results.
+
+### Validation
+- `tools/tests/test_kevinz_bot.py`:
+  - pure: view and catalog widths, spec parsing
+  - engine: rush games translate every turn, no fog leak, the attack previews' kill flags match the engine
+  - server, opt-in: the champion plays legal turns with no replans
+- Existing `test_polybots_env` (plus kevinz marker tests), `test_evaluate_polybots`, `test_arena_bot`, and core CI
+  (`tools/run_core_ci_checks.py`, JDK 11).
+- 2,048-step PPO smoke run against the frozen champion (`--init-from` the 4M checkpoint) trained and saved. It
+  needed `--old-logprob-recompute-tol 1e-4`; the default 1e-5 tripped on 6.6e-5 float noise.
+- Diagnostic matches (not canonical) are in `outputs/evaluations/kevinz_diag_*` and docs/kevinz-bot.md.
+- Checkpoints with another interface (Kevin's riders 8M: `+unit_status_v1`, extra actions, wrapper rules off) play on
+  their engine through main's adapter v3 and `checkpoint_interface`. The shim emits burn forest as a Build of
+  improvement 11 and the Destroy tile as the target, as polybots-engine does.
+- `cluster/kevinz_exploiter.sh`: exploiter runs against the frozen champion, with 25% league snapshots by default
+  (interface from the checkpoint's version; a fresh critic warmed up; old-logprob tolerance 1e-3). Main's marker
+  placement (before `+wrapper_rules_off_`) now applies to either engine's marker. First run: no gain against the champion and −18 points against rush (docs/experiments.md).
+- Results: riders 8M 0/100 vs the raw champion and 0/50 vs it with search; 4M league 1/100 and 0/50; the champion
+  beats rush 100% on 11×11 and 14×14.
+
 ## [Phase2-Polybots_Engine_Training-098] - (2026-11-23)
 
 ### Scope (combat only, opt-in: `POLYVISION_ENGINE=polybots` with `POLYVISION_COMBAT_MODE=1`; Tribes stays the default)

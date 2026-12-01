@@ -387,6 +387,25 @@ class VersionTest(unittest.TestCase):
         with self.assertRaises(Exception):  # the Tribes tools refuse a polybots checkpoint
             validate_checkpoint_compatibility(env_meta, self.meta(self.BASE))
 
+    def test_marker_sits_before_the_rules_off_part(self):
+        v = "combat_v5_x+unit_status_v1+wrapper_rules_off_a-b+rules_polytopia_2_15_r2"
+        self.assertEqual(pe.polybots_environment_version(v, pe.KEVINZ_VERSION_MARKER),
+                         "combat_v5_x+unit_status_v1+kevinz_r123_v1+wrapper_rules_off_a-b+rules_polytopia_2_15_r2")
+
+    def test_kevinz_marker(self):
+        k = pe.polybots_environment_version(self.BASE, pe.KEVINZ_VERSION_MARKER)
+        self.assertEqual(k, "combat_v5_scaled_scalars_horizon_20+kevinz_r123_v1+rules_polytopia_2_15_r2")
+        self.assertEqual(pe.tribes_base_version(k), self.BASE)
+        self.assertEqual(pe.version_marker({"POLYVISION_POLYBOTS_ENGINE_MODULE": "tools.kevinz_bot.engine"}),
+                         pe.KEVINZ_VERSION_MARKER)
+        self.assertEqual(pe.version_marker({}), pe.VERSION_MARKER)
+        kevinz_env = self.meta(k)
+        self.assertEqual(pe.checkpoint_origin(self.meta(self.BASE), kevinz_env), "tribes")
+        self.assertEqual(pe.checkpoint_origin(kevinz_env, kevinz_env), "kevinz")
+        r124 = self.meta(pe.polybots_environment_version(self.BASE, pe.VERSION_MARKER))
+        self.assertEqual(pe.checkpoint_origin(r124, kevinz_env), "polybots")  # trained on the other engine
+        self.assertEqual(pe.checkpoint_origin(kevinz_env, r124), "kevinz")
+
 
 class CheckpointInterfaceTest(unittest.TestCase):
     RIDERS = Path(__file__).resolve().parent / "data" / "riders8m_action_interface.json"
