@@ -2,6 +2,33 @@
 
 All notable changes to this project are documented in this file.
 
+## [Eval-Arena_Adapter_Clear_Grow_Forest-111] - (2026-12-01)
+
+### Problem
+- `docs/distillation.md` counts 2.0% of kevinz917's champion's probability mass on ClearForest, the largest kind
+  our interface "cannot express". Every interface can express it: CLEAR_FOREST and GROW_FOREST are in the base
+  action catalog and in `ALLOWED_ACTION_TYPES`, and Tribes-trained checkpoints were offered them all along.
+- The gap was the adapter: the kevinz engine shim emits `ClearForest` / `GrowForest` moves (its own kinds 102 /
+  103), and `tools/arena_bot.translate` had no branch for them, so it skipped them.
+
+### Change
+- `arena_bot.translate` maps a `ClearForest` / `GrowForest` move on a tile ruled by one of our cities to
+  CLEAR_FOREST / GROW_FOREST, with the city and target fields `PythonEnv.java` writes. A tile outside every city
+  is still skipped.
+- `ADAPTER_VERSION` is `arena_adapter_v5`.
+- polybots-engine (the real game) is unchanged: it has no ClearForest kind, and whether it sends clear or grow
+  forest as a Build of some improvement id is not checked here (it needs the rule data).
+
+### Effect on checkpoints
+- No contract bump: no observation or catalog changes, and a checkpoint is offered moves its catalog always held.
+- On the kevinz engine, a policy now also sees clear and grow forest when they are legal. Teacher labels made from
+  now on put that mass on our slots instead of counting it as unexpressed. Games and evaluations from before and
+  after this change are not exactly comparable on the kevinz engine.
+
+### Validation
+- `tools/tests/test_arena_bot.py`: the moves map with the Java keys and fields, an out-of-city tile is skipped, and
+  with `POLYVISION_RUN_JAVA_TESTS=1` both get global ids in the riders 8M catalog.
+
 ## [Phase2-Kevinz_Distillation-109] - (2026-11-30)
 
 ### Scope (combat only, opt-in; Phase 1 and the Tribes default are untouched)

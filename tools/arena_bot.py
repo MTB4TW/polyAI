@@ -48,7 +48,7 @@ ARENA_URL = "wss://polybot-arena.taild6d50c.ts.net/"
 ARENA_SIZES = (11, 14, 16, 18, 20, 30)  # polybots_arena.protocol.SIZES
 ARENA_MAPS = (1, 2, 3, 4, 5, 6)         # polybots_arena.protocol.MAPS
 TOKEN_ENV_VAR = "POLYBOTS_ARENA_TOKEN"
-ADAPTER_VERSION = "arena_adapter_v4"
+ADAPTER_VERSION = "arena_adapter_v5"
 
 # ---------------------------------------------------------------------------------------------------------------
 # Id tables: the real game's ids to our Tribes engine's names and keys. Every id is the `idx` of the game's rule
@@ -650,6 +650,14 @@ def translate_moves(turn, p: Planes, obs: dict) -> tuple[list[dict], list[int], 
             add(i, {"type": "RESOURCE_GATHERING", "repr": f"RESOURCE_GATHERED by city {city_id_at(cx, cy, size)} : {name}",
                     "resource_type": name, "star_cost": price, "target_x": tx, "target_y": ty,
                     "target_tile": tx * size + ty, **city_fields(cx, cy)})
+        elif kind in ("ClearForest", "GrowForest") and dst >= 0 and int(p["ruling_city"][tx, ty]) >= 0:
+            # City actions on a tile, in every interface's base catalog (CLEAR_FOREST / GROW_FOREST); before
+            # adapter v5 they were skipped, so a policy on these engines could never clear or grow a forest.
+            cx, cy = p.xy(int(p["ruling_city"][tx, ty]))
+            our = "CLEAR_FOREST" if kind == "ClearForest" else "GROW_FOREST"
+            add(i, {"type": our, "repr": f"{our} by city {city_id_at(cx, cy, size)} at {tx} : {ty}",
+                    "star_cost": price, "target_x": tx, "target_y": ty, "target_tile": tx * size + ty,
+                    **city_fields(cx, cy)})
         elif kind == "Build" and dst >= 0 and option in IMPROVEMENT_TO_BUILDING and int(p["ruling_city"][tx, ty]) >= 0:
             cx, cy = p.xy(int(p["ruling_city"][tx, ty]))
             name = IMPROVEMENT_TO_BUILDING[option]
