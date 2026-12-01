@@ -13,7 +13,7 @@ and already contains most of it. So:
 | PR | Branch | State | What |
 |---|---|---|---|
 | #32 | `feat/combat-unit-status` | open → `main` | Everything from this work: unit status (087), map pools (088), village-capture fix (089), optional rules and extra actions (090), road / Riding rewards (091), the play tool (100, 101) and this file |
-| #41 or later | `exp/sweep-final-records` | open → #32 | The sweep's final head-to-heads and this update |
+| #41 | `exp/sweep-final-records` | open → #32 | The sweep's final head-to-heads and this update |
 | #38 | `feat/polybots-engine-training` | merged | Training and evaluation on polybots-engine (real rules 124), PolyBot Arena adapter (095–098) |
 | #39, #40 | Devin's | open | polybots training speed; human-games parser |
 | #28–#31 | older | open | Game store, earlier play tool, stop/resume, wiki map generation: mostly superseded by #32 / #38; close or merge as Devin and Kevin decide |
