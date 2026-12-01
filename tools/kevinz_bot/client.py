@@ -112,6 +112,19 @@ class KevinzClient:
         self.seconds += float(info.get("seconds", 0))
         return actions, info
 
+    def teacher_label(self, state: dict) -> tuple[np.ndarray, np.ndarray, float, dict]:
+        """Their policy's log-probability of every legal entry of their catalog at `state` (Batch.export_state()),
+        for the side to move: (flat catalog indices, log-probabilities, value of the value head, info)."""
+        buf = io.BytesIO()
+        np.savez(buf, cmd=np.array(json.dumps({"op": "label"})), **state)
+        self._send(buf.getvalue())
+        with np.load(io.BytesIO(self._recv()), allow_pickle=False) as data:
+            out = (np.asarray(data["index"]), np.asarray(data["logp"]), float(data["value"]),
+                   json.loads(str(data["info"])))
+        if out[3].get("error"):
+            raise RuntimeError(f"their policy server ({self.label()}) failed to label: {out[3]['error']}")
+        return out
+
     def close(self):
         if self.proc.poll() is None:
             try:
