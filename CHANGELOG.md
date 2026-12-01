@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented in this file.
 
-## [Fix-Kevinz_League_Scripted-109] - (2026-12-01)
+## [Fix-Kevinz_League_Scripted-110] - (2026-12-01)
 
 ### Problem
 - With the league, `POLYVISION_COMBAT_LEAGUE_SCRIPTED=kevinz:champion` (kevinz917's champion in a share of the
