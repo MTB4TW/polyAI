@@ -263,9 +263,12 @@ round with the better one. 200-seed champion diagnostics of riders 8M, `d332k_sp
 |---|---|---|
 | 2049994 (array 100–131) | champion self-play data, riders interface | `runs/distill_data/riders_selfplay/` |
 | 2050045 / 2050046 (after 2049994) | students `riders_sp_fresh` / `riders_sp_riders_init`, 6 epochs | `runs/distill/riders_sp_*.cleanrl_model` |
-| 2050051 / 2050052 (after each student) | 200-seed champion + rush diagnostic of each student | `outputs/evaluations/kevinz_diag_distill_riders_sp_*_vs_champion_raw_11_s200` |
-| 2050004 / 2050011 / 2050012 | the same for riders 8M, `d332k_sp`, Azure run 1's final | `outputs/evaluations/kevinz_diag_{riders8m,distill_d332k_sp,polybots_az_cpu_oumaji_s1}_vs_champion_raw_11_s200` |
+| 2050207 / 2050208 (after each student) | 200-seed champion diagnostic of each student | `outputs/evaluations/kevinz_diag_distill_riders_sp_*_vs_champion_raw_11_s200` |
+| 2050204 / 2050205 / 2050206 | the same for riders 8M, `d332k_sp`, Azure run 1's final | `outputs/evaluations/kevinz_diag_{riders8m,distill_d332k_sp,polybots_az_cpu_oumaji_s1}_vs_champion_raw_11_s200` |
 
+0. Time limits are short on purpose (3 h data, 12 h training, 6 h evaluations): the account's fair share is low, and
+   short jobs get backfilled sooner. Evaluations are champion-only (`OPPONENTS=kevinz:champion`); every model
+   here beats rush 99–100%.
 1. Check every job finished (`sacct -u kevlai -S 2026-12-01 -X -o jobid,jobname,state,elapsed | grep kz_`); logs in
    `logs/`. If a generation task failed, the students still train on the shards that exist (`afterany`).
 2. `python tools/kevinz_distill/summarize.py runs/distill_data/riders_selfplay`: positions, unexpressed mass.
