@@ -315,7 +315,7 @@ def city_grid_mask(p: Planes) -> np.ndarray:
             & ((ruling < 0) | (ruling == tile_index_grid(p.size))))
 
 
-def translate(turn, turn_count: int = 0, with_moves: bool = True) -> Translation:
+def translate(turn, turn_count: int = 0, with_moves: bool = True, game_tribes=None) -> Translation:
     """Rebuild our combat observation dict and legal actions from an arena `turn` (see the module docstring).
 
     Our tribe is always 0 and the opponent 1, as in our engine's observation of the learner. `with_moves=False`
@@ -461,6 +461,10 @@ def translate(turn, turn_count: int = 0, with_moves: bool = True) -> Translation
             note(f"tribe_{tribe}")
         return TRIBE_TO_OURS.get(tribe, OUR_BARDUR)
 
+    def game_tribe(row) -> int:
+        # The game's own tribe id (2..17), special tribes included: the tribe inputs read it (POLYVISION_TRIBE_INPUTS).
+        return int(_field(turn, "player_fields", row, "tribe"))
+
     peace = [False, any(int(_field(turn, "player_fields", r, "relation")) == RELATION_PEACE for r in others)]
     my_cities = sorted(int(k) for k, c in cities.items() if c["tribeID"] == 0)
     enemy_cities = sorted(int(k) for k, c in cities.items() if c["tribeID"] == 1)
@@ -488,6 +492,21 @@ def translate(turn, turn_count: int = 0, with_moves: bool = True) -> Translation
                   "cityID": city_grid.tolist(), "unitID": unit_grid.tolist(), "road": road.tolist(),
                   "network": (road > 0).tolist(), "actorIDcounter": UNIT_ID_BASE + size * size},
     }
+    if os.environ.get("POLYVISION_TRIBE_INPUTS", "").strip() == "1":
+        # Only with tribe inputs on, so the translated dict without them stays exactly as before (golden traces).
+        # The view lists only the players we have met (polybots-engine viewer.rs `known_players`), so "met" is the
+        # opponent's row being there; the encoder hides its tribe and score until then. `game_tribes` (ours,
+        # theirs), from the game's setup, gives the tribe for the privileged view, which shows it regardless.
+        ours, theirs = game_tribes if game_tribes is not None else (None, None)
+        obs["tribes"]["0"]["gameTribe"] = int(ours) if ours is not None else game_tribe(my_row)
+        obs["tribes"]["1"]["gameTribe"] = (int(theirs) if theirs is not None
+                                           else game_tribe(others[0]) if others else None)
+        obs["tribes"]["1"]["met"] = bool(others)
+        # Climate (the tribe whose land a tile is) of the explored tiles, counted per game tribe id 2..17.
+        climate = p._grids.get("climate")
+        if climate is not None:
+            seen = np.asarray(climate)[explored]
+            obs["climateSeen"] = [int((seen == t).sum()) for t in range(2, 18)]
     hidden = _cap_owned_cities(obs)
     if hidden:
         note("owned_city_over_cap", len(hidden))
@@ -701,8 +720,8 @@ class PolicyEncoder:
 
         from pol_env.Tribes.py.environment_contract import (
             COMBAT_RULES_OFF_ENV_VAR, environment_compatibility_metadata, extra_actions_of_version,
-            fog_memory_of_version, read_checkpoint_metadata, rules_off_of_version, unit_status_of_version,
-            validate_checkpoint_compatibility,
+            fog_memory_of_version, read_checkpoint_metadata, rules_off_of_version, tribe_inputs_of_version,
+            unit_status_of_version, validate_checkpoint_compatibility,
         )
         from tools.evaluate_combat import clear_training_only_environment, environment_settings
 
@@ -720,6 +739,7 @@ class PolicyEncoder:
         # The checkpoint's interface, as tools/evaluate_combat.py sets it: unit status (observation planes and
         # attack-outcome features), the wrapper rules it trained without, and its extra action families.
         self.unit_status = bool(unit_status_of_version(version)) if version else False
+        self.tribe_inputs = bool(tribe_inputs_of_version(version)) if version else False
         self.rules_off = sorted(rules_off_of_version(version)) if version else []
         self.extra_actions = list(extra_actions_of_version(version)) if version else []
         clear_training_only_environment(os.environ)
@@ -731,6 +751,7 @@ class PolicyEncoder:
             "POLYVISION_MAX_TURNS": str(turns), "POLYVISION_RULES": rules, "POLYVISION_FOG_MEMORY": "0",
             "POLYVISION_MAX_LEGAL_ACTIONS": str(max_legal),
             "POLYVISION_UNIT_STATUS": "1" if self.unit_status else "0",
+            "POLYVISION_TRIBE_INPUTS": "1" if self.tribe_inputs else "0",
             COMBAT_RULES_OFF_ENV_VAR: ",".join(self.rules_off),
             "POLYVISION_COMBAT_EXTRA_ACTIONS": ",".join(self.extra_actions),
         }

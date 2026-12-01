@@ -167,20 +167,22 @@ def checkpoint_origin(meta: dict, env_meta: dict) -> str:
 
 def checkpoint_interface(meta: Optional[dict]) -> dict:
     """The wrapper settings a checkpoint was trained with, read from its environment version: unit status
-    (observation planes and attack-outcome features), the optional wrapper rules it trained without, and its extra
-    action families (environment_contract). Empty strings / "0" for a checkpoint with the default interface."""
+    (observation planes and attack-outcome features), tribe inputs, the optional wrapper rules it trained without,
+    and its extra action families (environment_contract). Empty strings / "0" for a checkpoint with the default
+    interface."""
     from pol_env.Tribes.py.environment_contract import (
-        COMBAT_EXTRA_ACTIONS_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR, UNIT_STATUS_ENV_VAR, extra_actions_of_version,
-        rules_off_of_version, unit_status_of_version,
+        COMBAT_EXTRA_ACTIONS_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR, TRIBE_INPUTS_ENV_VAR, UNIT_STATUS_ENV_VAR,
+        extra_actions_of_version, rules_off_of_version, tribe_inputs_of_version, unit_status_of_version,
     )
 
     version = str((meta or {}).get("phase1_environment_version", "") or "")
     return {UNIT_STATUS_ENV_VAR: "1" if unit_status_of_version(version) else "0",
+            TRIBE_INPUTS_ENV_VAR: "1" if tribe_inputs_of_version(version) else "0",
             COMBAT_RULES_OFF_ENV_VAR: ",".join(sorted(rules_off_of_version(version))),
             COMBAT_EXTRA_ACTIONS_ENV_VAR: ",".join(extra_actions_of_version(version))}
 
 
-def use_checkpoint_interface(meta: Optional[dict], environ=None, source: str = "checkpoint") -> dict:
+def use_checkpoint_interface(meta: Optional[dict], environ=None, source: str = "checkpoint", growable=()) -> dict:
     """Set the checkpoint's interface (`checkpoint_interface`) in `environ` (default os.environ), so the wrapper
     every worker starts encodes exactly what the checkpoint saw. A setting given explicitly with another value is
     refused: the checkpoint's own interface is the only one it can be loaded into."""
@@ -189,6 +191,10 @@ def use_checkpoint_interface(meta: Optional[dict], environ=None, source: str = "
     for key, value in wanted.items():
         given = str(environ.get(key, "") or "").strip()
         same = given == value or (given in ("", "0", "none") and value in ("", "0"))
+        if key in growable and given == "1" and value in ("", "0"):
+            # A warm start may add these inputs (init_from gives them zero weight); it never removes them.
+            wanted[key] = given
+            continue
         if given and not same:
             raise SystemExit(f"{key}={given!r} differs from the {source}'s interface ({value!r}); unset it")
         environ[key] = value
@@ -246,11 +252,18 @@ class EngineGame:
         self.batch.reset([self.slot], seeds=[int(seed)], tribes=[int(t) for t in tribes], map=int(map_preset),
                          mode=int(mode), action_limit=int(action_limit))
         self.seats = list(range(1, len(tribes) + 1))
+        self.tribes = {s: int(t) for s, t in zip(self.seats, tribes)}  # seat -> game tribe id
         self.kills = {s: 0 for s in self.seats}
         self.turns_ended = {s: 0 for s in self.seats}
         self.decisions = 0
         self._turn = self._other = None
         self.snapshot_ids()
+
+    def tribe_pair(self, seat: int):
+        """(game tribe of `seat`, of the other seat) from the game's setup (1v1), for the tribe inputs."""
+        tribes = getattr(self, "tribes", None) or {}
+        other = next((s for s in tribes if s != seat), None)
+        return (tribes.get(seat), tribes.get(other) if other is not None else None)
 
     # Unit identity. The view has no unit ids, so a unit's id is its tile's (as in tools/arena_bot, whose legal
     # actions name units by tile). Between two snapshots the game follows each unit through the moves played (a Move,
@@ -476,19 +489,20 @@ class PolicySeat:
     def reset(self):
         self.pending = None
 
-    def move(self, turn, turns_ended: int) -> int:
-        index, source = self._move(turn, turns_ended)
+    def move(self, turn, turns_ended: int, game_tribes=None) -> int:
+        """`game_tribes`: (this seat's game tribe, the other's), for a checkpoint with tribe inputs."""
+        index, source = self._move(turn, turns_ended, game_tribes)
         self.counts[source] = self.counts.get(source, 0) + 1
         return index
 
-    def _move(self, turn, turns_ended):
+    def _move(self, turn, turns_ended, game_tribes=None):
         if self.pending is not None:
             i = deferred_capture_index(turn, turns_ended, self.pending)
             if i is not None:
                 return i, "deferred_capture"
             self.pending = None
             return end_turn_index(turn), "policy"
-        tr = ab.translate(turn, turns_ended)
+        tr = ab.translate(turn, turns_ended, game_tribes=game_tribes)
         if not tr.legal:
             return ab.heuristic_move(turn), "heuristic"
         enc = self.encoder.encode(tr.obs, tr.legal, turns_ended)
@@ -982,9 +996,12 @@ def load_snapshot(path: str, encoder: WrapperEncoder):
     from pol_env.Tribes.py.combat_selfplay import SnapshotOpponent
     from pol_env.Tribes.py.environment_contract import read_checkpoint_metadata
 
+    from pol_env.Tribes.py.combat_selfplay import without_tribe_inputs
+
     meta = read_checkpoint_metadata(path)
-    checkpoint_origin(meta, encoder.metadata(actor_mode=meta["actor_mode"],
-                                             max_legal_actions=meta["max_legal_actions"]))
+    env_meta = encoder.metadata(actor_mode=meta["actor_mode"], max_legal_actions=meta["max_legal_actions"])
+    adapted = without_tribe_inputs(encoder.wrapper, meta, env_meta)  # a snapshot without tribe inputs plays here too
+    checkpoint_origin(meta, adapted[0] if adapted is not None else env_meta)
     view = copy.copy(encoder.wrapper)  # metadata only: SnapshotOpponent validates against the checkpoint's version
     view.PHASE1_ENVIRONMENT_VERSION = str(meta["phase1_environment_version"])
     return SnapshotOpponent(path, view)
@@ -1309,7 +1326,8 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             elif hasattr(self.opponent_seat_policy, "move_game"):  # kevinz917's bot: plays the engine's own actions
                 index = self.opponent_seat_policy.move_game(self.game)
             elif self.opponent_seat_policy is not None:
-                index = self.opponent_seat_policy.move(turn, self.game.turns_ended.get(seat, 0))
+                index = self.opponent_seat_policy.move(turn, self.game.turns_ended.get(seat, 0),
+                                                       game_tribes=self.game.tribe_pair(seat))
             else:
                 index = SCRIPTED[self.config.opponent](turn, self._opp_rng)
             kind = self.game.play(index)
@@ -1320,7 +1338,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         """Translate and encode the learner's turn (the learner is to move)."""
         turns = self.game.turns_ended[self.learner_seat]
         self._turn = self.game.turn()
-        self._tr = ab.translate(self._turn, turns)
+        self._tr = ab.translate(self._turn, turns, game_tribes=self.game.tribe_pair(self.learner_seat))
         for k, v in self._tr.unmapped.items():
             self.unmapped[k] = self.unmapped.get(k, 0) + v
         self._enc = self.encoder.encode(self._tr.obs, self._tr.legal, turns)
@@ -1354,7 +1372,9 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
 
             if self.game.playing() and self.game.mover() == self.learner_seat:
                 merged = merge_views(self._turn, self.game.other_turn())
-                full = ab.translate(merged, self.game.turns_ended[self.learner_seat], with_moves=False).obs
+                full = ab.translate(merged, self.game.turns_ended[self.learner_seat], with_moves=False,
+                                    game_tribes=self.game.tribe_pair(self.learner_seat)).obs
+                full["revealOpponentTribe"] = True  # tribe inputs: the critic sees the opponent's tribe (and score)
                 self._priv_vec = self.encoder.array(full, self.game.turns_ended[self.learner_seat])
             info[PRIVILEGED_OBS_INFO_KEY] = getattr(self, "_priv_vec", self._obs_vec)
         if reset:

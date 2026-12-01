@@ -370,6 +370,9 @@ def main():
     from pol_env.Tribes.py.environment_contract import unit_status_of_version
     unit_status = (unit_status_of_version(checkpoint_meta.get("phase1_environment_version")) if checkpoint_meta
                    else os.environ.get("POLYVISION_UNIT_STATUS", "0").strip() == "1")
+    from pol_env.Tribes.py.environment_contract import tribe_inputs_of_version
+    tribe_inputs = (tribe_inputs_of_version(checkpoint_meta.get("phase1_environment_version")) if checkpoint_meta
+                    else os.environ.get("POLYVISION_TRIBE_INPUTS", "0").strip() == "1")
     from pol_env.Tribes.py.environment_contract import (
         COMBAT_RULES_OFF_ENV_VAR, extra_actions_of_version, resolve_combat_rules_off, rules_off_of_version, with_rules_off)
     trained_rules_off = rules_off_of_version(checkpoint_meta.get("phase1_environment_version")) if checkpoint_meta else frozenset()
@@ -395,6 +398,7 @@ def main():
         "POLYVISION_MAX_TURNS": str(max_turns), "POLYVISION_RULES": rules,
         # Combat fog memory follows the checkpoint (it changes the observation); without one, the caller's setting.
         "POLYVISION_FOG_MEMORY": "1" if fog_memory else "0", "POLYVISION_UNIT_STATUS": "1" if unit_status else "0",
+        "POLYVISION_TRIBE_INPUTS": "1" if tribe_inputs else "0",
         "POLYVISION_MAX_LEGAL_ACTIONS": str(max_legal),
         COMBAT_RULES_OFF_ENV_VAR: ",".join(sorted(rules_off)),
         # Extra action families follow the checkpoint: they are part of its action catalog.

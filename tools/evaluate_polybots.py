@@ -7,7 +7,8 @@
 Plays map seeds 1..--seeds (training uses seeds from 1,000,000 up, so these games are never trained on) on 11x11
 Drylands, each seed in both seats, against every opponent in --opponents: `rush` (the scripted attacker),
 `heuristic` (the arena adapter's fallback), `random`, or `snapshot:PATH` (a fixed checkpoint, highest-logit action).
-The learner is Bardur; the opponent's tribe cycles Imperius, Xin-xi, Oumaji with the seed. The checkpoint plays its
+The learner is Bardur (--learner-tribe); the opponent's tribe cycles Imperius, Xin-xi, Oumaji (--opponent-tribes) with
+the seed. A checkpoint with tribe inputs sees both (from the game setup). The checkpoint plays its
 highest-logit action (`--policy sampled` samples with a per-game seed derived from --seed). Every game is a pure
 function of (opponent, map seed, seat, policy), so two evaluations with the same settings are paired game by game:
 `--baseline DIR` writes the paired difference in win rate against an earlier evaluation.
@@ -103,9 +104,9 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
         elif hasattr(learner if mover == g.seat else opponent, "move_game"):  # their bot (tools/kevinz_bot)
             index = (learner if mover == g.seat else opponent).move_game(game)
         elif mover == g.seat:
-            index = learner.move(turn, game.turns_ended[mover])
+            index = learner.move(turn, game.turns_ended[mover], game_tribes=game.tribe_pair(mover))
         elif hasattr(opponent, "move"):
-            index = opponent.move(turn, game.turns_ended[mover])
+            index = opponent.move(turn, game.turns_ended[mover], game_tribes=game.tribe_pair(mover))
         else:
             index = opponent(turn)
         kind = game.play(index)
@@ -218,6 +219,9 @@ def parse_args(argv=None):
     p.add_argument("--seeds", type=int, default=100, help="map seeds 1..N")
     p.add_argument("--seats", type=int, nargs="+", default=[1, 2], choices=[1, 2])
     p.add_argument("--map", type=int, default=1, choices=sorted(pe.MAP_PRESETS), help="map preset (1 drylands)")
+    p.add_argument("--learner-tribe", type=int, default=pe.TRIBE_BARDUR, help="game tribe id of the learner (4 Bardur)")
+    p.add_argument("--opponent-tribes", type=int, nargs="+", default=list(OPPONENT_TRIBES),
+                   help="game tribe ids the opponent cycles through with the seed (7 13 10)")
     p.add_argument("--policy", choices=["argmax", "sampled"], default="argmax")
     p.add_argument("--opponent-sampled", action="store_true", help="snapshot opponents sample instead of argmax")
     p.add_argument("--seed", type=int, default=42, help="base of the per-game sampling seeds (--policy sampled)")
@@ -273,7 +277,8 @@ def main(argv=None):
         learner_snap, origin = None, "kevinz"
         learner = make_kevinz_seat(args.learner, args.size, args.max_rounds)
     game = pe.EngineGame(pe.make_batch(ef, args.size, rules=rules_path), ef)
-    tribes = dict(learner_tribe=4, opponent_tribes=(4,)) if kevinz else {}  # their engine: Bardur only
+    tribes = (dict(learner_tribe=4, opponent_tribes=(4,)) if kevinz  # their engine: Bardur only
+              else dict(learner_tribe=int(args.learner_tribe), opponent_tribes=tuple(args.opponent_tribes)))
     games = schedule(args.opponents, range(1, args.seeds + 1), tuple(args.seats), args.map, **tribes)
     stem = model.stem if model else args.learner.replace(":", "_").replace("+", "_")
     eval_id = args.eval_id or f"{args.engine}_{stem}_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
@@ -287,6 +292,7 @@ def main(argv=None):
               "engine_rules_version": ef.RULES if kevinz else pe.ENGINE_RULES_VERSION,
               "adapter_version": pe.ab.ADAPTER_VERSION,
               "opponents": args.opponents, "seeds": [1, args.seeds], "seats": args.seats, "map": args.map,
+              "learner_tribe": tribes["learner_tribe"], "opponent_tribes": list(tribes["opponent_tribes"]),
               "policy": args.policy, "seed": args.seed, "max_turns": max_turns, "encoder_horizon": horizon, "ids": args.ids,
               "id_changes_from_rule_data": id_changes, "interface": pe.checkpoint_interface(meta) if meta else {}, "removed_training_settings": removed,
               "started": datetime.now(timezone.utc).isoformat()}

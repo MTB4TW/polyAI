@@ -26,6 +26,10 @@ Architecture change from spatial_resnet_local to spatial_resnet_composed is allo
 scorer are copied by name. Moving to the composed network, each action-type embedding starts as the mean of the
 source's per-id embeddings of that type (same type name in both catalogs); types new to the target stay fresh.
 
+Combat tribe inputs (POLYVISION_TRIBE_INPUTS=1) append 32 scalars at the end of the observation: the same block
+remapping gives them zero weight, so a warm-started model chooses exactly as its source, and `reset="auto"` keeps
+the critic (the inputs are new, the game and reward are not).
+
 Combat scalar scaling: combat divides six legacy observation scalars (stars, score, cities, kills, tick,
 active tribe; flat indices 6292..6297) by fixed scales, while Phase 1 keeps the raw values. When the two
 sides differ, the scale is folded into the copied weights (first-layer columns that read those inputs), or
@@ -60,7 +64,7 @@ _COMBAT_ONLY_FAMILIES = ("ATTACK", "RECOVER")
 ALLOWED_ARCH_CHANGES = {("spatial_resnet_local", "spatial_resnet_composed")}
 _LAYOUT_BLOCKS = ("terrain", "unit_types", "city_territory", "unit_home_city", "road", "buildings", "resource",
                   "diplomacy_units", "fog_memory", "unit_status", "legacy_scalar", "economy_scalar", "tech_vector", "city_block",
-                  "diplomacy_scalar", "fog_scalar")
+                  "diplomacy_scalar", "fog_scalar", "tribe_scalar")
 _RULES_SUFFIX_RE = re.compile(r"\+rules_([a-z0-9_]+?)(?:_r\d+)?$")
 
 
@@ -76,11 +80,13 @@ def observation_layout_for(meta: dict):
 
     width = _int_or_none(meta.get("map_width")) or 11
     height = _int_or_none(meta.get("map_height")) or 11
-    from pol_env.Tribes.py.environment_contract import fog_memory_of_version, unit_status_of_version
+    from pol_env.Tribes.py.environment_contract import (
+        fog_memory_of_version, tribe_inputs_of_version, unit_status_of_version,
+    )
 
     version = meta.get("phase1_environment_version")
     layout = observation_layout(width, height, rules_of_version(version), fog_memory_of_version(version),
-                                unit_status_of_version(version))
+                                unit_status_of_version(version), tribe_inputs_of_version(version))
     dim = _int_or_none(meta.get("observation_dim"))
     if dim is not None and dim != layout.expected_obs_dim:
         raise InitFromError(f"--init-from: observation_dim={dim} does not match the "
@@ -192,7 +198,12 @@ def _resolve_reset(reset: str, source_version, target_version) -> List[str]:
     if value.lower() == "none":
         return []
     if value.lower() == "auto":
-        return ["critic."] if str(source_version) != str(target_version) else []
+        # Tribe inputs add observation values only (the reward and game are the same), so gaining them keeps the critic.
+        from pol_env.Tribes.py.environment_contract import TRIBE_INPUTS_VERSION_SUFFIX
+
+        def game(v):
+            return str(v).replace(TRIBE_INPUTS_VERSION_SUFFIX, "")
+        return ["critic."] if game(source_version) != game(target_version) else []
     return [p.strip() for p in value.split(",") if p.strip()]
 
 
@@ -289,9 +300,16 @@ def apply_init_from(agent: torch.nn.Module, path: str, *, target_meta: dict, net
         if src is not None and tgt is not None and str(src) != str(tgt):
             raise InitFromError(f"--init-from: checkpoint {field}={src} but this run has {field}={tgt}")
 
+    from py_rl.cleanrl.cleanrl.agent_factory import split_network_arch
+
     source_arch = str(source_meta.get("network_arch", "mlp"))
-    if (source_arch, str(network_arch)) not in ALLOWED_ARCH_CHANGES:
-        check_equal("network_arch", source_arch, network_arch)
+    # The opponent-tribe guess head (+tribe_guess) may be added: it starts at zero and changes nothing. Never removed.
+    (source_base, source_guess), (target_base, target_guess) = split_network_arch(source_arch), split_network_arch(network_arch)
+    if source_guess and not target_guess:
+        raise InitFromError(f"--init-from: checkpoint network_arch={source_arch} has the opponent-tribe guess head; "
+                            f"this run ({network_arch}) would drop it")
+    if (source_base, target_base) not in ALLOWED_ARCH_CHANGES:
+        check_equal("network_arch", source_base, target_base)
     for field in ("actor_mode", "map_width", "map_height"):
         check_equal(field, source_meta.get(field), target_meta.get(field))
     # Legal-action features: identical, or the target appends columns to the source's (e.g. the unit-status attack
@@ -358,7 +376,7 @@ def apply_init_from(agent: torch.nn.Module, path: str, *, target_meta: dict, net
                 kept_fresh.append(tkey)
                 continue
             used_source.add(key)
-            sval = sval.detach().clone().to(dtype=tval.dtype)
+            sval = sval.detach().clone().to(device=tval.device, dtype=tval.dtype)  # the agent may be on a GPU
             if conversion is not None:
                 if source_normalized and key in (NORMALIZER_PREFIX + "mean", NORMALIZER_PREFIX + "var"):
                     for j, c in enumerate(conversion):
@@ -401,7 +419,7 @@ def apply_init_from(agent: torch.nn.Module, path: str, *, target_meta: dict, net
                 continue
             if any(_strip_wrapper(tkey).startswith(p) for p in reset_prefixes):
                 continue
-            rows = _type_embedding_from_ids(id_table.to(dtype=tval.dtype), source_n, source_meta, target_n,
+            rows = _type_embedding_from_ids(id_table.to(device=tval.device, dtype=tval.dtype), source_n, source_meta, target_n,
                                             target_meta, width, height)
             for t, row in rows.items():
                 tval[t].copy_(row)
