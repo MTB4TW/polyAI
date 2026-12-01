@@ -13,7 +13,7 @@
   "league": "POLYVISION_COMBAT_LEAGUE=1 SIMPLE_PROB=0.5 (rush bot) SWAP_PROB=0.5 MAX_SELF=16 GLOB=the init checkpoint; own snapshots every 100k",
   "extra_ppo_args": "--num-steps 128 --num-minibatches 2 --update-epochs 8 --privileged-critic --learning-rate 2.5e-4 --target-kl 0.02 --ent-coef 0.01 --critic-warmup-steps 0 --old-logprob-recompute-tol 1e-3 --mps --async-update --trim-legal-padding --shm-privileged-obs --save-frequency 100000",
   "submitted_by": "devinlai (Claude agent, Mac)",
-  "git_commit": "claude/polybots-gpu-azure-e48160 (CHANGELOG 100, this commit)",
+  "git_commit": "claude/polybots-gpu-azure-e48160 (CHANGELOG 104, this commit)",
   "model_path": "runs/PolybotsCombat-v0__polybots_recipe_league4m_400k_mac__1__1796099587/polybots_recipe_league4m_400k_mac.cleanrl_model (Devin's Mac, worktree polybots-gpu-azure-e48160)",
   "evaluation_id": "polybots_diag_polybots_recipe_league4m_400k_mac_scripted_20261130",
   "evaluation_baseline": "polybots_diag_league4m_scripted_20261123",

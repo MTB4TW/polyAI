@@ -355,7 +355,7 @@ does the network 10–20× faster than 4 Air CPU threads; `ppo.py` alternates ro
 - Beyond that the main process becomes the limit: every env ships a 512 × 47 float32 legal-feature array (~100 KB)
   through a pipe each step, nine tenths of it padding (10–35 legal actions on average).
 
-### GPU learner and cloud runs (CHANGELOG 100)
+### GPU learner and cloud runs (CHANGELOG 104)
 
 `ppo.py` now runs on `--cuda`/`--mps` end to end, with `--async-update` (update overlapped with the next rollout,
 one-update policy lag), `--trim-legal-padding` and `--shm-privileged-obs`. On the Mac the MPS learner is 3× the CPU

@@ -21,7 +21,7 @@
 #   MINIBATCH_SIZE=512   as in the 4M league run (16 envs x 128 steps / 4 minibatches)
 #   PRECISION=fp32       PPO update precision: fp32 | bf16 | fp16
 #   DEVICE=mps           on a Mac: the learner on the Apple GPU (default: CUDA when nvidia-smi sees a GPU, else CPU)
-#   ASYNC=1 TRIM=1 SHM=1 the speed options (CHANGELOG 100); 0 turns one off
+#   ASYNC=1 TRIM=1 SHM=1 the speed options (CHANGELOG 104); 0 turns one off
 #   TRACK=1 (W&B, after `wandb login`)  SEED=1  EXTRA_PPO_ARGS="..." (appended last, so it overrides)
 # ==============================================================================
 set -euo pipefail

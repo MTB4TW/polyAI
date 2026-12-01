@@ -75,7 +75,7 @@ def main(argv=None):
     for path in args.logs:
         s = summarize(parse(path), args.skip, args.batch)
         if s is None:
-            print(f"{path}: no speed lines (needs ppo.py from CHANGELOG 100 or later)", file=sys.stderr)
+            print(f"{path}: no speed lines (needs ppo.py from CHANGELOG 104 or later)", file=sys.stderr)
             continue
         sps = s["sps_now_mean_harmonic"]
         if args.price_per_hour:

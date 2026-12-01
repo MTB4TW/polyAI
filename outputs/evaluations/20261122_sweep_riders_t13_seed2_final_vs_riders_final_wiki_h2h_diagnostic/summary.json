@@ -1,0 +1,165 @@
+{
+  "bootstrap": {
+    "samples": 5000,
+    "unit": "map"
+  },
+  "by_seat": {
+    "a_tribe0": {
+      "by_matchup": {
+        "BARDUR vs IMPERIUS": {
+          "loss_rate": 0.2125,
+          "maps": 40,
+          "timeout_rate": 0.5125,
+          "win_rate": 0.275
+        },
+        "BARDUR vs OUMAJI": {
+          "loss_rate": 0.1625,
+          "maps": 40,
+          "timeout_rate": 0.5,
+          "win_rate": 0.3375
+        },
+        "BARDUR vs XIN_XI": {
+          "loss_rate": 0.1875,
+          "maps": 40,
+          "timeout_rate": 0.5125,
+          "win_rate": 0.3
+        }
+      },
+      "games": 240,
+      "loss_rate": 0.1875,
+      "loss_rate_ci95": [
+        0.1375,
+        0.2375
+      ],
+      "maps": 120,
+      "mean_win_turn": 14.027397260273972,
+      "median_win_turn": 15.0,
+      "timeout_rate": 0.5083333333333333,
+      "timeout_rate_ci95": [
+        0.4375,
+        0.5791666666666667
+      ],
+      "win_rate": 0.30416666666666664,
+      "win_rate_ci95": [
+        0.24166666666666667,
+        0.36666666666666664
+      ]
+    },
+    "a_tribe1": {
+      "by_matchup": {
+        "BARDUR vs IMPERIUS": {
+          "loss_rate": 0.2125,
+          "maps": 40,
+          "timeout_rate": 0.55,
+          "win_rate": 0.2375
+        },
+        "BARDUR vs OUMAJI": {
+          "loss_rate": 0.4125,
+          "maps": 40,
+          "timeout_rate": 0.4875,
+          "win_rate": 0.1
+        },
+        "BARDUR vs XIN_XI": {
+          "loss_rate": 0.325,
+          "maps": 40,
+          "timeout_rate": 0.55,
+          "win_rate": 0.125
+        }
+      },
+      "games": 240,
+      "loss_rate": 0.31666666666666665,
+      "loss_rate_ci95": [
+        0.25833333333333336,
+        0.37916666666666665
+      ],
+      "maps": 120,
+      "mean_win_turn": 16.10810810810811,
+      "median_win_turn": 16.0,
+      "timeout_rate": 0.5291666666666667,
+      "timeout_rate_ci95": [
+        0.4625,
+        0.5958333333333333
+      ],
+      "win_rate": 0.15416666666666667,
+      "win_rate_ci95": [
+        0.10833333333333334,
+        0.20416666666666666
+      ]
+    }
+  },
+  "canonical": false,
+  "evaluation_id": "20261122_sweep_riders_t13_seed2_final_vs_riders_final_wiki_h2h_diagnostic",
+  "evaluation_schema_version": "polyvision-combat-h2h-v1",
+  "margin_a_minus_b_win": {
+    "ci95": [
+      -0.07916666666666666,
+      0.029166666666666667
+    ],
+    "maps": 120,
+    "maps_better": 34,
+    "maps_equal": 44,
+    "maps_worse": 42,
+    "mean_difference": -0.022916666666666665,
+    "metric": "rate"
+  },
+  "max_turns": 20,
+  "mode": "sampled",
+  "model_a": "/home/users/kevlai/polyAI/.claude/worktrees/rules/runs/sweep_eval_ckpts/sweep_riders_t13_seed2_final.cleanrl_model",
+  "model_b": "/home/users/kevlai/polyAI/.claude/worktrees/rules/runs/progress_ckpts/riders_final_4m.cleanrl_model",
+  "overall": {
+    "by_matchup": {
+      "BARDUR vs IMPERIUS": {
+        "loss_rate": 0.2125,
+        "maps": 40,
+        "timeout_rate": 0.53125,
+        "win_rate": 0.25625
+      },
+      "BARDUR vs OUMAJI": {
+        "loss_rate": 0.2875,
+        "maps": 40,
+        "timeout_rate": 0.49375,
+        "win_rate": 0.21875
+      },
+      "BARDUR vs XIN_XI": {
+        "loss_rate": 0.25625,
+        "maps": 40,
+        "timeout_rate": 0.53125,
+        "win_rate": 0.2125
+      }
+    },
+    "games": 480,
+    "loss_rate": 0.2520833333333333,
+    "loss_rate_ci95": [
+      0.2125,
+      0.28958333333333336
+    ],
+    "maps": 120,
+    "mean_win_turn": 14.727272727272727,
+    "median_win_turn": 15.5,
+    "timeout_rate": 0.51875,
+    "timeout_rate_ci95": [
+      0.46453125,
+      0.5750520833333326
+    ],
+    "win_rate": 0.22916666666666666,
+    "win_rate_ci95": [
+      0.18958333333333333,
+      0.26875
+    ]
+  },
+  "pool": "eval_validation",
+  "primary_metric": "A's win rate against B over both seats (per-map mean, mean over maps)",
+  "rules": "polytopia_2_15",
+  "seat_gap_a_win_tribe0_minus_tribe1": {
+    "ci95": [
+      0.06666666666666667,
+      0.22916666666666666
+    ],
+    "maps": 120,
+    "maps_better": 49,
+    "maps_equal": 49,
+    "maps_worse": 22,
+    "mean_difference": 0.15,
+    "metric": "win"
+  }
+}
