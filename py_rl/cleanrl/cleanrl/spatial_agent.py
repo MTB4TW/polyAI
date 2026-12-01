@@ -258,7 +258,8 @@ class SpatialResNetAgent(nn.Module):
             elif self.local_action_features:
                 parts.append(self.gather_local_features(grid, features))
             logits = self.action_scorer(torch.cat(parts, dim=-1)).squeeze(-1)
-        return Categorical(logits=logits.masked_fill(~valid, -1e8))
+        # float() is a no-op in float32; under --update-precision bf16/fp16 the distribution is still float32.
+        return Categorical(logits=logits.float().masked_fill(~valid, -1e8))
 
     def get_action_and_value(
         self,

@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Create the training VM with the az CLI (docs/azure.md). Run on your Mac after `az login`. This creates billable
+# resources: a resource group, a VM, its disk and a public IP. --dry-run prints the commands instead.
+#
+#   bash cluster/azure/create_vm.sh --size Standard_NC24ads_A100_v4 --region eastus --spot --disk-gb 256
+#   bash cluster/azure/create_vm.sh --size Standard_HB120rs_v3 --no-spot          # CPU-only fallback
+#
+# Options (defaults in brackets):
+#   --name [polyai-train]  --resource-group [polyai-rg]  --region [eastus]
+#   --size [Standard_NC24ads_A100_v4]  --spot | --no-spot [--spot]  --max-price [-1 = up to the on-demand price]
+#   --disk-gb [256]  --ssh-key [~/.ssh/id_ed25519.pub, else id_rsa.pub]  --image [auto]
+#   --no-identity      do not give the VM a managed identity (then finish.sh cannot deallocate it itself)
+#   --dry-run
+# The image (auto): GPU sizes get Microsoft's Ubuntu 22.04 HPC image (NVIDIA driver and CUDA installed); other
+# sizes get Ubuntu 22.04 LTS. Spot VMs use eviction policy Deallocate: the disk and its checkpoints stay, and
+# `az vm start` (or keep_running.sh) brings the VM back; launch.sh then resumes training at boot.
+# ==============================================================================
+set -euo pipefail
+NAME=polyai-train RG=polyai-rg REGION=eastus SIZE=Standard_NC24ads_A100_v4 SPOT=1 MAX_PRICE=-1 DISK_GB=256
+IMAGE=auto IDENTITY=1 DRY=0
+SSH_KEY="$HOME/.ssh/id_ed25519.pub"; [ -f "$SSH_KEY" ] || SSH_KEY="$HOME/.ssh/id_rsa.pub"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --name) NAME="$2"; shift 2;;
+        --resource-group) RG="$2"; shift 2;;
+        --region) REGION="$2"; shift 2;;
+        --size) SIZE="$2"; shift 2;;
+        --spot) SPOT=1; shift;;
+        --no-spot) SPOT=0; shift;;
+        --max-price) MAX_PRICE="$2"; shift 2;;
+        --disk-gb) DISK_GB="$2"; shift 2;;
+        --ssh-key) SSH_KEY="$2"; shift 2;;
+        --image) IMAGE="$2"; shift 2;;
+        --no-identity) IDENTITY=0; shift;;
+        --dry-run) DRY=1; shift;;
+        -h|--help) sed -n 2,20p "$0"; exit 0;;
+        *) echo "unknown option $1" >&2; exit 2;;
+    esac
+done
+[ -f "$SSH_KEY" ] || { echo "no SSH public key at $SSH_KEY (ssh-keygen -t ed25519)" >&2; exit 1; }
+if [ "$IMAGE" = "auto" ]; then
+    case "$SIZE" in
+        Standard_N*) IMAGE="microsoft-dsvm:ubuntu-hpc:2204:latest";;
+        *) IMAGE="Canonical:0001-com-ubuntu-server-jammy:22_04-lts-gen2:latest";;
+    esac
+fi
+run() { echo "+ $*"; [ "$DRY" = "1" ] || "$@"; }
+
+if [ "$DRY" = "0" ]; then
+    az account show --query "{subscription:name, id:id}" -o table
+    # Quota check (docs/azure.md "Quota"): the VM family's vCPUs, or the regional Spot vCPUs for --spot.
+    echo "Quota in $REGION (current / limit):"
+    az vm list-usage --location "$REGION" -o tsv --query "[].[name.localizedValue, currentValue, limit]" \
+        | grep -Ei "Total Regional|Spot|Low-priority|Standard $(echo "$SIZE" | sed -E 's/^Standard_([A-Z]+).*/\1/')" || true
+fi
+
+run az group create --name "$RG" --location "$REGION" --output none
+ARGS=(--resource-group "$RG" --name "$NAME" --location "$REGION" --size "$SIZE" --image "$IMAGE"
+      --admin-username azureuser --ssh-key-values "$SSH_KEY" --os-disk-size-gb "$DISK_GB" --storage-sku Premium_LRS
+      --public-ip-sku Standard --nsg-rule SSH --output table)
+if [ "$SPOT" = "1" ]; then
+    ARGS+=(--priority Spot --eviction-policy Deallocate --max-price "$MAX_PRICE")
+fi
+if [ "$IDENTITY" = "1" ]; then
+    # Lets finish.sh deallocate this VM and tag it when the run is done; no key or password is stored anywhere.
+    RG_ID=$( [ "$DRY" = "1" ] && echo "/subscriptions/<id>/resourceGroups/$RG" || az group show -n "$RG" --query id -o tsv)
+    ARGS+=(--assign-identity "[system]" --role "Virtual Machine Contributor" --scope "$RG_ID")
+fi
+run az vm create "${ARGS[@]}"
+# Optional backstop, e.g. AUTO_SHUTDOWN_UTC=0700: Azure deallocates the VM every day at that time (a long run then
+# waits until you start the VM again; launch.sh resumes it). Off by default; the budget alert and finish.sh's
+# AUTO_DEALLOCATE are the usual guards.
+if [ -n "${AUTO_SHUTDOWN_UTC:-}" ]; then
+    run az vm auto-shutdown --resource-group "$RG" --name "$NAME" --time "$AUTO_SHUTDOWN_UTC" --output none
+fi
+if [ "$DRY" = "0" ]; then
+    IP=$(az vm show -d -g "$RG" -n "$NAME" --query publicIps -o tsv)
+    echo
+    echo "VM ready: ssh -A azureuser@$IP"
+    echo "Next (docs/azure.md, step 3): bash cluster/azure/push_code.sh azureuser@$IP"
+fi
