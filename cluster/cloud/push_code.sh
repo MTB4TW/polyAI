@@ -2,7 +2,7 @@
 # Copy this checkout's current branch to the VM as a git repository, without GitHub credentials on the VM
 # (docs/azure.md, step 3). Run on your Mac from the repo (a worktree works too):
 #
-#   bash cluster/azure/push_code.sh azureuser@<vm ip>
+#   bash cluster/cloud/push_code.sh azureuser@<vm ip>
 #
 # It sends a git bundle of HEAD (committed work only) and clones or updates ~/polyAI on the VM. If the branch is on
 # GitHub you can instead clone it there over `ssh -A` (your Mac's key, forwarded, nothing stored on the VM).

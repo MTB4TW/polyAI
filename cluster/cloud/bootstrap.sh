@@ -2,7 +2,7 @@
 # ==============================================================================
 # Set up a fresh Ubuntu 22.04 VM for polybots training (docs/azure.md, step 3). Run on the VM, from the repo:
 #
-#   bash cluster/azure/bootstrap.sh
+#   bash cluster/cloud/bootstrap.sh
 #
 # Installs: system packages, JDK 11 (each env worker runs the Tribes wrapper once, for its action catalog),
 # Python 3.12 (deadsnakes) with .venv, the CUDA build of PyTorch that matches the driver (CPU build without a

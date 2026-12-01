@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Copy a finished run's results from the VM to this checkout (docs/azure.md, step 7). Run on your Mac:
 #
-#   bash cluster/azure/fetch_results.sh azureuser@<vm ip> polybots_az_1b [--with-checkpoint]
+#   bash cluster/cloud/fetch_results.sh azureuser@<vm ip> polybots_az_1b [--with-checkpoint]
 #
 # Brings back outputs/evaluations/polybots_diag_<EXP_NAME>_* (commit them, CLAUDE.md rule 3), the training log,
 # league_stats.json, and with --with-checkpoint the final checkpoint's files into runs/<run dir>/ (git-ignored;

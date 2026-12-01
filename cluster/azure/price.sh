@@ -2,7 +2,7 @@
 # Linux pay-as-you-go and Spot prices of a VM size from Azure's public retail price API (no login needed).
 #   bash cluster/azure/price.sh Standard_NC24ads_A100_v4 [eastus]
 set -euo pipefail
-SKU="${1:?usage: $0 VM_SIZE [region]}" REGION="${2:-eastus}"
+SKU="${1:?usage: $0 VM_SIZE [region]}" REGION="${2:-westus2}"
 curl -s -G "https://prices.azure.com/api/retail/prices" \
     --data-urlencode "\$filter=armRegionName eq '$REGION' and armSkuName eq '$SKU' and priceType eq 'Consumption'" \
   | python3 -c "

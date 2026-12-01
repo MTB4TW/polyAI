@@ -1,4 +1,4 @@
-"""Delete old periodic checkpoints of a long run so the disk does not fill (cluster/azure/launch.sh runs it every
+"""Delete old periodic checkpoints of a long run so the disk does not fill (cluster/cloud/launch.sh runs it every
 15 minutes). A 1B-step run saving every 2M steps writes 500 checkpoints of about 8 MB each (weights, sidecar,
 privileged critic, resume bundle with the optimizer state).
 

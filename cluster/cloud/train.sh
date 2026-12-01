@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Combat (Phase 2) PPO on polybots-engine on one cloud machine (docs/azure.md). Runs in the foreground; use
-# cluster/azure/launch.sh to run it in tmux with automatic resume. Re-running it with the same EXP_NAME resumes the
+# cluster/cloud/launch.sh to run it in tmux with automatic resume. Re-running it with the same EXP_NAME resumes the
 # newest checkpoint of that run (Spot eviction, reboot, STOP file).
 #
-#   EXP_NAME=polybots_az_1b TOTAL_TIMESTEPS=1000000000 bash cluster/azure/train.sh
+#   EXP_NAME=polybots_az_1b TOTAL_TIMESTEPS=1000000000 bash cluster/cloud/train.sh
 #
 # Settings (environment variables; defaults are the long-run recipe, docs/azure.md "Recipe"):
 #   EXP_NAME (required)  TOTAL_TIMESTEPS (required)
@@ -29,6 +29,11 @@ cd "$(dirname "$0")/../.."
 : "${EXP_NAME:?set EXP_NAME}"
 : "${TOTAL_TIMESTEPS:?set TOTAL_TIMESTEPS}"
 mkdir -p logs runs
+# RECIPE=file.env: a recipe's settings (INIT_FROM, LEAGUE_GLOB, EXTRA_PPO_ARGS, ...) sourced before the defaults.
+if [ -n "${RECIPE:-}" ]; then
+    # shellcheck disable=SC1090
+    source "$RECIPE"
+fi
 source .venv/bin/activate
 # JDK 11 for the Tribes wrapper each env worker starts (bootstrap.sh installs it; on the Mac, .runtime/).
 J11=$(ls -d /usr/lib/jvm/java-11-openjdk-*/bin "$PWD"/.runtime/jdk-11*/Contents/Home/bin 2>/dev/null | head -n 1 || true)
@@ -86,7 +91,7 @@ SPEED_ARGS=(--update-precision "${PRECISION:-fp32}")
 RUN_DIR=$(ls -d runs/PolybotsCombat-v0__"${EXP_NAME}"__"${SEED}"__* 2>/dev/null | sort | tail -n 1 || true)
 START_ARGS=()
 if [ -n "$RUN_DIR" ] && ls "$RUN_DIR"/*.resume.pt >/dev/null 2>&1; then
-    echo "[AZURE] resuming $RUN_DIR"
+    echo "[CLOUD] resuming $RUN_DIR"
     START_ARGS=(--resume "$RUN_DIR")
 elif [ -n "$INIT_FROM" ]; then
     [ -f "$INIT_FROM" ] && [ -f "$INIT_FROM.action_interface.json" ] \
@@ -96,7 +101,7 @@ elif [ -n "$INIT_FROM" ]; then
         WARMUP=0
         [ -f "$INIT_FROM.privileged_critic.pt" ] || WARMUP=500000
     fi
-    echo "[AZURE] warm start from $INIT_FROM (critic warm-up with the policy frozen: $WARMUP steps)"
+    echo "[CLOUD] warm start from $INIT_FROM (critic warm-up with the policy frozen: $WARMUP steps)"
     START_ARGS=(--init-from "$INIT_FROM" --critic-warmup-steps "$WARMUP")
 fi
 if [ -n "$INIT_FROM" ] || [ -n "$RUN_DIR" ]; then
@@ -108,7 +113,7 @@ TRACK_ARGS=()
 [ "${TRACK:-1}" = "1" ] && TRACK_ARGS=(--track --wandb-project-name "${WANDB_PROJECT:-polyAI}" --wandb-entity "${WANDB_ENTITY:-polyai-stanford}")
 read -r -a EXTRA_ARGS <<< "${EXTRA_PPO_ARGS:-}"
 
-echo "[AZURE] $(date -u +%FT%TZ) host=$(hostname) cpus=$NPROC envs=$NUM_ENVS minibatches=$NUM_MINIBATCHES"
+echo "[CLOUD] $(date -u +%FT%TZ) host=$(hostname) cpus=$NPROC envs=$NUM_ENVS minibatches=$NUM_MINIBATCHES"
 env | grep -E '^POLYVISION_(POLYBOTS|ENGINE|COMBAT_LEAGUE)' | sort
 # exec: signals (SIGTERM from spot_watch.sh, launch.sh stop-now or benchmark.sh's timeout) reach ppo.py directly.
 exec python py_rl/cleanrl/cleanrl/ppo.py \

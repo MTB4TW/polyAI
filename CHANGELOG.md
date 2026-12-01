@@ -32,9 +32,14 @@ All notable changes to this project are documented in this file.
   a log and prices it.
 - The rollout checks `selected_global_id` against the host copy of the actions (one device sync per step instead
   of one per env) and the learning rate is set in the update (same value, it depends on the iteration only).
-- New `cluster/azure/` (VM creation, bootstrap, tmux launcher with automatic resume after a Spot eviction, Spot
-  eviction watcher, 20-minute benchmark with $/M steps, finish: evaluation, W&B upload, deallocation; budget alert,
-  price lookup, code push and results fetch) and `docs/azure.md`. `tools/prune_checkpoints.py` keeps a long run's
+- New `cluster/cloud/` (any Ubuntu VM: bootstrap, `train.sh` with the init checkpoint and an optional `RECIPE`
+  file as parameters, tmux launcher with automatic resume after a Spot eviction, eviction watcher, 20-minute
+  benchmark with $/M steps, budget cap, finish: evaluation, W&B upload, deallocation; code push and results fetch)
+  and `cluster/azure/` (VM creation, budget alert, price lookup, Spot restarter; each takes `--subscription`;
+  default size Standard_NC36ds_xl_RTXPRO6000BSE_v6 in West US 2), `docs/azure.md` and the per-account runbook
+  `docs/final-runs.md`. Budget cap: `BUDGET_USD` + `PRICE_PER_HOUR` + `BENCH_SPS` give the step target that fits
+  90% of the budget (`tools/budget_plan.py`), and `cluster/cloud/budget_guard.sh` stops training with a checkpoint
+  once the counted training time has cost that much, then evaluates, uploads and deallocates. `tools/prune_checkpoints.py` keeps a long run's
   disk bounded. `tools/wandb_checkpoint.py` also uploads (and verifies) a checkpoint's privileged critic when there
   is one. `tools/bench_polybots_vector.py --trainer-wrappers [--shm]` measures the trainer's main-process CPU per
   env step.

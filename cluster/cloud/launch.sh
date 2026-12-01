@@ -1,31 +1,48 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Run cluster/azure/train.sh in tmux, resume it automatically after a Spot eviction or reboot, then evaluate,
+# Run cluster/cloud/train.sh in tmux, resume it automatically after a Spot eviction or reboot, then evaluate,
 # upload and (optionally) deallocate the VM (docs/azure.md).
 #
-#   EXP_NAME=polybots_az_1b TOTAL_TIMESTEPS=1000000000 bash cluster/azure/launch.sh start
-#   bash cluster/azure/launch.sh status | attach | stop | resume
+#   EXP_NAME=polybots_az_1b TOTAL_TIMESTEPS=1000000000 bash cluster/cloud/launch.sh start
+#   bash cluster/cloud/launch.sh status | attach | stop | resume
 #
 # `start` saves the settings to ~/polyai-run.env (no secrets: W&B and Azure keep their logins in their own
 # config) and enables the polyai-train systemd unit, which runs `resume` at every boot until the run is done.
 # Settings beyond train.sh's: WANDB_UPLOAD=1 (upload the final checkpoint), AUTO_DEALLOCATE=1 (deallocate the VM
-# when done; needs the VM's managed identity, which create_vm.sh sets up).
+# when done; needs the VM's managed identity, which create_vm.sh sets up), and the budget cap:
+# BUDGET_USD + PRICE_PER_HOUR + BENCH_SPS [+ SPENT_USD] set TOTAL_TIMESTEPS and a hard stop at 90% of the budget.
 # ==============================================================================
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 RUN_ENV="$HOME/polyai-run.env"
+USER_TOTAL_TIMESTEPS="${TOTAL_TIMESTEPS:-}"
 SESSION=polyai
 cmd="${1:-status}"
 
 save_settings() {
-    : "${EXP_NAME:?set EXP_NAME}" "${TOTAL_TIMESTEPS:?set TOTAL_TIMESTEPS}"
+    : "${EXP_NAME:?set EXP_NAME}"
+    if [ -n "${BUDGET_USD:-}" ]; then
+        # Budget cap: the step target from the benchmark's SPS and your price, and a hard stop in dollars
+        # (tools/budget_plan.py; the guard in run_once.sh). An explicit TOTAL_TIMESTEPS still sets the target.
+        : "${PRICE_PER_HOUR:?set PRICE_PER_HOUR (this VM: dollars per hour) with BUDGET_USD}"
+        : "${BENCH_SPS:?set BENCH_SPS (from cluster/cloud/benchmark.sh) with BUDGET_USD}"
+        local planned
+        planned=$("$REPO/.venv/bin/python" "$REPO/tools/budget_plan.py" --budget-usd "$BUDGET_USD" \
+            --price-per-hour "$PRICE_PER_HOUR" --sps "$BENCH_SPS" --spent-usd "${SPENT_USD:-0}" --shell) \
+            || { echo "the budget buys no training (spent too much already?)" >&2; exit 1; }
+        eval "$planned"
+        export TOTAL_TIMESTEPS="${USER_TOTAL_TIMESTEPS:-$TOTAL_TIMESTEPS}"
+        "$REPO/.venv/bin/python" "$REPO/tools/budget_plan.py" --budget-usd "$BUDGET_USD" \
+            --price-per-hour "$PRICE_PER_HOUR" --sps "$BENCH_SPS" --spent-usd "${SPENT_USD:-0}"
+    fi
+    : "${TOTAL_TIMESTEPS:?set TOTAL_TIMESTEPS, or BUDGET_USD + PRICE_PER_HOUR + BENCH_SPS}"
     umask 077
     {
-        echo "# written by cluster/azure/launch.sh start on $(date -u +%FT%TZ)"
+        echo "# written by cluster/cloud/launch.sh start on $(date -u +%FT%TZ)"
         for v in EXP_NAME TOTAL_TIMESTEPS INIT_FROM CRITIC_WARMUP LEAGUE LEAGUE_GLOB LEAGUE_SIMPLE_PROB LEAGUE_MAX_SELF \
                  SAVE_EVERY POLYBOTS_OPPONENT POLYBOTS_SWAP_PROB POLYBOTS_MAP NUM_ENVS NUM_STEPS MINIBATCH_SIZE PRECISION \
                  ASYNC TRIM SHM TRACK SEED LR EXTRA_PPO_ARGS WANDB_PROJECT WANDB_ENTITY WANDB_UPLOAD AUTO_DEALLOCATE \
-                 EVAL_OPPONENTS EVAL_BASELINE; do
+                 EVAL_OPPONENTS EVAL_BASELINE RECIPE BUDGET_USD PRICE_PER_HOUR BENCH_SPS SPENT_USD STOP_AT_USD; do
             if [ -n "${!v+x}" ]; then printf 'export %s=%q\n' "$v" "${!v}"; fi
         done
     } > "$RUN_ENV"
@@ -37,7 +54,7 @@ install_unit() {
     local unit=/etc/systemd/system/polyai-train.service
     sudo tee "$unit" >/dev/null <<EOF
 [Unit]
-Description=PolyAI training (cluster/azure/launch.sh resume)
+Description=PolyAI training (cluster/cloud/launch.sh resume)
 After=network-online.target
 Wants=network-online.target
 
@@ -46,9 +63,9 @@ Type=oneshot
 RemainAfterExit=yes
 User=$USER
 WorkingDirectory=$REPO
-ExecStart=/bin/bash $REPO/cluster/azure/launch.sh resume
+ExecStart=/bin/bash $REPO/cluster/cloud/launch.sh resume
 # Give ppo.py time to finish its in-flight update and save a checkpoint (SIGTERM handler) at shutdown.
-ExecStop=/bin/bash $REPO/cluster/azure/launch.sh stop-now
+ExecStop=/bin/bash $REPO/cluster/cloud/launch.sh stop-now
 TimeoutStopSec=120
 
 [Install]
@@ -66,13 +83,13 @@ run_in_tmux() {
     mkdir -p "$REPO/logs"
     local log="$REPO/logs/${EXP_NAME}.log"
     # One attempt (train, spot watcher, pruning, finish); run_once.sh ends the session when it is over.
-    tmux new-session -d -s "$SESSION" -n train -c "$REPO" "bash $REPO/cluster/azure/run_once.sh"
+    tmux new-session -d -s "$SESSION" -n train -c "$REPO" "bash $REPO/cluster/cloud/run_once.sh"
     echo "started: tmux attach -t $SESSION   (log: $log)"
 }
 
 case "$cmd" in
     start)
-        rm -f "$HOME/polyai-run.done"
+        rm -f "$HOME/polyai-run.done" "$HOME/polyai-budget-reached" "$HOME/polyai-spend-seconds"
         save_settings
         install_unit
         run_in_tmux
@@ -84,6 +101,8 @@ case "$cmd" in
     status)
         [ -f "$RUN_ENV" ] && grep -E '^export (EXP_NAME|TOTAL_TIMESTEPS)=' "$RUN_ENV" || echo "no run configured"
         [ -f "$HOME/polyai-run.done" ] && echo "done: $(cat "$HOME/polyai-run.done")"
+        [ -f "$HOME/polyai-budget-reached" ] && echo "budget: $(cat "$HOME/polyai-budget-reached")"
+        [ -f "$HOME/polyai-spend-seconds" ] && echo "training time counted against the budget: $(( $(cat "$HOME/polyai-spend-seconds") / 60 )) min"
         tmux has-session -t "$SESSION" 2>/dev/null && echo "tmux session '$SESSION' running" || echo "not running"
         if [ -f "$RUN_ENV" ]; then
             # shellcheck disable=SC1090

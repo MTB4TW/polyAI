@@ -5,6 +5,9 @@ One cloud VM (many CPU cores and one NVIDIA GPU) runs the polybots combat traine
 speed options of CHANGELOG 100. The scripts are in `cluster/azure/`. Nothing here creates Azure resources until you
 run it; nothing stores a secret (you run `az login` and `wandb login` yourself).
 
+**The per-account runbook with the budget cap is docs/final-runs.md.** Shared scripts live in `cluster/cloud/`
+(any Ubuntu VM), Azure-only ones in `cluster/azure/`; every Azure script takes `--subscription`.
+
 Results are **polybots diagnostics** (CLAUDE.md rule 2): there is no polybots validation or test pool. Label them so
 wherever they are reported.
 
@@ -22,12 +25,14 @@ The work splits into three parts that run side by side with `--async-update`:
 - **The learner** (GPU): the PPO update (8 epochs, minibatch 512). An A100 does it several times faster than the
   rollout needs; a T4 is about at the limit in fp32.
 
-So the best value is a GPU VM with 20–40 vCPUs, not the largest one. Prices below are Linux, East US, from Azure's
+So the best value is a GPU VM with 20–40 vCPUs, not the largest one. Free-trial and student subscriptions get
+no GPU until upgraded to pay-as-you-go (docs/final-runs.md has the quota checklist and the fallback order). Prices below are Linux, East US, from Azure's
 retail price API on 2026-11-30 (`bash cluster/azure/price.sh SIZE REGION` prints today's):
 
 | size | vCPUs | GPU | pay-as-you-go $/h | Spot $/h | notes |
 |---|---|---|---|---|---|
-| **Standard_NC24ads_A100_v4** (recommended) | 24 | A100 80 GB | 3.67 | 0.68 | balanced: 22 env workers, the GPU has room to spare (fp16 if needed) |
+| **Standard_NC36ds_xl_RTXPRO6000BSE_v6** (default; West US 2 prices) | 36 | share of an RTX PRO 6000 | 1.44 | 0.29–0.32 | the GPU family visible on Devin's subscriptions; untested by us (driver: see docs/final-runs.md) |
+| Standard_NC24ads_A100_v4 | 24 | A100 80 GB | 3.67 | 0.68 | balanced: 22 env workers, the GPU has room to spare (fp16 if needed) |
 | Standard_NC40ads_H100_v5 | 40 | H100 NVL | 6.98 | 1.42–1.56 | more workers, but the main thread caps the gain |
 | Standard_NC16as_T4_v3 | 16 | T4 | 1.20 | 0.38–0.41 | cheap test VM; the T4 limits the update in fp32 (`PRECISION=fp16`) |
 | Standard_NC64as_T4_v3 | 64 | 4× T4 (1 used) | 4.35 | 1.36–1.49 | many workers, weak learner |
@@ -97,7 +102,7 @@ and CUDA included), SSH key login only, and gives the VM a managed identity allo
 GitHub credentials on the VM), then the 4M league checkpoint, all three files:
 
 ```bash
-bash cluster/azure/push_code.sh azureuser@<ip>
+bash cluster/cloud/push_code.sh azureuser@<ip>
 ssh azureuser@<ip> mkdir -p polyAI/runs/init
 scp /Users/devin/repos/polyAI/runs/Tribes-v0__combat_pcritic_t1_league_swap_4m__1__1794900049/combat_pcritic_t1_league_swap_4m.cleanrl_model* azureuser@<ip>:polyAI/runs/init/
 ```
@@ -111,7 +116,7 @@ built from its tag, the Azure CLI, the Java engine), then log in to W&B:
 
 ```bash
 ssh azureuser@<ip>
-cd polyAI && bash cluster/azure/bootstrap.sh
+cd polyAI && bash cluster/cloud/bootstrap.sh
 .venv/bin/wandb login
 POLYVISION_RUN_JAVA_TESTS=1 .venv/bin/python -m unittest tools.tests.test_polybots_env.RealEngineTest
 ```
@@ -119,7 +124,7 @@ POLYVISION_RUN_JAVA_TESTS=1 .venv/bin/python -m unittest tools.tests.test_polybo
 **6. Benchmark** (20 minutes of the real recipe, W&B offline, nothing kept). Give the price you pay for this VM:
 
 ```bash
-bash cluster/azure/benchmark.sh --price-per-hour 0.68
+bash cluster/cloud/benchmark.sh --price-per-hour 0.68
 ```
 
 It prints end-to-end SPS, the rollout and update times, the main thread's CPU per rollout (its ceiling), GPU
@@ -131,8 +136,8 @@ the learner is (try `--precision fp16`, see "Precision" below).
 checkpoint to W&B and, with `AUTO_DEALLOCATE=1`, deallocates the VM):
 
 ```bash
-EXP_NAME=polybots_az_league4m_1b TOTAL_TIMESTEPS=1000000000 AUTO_DEALLOCATE=1 bash cluster/azure/launch.sh start
-bash cluster/azure/launch.sh status
+EXP_NAME=polybots_az_league4m_1b TOTAL_TIMESTEPS=1000000000 AUTO_DEALLOCATE=1 bash cluster/cloud/launch.sh start
+bash cluster/cloud/launch.sh status
 ```
 
 `launch.sh attach` shows it (detach with Ctrl-b d), `launch.sh stop` stops it after the iteration with a checkpoint
@@ -150,7 +155,7 @@ bash cluster/azure/keep_running.sh
 When it is done:
 
 ```bash
-bash cluster/azure/fetch_results.sh azureuser@<ip> polybots_az_league4m_1b
+bash cluster/cloud/fetch_results.sh azureuser@<ip> polybots_az_league4m_1b
 git add outputs/evaluations/polybots_diag_polybots_az_league4m_1b_*
 ```
 
@@ -165,7 +170,7 @@ az group delete --name polyai-rg --yes
 
 ## Recipe
 
-`cluster/azure/train.sh` defaults (each is an environment variable; `EXTRA_PPO_ARGS` is appended last):
+`cluster/cloud/train.sh` defaults (each is an environment variable; `EXTRA_PPO_ARGS` is appended last):
 
 - **Warm start from the 4M league checkpoint** (`combat_pcritic_t1_league_swap_4m`), policy and privileged critic.
   The 400k riders fine-tune got worse (rush 0.90 → 0.79, paired −11.0 ± 3.2), most likely because riders has no

@@ -1,5 +1,5 @@
 """Training speed from a ppo.py log: steps per second by part and, given the machine's price, dollars per million
-steps (cluster/azure/benchmark.sh; docs/azure.md).
+steps (cluster/cloud/benchmark.sh; docs/azure.md).
 
 ppo.py prints one line per iteration:
   SPS: 512 | progress=... | rollout=1.20s (main cpu 0.40s) update=0.90s wait=0.00s sps_now=830

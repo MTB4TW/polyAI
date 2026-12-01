@@ -6,7 +6,7 @@
   "trained_timesteps": 399360,
   "num_envs": 8,
   "seed": 1,
-  "env_file": "cluster/combat_selfplay_v2.env (league) on cluster/combat_cap_all_v2.env, through cluster/azure/train.sh",
+  "env_file": "cluster/combat_selfplay_v2.env (league) on cluster/combat_cap_all_v2.env, through cluster/cloud/train.sh",
   "rules": "polytopia_2_15 (Tribes encoder); real rules from polybots-engine",
   "interface": "from the init checkpoint: default (no unit status, no extra actions, wrapper rules on)",
   "polybots_settings": "POLYVISION_POLYBOTS_OPPONENT=rush POLYVISION_POLYBOTS_SWAP_PROB=0.5 POLYVISION_POLYBOTS_MAP=1 POLYVISION_MAX_TURNS=20",

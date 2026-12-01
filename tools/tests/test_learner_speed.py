@@ -158,3 +158,13 @@ class PruneCheckpointsTests(unittest.TestCase):
         self.assertIn(step(48_000_000), doomed)
         self.assertNotIn(step(82_000_000), doomed)
         self.assertIn(step(80_000_000), doomed)
+
+
+class BudgetPlanTests(unittest.TestCase):
+    def test_step_target_leaves_the_reserve(self):
+        from tools.budget_plan import plan
+
+        p = plan(200.0, 1.0, 1000.0, spent_usd=10.0, reserve=0.10, setup_hours=0.0, batch=1000)
+        self.assertAlmostEqual(p["stop_at_usd"], 170.0)
+        self.assertEqual(p["steps"], 170 * 3600 * 1000)  # 170 h of training at 1,000 SPS
+        self.assertEqual(plan(10.0, 5.0, 1000.0, spent_usd=9.5)["steps"], 0)

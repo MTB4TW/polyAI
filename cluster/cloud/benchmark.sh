@@ -4,8 +4,8 @@
 # options), nothing tracked or kept. Prints SPS by part and the dollars per million steps at the price you give
 # (Azure's hourly price for this VM size and priority: docs/azure.md lists them, or cluster/azure/price.sh).
 #
-#   bash cluster/azure/benchmark.sh --price-per-hour 0.68            # Spot NC24ads_A100_v4, East US
-#   bash cluster/azure/benchmark.sh --price-per-hour 3.67 --minutes 10 --num-envs 22 --precision fp16
+#   bash cluster/cloud/benchmark.sh --price-per-hour 0.32            # Spot NC36ds_xl_RTXPRO6000BSE_v6, West US 2
+#   bash cluster/cloud/benchmark.sh --price-per-hour 3.67 --minutes 10 --num-envs 22 --precision fp16
 #
 # Any train.sh setting can be given as an environment variable (NUM_ENVS, PRECISION, ASYNC, TRIM, SHM, ...).
 # ==============================================================================
@@ -34,7 +34,7 @@ echo "[BENCH] $MINUTES minutes; log $LOG"
   done ) >> "$LOG" 2>&1 &
 SAMPLER=$!
 # SIGTERM after the time limit; ppo.py exits (no checkpoint: the benchmark does not keep one).
-timeout -s TERM "$(( MINUTES * 60 ))" bash cluster/azure/train.sh >> "$LOG" 2>&1 || true
+timeout -s TERM "$(( MINUTES * 60 ))" bash cluster/cloud/train.sh >> "$LOG" 2>&1 || true
 kill "$SAMPLER" 2>/dev/null || true
 rm -rf runs/PolybotsCombat-v0__"${EXP_NAME}"__* wandb/offline-run-*bench_"${STAMP}"* 2>/dev/null || true
 echo

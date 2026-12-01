@@ -14,7 +14,11 @@ J11=$(ls -d /usr/lib/jvm/java-11-openjdk-*/bin "$PWD"/.runtime/jdk-11*/Contents/
 SEED="${SEED:-1}"
 RUN_DIR=$(ls -d runs/PolybotsCombat-v0__"${EXP_NAME}"__"${SEED}"__* 2>/dev/null | sort | tail -n 1)
 MODEL="$RUN_DIR/${EXP_NAME}.cleanrl_model"
-[ -f "$MODEL" ] || { echo "[FINISH] no final model at $MODEL" >&2; exit 1; }
+if [ ! -f "$MODEL" ]; then
+    # Stopped by the budget guard: the newest checkpoint (saved at the STOP) is the result.
+    MODEL=$(ls -t "$RUN_DIR"/model_checkpoint_*.cleanrl_model 2>/dev/null | head -n 1)
+fi
+[ -n "$MODEL" ] && [ -f "$MODEL" ] || { echo "[FINISH] no model in $RUN_DIR" >&2; exit 1; }
 EVAL_ID="polybots_diag_${EXP_NAME}_scripted_$(date -u +%Y%m%d)"
 INIT_FROM="${INIT_FROM:-runs/init/combat_pcritic_t1_league_swap_4m.cleanrl_model}"
 OPPONENTS=(${EVAL_OPPONENTS:-rush heuristic random})
@@ -40,7 +44,7 @@ if [ "${WANDB_UPLOAD:-1}" = "1" ]; then
         upload "$MODEL" --name "$EXP_NAME" --evaluation-id "$EVAL_ID" || echo "[FINISH] W&B upload failed (wandb login?)"
 fi
 echo "$(date -u +%FT%TZ) $MODEL $EVAL_ID" > "$HOME/polyai-run.done"
-echo "[FINISH] done. On your Mac: bash cluster/azure/fetch_results.sh <vm address> $EXP_NAME"
+echo "[FINISH] done. On your Mac: bash cluster/cloud/fetch_results.sh <vm address> $EXP_NAME"
 
 if [ "${AUTO_DEALLOCATE:-0}" = "1" ]; then
     # The VM's system-assigned identity (create_vm.sh gives it Virtual Machine Contributor on its resource group).
