@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented in this file.
 
-## [Eval-Arena_Open_Table-099] - (2026-11-30)
+## [Eval-Arena_Open_Table-105] - (2026-11-30)
 
 ### Problem
 - PolyBot Arena's open table ("Free tribe choice, any board size, any map type") lists only bots that accept the
