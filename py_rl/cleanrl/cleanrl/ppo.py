@@ -560,7 +560,10 @@ def _configure_polybots_engine(args):
         # The validator samples the Tribes engine's own states; the polybots env encodes with the same wrapper code.
         print("[POLYBOTS] skipping --validate-action-interface (it validates the Tribes engine)")
         args.validate_action_interface = False
-    print(f"[POLYBOTS] combat on polybots-engine (rules version 124): env {POLYBOTS_ENV_ID}")
+    if os.environ.get("POLYVISION_POLYBOTS_ENGINE_MODULE", "").strip() == "tools.kevinz_bot.engine":
+        print(f"[POLYBOTS] combat on kevinz917's engine-rs (rules version 123, Bardur only): env {POLYBOTS_ENV_ID}")
+    else:
+        print(f"[POLYBOTS] combat on polybots-engine (rules version 124): env {POLYBOTS_ENV_ID}")
     return True
 
 
