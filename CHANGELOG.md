@@ -144,6 +144,133 @@ All notable changes to this project are documented in this file.
   `tools/run_core_ci_checks.py` passes, and so do the live-engine `test_combat_eval`, `_seat_swap`, `_h2h` and
   `_integration` tests.
 
+## [Phase2-Polybots_Cloud_Learner-104] - (2026-11-30)
+
+### Scope (training speed and cloud tooling; no change to what a checkpoint sees or does; no version moves)
+- `ppo.py` runs the rollout inference and the PPO update on `--cuda` or `--mps` end to end. The MPS crash was a
+  float64 tensor in the privileged critic's return statistics (`update_return_stats`), now computed in float64 on
+  the CPU (the same computation as before on the CPU). On a GPU device `torch.distributions` argument checks are
+  off (they only raise, and cost a device sync per check); the CPU path keeps them.
+- `--async-update` (off by default): the PPO update of rollout k runs in a learner thread (on its own CUDA stream)
+  while the envs collect rollout k+1 with the parameters from before that update, a policy lag of exactly one
+  update. Two sets of rollout buffers; the rollout acts with a copy of the policy refreshed after every update; the
+  old-logprob check recomputes with the parameters that collected the rollout. PPO's ratio uses the stored
+  behaviour log-probabilities, so the update stays valid; `losses/first_minibatch_abs_logratio` shows the lag.
+  Periodic checkpoints are written once the in-flight update is done; SIGTERM and STOP wait for it. Recorded in
+  the sidecar as `training_async_update: {version: async_update_v1, policy_lag_updates: 1}` (informational).
+- `--trim-legal-padding` (off by default): the network sees the legal slots up to the largest legal count of the
+  step (rollout) or minibatch (update), rounded up to `--trim-legal-padding-multiple` (32; MPS compiles kernels per
+  shape), instead of all 512. The buffers hold exactly what full-width writes would. Same distribution;
+  log-probabilities equal to float noise. Sampling draws from fewer slots, so seeded runs differ from untrimmed
+  ones. Sidecar: `training_legal_padding: trimmed_to_batch_max_v1` (informational).
+- `--update-precision fp32|bf16|fp16` (fp32 default): autocast for the update's forward pass (fp16 with a gradient
+  scaler); rollout inference and the old-logprob check stay fp32, and the policy's distribution is float32
+  (`logits.float()`, a no-op in fp32). Sidecar: `training_update_precision` when not fp32.
+- `--shm-privileged-obs` (off by default): with `--privileged-critic`, env workers pass the 27 KB privileged
+  observation (nine tenths of a polybots step's pickled info) through a shared-memory row each
+  (`shared_rows.py`) instead of their pipe; the trainer reads the same float32 values.
+- The per-iteration `SPS:` line adds the rollout's wall time and main-thread CPU, the update's time, the wait for
+  the learner and the iteration's own SPS (`sps_now`); also logged as `perf/*`. `tools/speed_report.py` summarises
+  a log and prices it.
+- The rollout checks `selected_global_id` against the host copy of the actions (one device sync per step instead
+  of one per env) and the learning rate is set in the update (same value, it depends on the iteration only).
+- New `cluster/cloud/` (any Ubuntu VM: bootstrap, `train.sh` with the init checkpoint and an optional `RECIPE`
+  file as parameters, tmux launcher with automatic resume after a Spot eviction, eviction watcher, 20-minute
+  benchmark with $/M steps, budget cap, finish: evaluation, W&B upload, deallocation; code push and results fetch)
+  and `cluster/azure/` (VM creation, budget alert, price lookup, Spot restarter; each takes `--subscription`;
+  default size Standard_NC36ds_xl_RTXPRO6000BSE_v6 in West US 2), `docs/azure.md` and the per-account runbook
+  `docs/final-runs.md`. Budget cap: `BUDGET_USD` + `PRICE_PER_HOUR` + `BENCH_SPS` give the step target that fits
+  90% of the budget (`tools/budget_plan.py`), and `cluster/cloud/budget_guard.sh` stops training with a checkpoint
+  once the counted training time has cost that much, then evaluates, uploads and deallocates. `tools/prune_checkpoints.py` keeps a long run's
+  disk bounded. `tools/wandb_checkpoint.py` also uploads (and verifies) a checkpoint's privileged critic when there
+  is one. `tools/bench_polybots_vector.py --trainer-wrappers [--shm]` measures the trainer's main-process CPU per
+  env step.
+
+### Validation
+- Default path bit-identical: 8 updates (2 envs, 2,048 steps, privileged critic, the 4M checkpoint on polybots, CPU)
+  with the previous `ppo.py` and this one give identical policy and critic weights.
+- `tools/tests/test_learner_speed.py`: trimmed legal tensors equal the full ones without their all-padding columns
+  (compact and padded infos); trimmed log-probabilities and entropies equal the full-width ones within 1e-5 and the
+  sampled ids and values are identical (composed, spatial and MLP networks); a bf16-autocast PPO gradient has
+  cosine similarity > 0.98 with the fp32 one; checkpoint pruning keeps the newest and the milestones.
+
+## [Phase2-Polybots_Training_Speed-099] - (2026-11-30)
+
+### Scope (no change to what a checkpoint sees or does; no version moves)
+- polybots-engine env step 1.61 → 0.93 ms on the Mac (620 → 1,090 steps/s per env; 8 envs through the vector env
+  1,805 → 2,666 steps/s). The engine is about 2% of a step; the time is Python translation and encoding.
+  docs/polybots-engine.md "Speed" has the profile, the scaling, a Farmshare projection and what would need Rust.
+- `tools/arena_bot.translate`: board-wide work in numpy (units and cities still visited in x-major order, so the
+  dicts are built in the same order), move rows as Python ints, a per-turn `planes()` cache, and `with_moves=False`
+  for the privileged view. New helpers `planes`, `city_grid_mask`, `tile_index_grid`.
+- `polybots_env`: the combat state is built once per step for both unit-id numberings (`combat_states_from_views`;
+  `combat_state_from_views` keeps its signature), `_side_records` uses numpy masks, the privileged input skips the
+  legal actions, and `WrapperEncoder.encode` takes the legal slots from the legal ids (`legal_slot_tensors`)
+  instead of scanning the 93,454-entry mask.
+- `register_env.TribesGymWrapper._dict_to_array` (shared with Tribes and Phase 1): the vector is gathered as numpy
+  chunks (`_ObservationChunks`, same float64-then-float32 rounding as the list conversion) and the territory and
+  building planes are filled per city id / building kind. Same values bit for bit, same errors.
+- New tools: `tools/profile_polybots.py` (per-bucket profile of one env), `tools/bench_polybots_vector.py` (env-only
+  throughput through `AsyncVectorEnv`), `tools/polybots_golden.py` (golden traces of the env).
+- End-to-end training on the Mac is unchanged at ~196 SPS (8 envs): the CPU PPO update is 60–70% of the time.
+
+### Validation
+- `tools/tests/test_polybots_speed.py`: golden traces recorded before the change (697 steps on the real engine,
+  default and riders interfaces; digests of observation, reward, flags, every info entry, the translated dict,
+  legal actions and combat state) match after it; `legal_slot_tensors` equals `_build_legal_slot_tensors`;
+  `_ObservationChunks` equals the list conversion; opt-in speed benchmark (0.92 ms per step, bound 1.3 ms).
+- `_dict_to_array` against its previous version on real Tribes games: 1,339 Phase 1 and 1,157 combat observations
+  identical. `tools/run_core_ci_checks.py` passes; `test_polybots_env`, `test_arena_bot`, `test_evaluate_polybots`
+  pass (84 tests, Java tests on).
+
+## [Tools-Play_Fixes_Pushed_Units_And_Level_Up-101] - (2026-11-20)
+
+### Fixes from human games
+- **"Watch the replay" did nothing.** Its click handler had been lost in an earlier edit of `play_vs_agent.html`;
+  it is restored.
+- **A unit could not move after being pushed.**
+  - In the Tribes engine, a unit pushed off a tile (a Giant spawning on a city, a ruin's unit) starts its owner's
+    next turn as if it had already moved (`GameState`: PUSHED becomes MOVED).
+  - In the game it moves normally.
+  - New `GameState.pushedUnitsStartFresh` / `PythonEnv.setPushedUnitsStartFresh`, off by default: training keeps
+    the polytopia_2_15 r2 environment the checkpoints were trained in. Switching it on for training would be a
+    rules revision.
+  - The play tool turns it on. Records store `pushed_units_start_fresh`, and older records replay without it.
+  - The unit still cannot act again in the turn it is pushed.
+- **"A unit could not move out of a capital" while the city offered a Giant.**
+  - This is the engine's (and the game's) rule: while a city's level-up reward is waiting, nothing else can be
+    done, not even ending the turn.
+  - The page now says so in a notice and selects that city, so its reward choices are on screen.
+- **Choose your tribe.** The "New game" panel has "Your tribe" and "Agent's tribe" (Bardur, Imperius, Xin-xi, Oumaji
+  or any), next to the seat.
+  - Tribe 0 moves first. A pool map with that pairing is used when there is one: Bardur first against Imperius,
+    Xin-xi or Oumaji.
+  - Otherwise a new 11x11 Drylands map is generated for those tribes in those seats, since a tribe shapes the
+    terrain and resources. It uses `core.levelgen.GenerateLevelCli`, the pools' generator, and goes to
+    `runs/generated_maps/`.
+  - Records store the tribes and the map path, and `--verify-record` replays generated maps.
+  - A tribe cannot play itself.
+- **Saved games recorded against a checkpoint with unit status, optional rules or extra actions failed
+  `--verify-record`.** The replay environment ignored those settings; it now restores them from the record.
+
+## [Tools-Play_Current_Models-100] - (2026-11-20)
+
+### Scope
+- `tools/play_vs_agent.py` and its page, replay viewer, search variants and tests are brought onto the league code:
+  unit status, optional rules, extra actions and map pools.
+  - From `feat/play-vs-agent` (PR #29), file by file rather than a full merge.
+  - The play branch's additions to `PythonEnv.java` (`tacticalAnalyze`, `attackPreviews`) and
+    `CombatTactics.analyze` come with them.
+- The game environment follows the checkpoint: `POLYVISION_UNIT_STATUS`, `POLYVISION_COMBAT_RULES_OFF` and
+  `POLYVISION_COMBAT_EXTRA_ACTIONS` come from its environment version.
+- New options:
+  - `--map-pool`, the map pool version (default `POLYVISION_COMBAT_POOL`, else `phase2_pool_1v1`);
+  - `--only-models`, which offers only the `--models` globs instead of every checkpoint in `runs/`.
+- Records store `map_pool` and replay with it.
+- Checks:
+  - The four curated checkpoints (`runs/play_models/`) load and play legal moves.
+  - A full game per checkpoint in each human seat.
+  - The play-tool, search-variant, optional-rules and self-play tests (29) pass.
 ## [Phase2-Polybots_Engine_Training-098] - (2026-11-23)
 
 ### Scope (combat only, opt-in: `POLYVISION_ENGINE=polybots` with `POLYVISION_COMBAT_MODE=1`; Tribes stays the default)

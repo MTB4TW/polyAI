@@ -189,9 +189,9 @@ version for the 4M checkpoint's settings is `combat_v5_scaled_scalars_horizon_20
 
 Devin submits these; nothing here has run on Farmshare yet.
 
-- **Backend: CPU.** On the Mac the engine plus translation take about 0.13 ms per decision. Training ran at about
-  107 SPS with 2 envs and 140 SPS with 8 envs (`--update-epochs 8`, CPU torch). The cost is the policy network and
-  the PPO update, not the game, so more envs help little and the CUDA backend would not help at all.
+- **Backend: CPU engine.** The engine itself is about 2% of an env step (see "Speed" below); the rest is Python
+  translation and encoding, the policy and the PPO update. The engine's CUDA backend would not help. A GPU for the
+  learner would (the PPO update is 70% of a Mac run's time).
 - **1. Get the code.** This branch is not pushed yet. Once it is on GitHub (or merged), on Farmshare:
 
 ```bash
@@ -285,6 +285,107 @@ The job uses our combat PPO settings (`--gamma-per-turn --no-clip-vloss --update
 (`--learning-rate 2.5e-4 --target-kl 0.02 --ent-coef 0.01`, critic warm-up 0, or 20k steps when the checkpoint has
 no saved privileged critic) and the checkpoint's interface; from scratch it uses the default interface and
 `--learning-rate 5e-4 --target-kl 0.03 --ent-coef 0.02`.
+
+## Speed (2026-11-30)
+
+Measured on the MacBook Air (M-series, 4 performance + 6 efficiency cores), CPU only, the 4M checkpoint's interface,
+rush opponent, privileged critic on. Tools: `tools/profile_polybots.py` (one env in-process, exclusive time per
+bucket), `tools/bench_polybots_vector.py` (env only through the trainer's `AsyncVectorEnv`, random legal actions),
+`POLYVISION_PROFILE_SPS=1` in `ppo.py` (the trainer's own timers).
+
+**Where one env step goes** (ms per learner step; "before" is commit 241c0ee):
+
+| bucket | before | after | what it is |
+|---|---|---|---|
+| engine (`engine_fast.Batch` calls) | 0.036 | 0.033 | about 15 calls per learner step, including the opponent's moves |
+| translate (`tools/arena_bot.translate`) | 0.322 | 0.19 | learner's view and moves to the observation dict and legal actions (also the privileged view's) |
+| encode (wrapper: legal mask, slots, features, observation vector) | 0.606 | 0.37 | `_build_action_mask_and_mapping`, legal-action features, `_dict_to_array` |
+| privileged critic input (merge views + observation vector) | 0.315 | 0.16 | a second `_dict_to_array` per step |
+| reward (combat state from both views, combat reward) | 0.235 | 0.07 | |
+| opponent (rush bot) | 0.026 | 0.03 | about 0.5 opponent decisions per learner step |
+| other (info dicts, bookkeeping) | 0.068 | 0.06 | |
+| **env total** | **1.61** | **0.93** | 620 → 1,090 steps/s per env |
+| policy forward, batch 1 (not part of the env; the trainer batches all envs) | 0.77 | 0.77 | |
+
+The engine is not the cost; Python is. What changed (every observation, legal id, feature, reward and info entry is
+bit-identical; see "Checks"):
+- `translate`: board-wide work in numpy instead of three 121-tile Python loops; move rows read as Python ints with
+  the column indices looked up once; per-turn `Planes` cache; `with_moves=False` for the privileged view (its legal
+  actions were built and thrown away).
+- Combat state: built once per step for both unit-id numberings (followed ids for the reward, tile ids for the next
+  decision) instead of twice, with numpy masks instead of tile loops (`combat_states_from_views`).
+- `TribesGymWrapper._dict_to_array`: the observation vector is gathered as numpy chunks (`_ObservationChunks`)
+  instead of a 6,700-element Python list, and the territory and building planes are filled per city id / building
+  kind instead of per tile (0.28 → 0.13 ms; it runs twice per step). Shared with Tribes and Phase 1, whose
+  observations are unchanged bit for bit.
+- Legal slots from the legal ids (`legal_slot_tensors`) instead of scanning the 93,454-entry mask.
+
+**Through the vector env** (env only, random legal actions; steps/s):
+
+| envs | before | after |
+|---|---|---|
+| 1 | 612 | 948 |
+| 2 | 894 | 1,445 |
+| 4 | 1,567 | 2,130 |
+| 8 | 1,805 | 2,666 |
+
+Beyond 4 envs the Air's efficiency cores and the slowest-worker wait limit scaling. The trainer's main process is
+not the limit at 8 envs (about 0.5 ms per vector step unpickling and merging infos; the rest is waiting).
+
+**Training on the Mac** (8 envs, 128 steps, 8 epochs, 4 torch threads; `ppo.py` timers): 195 SPS before, 196 after.
+Rollouts got faster (1.20 → 0.80 s per 1,024 steps, i.e. 850 → 1,270 SPS while collecting), but the PPO update takes
+3.1–3.7 s per 1,024 steps, 60–70% of the wall time, so end-to-end speed on the Mac is set by the CPU learner. The
+update is mostly the spatial ResNet trunk (165 of 221 ms per 256-sample minibatch forward + backward, CPU). 8 torch
+threads were slower than 4 (178 SPS); `--mps` fails (a float64 tensor in the trainer).
+
+Each worker holds a one-game `engine_fast.Batch`. Putting N games in one Batch would not help by itself: the engine
+is 2% of a step, and the per-game Python work stays per game.
+
+### Farmshare projection (not measured)
+
+Assumptions: a Farmshare core runs this Python about 1.5× slower than the Air's performance core; a datacenter GPU
+does the network 10–20× faster than 4 Air CPU threads; `ppo.py` alternates rollout and update (no overlap).
+
+- **32 CPU cores, CPU learner**: about 700 env steps/s per core, so 31 workers could deliver ~20k steps/s, but the
+  update stays CPU-bound: roughly 300–450 SPS end-to-end (the Mac's update time halved by more threads, at best).
+- **32 CPU cores + 1 GPU learner**: rollout ~3k SPS (per vector step of 32 envs: ~3 ms waiting for the slowest
+  worker, ~2.5 ms of info unpickling and merging in the main process, ~3–5 ms batched policy forward), update
+  ~3k SPS (8 epochs at ~10 ms per 256-sample minibatch). Alternating: **~1.5k SPS**, about 8× the Mac. Overlapping
+  rollout and update (an asynchronous learner, as the kevinz917 bot does) would approach ~3k SPS.
+- Beyond that the main process becomes the limit: every env ships a 512 × 47 float32 legal-feature array (~100 KB)
+  through a pipe each step, nine tenths of it padding (10–35 legal actions on average).
+
+### GPU learner and cloud runs (CHANGELOG 104)
+
+`ppo.py` now runs on `--cuda`/`--mps` end to end, with `--async-update` (update overlapped with the next rollout,
+one-update policy lag), `--trim-legal-padding` and `--shm-privileged-obs`. On the Mac the MPS learner is 3× the CPU
+learner (360 vs 122 SPS, 8 envs, idle), and the asynchronous update hides it behind the rollout. One cloud VM with
+a GPU: docs/azure.md (scripts in `cluster/azure/`, Mac measurements and the cloud projection there).
+
+### What would need Rust to go further
+
+At ~0.9 ms of Python per env step, one core gives ~1k steps/s; 120k samples/s would need ~120 cores of Python.
+Moving the translation and encoding into the engine's batched kernels (as the kevinz917 bot builds its observations
+in Rust) would take a step to tens of microseconds and let one process drive hundreds of games with no pipes:
+- the observation vector (the planes and scalars of `_dict_to_array`, from the engine's tile planes directly);
+- legal moves to our catalog ids (`_build_action_mask_and_mapping`: the wrapper's filters and the 93,454-id
+  canonicalisation) and the 47–51 legal-action features (`_build_legal_action_features_padded`, which also reads
+  economy expectations and the attack outcome);
+- the privileged view (merged views) and the per-side totals the reward reads;
+- the rush bot (cheap already).
+The golden traces (`tools/polybots_golden.py`) are the harness for such a port: a Rust encoder must reproduce them
+digest for digest. Learner-side options that change numbers slightly (so need their own check): trimming the
+512-slot padding to the batch's largest legal count (−23% of the update, log-probabilities differ by ~1e-6), and
+an asynchronous learner.
+
+### Checks
+
+- `tools/tests/test_polybots_speed.py`: golden traces (fixed-seed real games, both interfaces, 697 steps; digests
+  of everything the env returns and builds, recorded before the change) must match; shortcuts equal the code they
+  replace; and an opt-in benchmark (`POLYVISION_RUN_SPEED_TESTS=1`) fails above 1.3 ms per env step
+  (`POLYVISION_POLYBOTS_MAX_MS_PER_STEP`).
+- `_dict_to_array` was compared with its previous version on real Tribes games: 1,339 Phase 1 observations and
+  1,157 Tribes combat observations (with and without unit status), all bit-identical.
 
 ## Evaluation
 
