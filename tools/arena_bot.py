@@ -29,6 +29,7 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -41,11 +42,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from pol_env.Tribes.py.environment_contract import SUPPORTED_BUILDINGS  # noqa: E402
+from pol_env.Tribes.py.environment_contract import MAX_OWNED_CITIES, SUPPORTED_BUILDINGS  # noqa: E402
 
 ARENA_URL = "wss://polybot-arena.taild6d50c.ts.net/"
+ARENA_SIZES = (11, 14, 16, 18, 20, 30)  # polybots_arena.protocol.SIZES
+ARENA_MAPS = (1, 2, 3, 4, 5, 6)         # polybots_arena.protocol.MAPS
 TOKEN_ENV_VAR = "POLYBOTS_ARENA_TOKEN"
-ADAPTER_VERSION = "arena_adapter_v3"
+ADAPTER_VERSION = "arena_adapter_v4"
 
 # ---------------------------------------------------------------------------------------------------------------
 # Id tables: the real game's ids to our Tribes engine's names and keys. Every id is the `idx` of the game's rule
@@ -142,8 +145,16 @@ RELATION_PEACE = 1
 UNIT_ID_BASE, CITY_ID_BASE = 1000, 1
 # Moves our policy can never be offered (they would end the game or have no counterpart).
 NEVER = ("Resign", "EndMatch")
-# A turn that has not ended after this many of our decisions is ended (guards against a policy loop).
+# A turn that has not ended after this many of our decisions is ended (guards against a policy loop); scaled by
+# the board's area above 11x11.
 MAX_DECISIONS_PER_TURN = 200
+# With less thinking time left than this (seconds) in a game, the heuristic plays: it answers in about a
+# millisecond, and each move adds 0.5 s to the bank, so the bot cannot run out of time.
+LOW_TIME_SECONDS = 90.0
+# Under the arena's open tribe rule the bot picks its tribe: the first of these it may pick. Bardur is the
+# learner's tribe in every training game (seat swap added Imperius, Xin-xi and Oumaji as the other seat) and
+# the riders 8M checkpoint's best or near-best tribe in every head-to-head we recorded (docs/arena.md).
+TRIBE_PREFERENCE = (4, 7, 13, 10)  # Bardur, Imperius, Xin-xi, Oumaji
 
 
 class Planes:
@@ -437,7 +448,15 @@ def translate(turn, turn_count: int = 0) -> Translation:
                   "cityID": city_grid.tolist(), "unitID": unit_grid.tolist(), "road": road.tolist(),
                   "network": (road > 0).tolist(), "actorIDcounter": UNIT_ID_BASE + size * size},
     }
+    hidden = _cap_owned_cities(obs)
+    if hidden:
+        note("owned_city_over_cap", len(hidden))
     legal, arena_index, unmapped = translate_moves(turn, p, obs)
+    if hidden:  # the policy cannot see these cities, so it is not offered their actions
+        keep = [i for i, a in enumerate(legal) if a.get("city_id") not in hidden]
+        legal, arena_index = [legal[i] for i in keep], [arena_index[i] for i in keep]
+        for i, a in enumerate(legal):
+            a["idx"] = i
     return Translation(obs=obs, legal=legal, arena_index=arena_index, unmapped=unmapped, notes=notes)
 
 
@@ -445,6 +464,28 @@ def _reward_city_tile(turn, row) -> int:
     """The city tile of a CityReward move: polybots-engine puts it in `target` (src/menu.rs), source -1."""
     target = int(_field(turn, "move_fields", row, "target"))
     return target if target >= 0 else int(_field(turn, "move_fields", row, "source"))
+
+
+def _cap_owned_cities(obs: dict) -> set[int]:
+    """Our observation has slots for MAX_OWNED_CITIES (9) of our cities; on a large board we can own more. Keep
+    the capital, then the highest-level cities (ties: nearest the capital); take the others out of the city
+    records, the territory plane and their units' home city. Returns the ids taken out."""
+    mine = {int(k): c for k, c in obs["city"].items() if c["tribeID"] == 0}
+    if len(mine) <= MAX_OWNED_CITIES:
+        return set()
+    cap = next((c for c in mine.values() if c["isCapital"]), next(iter(mine.values())))
+    order = sorted(mine, key=lambda k: (not mine[k]["isCapital"], -mine[k]["level"],
+                                        max(abs(mine[k]["x"] - cap["x"]), abs(mine[k]["y"] - cap["y"])), k))
+    hidden = set(order[MAX_OWNED_CITIES:])
+    for k in hidden:
+        del obs["city"][str(k)]
+    t0 = obs["tribes"]["0"]
+    t0["citiesID"] = [k for k in t0["citiesID"] if k not in hidden]
+    obs["board"]["cityID"] = [[-1 if v in hidden else v for v in row] for row in obs["board"]["cityID"]]
+    for u in obs["unit"].values():
+        if u["cityID"] in hidden:
+            u["cityID"] = -1
+    return hidden
 
 
 def _city_reward_names(turn, p: Planes, rows: list[int]) -> dict[int, str]:
@@ -640,7 +681,7 @@ class PolicyEncoder:
         self.extra_actions = list(extra_actions_of_version(version)) if version else []
         clear_training_only_environment(os.environ)
         _use_bundled_jdk()
-        os.environ.update({
+        self._env = {
             "POLYVISION_PHASE": "2", "POLYVISION_COMBAT_MODE": "1", "POLYVISION_SOLO_NO_OPPONENT_MODE": "0",
             "POLYVISION_LEVEL_POOL_GLOB": "levels/phase2_pool_1v1/validation/*.csv",
             "POLYVISION_LEVEL_SELECTION_MODE": "round_robin", "POLYVISION_INFO_MODE": "fast",
@@ -649,7 +690,8 @@ class PolicyEncoder:
             "POLYVISION_UNIT_STATUS": "1" if self.unit_status else "0",
             COMBAT_RULES_OFF_ENV_VAR: ",".join(self.rules_off),
             "POLYVISION_COMBAT_EXTRA_ACTIONS": ",".join(self.extra_actions),
-        })
+        }
+        os.environ.update(self._env)
         from pol_env.Tribes.py.register_env import TribesGymWrapper
 
         cwd = os.getcwd()
@@ -661,7 +703,12 @@ class PolicyEncoder:
             os.chdir(cwd)
         self.wrapper._controlled_tribe_id = 0
         self.max_legal = int(max_legal)
+        self.meta = meta
         self.agent = agent
+        # Boards above 11x11 (see `SizedPolicy`): one more wrapper per size, built on first use.
+        self.wrappers = {BOARD_SIZE: self.wrapper}
+        self.sized: dict[int, SizedPolicy] = {}
+        self._last_wrapper = self.wrapper
         if meta is not None:  # the wrapper must give exactly the interface the checkpoint was trained on
             env_meta = environment_compatibility_metadata(self.wrapper, actor_mode=meta["actor_mode"],
                                                           max_legal_actions=meta["max_legal_actions"])
@@ -679,9 +726,55 @@ class PolicyEncoder:
             self.agent.load_state_dict(torch.load(model_path, map_location=self.device))
             self.agent.eval()
 
+    def supports_size(self, size: int) -> bool:
+        """Whether the policy can play an n x n board: 11 always; larger ones need the composed spatial network
+        (convolutions, a pooled embedding and per-tile action features: no layer depends on the board size)."""
+        if int(size) == BOARD_SIZE:
+            return True
+        meta = self.meta or {}
+        return (meta.get("network_arch") == "spatial_resnet_composed" and not meta.get("observation_normalization")
+                and getattr(self.agent, "composed_actions", False))
+
+    def wrapper_for(self, size: int):
+        """The wrapper that encodes an n x n board: the checkpoint's own for 11, else one reset on a plain n x n
+        level with the same settings (its catalog and observation follow the board), checked to differ from the
+        checkpoint's interface in geometry only."""
+        size = int(size)
+        if size in self.wrappers:
+            return self.wrappers[size]
+        from pol_env.Tribes.py.environment_contract import (
+            environment_compatibility_metadata, validate_checkpoint_compatibility,
+        )
+        from pol_env.Tribes.py.register_env import TribesGymWrapper
+
+        level_dir = Path(tempfile.mkdtemp(prefix=f"arena_level_{size}_"))
+        level = level_dir / f"plain_{size}.csv"
+        level.write_text(plain_level(size))
+        env = {**self._env, "POLYVISION_LEVEL_POOL_GLOB": str(level), "POLYVISION_MAX_LEGAL_ACTIONS": str(LARGE_MAX_LEGAL)}
+        saved = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            w = TribesGymWrapper()
+            w.reset(seed=0)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        w._controlled_tribe_id = 0
+        if self.meta is not None:
+            env_meta = environment_compatibility_metadata(w, actor_mode=self.meta["actor_mode"],
+                                                          max_legal_actions=LARGE_MAX_LEGAL)
+            geometry = {k: env_meta[k] for k in GEOMETRY_KEYS if k in env_meta}
+            validate_checkpoint_compatibility({**self.meta, **geometry}, env_meta)
+        self.wrappers[size] = w
+        return w
+
     def encode(self, obs: dict, legal: list[dict], turn_count: int):
         """(obs vector, legal ids, valid mask, features, global id -> index into `legal`), as the env builds them."""
-        w = self.wrapper
+        w = self.wrapper_for(board_size_of(obs))
+        self._last_wrapper = w
         w._turn_count = int(turn_count)
         action_mask, id_to_raw, _diag = w._build_action_mask_and_mapping(legal, obs=obs)
         ids, valid, _n = w._build_legal_slot_tensors(action_mask)
@@ -689,32 +782,107 @@ class PolicyEncoder:
         vec = w._dict_to_array(obs)
         return vec, np.asarray(ids), np.asarray(valid, dtype=bool), np.asarray(feats, dtype=np.float32), id_to_raw
 
-    def choose(self, obs: dict, legal: list[dict], turn_count: int) -> int | None:
-        """The index into `legal` of the policy's highest-logit action, or None if no action survived encoding."""
+    def logits(self, size: int, vec, ids, valid, feats) -> np.ndarray:
+        """The policy's logit per legal slot (-inf where not valid)."""
         torch = self.torch
+        args = (torch.as_tensor(vec, dtype=torch.float32, device=self.device).reshape(1, -1),
+                torch.as_tensor(ids, dtype=torch.long, device=self.device).reshape(1, -1),
+                torch.as_tensor(valid, dtype=torch.bool, device=self.device).reshape(1, -1),
+                torch.as_tensor(feats, dtype=torch.float32, device=self.device).unsqueeze(0))
+        with torch.inference_mode():
+            if int(size) == BOARD_SIZE:
+                out = self.agent.get_action_distribution(args[0], legal_global_ids=args[1],
+                                                         legal_action_valid_mask=args[2],
+                                                         legal_action_features=args[3]).logits[0]
+            else:
+                if size not in self.sized:
+                    self.sized[size] = SizedPolicy(self.agent, size, int(self.wrapper_for(size).action_space.n),
+                                                   self.extra_actions, self.device)
+                out = self.sized[size].logits(*args)[0]
+        logits = out.detach().cpu().numpy().astype(np.float64)
+        logits[~np.asarray(valid, dtype=bool)] = -np.inf
+        return logits
+
+    def choose(self, obs: dict, legal: list[dict], turn_count: int) -> int | None:
+        """The index into `legal` of the policy's highest-logit action, or None if no action survived encoding or
+        the board is one the policy cannot play."""
+        size = board_size_of(obs)
+        if not self.supports_size(size):
+            return None
         vec, ids, valid, feats, id_to_raw = self.encode(obs, legal, turn_count)
         if not valid.any():
             return None
-        with torch.inference_mode():
-            dist = self.agent.get_action_distribution(
-                torch.as_tensor(vec, dtype=torch.float32, device=self.device).reshape(1, -1),
-                legal_global_ids=torch.as_tensor(ids, dtype=torch.long, device=self.device).reshape(1, -1),
-                legal_action_valid_mask=torch.as_tensor(valid, dtype=torch.bool, device=self.device).reshape(1, -1),
-                legal_action_features=torch.as_tensor(feats, dtype=torch.float32, device=self.device).unsqueeze(0),
-            )
-            logits = dist.logits[0].detach().cpu().numpy().copy()
-        logits[~valid] = -np.inf
-        slot = int(np.argmax(logits))
+        slot = int(np.argmax(self.logits(size, vec, ids, valid, feats)))
         return int(id_to_raw[int(ids[slot])])
 
     def queued_village_captures(self) -> set[int]:
         """The units the last `encode` held back for a village capture. With fewer than 2 cities the env takes
         village captures out of the policy's choice and plays them when the policy ends its turn; the bot does
         the same (`ArenaBot`)."""
-        return {int(u) for u in getattr(self.wrapper, "_queued_village_capture_unit_ids", set())}
+        return {int(u) for u in getattr(self._last_wrapper, "_queued_village_capture_unit_ids", set())}
 
     def close(self):
-        self.wrapper.close()
+        for w in self.wrappers.values():
+            w.close()
+
+
+BOARD_SIZE = 11  # what our checkpoints were trained on
+# Legal moves per decision on a board above 11x11 (the network takes any number; the 11x11 wrapper keeps the
+# checkpoint's own limit). A turn with more is played by the heuristic.
+LARGE_MAX_LEGAL = 4096
+# The interface fields that follow the board, so may differ from the checkpoint's on a larger board.
+GEOMETRY_KEYS = ("map_width", "map_height", "observation_dim", "action_space_n", "global_action_space_n",
+                 "action_catalog_fingerprint", "action_offset_table_hash", "max_legal_actions")
+
+
+def board_size_of(obs: dict) -> int:
+    return len(obs["board"]["terrain"])
+
+
+def plain_level(size: int) -> str:
+    """A Tribes level CSV: an n x n field with two capitals. Only its size matters (the wrapper's catalog and
+    observation geometry); the arena's own board is what the policy sees."""
+    rows = [[".:"] * size for _ in range(size)]
+    rows[2][2], rows[size - 3][size - 3] = "c:1", "c:2"
+    return "\n".join(",".join(r) for r in rows) + "\n"
+
+
+class SizedPolicy:
+    """The composed spatial network (`spatial_resnet_composed`) on an n x n board. Its weights do not depend on the
+    board: 3x3 convolutions pooled to one embedding, an embedding per action type, and per-tile features read
+    from the convolution grid at an action's tiles. Only three things in SpatialResNetAgent assume 11x11, and
+    this redoes them for n: the reshape of the spatial planes, the tile a normalised coordinate falls on, and
+    the action-type table of the n x n catalog. On 11x11 it gives the agent's own logits (tested)."""
+
+    def __init__(self, agent, size: int, n_actions: int, extra_actions, device):
+        import torch
+
+        from py_rl.cleanrl.cleanrl.action_types import action_type_table_for_action_space
+
+        table = action_type_table_for_action_space(int(n_actions), int(size), int(size),
+                                                   extra_actions=tuple(extra_actions))
+        if [name for name, _, _ in table] != list(agent.action_type_names):
+            raise ValueError(f"the {size}x{size} catalog's action types differ from the checkpoint's")
+        self.agent, self.size, self.torch = agent, int(size), torch
+        self.starts = torch.tensor([s for _, s, _ in table], dtype=torch.long, device=device)
+        self.has_tile = torch.tensor([t for _, _, t in table], dtype=torch.bool, device=device)
+
+    def logits(self, x, legal_ids, valid, features):
+        torch, a, n = self.torch, self.agent, self.size
+        c = a.spatial_channels
+        spatial = x[:, :c * n * n].contiguous().view(-1, c, n, n)
+        spatial_emb, grid = a.spatial_backbone(spatial, return_grid=True)
+        h = a.state_fusion(torch.cat([spatial_emb, a.scalar_backbone(x[:, c * n * n:].contiguous())], dim=-1))
+        ids = legal_ids.long()
+        types = torch.bucketize(ids.clamp(min=0).contiguous(), self.starts, right=True) - 1
+        features = features.float()
+        xy = (features[..., 43:47].clamp(0, 1) * (n - 1)).round().long()
+        flat = grid.flatten(2).transpose(1, 2)  # planes are flattened [x, y]
+        local = torch.cat([flat.gather(1, (xy[..., o] * n + xy[..., o + 1]).unsqueeze(-1).expand(-1, -1, flat.shape[-1]))
+                           for o in (0, 2)], dim=-1)
+        parts = [h.unsqueeze(1).expand(-1, ids.shape[1], -1), a.action_type_embedding(types),
+                 a.action_feature_encoder(features), local * self.has_tile[types].unsqueeze(-1).to(local.dtype)]
+        return a.action_scorer(torch.cat(parts, dim=-1)).squeeze(-1).masked_fill(~valid.bool(), -1e8)
 
 
 def _use_bundled_jdk():
@@ -733,6 +901,7 @@ class GameState:
     policy_moves: int = 0
     fallback_moves: int = 0
     deferred_captures: int = 0
+    low_time_moves: int = 0
     # units whose village capture is played before the END_TURN the policy chose (None: not ending a turn)
     pending_captures: set | None = None
     unmapped: dict = field(default_factory=dict)
@@ -764,6 +933,8 @@ class ArenaBot:
             g.policy_moves += 1
         elif source == "deferred_capture":
             g.deferred_captures += 1
+        elif source == "low_time":
+            g.low_time_moves += 1
         else:
             g.fallback_moves += 1
         if self.record_dir is not None:
@@ -773,10 +944,13 @@ class ArenaBot:
     def _pick(self, turn, g: GameState) -> tuple[int, str]:
         kinds = _kind_names(turn)
         names = [kinds.get(int(_field(turn, "move_fields", m, "kind")), "") for m in np.asarray(turn.moves)]
-        if g.decisions_this_turn >= MAX_DECISIONS_PER_TURN and "EndTurn" in names:
+        if g.decisions_this_turn >= turn_cap(int(turn.size)) and "EndTurn" in names:
             return names.index("EndTurn"), "turn_cap"
         if self.choose is None:
             return heuristic_move(turn), "heuristic"
+        time_left = getattr(turn, "time_left", None)
+        if time_left is not None and float(time_left) < LOW_TIME_SECONDS:
+            return heuristic_move(turn), "low_time"
         if g.pending_captures is not None:
             return self._end_turn(turn, g, names)
         try:
@@ -821,6 +995,16 @@ class ArenaBot:
         return {gid: vars(g) for gid, g in self.games.items()}
 
 
+def turn_cap(size: int) -> int:
+    return int(MAX_DECISIONS_PER_TURN * max(1.0, (int(size) / BOARD_SIZE) ** 2))
+
+
+def pick_tribe(pick) -> int:
+    """`choose` for polybots_arena's open tribe rule: our preferred tribe among those offered."""
+    offered = [int(t) for t in pick.tribes]
+    return next((t for t in TRIBE_PREFERENCE if t in offered), offered[0])
+
+
 TURN_ARRAYS = ("tiles", "scalars", "players", "tech", "moves", "previews", "defence", "max_health")
 
 
@@ -853,19 +1037,19 @@ def parse_args(argv=None):
     a.add_argument("--heuristic-only", action="store_true", help="play the fallback heuristic only (no checkpoint)")
     a.add_argument("--version", required=True, help="version label shown on the arena table (new label = fresh rating)")
     a.add_argument("--url", default=ARENA_URL)
-    a.add_argument("--sizes", type=int, nargs="+", default=[11], help="board sizes to accept (only 11 works today)")
-    a.add_argument("--maps", type=int, nargs="+", default=[1],
+    a.add_argument("--sizes", type=int, nargs="+", default=list(ARENA_SIZES), choices=ARENA_SIZES,
+                   help="board sizes to accept (default all: the open table needs every size)")
+    a.add_argument("--maps", type=int, nargs="+", default=list(ARENA_MAPS), choices=ARENA_MAPS,
                    help="map types to accept: 1 dryland (all our combat training maps), 2 lakes, 3 continents, "
-                        "4 archipelago, 5 water world, 6 pangea")
-    a.add_argument("--tribe-rules", nargs="+", default=["mirror", "random"], choices=["mirror", "random"])
+                        "4 archipelago, 5 water world, 6 pangea (default all: the open table needs every type)")
+    a.add_argument("--tribe-rules", nargs="+", default=["open"], choices=["open", "mirror", "random"],
+                   help="open: the bot picks its tribe (TRIBE_PREFERENCE); mirror, random: drawn by the arena")
     a.add_argument("--games", type=int, default=1, help="games at once (1 to 4)")
     a.add_argument("--record", type=Path, help="save every turn here as .npz (to check the id tables)")
     a.add_argument("--device", default="cpu")
     args = a.parse_args(argv)
     if not args.heuristic_only and args.model_path is None:
         a.error("--model-path is required unless --heuristic-only")
-    if any(s != 11 for s in args.sizes):
-        a.error("only 11x11 is supported: our checkpoints are 11x11")
     return args
 
 
@@ -875,16 +1059,19 @@ def main(argv=None):
     if not token:
         raise SystemExit(f"Set {TOKEN_ENV_VAR} to the bot's token (from /arena register); it is never read from a file")
     try:
-        from polybots_arena import client
+        from polybots_arena import client, protocol
     except ImportError:
         raise SystemExit("pip install polybots-arena first (https://github.com/polybots-dev/polybots-arena)")
+    if int(getattr(protocol, "VERSION", 0)) < 3 or "open" not in getattr(protocol, "TRIBE_RULES", ()):
+        raise SystemExit("polybots-arena is older than 0.3.0 (protocol 3, the open tribe rule), and the arena "
+                         "refuses it: pip install -U git+https://github.com/polybots-dev/polybots-arena")
     encoder = None if args.heuristic_only else PolicyEncoder(args.model_path.resolve(), device=args.device)
     bot = ArenaBot(encoder.choose if encoder else None, record_dir=args.record,
                    queued_captures=encoder.queued_village_captures if encoder else None)
     started = time.time()
     try:
         client.play(bot.decide, args.url, token=token, version=args.version, games=args.games,
-                    sizes=args.sizes, maps=args.maps, tribe_rules=args.tribe_rules)
+                    sizes=args.sizes, maps=args.maps, tribe_rules=args.tribe_rules, choose=pick_tribe)
     finally:
         print(json.dumps({"event": "stopped", "seconds": round(time.time() - started), "games": bot.summary()},
                          default=str))

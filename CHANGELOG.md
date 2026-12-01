@@ -2,6 +2,43 @@
 
 All notable changes to this project are documented in this file.
 
+## [Eval-Arena_Open_Table-099] - (2026-11-30)
+
+### Problem
+- PolyBot Arena's open table ("Free tribe choice, any board size, any map type") lists only bots that accept the
+  `open` tribe rule (polybots-arena 0.3.0, protocol 3: each bot picks its tribe), every board size and every map
+  type. The adapter accepted only 11x11 dryland under drawn tribes, and the 0.2.0 client it was written for is now
+  refused by the server.
+
+### Scope (tools/arena_bot.py only; no environment, network or training change)
+- CLI defaults: every size (11-30), every map type (1-6), tribe rule `open`. The bot refuses to start with a
+  polybots-arena older than 0.3.0.
+- Tribe: `pick_tribe` answers the arena's pick with Bardur (then Imperius, Xin-xi, Oumaji): the learner's tribe in
+  every training game, and the riders 8M checkpoint's best or near-best in its head-to-heads.
+- Boards above 11x11: `SizedPolicy` runs the composed spatial network on an n x n board. Its weights are
+  size-independent: the spatial reshape, the coordinate-to-tile lookup and the action-type table are redone for
+  n. For each size there is one more wrapper, reset on a plain n x n level and checked to differ from the
+  checkpoint's interface in geometry only, with up to 4,096 legal moves. Other architectures leave larger boards
+  to the heuristic.
+- More than 9 of our own cities (the observation's slots): the policy sees and is offered the capital, then
+  the highest-level cities. Below 90 s of clock left in a game, the heuristic plays. The per-turn move cap scales
+  with the board's area.
+- `ADAPTER_VERSION` is `arena_adapter_v4`.
+
+### Validation
+- `tools/tests/test_arena_bot.py`: 41 tests pass, with `POLYVISION_RUN_JAVA_TESTS=1` too. `SizedPolicy` matches
+  the agent on 11x11; 14x14 and 30x30 turns encode and play; the city cap, tribe pick, low-time fallback and
+  turn cap are tested. Offline against the installed polybots_arena 0.3.0, main's hello passes the server's
+  parser and a pick is answered with Bardur.
+- Riders 8M checkpoint on 11x11: the same move as v3 on all 2,878 compared recorded turns.
+- Local engine_fast 0.2.0 games against the scripted rush bot (diagnostic):
+  - One game per size and map type (36, cut at 1,500 moves): no encoding error, no stall.
+  - Full games, two per size for dryland, continents and water world: 18 wins, 18 draws, no losses. All 12
+    dryland games are wins; the draws are on the water maps (no naval rules in our engine).
+  - The heuristic-only bot drew all 36 of the same games.
+  - Speed: 5-8 ms per move at 11x11, up to 38 ms at 30x30, at most 326 s of thinking in a 10,000-move 30x30
+    game.
+
 ## [Phase2-Polybots_Engine_Training-098] - (2026-11-23)
 
 ### Scope (combat only, opt-in: `POLYVISION_ENGINE=polybots` with `POLYVISION_COMBAT_MODE=1`; Tribes stays the default)
