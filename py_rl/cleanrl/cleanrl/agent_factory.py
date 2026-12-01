@@ -28,4 +28,7 @@ def _make_policy(envs, *, network_arch="mlp", **kwargs):
     if network_arch == "spatial_resnet_composed":
         from py_rl.cleanrl.cleanrl.spatial_agent import SpatialResNetAgent
         return SpatialResNetAgent(envs, composed_actions=True, **kwargs)
+    if network_arch == "spatial_resnet_composed_wide":
+        from py_rl.cleanrl.cleanrl.spatial_agent import WIDE_WIDTHS, SpatialResNetAgent
+        return SpatialResNetAgent(envs, composed_actions=True, widths=WIDE_WIDTHS, **kwargs)
     raise ValueError(f"Unknown network architecture: {network_arch}")

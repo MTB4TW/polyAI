@@ -120,6 +120,36 @@ polybots evaluation yet. Paired by game (same seed, seat and opponent); ± is on
 | 2026-11-15 | combat_v2b_s1_pcritic_warm_2m | 2M | 1, 2 (3 pending) | Devin (Claude agent) | `outputs/evaluations/20261115_combat_v2b_s1_pcritic_warm_2m_seed{1,2}_combat_eval_validation_canonical` | 84.3% (80.0 [74.7, 85.0], 88.5 [84.0, 92.5]) | 3.5% | 12.3% | 84.3% (81.0, 87.7) | Warm start from v2b seed 1 with `--privileged-critic --critic-warmup-steps 150000 --learning-rate 1e-4 --target-kl 0.015 --ent-coef 0.005`. Paired vs v2b seed 1: win −4.5 [−10.5, +1.3] and +4.0 [−1.3, +9.3] points, so no measurable change; the warm start keeps the policy near its source. Seed 3 trained (job 1986036) but its evaluation (job 1987832) had not run when this was recorded. Commit `11bcd1c`, W&B `ewyc9la3`, `ywdiu3qi` (seed 3 `4cll3jee`). |
 | 2026-11-14 | combat_cap_all_v2b_2m | 2M | 1, 2, 3 | Devin | `outputs/evaluations/20261114_combat_cap_all_v2b_2m_seed{1,2,3}_combat_eval_validation_canonical` | **76.1%** (84.5 [79.5, 89.3], 73.5 [67.7, 79.2], 70.2 [64.3, 75.7]) | 5.3% | 18.7% | 48.7% (65.3, 40.0, 40.8) | 2.15 rules, `spatial_resnet_composed`, `cluster/combat_cap_all_v2.env` (win 60, loss −15, timeout −10, early win 60, rider potential). First canonical combat result; no earlier checkpoint exists to pair against (Kevin's cap_all checkpoints are not shared; the 2.15 cap_all runs saved none). Paired vs `random_legal` (0.3%): +84.2, +73.2, +69.8 points, no map worse. Training-game diagnostic (last 500 games, final 250k steps): 60.2 / 37.0 / 37.2% win. W&B `eeocxup2`, `97zognmo`, `5m7758zh`. |
 
+### 2026-11-30: distillation of kevinz917's champion into the 4M interface (diagnostic)
+
+Ran by Devin (Claude agent), on the Mac. **The strength comes from kevinz917's champion** (Apache-2.0, 7.7B samples
+of their self-play); these students only imitate it. Not a new combat reference: the canonical combat pool was not
+run. Write-up: docs/distillation.md.
+
+- **Data:** 600 champion self-play games on their engine (rules 123, Bardur mirror, 11×11 Drylands), 436,356
+  positions, labelled by the champion over our legal actions. It puts 5.5% of its mass on moves our 4M interface
+  cannot express. Speed: 225 positions/s with 4 workers.
+- **Training:** `tools/kevinz_distill/train.py`, CE to the teacher's distribution; critic and privileged critic on
+  0.5 × teacher value + 0.5 × outcome. MPS, ~700 samples/s.
+- **DAgger:** one round of student data (~96k positions) was generated but not trained on yet.
+- **Evaluation** (kevinz diagnostic): seeds 1–50 in both seats, 30 turns per side. Paired with
+  `kevinz_diag_riders8m_vs_champion_raw_11`.
+
+| Checkpoint | Arch, params | Epochs | Held-out KL / top-1 | vs champion W / L / T | Paired Δ vs riders 8M | vs rush | Evaluation |
+|---|---|---:|---|---|---|---|---|
+| `d332k_sp` | `spatial_resnet_composed`, 331,682 | 3.5 | 0.292 / 52.4% | 9 / 72 / 19 | +9.0 ± 2.9 points | 100 / 0 / 0 | `outputs/evaluations/kevinz_diag_distill_d332k_sp_vs_champion_raw_11` |
+| `dwide_sp` | `spatial_resnet_composed_wide`, 2,064,226 | 2.5 | 0.290 / 52.1% | 9 / 76 / 15 | +9.0 ± 2.9 points | 99 / 0 / 1 | `outputs/evaluations/kevinz_diag_distill_dwide_sp_vs_champion_raw_11` |
+
+Results:
+- Capacity made no difference.
+- Against the 4M league on the same games: +8 points for both.
+- **polybots diagnostic** (rules 124, other tribes, seeds 1–100 in both seats): vs rush 0.93 against riders 8M's
+  0.90, paired +3.0 ± 2.5 (not significant); heuristic 1.00, random 1.00. Folder:
+  `outputs/evaluations/polybots_diag_distill_d332k_sp_scripted_20261130`.
+- Not evaluated: hero-1v1.
+- `d332k_sp` is on W&B as `polyai-stanford/polyAI/distill_d332k_sp:v0`. `dwide_sp` is local only.
+- Next: `cluster/kevinz_distill_rl.sh` from `d332k_sp`.
+
 ### 2026-11-23: exploiter of the riders 8M against kevinz917's frozen champion (diagnostic)
 
 Ran by Devin (Claude agent), on the Mac. Run `kevinz_exploiter_riders8m_450k`: 449,280 steps in 2h17. That is 55
