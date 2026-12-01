@@ -265,6 +265,74 @@ def unit_status_of_version(environment_version) -> bool:
     return UNIT_STATUS_VERSION_SUFFIX in str(environment_version or "")
 
 
+# Combat tribe inputs (opt-in, POLYVISION_TRIBE_INPUTS=1, combat only): a one-hot of the tribe the policy plays and
+# one of the opponent's tribe, appended at the very end of the scalars. Both players know both tribes from the start
+# of a real game, so this reveals nothing hidden. The one-hots are over the real game's 16 tribe ids (2..17, the
+# rule data's and the arena's ids), so the same inputs work on the Tribes engine (its 12 tribes, mapped through
+# TRIBES_ENGINE_TO_GAME_TRIBE), on polybots-engine, in the arena and for the special tribes. The version gains
+# TRIBE_INPUTS_VERSION_SUFFIX (after the unit-status suffix).
+TRIBE_INPUTS_ENV_VAR = "POLYVISION_TRIBE_INPUTS"
+TRIBE_INPUTS_VERSION_SUFFIX = "+tribe_inputs_v1"
+# The real game's tribe ids in one-hot order (polybots-engine rules-124 / the arena: 2 Ai-Mo, 3 Aquarion, 4 Bardur,
+# 5 Elyrion, 6 Hoodrick, 7 Imperius, 8 Kickoo, 9 Luxidoor, 10 Oumaji, 11 Quetzali, 12 Vengir, 13 Xin-xi, 14 Yadakk,
+# 15 Zebasi, 16 Polaris, 17 Cymanti).
+GAME_TRIBE_IDS = tuple(range(2, 18))
+GAME_TRIBE_NAMES = {2: "Ai-Mo", 3: "Aquarion", 4: "Bardur", 5: "Elyrion", 6: "Hoodrick", 7: "Imperius", 8: "Kickoo",
+                    9: "Luxidoor", 10: "Oumaji", 11: "Quetzali", 12: "Vengir", 13: "Xin-xi", 14: "Yadakk",
+                    15: "Zebasi", 16: "Polaris", 17: "Cymanti"}
+# Tribes engine Types.TRIBE key -> game tribe id (the inverse of tools/arena_bot.TRIBE_TO_OURS; a test checks it).
+TRIBES_ENGINE_TO_GAME_TRIBE = {0: 13, 1: 7, 2: 4, 3: 10, 4: 8, 5: 6, 6: 9, 7: 12, 8: 15, 9: 2, 10: 11, 11: 14}
+# An observation's tribe record may carry the game id directly (tools/arena_bot.translate sets it, which covers
+# polybots-engine, the arena and the special tribes the Tribes engine lacks); otherwise its "type" is mapped.
+GAME_TRIBE_FIELD = "gameTribe"
+TRIBE_INPUTS_SCALARS = tuple(f"own_tribe_{GAME_TRIBE_NAMES[t]}" for t in GAME_TRIBE_IDS) + \
+    tuple(f"opponent_tribe_{GAME_TRIBE_NAMES[t]}" for t in GAME_TRIBE_IDS)
+TRIBE_INPUTS_SCALAR_DIM = len(TRIBE_INPUTS_SCALARS)  # 32
+
+
+def resolve_tribe_inputs(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether the combat tribe one-hots are on. Combat-only: asking for them outside combat is an error."""
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(TRIBE_INPUTS_ENV_VAR, "") or "").strip()
+    if raw in ("", "0"):
+        return False
+    if raw != "1":
+        raise ValueError(f"{TRIBE_INPUTS_ENV_VAR}={raw!r}: expected 0 or 1")
+    combat = str(environ.get("POLYVISION_COMBAT_MODE", "")).strip() == "1" or \
+        str(environ.get("POLYVISION_PHASE", "")).strip() == "2"
+    if not combat:
+        raise ValueError(f"{TRIBE_INPUTS_ENV_VAR}=1 is combat-only (set POLYVISION_COMBAT_MODE=1 / POLYVISION_PHASE=2)")
+    return True
+
+
+def versioned_for_tribe_inputs(environment_version: str, tribe_inputs: bool) -> str:
+    return f"{environment_version}{TRIBE_INPUTS_VERSION_SUFFIX}" if tribe_inputs else str(environment_version)
+
+
+def tribe_inputs_of_version(environment_version) -> bool:
+    return TRIBE_INPUTS_VERSION_SUFFIX in str(environment_version or "")
+
+
+def game_tribe_of(tribe_record) -> int | None:
+    """The game tribe id (2..17) of one observation tribe record, or None if it has none we know."""
+    if not isinstance(tribe_record, Mapping):
+        return None
+    gid = tribe_record.get(GAME_TRIBE_FIELD)
+    if gid is not None:
+        gid = int(gid)
+        return gid if gid in GAME_TRIBE_IDS else None
+    key = tribe_record.get("type")
+    return None if key is None else TRIBES_ENGINE_TO_GAME_TRIBE.get(int(key))
+
+
+def tribe_one_hot(game_tribe) -> list:
+    """16 values: 1 at the game tribe's position, all zero for an unknown tribe."""
+    out = [0.0] * len(GAME_TRIBE_IDS)
+    if game_tribe is not None and int(game_tribe) in GAME_TRIBE_IDS:
+        out[GAME_TRIBE_IDS.index(int(game_tribe))] = 1.0
+    return out
+
+
 # Optional wrapper rules (combat only). The wrapper hard-codes some rules on the learner's choices; each can be
 # switched off with POLYVISION_COMBAT_RULES_OFF (comma-separated names, or "all"). Switching any off changes what a
 # checkpoint may do, so the environment version gains "+wrapper_rules_off_<names>" (sorted). Observations are unchanged.
@@ -639,6 +707,9 @@ class ObservationLayout:
     unit_status_end: int = 0
     fog_scalar_start: int = 0
     fog_scalar_end: int = 0
+    # Combat tribe inputs only; empty range when they are off.
+    tribe_scalar_start: int = 0
+    tribe_scalar_end: int = 0
 
     @property
     def spatial_channels(self) -> int:
@@ -651,12 +722,14 @@ class ObservationLayout:
 
 
 def observation_layout(width: int, height: int, rules_version: str | None = None,
-                       fog_memory: bool | None = None, unit_status: bool | None = None) -> ObservationLayout:
+                       fog_memory: bool | None = None, unit_status: bool | None = None,
+                       tribe_inputs: bool | None = None) -> ObservationLayout:
     """Observation layout for a board; ``rules_version`` defaults to the POLYVISION_RULES setting, ``fog_memory`` to
-    POLYVISION_FOG_MEMORY and ``unit_status`` to POLYVISION_UNIT_STATUS."""
+    POLYVISION_FOG_MEMORY, ``unit_status`` to POLYVISION_UNIT_STATUS and ``tribe_inputs`` to POLYVISION_TRIBE_INPUTS."""
     diplomacy = rules_have_diplomacy(rules_version)
     fog_memory = resolve_fog_memory() if fog_memory is None else bool(fog_memory)
     unit_status = resolve_unit_status() if unit_status is None else bool(unit_status)
+    tribe_inputs = resolve_tribe_inputs() if tribe_inputs is None else bool(tribe_inputs)
     width = int(width)
     height = int(height)
     if width <= 0 or height <= 0:
@@ -733,6 +806,11 @@ def observation_layout(width: int, height: int, rules_version: str | None = None
         cur += FOG_MEMORY_SCALAR_DIM
     fog_scalar_end = cur
 
+    tribe_scalar_start = cur
+    if tribe_inputs:
+        cur += TRIBE_INPUTS_SCALAR_DIM
+    tribe_scalar_end = cur
+
     expected_obs_dim = cur
 
     return ObservationLayout(
@@ -774,6 +852,8 @@ def observation_layout(width: int, height: int, rules_version: str | None = None
         unit_status_end=unit_status_end,
         fog_scalar_start=fog_scalar_start,
         fog_scalar_end=fog_scalar_end,
+        tribe_scalar_start=tribe_scalar_start,
+        tribe_scalar_end=tribe_scalar_end,
     )
 
 

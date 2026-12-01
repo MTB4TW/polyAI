@@ -49,6 +49,32 @@ enemy units it cannot see (`core/game/FogMemory.java`): 4 spatial channels (expe
 the same weighted by attack, where hidden units were last seen, expected never-seen units per tile) and 3 scalars.
 The environment version gains `+fog_memory_v1`. See CHANGELOG 076 for exactly what is and is not inferred.
 
+## Combat tribe inputs
+
+`POLYVISION_TRIBE_INPUTS=1` (combat only, off by default; CHANGELOG 112) appends 32 scalars at the very end of the
+observation: a one-hot of the tribe the policy plays, then a one-hot of the opponent's tribe. One network can then
+play differently by its own tribe and adapt to the opponent's from turn 1, instead of guessing them from its starting
+tech, its units and the enemy units it has seen.
+
+- **Tribe ids.** Each one-hot has 16 entries, the real game's tribe ids 2 to 17 in order (`GAME_TRIBE_IDS` in
+  `environment_contract.py`): Ai-Mo, Aquarion, Bardur, Elyrion, Hoodrick, Imperius, Kickoo, Luxidoor, Oumaji,
+  Quetzali, Vengir, Xin-xi, Yadakk, Zebasi, Polaris, Cymanti. These are the ids of the rule data and the arena, so the
+  same inputs work on every engine and for the special tribes. An unknown tribe is all zeros.
+- **Tribes engine.** Filled from each tribe's `type` (`TRIBES_ENGINE_TO_GAME_TRIBE`, the inverse of
+  `tools/arena_bot.TRIBE_TO_OURS`). With the seat swap, "own" is the learner's seat and "opponent" the other one.
+- **polybots-engine.** Filled from the game's setup (the tribe ids the env drew for each seat,
+  `EngineGame.tribe_pair`), for the learner, a league snapshot in the other seat and the privileged critic.
+- **Arena.** The bot's own tribe always; the opponent's once it appears in the turn's player table. That table lists
+  only the players we have met, and the arena's messages carry nothing else, so before first contact the opponent's
+  one-hot is all zeros in the arena (training always shows it).
+- **Contract.** The environment version gains `+tribe_inputs_v1`, so a checkpoint with the inputs is refused where
+  they are off and the reverse. Size: 6,695 → 6,727 under the 2.15 rules (7,300 → 7,332 with unit status).
+- **Checkpoints without the inputs.** `--init-from` gives the new inputs zero weight (policy, value and privileged
+  critic), so the warm-started model chooses exactly as its source, and `--init-from-reset auto` keeps the critic.
+  On polybots-engine a warm start may add the inputs to the init checkpoint's interface (never remove them). League
+  snapshots without them still play: the adapter drops the 32 values before their network sees the observation.
+  The evaluators and the arena bot take the setting from the checkpoint.
+
 ## Map selection and seeds
 
 Set `POLYVISION_LEVEL_POOL_GLOB` relative to `pol_env/Tribes/` or as an absolute glob. The default training pool is:

@@ -412,7 +412,8 @@ class CheckpointInterfaceTest(unittest.TestCase):
 
     def test_default_interface(self):
         meta = {"phase1_environment_version": VersionTest.BASE}
-        self.assertEqual(pe.checkpoint_interface(meta), {"POLYVISION_UNIT_STATUS": "0", "POLYVISION_COMBAT_RULES_OFF": "",
+        self.assertEqual(pe.checkpoint_interface(meta), {"POLYVISION_UNIT_STATUS": "0", "POLYVISION_TRIBE_INPUTS": "0",
+                                                         "POLYVISION_COMBAT_RULES_OFF": "",
                                                          "POLYVISION_COMBAT_EXTRA_ACTIONS": ""})
         env = {}
         pe.use_checkpoint_interface(meta, env)
@@ -435,6 +436,17 @@ class CheckpointInterfaceTest(unittest.TestCase):
         self.assertTrue(resolve_unit_status(env))
         self.assertEqual(len(resolve_combat_rules_off(env)), 6)
         self.assertEqual(len(resolve_combat_extra_actions(env)), 9)
+
+    def test_a_warm_start_may_add_tribe_inputs(self):
+        meta = {"phase1_environment_version": VersionTest.BASE}
+        env = {"POLYVISION_TRIBE_INPUTS": "1"}
+        with self.assertRaises(SystemExit):  # evaluation: the checkpoint's own interface only
+            pe.use_checkpoint_interface(meta, dict(env))
+        got = pe.use_checkpoint_interface(meta, env, growable=("POLYVISION_TRIBE_INPUTS",))
+        self.assertEqual((got["POLYVISION_TRIBE_INPUTS"], env["POLYVISION_TRIBE_INPUTS"]), ("1", "1"))
+        with_inputs = {"phase1_environment_version": VersionTest.BASE.replace("+rules", "+tribe_inputs_v1+rules")}
+        with self.assertRaises(SystemExit):  # never removed
+            pe.use_checkpoint_interface(with_inputs, {"POLYVISION_TRIBE_INPUTS": "0"}, growable=("POLYVISION_TRIBE_INPUTS",))
 
     def test_conflicting_setting_is_refused(self):
         meta = json.loads(self.RIDERS.read_text())

@@ -183,6 +183,10 @@ class SnapshotOpponent:
         old_contract = without_unit_status(wrapper, meta, env_meta)
         if old_contract is not None:
             env_meta, observation_space, self.strip = old_contract
+        self.strip_tribes = None  # the tribe-input slice of the run's observation, for a snapshot without them
+        old_contract = without_tribe_inputs(wrapper, meta, env_meta)
+        if old_contract is not None:
+            env_meta, observation_space, self.strip_tribes = old_contract
         action_space = wrapper.action_space
         self.id_map = None  # run global id -> this snapshot's id (fewer extra action families), CHANGELOG 090
         fewer = fewer_extra_actions(wrapper, meta, env_meta)
@@ -200,11 +204,14 @@ class SnapshotOpponent:
                                   single_action_space=action_space)
         from pol_env.Tribes.py.environment_contract import COMBAT_EXTRA_ACTIONS_ENV_VAR, extra_actions_of_version
         previous = os.environ.get("POLYVISION_UNIT_STATUS")
+        previous_tribes = os.environ.get("POLYVISION_TRIBE_INPUTS")
         previous_extra = os.environ.get(COMBAT_EXTRA_ACTIONS_ENV_VAR)
         # The composed network builds its action-type table from the snapshot's own extra families.
         os.environ[COMBAT_EXTRA_ACTIONS_ENV_VAR] = ",".join(extra_actions_of_version(meta.get("phase1_environment_version"))) or "none"
         if self.strip is not None:
             os.environ["POLYVISION_UNIT_STATUS"] = "0"  # the network sizes itself from the snapshot's layout
+        if self.strip_tribes is not None:
+            os.environ["POLYVISION_TRIBE_INPUTS"] = "0"
         try:
             self.agent = make_agent(adapter, network_arch=meta.get("network_arch", "mlp"), actor_mode=meta["actor_mode"],
                                     max_legal_actions=meta["max_legal_actions"],
@@ -220,6 +227,11 @@ class SnapshotOpponent:
                     os.environ.pop("POLYVISION_UNIT_STATUS", None)
                 else:
                     os.environ["POLYVISION_UNIT_STATUS"] = previous
+            if self.strip_tribes is not None:
+                if previous_tribes is None:
+                    os.environ.pop("POLYVISION_TRIBE_INPUTS", None)
+                else:
+                    os.environ["POLYVISION_TRIBE_INPUTS"] = previous_tribes
         self.agent.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
         self.agent.eval()
         self._torch = torch
@@ -231,6 +243,10 @@ class SnapshotOpponent:
 
     def act(self, vec, ids, valid, feats) -> int:
         torch = self._torch
+        if self.strip_tribes is not None:  # a snapshot without tribe inputs: drop them (the last scalars) first
+            start, end = self.strip_tribes
+            vec = np.asarray(vec).reshape(-1)
+            vec = np.concatenate([vec[:start], vec[end:]])
         if self.strip is not None:  # an older snapshot: drop the unit-status planes and attack-outcome features
             (start, end), base = self.strip
             vec = np.concatenate([np.asarray(vec).reshape(-1)[:start], np.asarray(vec).reshape(-1)[end:]])
@@ -315,6 +331,29 @@ def without_unit_status(wrapper, meta, env_meta):
         UNIT_STATUS_FEATURE_VERSION_SUFFIX, "")
     space = gym.spaces.Box(low=-np.inf, high=np.inf, shape=(int(env_meta["observation_dim"]),), dtype=np.float32)
     return env_meta, space, ((layout.unit_status_start, layout.unit_status_end), base)
+
+
+def without_tribe_inputs(wrapper, meta, env_meta):
+    """For a snapshot trained without tribe inputs in a run that has them: (env metadata as that snapshot expects
+    it, its observation space, (start, end) of the tribe inputs in the run's observation). None otherwise. They are
+    the last values of the observation, so dropping them leaves every other index where the snapshot expects it."""
+    from pol_env.Tribes.py.environment_contract import (
+        TRIBE_INPUTS_VERSION_SUFFIX, observation_layout, tribe_inputs_of_version,
+    )
+    if not getattr(wrapper, "TRIBE_INPUTS", False) or tribe_inputs_of_version(meta.get("phase1_environment_version")):
+        return None
+    import gymnasium as gym
+
+    layout = observation_layout(int(meta.get("map_width", 11)), int(meta.get("map_height", 11)),
+                                getattr(wrapper, "RULES_VERSION", None), getattr(wrapper, "FOG_MEMORY", None),
+                                getattr(wrapper, "UNIT_STATUS", None), True)
+    width = layout.tribe_scalar_end - layout.tribe_scalar_start
+    env_meta = dict(env_meta)
+    env_meta["phase1_environment_version"] = str(env_meta["phase1_environment_version"]).replace(
+        TRIBE_INPUTS_VERSION_SUFFIX, "")
+    env_meta["observation_dim"] = int(env_meta["observation_dim"]) - width
+    space = gym.spaces.Box(low=-np.inf, high=np.inf, shape=(int(env_meta["observation_dim"]),), dtype=np.float32)
+    return env_meta, space, (layout.tribe_scalar_start, layout.tribe_scalar_end)
 
 
 def play_external_turn(wrapper, opponent: SnapshotOpponent, view: OpponentView, max_actions: int = 2000):

@@ -49,6 +49,10 @@ from .environment_contract import (
     versioned_for_fog_memory,
     resolve_unit_status,
     versioned_for_unit_status,
+    resolve_tribe_inputs,
+    versioned_for_tribe_inputs,
+    game_tribe_of,
+    tribe_one_hot,
     resolve_combat_rules_off,
     versioned_for_rules_off,
     resolve_combat_extra_actions,
@@ -477,6 +481,10 @@ class TribesGymWrapper(gym.Env):
         # engine's attack outcome as extra legal-action features. A version suffix keeps old checkpoints out.
         self.UNIT_STATUS = resolve_unit_status()
         self.PHASE1_ENVIRONMENT_VERSION = versioned_for_unit_status(self.PHASE1_ENVIRONMENT_VERSION, self.UNIT_STATUS)
+        # Combat tribe inputs (POLYVISION_TRIBE_INPUTS=1, combat only): one-hots of our tribe and the opponent's,
+        # appended to the scalars. A version suffix keeps checkpoints without them out.
+        self.TRIBE_INPUTS = resolve_tribe_inputs()
+        self.PHASE1_ENVIRONMENT_VERSION = versioned_for_tribe_inputs(self.PHASE1_ENVIRONMENT_VERSION, self.TRIBE_INPUTS)
         # Optional wrapper rules (POLYVISION_COMBAT_RULES_OFF, combat only; environment_contract.COMBAT_OPTIONAL_RULES).
         # Optional extra action families (POLYVISION_COMBAT_EXTRA_ACTIONS, combat only): appended catalog blocks.
         self.EXTRA_ACTIONS = resolve_combat_extra_actions()
@@ -6375,7 +6383,7 @@ class TribesGymWrapper(gym.Env):
         else:
             width, height = 0, 0
         layout = observation_layout(width, height, getattr(self, "RULES_VERSION", None), getattr(self, "FOG_MEMORY", None),
-                                    getattr(self, "UNIT_STATUS", None))
+                                    getattr(self, "UNIT_STATUS", None), getattr(self, "TRIBE_INPUTS", None))
 
         # 1. Terrain Channel (1 channel: width x height)
         terrain_raw = np.asarray(board.get("terrain", []), dtype=np.int16)
@@ -6606,6 +6614,10 @@ class TribesGymWrapper(gym.Env):
         if layout.fog_scalar_end > layout.fog_scalar_start:
             features.extend(self._fog_memory_scalars(obs_dict.get("fogMemory")))
 
+        # 13. Combat tribe inputs only: one-hot of our game tribe id, then one of the opponent's.
+        if layout.tribe_scalar_end > layout.tribe_scalar_start:
+            features.extend(self._tribe_input_scalars(tribes_info, controlled_tribe))
+
         if len(features) != layout.expected_obs_dim:
             raise ObservationContractError(
                 f"Constructed observation vector length {len(features)} != expected {layout.expected_obs_dim}"
@@ -6613,6 +6625,16 @@ class TribesGymWrapper(gym.Env):
 
         return features.array()
     
+    @staticmethod
+    def _tribe_input_scalars(tribes_info, controlled_tribe):
+        """TRIBE_INPUTS_SCALARS: our tribe's one-hot over the 16 game tribe ids, then the opponent's (the first other
+        tribe in the observation: combat is 1v1). An unknown tribe is all zeros."""
+        tribes_info = tribes_info if isinstance(tribes_info, dict) else {}
+        own = game_tribe_of(tribes_info.get(str(controlled_tribe)))
+        others = sorted((k for k in tribes_info if str(k) != str(controlled_tribe)), key=lambda k: int(k))
+        opponent = game_tribe_of(tribes_info.get(others[0])) if others else None
+        return tribe_one_hot(own) + tribe_one_hot(opponent)
+
     # Engine turn statuses (core.Types.TURN_STATUS) under which an own unit can still move / attack this turn.
     UNIT_CAN_MOVE_STATUSES = frozenset({"FRESH"})
     UNIT_CAN_ATTACK_STATUSES = frozenset({"FRESH", "MOVED"})

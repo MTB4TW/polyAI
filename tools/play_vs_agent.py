@@ -230,11 +230,13 @@ def configure_environment(checkpoint_meta: Optional[dict], pool: str, rules: str
 
     rules, max_turns, max_legal = environment_settings(checkpoint_meta, rules, max_turns)
     from pol_env.Tribes.py.environment_contract import (
-        extra_actions_of_version, fog_memory_of_version, rules_off_of_version, unit_status_of_version)
+        extra_actions_of_version, fog_memory_of_version, rules_off_of_version, tribe_inputs_of_version,
+        unit_status_of_version)
     version = (checkpoint_meta or {}).get("phase1_environment_version")
     # Everything that changes what the checkpoint sees or may do follows the checkpoint (CHANGELOG 087, 090).
     fog_memory = bool(fog_memory_of_version(version)) if checkpoint_meta is not None else False
     unit_status = bool(unit_status_of_version(version)) if checkpoint_meta is not None else False
+    tribe_inputs = bool(tribe_inputs_of_version(version)) if checkpoint_meta is not None else False
     rules_off = sorted(rules_off_of_version(version)) if checkpoint_meta is not None else []
     extra_actions = list(extra_actions_of_version(version)) if checkpoint_meta is not None else []
     map_pool = os.environ.get("POLYVISION_COMBAT_POOL", "").strip() or "phase2_pool_1v1"
@@ -248,11 +250,12 @@ def configure_environment(checkpoint_meta: Optional[dict], pool: str, rules: str
         "POLYVISION_MAX_TURNS": str(max_turns), "POLYVISION_RULES": rules,
         "POLYVISION_FOG_MEMORY": "1" if fog_memory else "0", "POLYVISION_MAX_LEGAL_ACTIONS": str(max_legal),
         "POLYVISION_UNIT_STATUS": "1" if unit_status else "0",
+        "POLYVISION_TRIBE_INPUTS": "1" if tribe_inputs else "0",
         "POLYVISION_COMBAT_RULES_OFF": ",".join(rules_off), "POLYVISION_COMBAT_EXTRA_ACTIONS": ",".join(extra_actions),
     }
     os.environ.update(settings)
     return {"rules": rules, "max_turns": int(max_turns), "fog_memory": fog_memory, "max_legal_actions": int(max_legal),
-            "unit_status": unit_status, "wrapper_rules_off": rules_off, "extra_actions": extra_actions, "map_pool": map_pool}
+            "unit_status": unit_status, "tribe_inputs": tribe_inputs, "wrapper_rules_off": rules_off, "extra_actions": extra_actions, "map_pool": map_pool}
 
 
 def make_env(model_path: Optional[Path], pool: str, rules: str, max_turns: int, recorded: Optional[dict] = None):
@@ -267,13 +270,15 @@ def make_env(model_path: Optional[Path], pool: str, rules: str, max_turns: int, 
         os.environ["POLYVISION_MAX_LEGAL_ACTIONS"] = str(recorded.get("max_legal_actions", settings["max_legal_actions"]))
         # What the checkpoint saw and could do (CHANGELOG 087, 090): the human's legal actions depend on it too.
         os.environ["POLYVISION_UNIT_STATUS"] = "1" if recorded.get("unit_status") else "0"
+        os.environ["POLYVISION_TRIBE_INPUTS"] = "1" if recorded.get("tribe_inputs") else "0"
         os.environ["POLYVISION_COMBAT_RULES_OFF"] = ",".join(recorded.get("wrapper_rules_off") or [])
         os.environ["POLYVISION_COMBAT_EXTRA_ACTIONS"] = ",".join(recorded.get("extra_actions") or [])
         if "map_pool" in recorded:
             os.environ["POLYVISION_LEVEL_POOL_GLOB"] = os.environ["POLYVISION_LEVEL_POOL_GLOB"].replace(
                 settings["map_pool"], str(recorded["map_pool"]), 1)
         settings.update({k: recorded[k] for k in ("rules", "max_turns", "fog_memory", "max_legal_actions", "map_pool",
-                                                  "unit_status", "wrapper_rules_off", "extra_actions") if k in recorded})
+                                                  "unit_status", "tribe_inputs", "wrapper_rules_off", "extra_actions")
+                         if k in recorded})
     from pol_env.Tribes.py.register_env import TribesGymWrapper
     env = TribesGymWrapper()
     # As in the game, a unit pushed off a tile moves normally on its next turn (CHANGELOG 101). Records made before

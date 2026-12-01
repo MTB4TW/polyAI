@@ -84,6 +84,22 @@ def load_privileged_critic_for_init(critic: nn.Module, init_from: str, map_locat
         state = dict(state)
         state[stem] = grown
         print(f"[PRIVILEGED_CRITIC] init: input channels grown to {own[stem].shape[1]}; the new ones start at zero")
+    scalar = "scalar_backbone.0.weight"
+    if scalar in state and scalar in own and state[scalar].dim() == 2 and own[scalar].dim() == 2 \
+            and state[scalar].shape[0] == own[scalar].shape[0] and state[scalar].shape[1] < own[scalar].shape[1]:
+        # The run's observation appends scalars after the saved ones (POLYVISION_TRIBE_INPUTS=1 adds its one-hots at
+        # the very end): their weights start at zero, so V(s) is unchanged at first.
+        n = state[scalar].shape[1]
+        grown = torch.zeros_like(own[scalar])
+        grown[:, :n] = state[scalar]
+        state = dict(state)
+        state[scalar] = grown
+        for key in ("obs_normalizer.mean", "obs_normalizer.var"):
+            if key in state and key in own and state[key].dim() == 1 and state[key].shape[0] < own[key].shape[0]:
+                stat = own[key].clone()  # the new inputs keep their fresh statistics
+                stat[: state[key].shape[0]] = state[key]
+                state[key] = stat
+        print(f"[PRIVILEGED_CRITIC] init: scalar inputs grown from {n} to {own[scalar].shape[1]}; the new ones start at zero")
     bad = [f"{k}: saved {tuple(v.shape)} vs run {tuple(own[k].shape)}" for k, v in state.items()
            if k in own and hasattr(v, "shape") and tuple(v.shape) != tuple(own[k].shape)]
     if bad:

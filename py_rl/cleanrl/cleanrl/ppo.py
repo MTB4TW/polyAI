@@ -533,10 +533,12 @@ def _polybots_interface_from_init(args):
     stay whatever the environment says, as before."""
     if not args.init_from or str(os.environ.get("POLYVISION_ENGINE", "") or "").strip().lower() != "polybots":
         return None
-    from pol_env.Tribes.py.environment_contract import read_checkpoint_metadata
+    from pol_env.Tribes.py.environment_contract import TRIBE_INPUTS_ENV_VAR, read_checkpoint_metadata
     from pol_env.Tribes.py.polybots_env import use_checkpoint_interface
 
-    return use_checkpoint_interface(read_checkpoint_metadata(args.init_from), source="--init-from checkpoint")
+    # POLYVISION_TRIBE_INPUTS=1 may be added to a checkpoint without them (CHANGELOG 112: zero-weight inputs).
+    return use_checkpoint_interface(read_checkpoint_metadata(args.init_from), source="--init-from checkpoint",
+                                    growable=(TRIBE_INPUTS_ENV_VAR,))
 
 
 def _configure_polybots_engine(args):

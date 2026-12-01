@@ -16,6 +16,10 @@
 #                        snapshot: the fixed LEAGUE_GLOB opponents (default: INIT_FROM itself) and the newest
 #                        LEAGUE_MAX_SELF (16) of this run's own checkpoints, saved every SAVE_EVERY (2M) steps
 #   POLYBOTS_OPPONENT=rush POLYBOTS_SWAP_PROB=0.5 POLYBOTS_MAP=1
+#   LEARNER_TRIBES / OPPONENT_TRIBES  game tribe ids drawn per game (POLYVISION_POLYBOTS_LEARNER_TRIBES /
+#                        _OPPONENT_TRIBES; default 4 / 7,13,10), e.g. LEARNER_TRIBES=10 for Oumaji
+#   TRIBE_INPUTS=1       one-hots of our tribe and the opponent's in the observation (POLYVISION_TRIBE_INPUTS,
+#                        CHANGELOG 112); a warm start from a checkpoint without them grows its inputs at zero weight
 #   NUM_ENVS             default: CPU count - 2 (the trainer's main thread and learner thread need a core each);
 #                        three quarters of the CPUs on a machine without a GPU (the CPU learner needs the rest)
 #   MINIBATCH_SIZE=512   as in the 4M league run (16 envs x 128 steps / 4 minibatches)
@@ -46,6 +50,9 @@ export POLYVISION_LEVEL_POOL_GLOB="levels/phase2_pool_1v1/train/*.csv"
 export POLYVISION_POLYBOTS_OPPONENT="${POLYBOTS_OPPONENT:-rush}"
 export POLYVISION_POLYBOTS_SWAP_PROB="${POLYBOTS_SWAP_PROB:-0.5}"
 export POLYVISION_POLYBOTS_MAP="${POLYBOTS_MAP:-1}"
+export POLYVISION_TRIBE_INPUTS="${TRIBE_INPUTS:-${POLYVISION_TRIBE_INPUTS:-0}}"
+[ -n "${LEARNER_TRIBES:-}" ] && export POLYVISION_POLYBOTS_LEARNER_TRIBES="$LEARNER_TRIBES"
+[ -n "${OPPONENT_TRIBES:-}" ] && export POLYVISION_POLYBOTS_OPPONENT_TRIBES="$OPPONENT_TRIBES"
 export OMP_NUM_THREADS="1" MKL_NUM_THREADS="1" PYTHONUNBUFFERED="1"
 
 USER_NUM_ENVS="${NUM_ENVS:-}"  # before the env files below, which default NUM_ENVS to 16
@@ -114,7 +121,7 @@ TRACK_ARGS=()
 read -r -a EXTRA_ARGS <<< "${EXTRA_PPO_ARGS:-}"
 
 echo "[CLOUD] $(date -u +%FT%TZ) host=$(hostname) cpus=$NPROC envs=$NUM_ENVS minibatches=$NUM_MINIBATCHES"
-env | grep -E '^POLYVISION_(POLYBOTS|ENGINE|COMBAT_LEAGUE)' | sort
+env | grep -E '^POLYVISION_(POLYBOTS|ENGINE|COMBAT_LEAGUE|TRIBE_INPUTS)' | sort
 # exec: signals (SIGTERM from spot_watch.sh, launch.sh stop-now or benchmark.sh's timeout) reach ppo.py directly.
 exec python py_rl/cleanrl/cleanrl/ppo.py \
     --total-timesteps "$TOTAL_TIMESTEPS" \
