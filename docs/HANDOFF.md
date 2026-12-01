@@ -2,27 +2,21 @@
 
 This is for picking the work up in a new chat without the old context. It says what exists, where it is, what was
 learned, and what is open. Details and every number are in `docs/experiments.md` (newest first) and `CHANGELOG.md`
-(entries 085–093). Kevin's Claude agent did this work, on Farmshare under `kevlai`.
+(entries 085–091, 100, 101). Kevin's Claude agent did this work, on Farmshare under `kevlai`.
 
-## 1. The branch and PR stack
+## 1. Where the code is (updated 2026-12-01)
 
-All work is pushed. The stack is based on Devin's league branch, which is not on `main`, so the PRs must merge in
-order:
+The league stack is merged: #33 and #34 (and #37 inside #34) were merged on 2026-12-01 into
+`feat/combat-unit-status`, which is PR #32 against `main`. Devin's #38 (polybots-engine, the real rules) is on `main`
+and already contains most of it. So:
 
-| PR | Branch | Base | What |
+| PR | Branch | State | What |
 |---|---|---|---|
-| #32 | `feat/combat-unit-status` | `claude/combat-critic-init-96179a` (Devin) | HP / veteran / has-acted planes and attack-outcome action features (CHANGELOG 087) |
-| #33 | `exp/league-unitstatus-wikimaps` | #32 | Map pool versions + the wiki-parity pool (088), league opponents' village-capture fix (089), stop/resume and map-generation commits |
-| #34 | `feat/combat-optional-rules` | #33 | Optional wrapper rules and extra engine actions (090), road / Riding rewards (091), head-to-head fixes, every experiment record of the week |
-| #37 | `feat/play-current-models` | #34 | The play tool on this code (092, 093) and this file. **Top of the stack: check this out to have everything** |
-| #29 | `feat/play-vs-agent` | `main` | Earlier play tool on main; #37 supersedes it for the current checkpoints |
-| #30 | `feat/resumable-training` | `main` | Stop/resume (085) for main (also cherry-picked into #33) |
-| #31 | `fix/map-generation-wiki` | `main` | Map generator matched to the wiki (086) for main (also cherry-picked into #33) |
-| #28 | `feat/game-store` | `main` | Saved-game engine (older) |
-
-- Merge order for the stack: Devin's `claude/combat-critic-init-96179a`, then #32, #33, #34, #37.
-- CHANGELOG entry numbers in these branches (085–093) may collide with entries merged to `main` meanwhile. Renumber
-  on merge.
+| #32 | `feat/combat-unit-status` | open → `main` | Everything from this work: unit status (087), map pools (088), village-capture fix (089), optional rules and extra actions (090), road / Riding rewards (091), the play tool (100, 101) and this file |
+| #41 or later | `exp/sweep-final-records` | open → #32 | The sweep's final head-to-heads and this update |
+| #38 | `feat/polybots-engine-training` | merged | Training and evaluation on polybots-engine (real rules 124), PolyBot Arena adapter (095–098) |
+| #39, #40 | Devin's | open | polybots training speed; human-games parser |
+| #28–#31 | older | open | Game store, earlier play tool, stop/resume, wiki map generation: mostly superseded by #32 / #38; close or merge as Devin and Kevin decide |
 
 Local worktrees (Farmshare) are under `/home/users/kevlai/polyAI/.claude/worktrees/`:
 - `unitstatus`, `league-us`, `rules`, `play`, `resume`, `mapgen`.
@@ -91,7 +85,8 @@ logs:
    1e-4, entropy 0.02, city reward 2, and the no-rules final as init:
    - At 1.0M, none beat the unchanged control. The timeout penalty did not reduce timeouts.
    - LR 1e-4 and entropy 0.02 were worse.
-   - Final (2M) results: see `docs/experiments.md`, section "Overnight sweep … final".
+   - At 2M, none beat the riders final either (best: `sweep_norules_t13` 0.512 and LR 1e-4 0.509, both even); the
+     control fell to 0.456 and timeouts stayed at 42–52%. Table in `docs/experiments.md`, "Overnight sweep … final".
 
 **So the next lever is what the agent can do (economy, army mix, finishing a siege), not reward bonuses.** Ideas
 not yet tried:
@@ -149,23 +144,12 @@ nohup .venv/bin/python tools/play_vs_agent.py --player human1 --only-models \
 
 ## 7. Open threads
 
-- Merge the PR stack in order (§1) and renumber CHANGELOG entries.
-- The engine flag `GameState.pushedUnitsStartFresh` (093) is on only in the play tool. Making it the training
+- Merge #32 into `main` (§1). Before spending the Azure budget, run the review in `docs/azure-preflight-prompt.md`.
+- The engine flag `GameState.pushedUnitsStartFresh` (CHANGELOG 101) is on only in the play tool. Making it the training
   default is a rules revision (`polytopia_2_15` r3) that would invalidate current checkpoints. That is a decision to
   make.
 - The no-rules agents sometimes choose DECLARE_WAR, which is harmless but useless. Consider dropping DECLARE_WAR and
   SEND_STARS from `POLYVISION_COMBAT_EXTRA_ACTIONS`.
 - Timeouts / economy / army mix (§4) is the research question for the next runs.
-- **Unfinished at handoff (2026-11-22): the 8 final sweep head-to-heads** (SLURM jobs 2013326–2013333, names
-  `h2hf_sweep_*`, each sweep `*_final` vs the riders final, 480 games, queued on Priority). When `squeue -u kevlai`
-  no longer lists them:
-  1. Read each `rules/outputs/evaluations/20261122_sweep_*_final_vs_riders_final_wiki_h2h_diagnostic/` and report
-     W/T/L, score (timeout = ½) and margin per variant.
-  2. Add a section "Overnight sweep … final" to `docs/experiments.md` on `feat/combat-optional-rules` (rules
-     worktree), commit the eight evaluation folders, push.
-  3. Merge `origin/feat/combat-optional-rules` into this branch, replace the "Final (2M) results" line in §4.7 with
-     the result, push.
-  If a job failed, its log is in the rules worktree `logs/`; resubmit it with
-  `rules/runs/tools_scratch/submit_sweep_final_h2h.sh sweep_riders_control` (variants: `sweep_norules_t13`,
-  `sweep_riders_{control,t13,t14,t13_city2,t13_ent02,t13_lr1e4,t13_seed2}`). `runs/` is not in git, so this script
-  lives only on Farmshare.
+- PR #38 (Devin, merged to main 2026-12-01) adds training on polybots-engine (the real rules); see
+  `docs/polybots-engine.md`. Decide Tribes vs polybots before buying more compute.
