@@ -2,6 +2,35 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Polybots_Training_Speed-099] - (2026-11-30)
+
+### Scope (no change to what a checkpoint sees or does; no version moves)
+- polybots-engine env step 1.61 → 0.93 ms on the Mac (620 → 1,090 steps/s per env; 8 envs through the vector env
+  1,805 → 2,666 steps/s). The engine is about 2% of a step; the time is Python translation and encoding.
+  docs/polybots-engine.md "Speed" has the profile, the scaling, a Farmshare projection and what would need Rust.
+- `tools/arena_bot.translate`: board-wide work in numpy (units and cities still visited in x-major order, so the
+  dicts are built in the same order), move rows as Python ints, a per-turn `planes()` cache, and `with_moves=False`
+  for the privileged view. New helpers `planes`, `city_grid_mask`, `tile_index_grid`.
+- `polybots_env`: the combat state is built once per step for both unit-id numberings (`combat_states_from_views`;
+  `combat_state_from_views` keeps its signature), `_side_records` uses numpy masks, the privileged input skips the
+  legal actions, and `WrapperEncoder.encode` takes the legal slots from the legal ids (`legal_slot_tensors`)
+  instead of scanning the 93,454-entry mask.
+- `register_env.TribesGymWrapper._dict_to_array` (shared with Tribes and Phase 1): the vector is gathered as numpy
+  chunks (`_ObservationChunks`, same float64-then-float32 rounding as the list conversion) and the territory and
+  building planes are filled per city id / building kind. Same values bit for bit, same errors.
+- New tools: `tools/profile_polybots.py` (per-bucket profile of one env), `tools/bench_polybots_vector.py` (env-only
+  throughput through `AsyncVectorEnv`), `tools/polybots_golden.py` (golden traces of the env).
+- End-to-end training on the Mac is unchanged at ~196 SPS (8 envs): the CPU PPO update is 60–70% of the time.
+
+### Validation
+- `tools/tests/test_polybots_speed.py`: golden traces recorded before the change (697 steps on the real engine,
+  default and riders interfaces; digests of observation, reward, flags, every info entry, the translated dict,
+  legal actions and combat state) match after it; `legal_slot_tensors` equals `_build_legal_slot_tensors`;
+  `_ObservationChunks` equals the list conversion; opt-in speed benchmark (0.92 ms per step, bound 1.3 ms).
+- `_dict_to_array` against its previous version on real Tribes games: 1,339 Phase 1 and 1,157 combat observations
+  identical. `tools/run_core_ci_checks.py` passes; `test_polybots_env`, `test_arena_bot`, `test_evaluate_polybots`
+  pass (84 tests, Java tests on).
+
 ## [Tools-Play_Fixes_Pushed_Units_And_Level_Up-101] - (2026-11-20)
 
 ### Fixes from human games
