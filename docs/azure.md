@@ -191,6 +191,82 @@ az group delete --name polyai-rg --yes
 - Speed: `--async-update --trim-legal-padding --shm-privileged-obs`, fp32 update (`PRECISION=fp16` if the
   benchmark shows the learner is the limit), envs = CPUs − 2.
 
+## Run 2: against kevinz917's champion (CPU VM, 2026-12-01)
+
+Bardur trains against kevinz917's frozen raw champion on their engine (docs/kevinz-bot.md), starting from run 1's
+final checkpoint, with that checkpoint as a fixed league opponent. The recipe is
+`cluster/cloud/recipes/kevinz_champion.env`:
+- 75% of the games are against the champion, with no search (`LEAGUE_SCRIPTED`).
+- The rest are league snapshots: run 1's final and the run's own checkpoints.
+- There are no rush games.
+- Seats are swapped half the time, on 11×11 Drylands.
+
+**Setup on the VM** (once, about 10 minutes under `nice` beside another run; their code and weights stay on the VM):
+
+```bash
+git clone https://github.com/kevinz917/superhuman-polytopia-bot.git ~/kevinz-bot/src
+git -C ~/kevinz-bot/src checkout 03b8dd2680e2fbff716e1a14d9857e951b87f0ea
+cd ~/kevinz-bot && python3.12 -m venv .venv && .venv/bin/pip install "jax==0.11.2" "numpy>=2.1" "zstandard>=0.23" "maturin>=1.7,<2"
+(cd src/engine-rs && CARGO_BUILD_JOBS=2 nice -n 19 ../../.venv/bin/maturin build --release -i ../../.venv/bin/python -o ../../wheels)
+.venv/bin/pip install --no-deps wheels/polytopia_engine_rs-*.whl && .venv/bin/pip install --no-deps -e src
+~/polyAI/.venv/bin/pip install --no-deps ~/kevinz-bot/wheels/polytopia_engine_rs-*.whl
+```
+
+Check it with `KEVINZ_RUN_SERVER_TESTS=1 KEVINZ_BOT_SRC=~/kevinz-bot/src KEVINZ_BOT_PYTHON=~/kevinz-bot/.venv/bin/python
+.venv/bin/python -m unittest tools.tests.test_kevinz_bot` (8 tests).
+
+**Launch**, after run 1's `finish.sh` has written `~/polyai-run.done`. Check out this branch in `~/polyAI` first
+(its `git status` must show only the `train.sh` edit and `recipes/`):
+
+```bash
+RUN1=$(ls runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__*/polybots_az_cpu_oumaji_s1.cleanrl_model)
+EXP_NAME=kevinz_az_cpu_champion_s1 TOTAL_TIMESTEPS=1944576 INIT_FROM="$RUN1" LEAGUE_GLOB="$RUN1" \
+    CRITIC_WARMUP=50000 POLYBOTS_OPPONENT=kevinz:champion SAVE_EVERY=1000000 NUM_ENVS=6 SEED=1 WANDB_UPLOAD=1 \
+    AUTO_DEALLOCATE=0 RECIPE=cluster/cloud/recipes/kevinz_champion.env \
+    BUDGET_USD=5 PRICE_PER_HOUR=0.322 BENCH_SPS=45 bash cluster/cloud/launch.sh start
+```
+
+**Why these settings:**
+- The critic warm-up is short (50k steps with the policy frozen) because run 1's privileged critic is kept. Their
+  engine's win condition (taking the last city, not the capital) changes the value scale, so the critic gets time
+  to adjust before the policy moves.
+- `train.sh` sets `--old-logprob-recompute-tol 1e-3` by default.
+- `launch.sh` saves only the variables it lists. The engine module, the tribes, their clone and venv, and the
+  champion's share are therefore set in the recipe.
+
+**Evaluation.** `finish.sh` evaluates on polybots-engine (rush, heuristic, random, and the starting checkpoint).
+Against the champion, evaluate by hand on their engine (a kevinz diagnostic). Pair it with the same evaluation of
+run 1's final:
+
+```bash
+export KEVINZ_BOT_SRC=~/kevinz-bot/src KEVINZ_BOT_PYTHON=~/kevinz-bot/.venv/bin/python
+python tools/evaluate_polybots.py --engine kevinz --model-path "$RUN1" --opponents kevinz:champion rush \
+    --seeds 50 --max-turns 20 --max-rounds 60 --eval-id kevinz_diag_polybots_az_cpu_oumaji_s1
+python tools/evaluate_polybots.py --engine kevinz --model-path runs/PolybotsCombat-v0__kevinz_az_cpu_champion_s1__1__*/kevinz_az_cpu_champion_s1.cleanrl_model \
+    --opponents kevinz:champion rush --seeds 50 --max-turns 20 --max-rounds 60 \
+    --eval-id kevinz_diag_kevinz_az_cpu_champion_s1 --baseline outputs/evaluations/kevinz_diag_polybots_az_cpu_oumaji_s1
+```
+
+**Smoke test** (2026-12-01, on the VM beside run 1, everything at `nice -n 19`):
+- Init: `runs/init/d332k_sp` with its version relabelled to polybots-engine, as run 1's final will be. This
+  tested the cross-engine init and the same checkpoint as a league snapshot (loaded, not rejected).
+- 9,216 steps, then a resume to 12,288: both exited 0. The resume started from the saved `.resume.pt`. Checkpoints
+  were saved every 3,072 steps.
+- The final checkpoint reloaded and played the champion: 4 games, 0 wins, 1 loss, 3 timeouts (a smoke check,
+  not a result).
+- In the last 100 games, 16% were league snapshots (expected 25%; small sample) and the rest the champion.
+- Six champion servers, one per env worker, use about 0.4 GB each. The VM had 9 GB available with both runs
+  going.
+- Speed while sharing the CPU with run 1: 15–22 SPS, with about 2.9 of the 8 cores. Rollout was 42–50 s and
+  update 35–41 s per 768 steps. Run 1 slowed from 152 to about 130 SPS meanwhile.
+- **Alone on the VM, the estimate is about 45 SPS. This is not measured.** It matches the 55 SPS of the 6-env
+  exploiter on the Mac. `TOTAL_TIMESTEPS=1944576` (2,532 iterations) is 12 h at 45 SPS, and the budget guard
+  stops the run at $4.50 (about 14 h). Check the `SPS:` line in `logs/kevinz_az_cpu_champion_s1.log` after
+  30 minutes. If it is far from 45, `launch.sh stop`, then restart with `TOTAL_TIMESTEPS` = SPS × 43,200 (the
+  resume keeps the steps already done).
+- With `SAVE_EVERY=1000000`, the run saves only one or two snapshots of its own, so its league is mostly run 1's
+  final.
+
 ## The speed options (ppo.py)
 
 | flag | what it does | changes the numbers? |

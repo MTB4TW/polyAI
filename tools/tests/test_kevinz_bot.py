@@ -41,6 +41,22 @@ class PureTest(unittest.TestCase):
                          {"bot": "champion", "search": "studio", "lanes": 8, "replies": 16})
         self.assertEqual(parse_spec("hero-1v1:sample")["sample"], True)
 
+    def test_league_leaves_the_champion_to_the_env(self):
+        # The league's scripted opponents are Tribes Java agents (polyfish); the polybots env plays kevinz:BOT itself.
+        from pol_env.Tribes.py import combat_selfplay as S
+        from pol_env.Tribes.py import polybots_env as pe
+
+        given = {"POLYVISION_COMBAT_LEAGUE_SCRIPTED": "kevinz:champion",
+                 "POLYVISION_COMBAT_LEAGUE_SCRIPTED_PROB": "0.75", "POLYVISION_COMBAT_LEAGUE_SIMPLE_PROB": "0"}
+        with self.assertRaises(ValueError):
+            S.CombatLeague(dict(given))
+        league = S.CombatLeague(pe.league_environ(given))
+        self.assertIsNone(league.scripted)
+        self.assertEqual(league.simple_prob, 0.0)
+        self.assertEqual(given["POLYVISION_COMBAT_LEAGUE_SCRIPTED"], "kevinz:champion")  # the env still reads it
+        polyfish = dict(given, POLYVISION_COMBAT_LEAGUE_SCRIPTED="polyfish")
+        self.assertEqual(pe.league_environ(polyfish), polyfish)
+
 
 @unittest.skipUnless(HAVE_ENGINE, "their engine is not installed (docs/kevinz-bot.md)")
 class EngineTest(unittest.TestCase):

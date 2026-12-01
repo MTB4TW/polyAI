@@ -1053,6 +1053,16 @@ LEAGUE_SCRIPTED_ENV_VAR = "POLYVISION_COMBAT_LEAGUE_SCRIPTED"
 LEAGUE_SCRIPTED_PROB_ENV_VAR = "POLYVISION_COMBAT_LEAGUE_SCRIPTED_PROB"
 
 
+def league_environ(environ=None) -> dict:
+    """The settings for the league (combat_selfplay.CombatLeague) of a polybots env. A kevinz917 bot in
+    POLYVISION_COMBAT_LEAGUE_SCRIPTED is played by the env itself, not by the league, whose scripted opponents are
+    Tribes Java agents (polyfish, which it would refuse the kevinz spec for): the league does not see it."""
+    environ = dict(os.environ if environ is None else environ)
+    if str(environ.get(LEAGUE_SCRIPTED_ENV_VAR, "") or "").strip().startswith(KEVINZ_PREFIX):
+        environ.pop(LEAGUE_SCRIPTED_ENV_VAR)
+    return environ
+
+
 def make_kevinz_seat(spec: str, ef, size: int, max_rounds: int = 200):
     """One of kevinz917's bots (`kevinz:champion`, `kevinz:champion+search`, ...) on its own policy server. Their
     policy plays their engine's actions, so the engine must be tools.kevinz_bot.engine."""
@@ -1118,7 +1128,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         if league is None and engine is None and str(os.environ.get("POLYVISION_COMBAT_LEAGUE", "0")).strip() in ("1", "true"):
             from pol_env.Tribes.py.combat_selfplay import CombatLeague
 
-            league = CombatLeague(loader=lambda path, _w: load_snapshot(path, self.encoder))
+            league = CombatLeague(environ=league_environ(), loader=lambda path, _w: load_snapshot(path, self.encoder))
         if league is not None and getattr(league, "scripted", None) is not None:
             # POLYVISION_COMBAT_LEAGUE_SCRIPTED names a Tribes Java opponent (PythonEnv.setOpponentAgent).
             raise ValueError("POLYVISION_COMBAT_LEAGUE_SCRIPTED is a Tribes-engine opponent; "
