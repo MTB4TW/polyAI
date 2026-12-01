@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented in this file.
 
-## [Phase2-Kevinz_Bot_Opponent-099] - (2026-11-30)
+## [Phase2-Kevinz_Bot_Opponent-106] - (2026-11-30)
 
 ### Scope (combat only, opt-in: `--engine kevinz` / `POLYVISION_POLYBOTS_ENGINE_MODULE=tools.kevinz_bot.engine`)
 - New `tools/kevinz_bot/`. It plays kevinz917/superhuman-polytopia-bot's bots (Apache-2.0: champion, hero-1v1,
