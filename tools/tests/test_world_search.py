@@ -216,6 +216,26 @@ class WorldSearchTests(unittest.TestCase):
         self.assertTrue(math.isfinite(sum(c.values())))
 
 
+@unittest.skipUnless(HAVE_PATCHED_ENGINE, "needs engine_fast with Batch.import_state (tools/engine_patches)")
+class StructuredCandidateTests(unittest.TestCase):
+    def test_research_and_spend_openings(self):
+        ef = pe.import_engine()
+        g = sp.RecordingGame(pe.make_batch(ef, 11), ef)
+        g.reset(3, [10, 4])
+        rng = np.random.default_rng(0)
+        turn = g.turn()
+        kinds = pe.move_kinds(turn)
+        research = [i for i, k in enumerate(kinds) if k == "Research"]
+        self.assertTrue(research)
+        firsts = {sp.StructuredSeat(_RandomSeat(rng), "research", j).move(turn, 0) for j in range(len(research))}
+        self.assertEqual(firsts, set(research) & firsts)
+        self.assertGreater(len(firsts), 1, "different j open with different techs")
+        seat = sp.StructuredSeat(_RandomSeat(rng), "spend", 0)
+        first = seat.move(turn, 0)
+        if "Train" in kinds:
+            self.assertEqual(kinds[first], "Train")
+
+
 class _NoOtherViews:
     """A batch whose other_views (the other seat's view: the hidden state) raises."""
 
