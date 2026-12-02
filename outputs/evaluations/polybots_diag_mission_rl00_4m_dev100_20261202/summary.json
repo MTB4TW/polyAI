@@ -1,0 +1,52 @@
+{
+  "by_opponent": {
+    "champion_polybots": {
+      "games": 200,
+      "loss_rate": 0.855,
+      "mean_decisions": 304.465,
+      "mean_learner_turns": 14.54,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.115,
+      "win_rate": 0.03,
+      "win_rate_seat1": 0.04,
+      "win_rate_seat2": 0.02
+    },
+    "champion_polybots:sample": {
+      "games": 200,
+      "loss_rate": 0.335,
+      "mean_decisions": 395.395,
+      "mean_learner_turns": 17.65,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.565,
+      "win_rate": 0.1,
+      "win_rate_seat1": 0.13,
+      "win_rate_seat2": 0.07
+    },
+    "rush": {
+      "games": 200,
+      "loss_rate": 0.025,
+      "mean_decisions": 168.0,
+      "mean_learner_turns": 12.09,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.05,
+      "win_rate": 0.925,
+      "win_rate_seat1": 0.93,
+      "win_rate_seat2": 0.92
+    },
+    "snapshot:/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model": {
+      "games": 200,
+      "loss_rate": 0.29,
+      "mean_decisions": 269.005,
+      "mean_learner_turns": 14.37,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.255,
+      "win_rate": 0.455,
+      "win_rate_seat1": 0.45,
+      "win_rate_seat2": 0.46
+    }
+  },
+  "finished": "2026-12-02T21:28:18.959943+00:00",
+  "games": 800,
+  "label": "polybots diagnostic (not canonical)",
+  "schema_version": "polybots_eval_v1"
+}
