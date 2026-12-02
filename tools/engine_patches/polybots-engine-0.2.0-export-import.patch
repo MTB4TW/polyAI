@@ -1,0 +1,61 @@
+--- a/batch/src/lib.rs
++++ b/batch/src/lib.rs
+@@ -311,8 +311,33 @@
+             slot.refresh(t)
+         });
+         Ok(loaded)
++    }
++
++    /// The slot's whole game as the engine's own JSON checkpoint (`Game::export`), hidden parts
++    /// included. (PolyAI patch: for what-if worlds built by the caller, never for a live game's
++    /// decisions.)
++    pub fn export_state(&self, slot: usize) -> Result<String, String> {
++        let slot = self.slots.get(slot).ok_or("slot out of range")?;
++        let game = slot.game.as_ref().ok_or("the slot holds no game")?;
++        serde_json::to_string(&game.export()).map_err(|e| e.to_string())
+     }
+ 
++    /// Put a game given as the engine's JSON checkpoint (`Game::import`) in a slot, played for
++    /// every seat as after `reset`. A checkpoint the engine does not take refuses the slot.
++    /// (PolyAI patch: the caller builds the checkpoint, e.g. a world sampled from one player's view.)
++    pub fn import_state(&mut self, slot: usize, checkpoint: &str) -> Result<(), String> {
++        let value: serde_json::Value = serde_json::from_str(checkpoint).map_err(|e| e.to_string())?;
++        let t = &self.tables;
++        let slot = self.slots.get_mut(slot).ok_or("slot out of range")?;
++        slot.guarded(|slot| {
++            slot.seat = None;
++            slot.reason.clear();
++            slot.game = Some(Game::import(&value)?);
++            slot.refresh(t)
++        });
++        Ok(())
++    }
++
+     /// Empty a slot.
+     pub fn clear(&mut self, slot: usize) {
+         if let Some(slot) = self.slots.get_mut(slot) {
+--- a/python/src/lib.rs
++++ b/python/src/lib.rs
+@@ -708,6 +708,22 @@
+             return Err(refuse(format!("the game's board is not {size} by {size}")));
+         }
+         Ok((loaded.seat, loaded.commands))
++    }
++
++    /// The slot's game as the engine's JSON checkpoint text (hidden parts included). cpu backend
++    /// only. (PolyAI patch.)
++    fn export_state(&self, slot: usize) -> PyResult<String> {
++        self.cpu("export_state")?.export_state(slot).map_err(refuse)
++    }
++
++    /// Put a game given as JSON checkpoint text in a slot, played for every seat (as `reset`).
++    /// A refused checkpoint leaves the slot refused (status 4, `reason`). cpu backend only.
++    /// (PolyAI patch.)
++    fn import_state(&mut self, slot: usize, checkpoint: &str) -> PyResult<()> {
++        if checkpoint.len() > 16 << 20 {
++            return Err(refuse("the checkpoint is over 16 MiB".into()));
++        }
++        self.cpu_mut("import_state")?.import_state(slot, checkpoint).map_err(refuse)
+     }
+ 
+     /// The legal move `index` of a loaded slot as the command to send: the rules version, then

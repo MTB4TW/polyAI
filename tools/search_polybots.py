@@ -21,6 +21,11 @@ ORACLE: the forks run on the true game state and the privileged critic sees the 
 hidden information (what lies under the fog, the opponent's units). Its results are an upper bound for what a fair
 search could gain, a diagnostic only, and never a result for the arena.
 
+With --worlds N the forks are instead N worlds sampled from our own view (tools/world_sampler.py; needs the engine
+patch in tools/engine_patches/): no hidden information takes part, and the search reads the real game only through
+world_sampler.OwnView. Each candidate is played in every world (its moves looked up by descriptor) and scored by the
+mean over the worlds; the chosen plan is dropped and the turn planned again when the real game departs from it.
+
     python tools/search_polybots.py --model-path X.cleanrl_model --learner-tribe oumaji \
         --opponents champion_polybots rush --seeds 50 --k 8 --baseline outputs/evaluations/<plain eval>
 """
@@ -65,13 +70,29 @@ class TurnSearchSeat:
     """Our checkpoint with a best-of-K turn search (see the module docstring). Plays through `move_game(game)`."""
 
     def __init__(self, snap, encoder, critic, reward_weights, horizon, ef, size, rules_path, k, check_replay=True,
-                 reply=False, max_turns=None, fog_critic=None, reply_model="exact", writer=None):
+                 reply=False, max_turns=None, fog_critic=None, reply_model="exact", writer=None, worlds=0,
+                 max_replans=8):
         import torch
 
         self.snap, self.encoder, self.critic = snap, encoder, critic
         self.reward = pe.CombatReward(reward_weights, horizon)
         self.ef, self.size, self.k = ef, int(size), int(k)
-        self.sim = pe.make_batch(ef, size, games=self.k, rules=rules_path)
+        # --worlds N: candidates are played in N worlds sampled from our own view (tools/world_sampler.py) instead
+        # of forks of the true game; the search then reads the real game only through world_sampler.OwnView.
+        self.worlds = int(worlds or 0)
+        if self.worlds:
+            from tools import world_sampler as ws
+
+            if reply and reply_model != "champion":
+                raise ValueError("--worlds needs --reply-model champion (the exact model reads the opponent's memory)")
+            if writer is not None:
+                raise ValueError("--record reads the true state; it is not available with --worlds")
+            self.sampler = ws.WorldSampler(ef, size, rules_path)
+            self.memory = ws.ViewMemory()
+            self.win_value = float(reward_weights.get("win", 30.0))
+            self.loss_value = float(reward_weights.get("loss", -10.0))
+        self.max_replans = int(max_replans)
+        self.sim = pe.make_batch(ef, size, games=self.k * max(1, self.worlds), rules=rules_path)
         self.check_replay = bool(check_replay)
         self.reply = bool(reply)  # score after the opponent's reply (needs `self.opponent`, a ChampionSeat)
         self.max_turns = max_turns
@@ -93,16 +114,35 @@ class TurnSearchSeat:
                        "lost_in_reply": 0, "replied": 0,
                        "reply_checked": 0, "reply_matched": 0, "plan_reveals": 0, "revealed_tiles": 0,
                        "reply_unit_moves": 0, "reply_hidden_unit_moves": 0}
+        if self.worlds:
+            self.counts.update({"plans": 0, "replans_view": 0, "replans_missing": 0, "unplanned_moves": 0,
+                                "world_view_mismatch": 0, "world_move_mismatch": 0, "world_refused": 0,
+                                "world_replay_skipped": 0, "world_hidden_units": 0})
         self.timing = {"replay": 0.0, "rollout": 0.0, "score": 0.0, "reply": 0.0}
+        self.just_planned = False
+        self.last_worlds = []
 
     def reset(self, seed=0):
         self.queue, self.queue_kinds, self.queue_records = [], [], []
         self.expected = None  # (history length, the moves we expect next: our plan, then the predicted reply)
         self.snap.reseed(int(seed))
+        if self.worlds:
+            from tools import world_sampler as ws
+
+            self.memory = ws.ViewMemory()
+            self.world_rng = np.random.default_rng(int(seed) * 7919 + 17)
+            self.queue_views = []  # our view in the world after each queued move (None after EndTurn)
+            self.check_view = None  # what our view should be now, if the plan held
+            self.replans_this_turn, self.plan_turn = 0, None
 
     # --- the real game ---------------------------------------------------------------------------------------
 
     def move_game(self, game) -> int:
+        self.just_planned = False
+        if self.worlds:
+            from tools.world_sampler import OwnView
+
+            return self._move_worlds(OwnView(game))
         if not self.queue:
             self._plan(game)
         index, kind = self.queue.pop(0), self.queue_kinds.pop(0)
@@ -142,6 +182,10 @@ class TurnSearchSeat:
                 raise RuntimeError("replay is not deterministic: the fork differs from the game")
         self.timing["replay"] += time.perf_counter() - t0
         return forks
+
+    def _candidate_seat(self, k):
+        """The policy that plays candidate k: argmax for k == 0, sampled otherwise."""
+        return pe.PolicySeat(self.encoder.copy(), self._act(k == 0))
 
     def _act(self, deterministic):
         def act(vec, ids, valid, feats):
@@ -245,7 +289,7 @@ class TurnSearchSeat:
         t0 = time.perf_counter()
         candidates = []
         for k, fork in enumerate(forks):
-            seat = pe.PolicySeat(self.encoder.copy(), self._act(k == 0))
+            seat = self._candidate_seat(k)
             moves, kinds, records, score = [], [], [], None
             for _ in range(ab.MAX_DECISIONS_PER_TURN + 1):
                 if not fork.playing() or fork.mover() != me:
@@ -297,6 +341,161 @@ class TurnSearchSeat:
         self.counts["reply_unit_moves"] += int(getattr(chosen, "reply_unit_moves", 0))
         self.counts["reply_hidden_unit_moves"] += int(getattr(chosen, "reply_hidden_unit_moves", 0))
 
+    # --- sampled worlds (--worlds N) -----------------------------------------------------------------------------
+    #
+    # The real game is reached only through `view` (world_sampler.OwnView). A plan is a list of move descriptors
+    # (kind, source, target, option, opponent), played on the real game by looking each one up among the real legal
+    # moves. After each planned move our real view must equal our view in the world the plan came from; if it does
+    # not (a move into the clouds found something else, a hidden unit blocked a path) or the next move is not legal,
+    # the rest of the plan is dropped and the turn is planned again from the new position with fresh worlds (at most
+    # `max_replans` times a turn; after that the policy's argmax plays the rest of the turn).
+
+    def _move_worlds(self, view) -> int:
+        from tools.world_sampler import view_differences
+
+        turn = view.turn()
+        me = view.mover()
+        self.memory.observe(turn)
+        game_turn = int(turn.scalars[list(turn.names["scalar_fields"]).index("turn")])
+        if game_turn != self.plan_turn:
+            self.plan_turn, self.replans_this_turn = game_turn, 0
+            self.queue, self.queue_views, self.check_view = [], [], None
+        if self.check_view is not None and self.queue:
+            if view_differences(turn, self.check_view):
+                self.counts["replans_view"] += 1
+                self.queue, self.queue_views = [], []
+        self.check_view = None
+        index = None
+        while index is None:
+            if not self.queue:
+                if self.replans_this_turn > self.max_replans:
+                    self.counts["unplanned_moves"] += 1
+                    index = self._candidate_seat(0).move(turn, view.turns_ended[me])
+                    break
+                self.counts["turns"] += int(self.replans_this_turn == 0)
+                self._plan_worlds(view)
+                self.replans_this_turn += 1
+            desc = self.queue.pop(0)
+            expect = self.queue_views.pop(0)
+            index = _find_move(turn, desc)
+            if index is None:
+                self.counts["replans_missing"] += 1
+                self.queue, self.queue_views = [], []
+                continue
+            self.check_view = expect
+        self.memory.played(turn, index)
+        return int(index)
+
+    def _world_forks(self, view, worlds):
+        """K forks per world (slot k * N + w holds world w), each an EngineGame on the world."""
+        from tools.world_sampler import view_differences
+
+        t0 = time.perf_counter()
+        n = self.worlds
+        real = view.turn()
+        forks = [None] * (self.k * n)
+        for w, world in enumerate(worlds):
+            for k in range(self.k):
+                self.sim.import_state(k * n + w, world.checkpoint)
+        for slot in range(self.k * n):
+            f = pe.EngineGame(self.sim, self.ef, slot)
+            f.seats = list(view.seats)
+            f.kills, f.turns_ended = view.kills, view.turns_ended
+            f.decisions = 0
+            forks[slot] = f
+        for w in range(n):
+            f = forks[w]
+            if not f.playing():
+                self.counts["world_refused"] += 1
+                raise RuntimeError(f"a sampled world was refused: {f.reason()}")
+            ft = f.turn()
+            self.counts["world_view_mismatch"] += int(bool(view_differences(real, ft)))
+            self.counts["world_move_mismatch"] += int(not np.array_equal(np.asarray(real.moves)[:, :5],
+                                                                         np.asarray(ft.moves)[:, :5]))
+        self.timing["replay"] += time.perf_counter() - t0
+        return forks
+
+    def _plan_worlds(self, view):
+        me = view.mover()
+        n = self.worlds
+        worlds = [self.sampler.sample(view, self.memory, self.world_rng) for _ in range(n)]
+        self.last_worlds = worlds
+        self.counts["world_hidden_units"] += sum(len(w.hidden_units) for w in worlds)
+        forks = self._world_forks(view, worlds)
+        t0 = time.perf_counter()
+        timed0 = self.timing["reply"] + self.timing["score"]  # timed on their own, taken out of the rollout below
+        candidates = []
+        for k in range(self.k):
+            home = k % n
+            fork = forks[k * n + home]
+            seat = self._candidate_seat(k)
+            descs, views, kinds = [], [], []
+            for _ in range(ab.MAX_DECISIONS_PER_TURN + 1):
+                if not fork.playing() or fork.mover() != me:
+                    break
+                turn = fork.turn()
+                if len(descs) >= ab.MAX_DECISIONS_PER_TURN:
+                    index = pe.end_turn_index(turn)
+                else:
+                    index = seat.move(turn, fork.turns_ended[me])
+                kind = fork.kind(index)
+                descs.append(tuple(int(x) for x in np.asarray(turn.moves)[index][:5]))
+                kinds.append(kind)
+                if kind == "EndTurn" and not self.reply:
+                    break  # scored below, before the turn passes
+                fork.play(index)
+                views.append(None if kind == "EndTurn" or not fork.playing() or fork.mover() != me
+                             else fork.turn())
+                if kind == "EndTurn":
+                    break
+            # the other worlds: the same moves, each looked up among that world's legal moves (skipped if absent)
+            for w in range(n):
+                if w == home:
+                    continue
+                f = forks[k * n + w]
+                for desc, kind in zip(descs, kinds):
+                    if not f.playing() or f.mover() != me:
+                        break
+                    if kind == "EndTurn" and not self.reply:
+                        break
+                    index = _find_move(f.turn(), desc)
+                    if index is None:
+                        self.counts["world_replay_skipped"] += 1
+                        continue
+                    f.play(index)
+                if self.reply and f.playing() and f.mover() == me:
+                    f.play(pe.end_turn_index(f.turn()))
+            scores = [self._world_value(forks[k * n + w], me) for w in range(n)]
+            candidates.append((float(np.mean(scores)), k, descs, kinds, views, scores))
+        self.timing["rollout"] += time.perf_counter() - t0 - (self.timing["reply"] + self.timing["score"] - timed0)
+        best = max(candidates, key=lambda c: (c[0], -c[1]))
+        self.queue = list(best[2])
+        self.queue_views = list(best[4]) + [None] * (len(best[2]) - len(best[4]))
+        self.just_planned = True
+        self.counts["plans"] += 1
+        self.counts["searched_moves"] += len(best[2])
+        self.counts["chose_sampled"] += int(best[1] != 0)
+        self.counts["won_in_search"] += sum(int(v == self.win_value) for v in best[5])
+        self.counts["lost_in_reply"] += sum(int(v == self.loss_value) for v in best[5])
+        home = forks[best[1] * n + best[1] % n]
+        self.counts["reply_unit_moves"] += int(getattr(home, "reply_unit_moves", 0))
+        self.counts["reply_hidden_unit_moves"] += int(getattr(home, "reply_hidden_unit_moves", 0))
+
+    def _world_value(self, fork, me) -> float:
+        """One world's score for a candidate: the outcome reward if the game ended (in our turn or the reply),
+        else the critic after the reply (with --reply) or at the end of our moves."""
+        if fork.status == pe.STATUS_ENDED:
+            return self.win_value if fork.winner() == me else self.loss_value
+        if not fork.playing():
+            return self.loss_value  # stopped inside the turn: behind every scored candidate
+        if self.reply and fork.mover() != me:
+            v = self._play_reply(fork, me)
+            if v == math.inf:
+                return self.win_value
+            if v == -math.inf:
+                return self.loss_value
+            return v
+        return self._score(fork)
 
 class SearchDataWriter:
     """The search's chosen moves as tools/kevinz_distill shards (one-hot teacher over our legal slots, the outcome,
@@ -359,6 +558,15 @@ class SearchDataWriter:
         self.rows = []
 
 
+def _find_move(turn, desc):
+    """The index of the legal move whose (kind, source, target, option, opponent) is `desc`, or None."""
+    moves = np.asarray(turn.moves)
+    if not len(moves):
+        return None
+    hit = np.flatnonzero((moves[:, :5] == np.asarray(desc)).all(axis=1))
+    return int(hit[0]) if len(hit) else None
+
+
 def _planes(turn, name):
     names = list(turn.names["tile_planes"])
     return np.asarray(turn.tiles)[names.index(name)]
@@ -389,9 +597,80 @@ def load_critic(model_path: Path, obs_dim: int):
     return critic
 
 
+class WorldDiagnostics:
+    """How good the sampled worlds were, against the true state: for the record only. It wraps the search seat
+    for `play_game`, reads the true game after each plan (the search itself never sees these numbers), and
+    reports its counters with the search's.
+
+    diag_hidden_true / diag_hidden_near: per world, the true enemy units on tiles we have not explored, and how
+    many of them have a sampled enemy unit within one tile; diag_guess / diag_guess_near: the sampled hidden units,
+    and how many of them have a true hidden enemy unit within one tile; diag_capital_guesses / _exact / _near: worlds
+    whose enemy capital was a guess (we had not seen it), and those that put it on (within one tile of) the true one;
+    diag_star_error / diag_star_worlds: summed absolute error of the enemy's stars."""
+
+    KEYS = ("diag_plans", "diag_hidden_true", "diag_hidden_near", "diag_guess", "diag_guess_near",
+            "diag_capital_guesses", "diag_capital_exact", "diag_capital_near", "diag_star_error", "diag_star_worlds")
+
+    def __init__(self, seat):
+        self.seat = seat
+        self.diag = {k: 0 for k in self.KEYS}
+
+    def reset(self, seed=0):
+        self.seat.reset(seed)
+
+    @property
+    def counts(self):
+        return {**self.seat.counts, **self.diag}
+
+    @counts.setter
+    def counts(self, value):
+        self.seat.counts = {k: v for k, v in value.items() if k not in self.KEYS}
+        self.diag = {k: 0 for k in self.KEYS}
+
+    @property
+    def timing(self):
+        return self.seat.timing
+
+    def move_game(self, game) -> int:
+        index = self.seat.move_game(game)
+        if self.seat.just_planned:
+            self._compare(game)
+        return index
+
+    def _compare(self, game):
+        size = game.size
+        mine, true = game.turn(), game.other_turn()
+        enemy = 3 - game.mover()
+        explored = _planes(mine, "explored") == 1
+        owner, kind = _planes(true, "unit_owner"), _planes(true, "unit_kind")
+        hidden = [i for i in np.flatnonzero((kind > 0) & (owner == enemy)) if not explored[i]]
+        capital = [i for i in np.flatnonzero(_planes(true, "capital_of") == enemy)]
+        stars = int(true.scalars[list(true.names["scalar_fields"]).index("stars")])
+        d = self.diag
+        d["diag_plans"] += 1
+        for w in self.seat.last_worlds:
+            guess = list(w.hidden_units)
+            d["diag_hidden_true"] += len(hidden)
+            d["diag_hidden_near"] += sum(any(pe._cheb(int(h), int(g), size) <= 1 for g in guess) for h in hidden)
+            d["diag_guess"] += len(guess)
+            d["diag_guess_near"] += sum(any(pe._cheb(int(h), int(g), size) <= 1 for h in hidden) for g in guess)
+            if not w.capital_seen and capital and w.capital is not None:
+                d["diag_capital_guesses"] += 1
+                d["diag_capital_exact"] += int(int(w.capital) == int(capital[0]))
+                d["diag_capital_near"] += int(pe._cheb(int(w.capital), int(capital[0]), size) <= 1)
+            d["diag_star_error"] += abs(int(w.enemy_stars) - stars)
+            d["diag_star_worlds"] += 1
+
+
 def search_label(args) -> str:
     """What this run's search may know, for config.json and summary.json."""
     parts = ["polybots diagnostic (not canonical)"]
+    if getattr(args, "worlds", 0):
+        parts.append(f"search on {args.worlds} sampled worlds per turn: the forks are worlds built from our own view "
+                     "(tools/world_sampler.py), never the true state"
+                     + (", critic of our view" if args.fog_critic else ", privileged critic on the sampled world")
+                     + (", replies by a generic argmax champion" if args.reply else ""))
+        return "; ".join(parts)
     if args.fog_critic and (not args.reply or args.reply_model == "champion"):
         parts.append("PARTLY ORACLE search: the score reads only our view"
                      + (" and the reply model is a generic argmax champion with no game memory" if args.reply else "")
@@ -429,6 +708,11 @@ def main(argv=None):
     p.add_argument("--reply", action="store_true",
                    help="score each candidate after the opponent's whole reply (champion_polybots only; ORACLE: "
                         "the forks use the real opponent policy)")
+    p.add_argument("--worlds", type=int, default=0,
+                   help="play each candidate in N worlds sampled from our own view (tools/world_sampler.py; needs "
+                        "the patched engine, tools/engine_patches) and average the score; 0 = forks of the true game")
+    p.add_argument("--max-replans", type=int, default=8,
+                   help="with --worlds: plans per turn after the first, when the real game departs from the world")
     p.add_argument("--eval-id", default=None)
     p.add_argument("--output-root", type=Path, default=REPO_ROOT / "outputs/evaluations")
     p.add_argument("--baseline", type=Path, default=None)
@@ -455,7 +739,9 @@ def main(argv=None):
     learner = TurnSearchSeat(snap, encoder, critic, weights, horizon, ef, 11, rules_path, args.k,
                              check_replay=not args.no_check_replay, reply=args.reply, max_turns=max_turns,
                              fog_critic=load_fog_critic(args.fog_critic, int(np.prod(encoder.observation_space.shape)))
-                             if args.fog_critic else None, reply_model=args.reply_model, writer=writer)
+                             if args.fog_critic else None, reply_model=args.reply_model, writer=writer,
+                             worlds=args.worlds, max_replans=args.max_replans)
+    seat = WorldDiagnostics(learner) if args.worlds else learner
     game = RecordingGame(pe.make_batch(ef, 11, rules=rules_path), ef)
     games = ev.schedule(args.opponents, range(args.first_seed, args.first_seed + args.seeds), tuple(args.seats), args.map,
                         learner_tribe=ev.LEARNER_TRIBES[args.learner_tribe])
@@ -469,7 +755,9 @@ def main(argv=None):
                                                + (" after the opponent's reply" if args.reply else ""),
                                                "fog_critic": str(args.fog_critic) if args.fog_critic else None,
                                                "reply": args.reply, "reply_model": args.reply_model if args.reply else None,
-                                               "oracle": True},
+                                               "worlds": args.worlds,
+                                               "max_replans": args.max_replans if args.worlds else None,
+                                               "oracle": not args.worlds},
               "learner_tribe": args.learner_tribe, "model_path": str(model),
               "checkpoint_environment_version": meta.get("phase1_environment_version"),
               "opponents": args.opponents, "seeds": [args.first_seed, args.first_seed + args.seeds - 1], "record": str(args.record) if args.record else None, "seats": args.seats, "map": args.map,
@@ -493,7 +781,7 @@ def main(argv=None):
                 opp = ev.make_opponent(g.opponent, encoder, g.seed)
             learner.opponent = opp
             t0 = time.perf_counter()
-            row = ev.play_game(game, g, learner, opp, max_turns)  # adds learner_kevinz_<count> (the search's counts)
+            row = ev.play_game(game, g, seat, opp, max_turns)  # adds learner_kevinz_<count> (the search's counts)
             rows.append(row)
             if writer is not None:
                 writer.end_game(row["outcome"])

@@ -2,6 +2,29 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-World_Search-113] - (2026-12-02)
+
+### Scope (evaluation tool only; no environment, observation, action, reward, network or training change)
+- `tools/search_polybots.py --worlds N`: the turn search plays each candidate turn, and the reply model's turn, in N
+  worlds sampled from our own view instead of in forks of the true game, and averages the score over the worlds (a
+  game that ends in a world scores the outcome reward, 30 for a win and -10 for a loss). The search reaches the real
+  game only through `world_sampler.OwnView`, which raises on anything but our view, our legal moves, the public
+  settings, the turn counts and our own city incomes and progression row. A plan is played on the real game by move
+  descriptor. It is dropped and the turn planned again when our real view departs from the world's, or when the next
+  move is not legal (`--max-replans`, 8 per turn). Needs `--reply-model champion`; `--record` is refused.
+- New `tools/world_sampler.py`: the sampler (priors in its docstring) and `ViewMemory` (enemy units seen walking
+  into the clouds, our city rewards, our stars at the end of each turn).
+- New `tools/engine_patches/`: a patch for polybots-engine 0.2.0 that adds `Batch.export_state` and
+  `Batch.import_state` (the engine's own JSON checkpoint; a loaded `Batch.load` state plays only one seat). It is
+  built into a separate directory; the stock engine in `.venv` is unchanged, and everything else runs without it.
+- `WorldDiagnostics` (search_polybots.py) checks the worlds against the true state, for the record only. Its `diag_*`
+  counters land in `episodes.jsonl`.
+- Tests: `tools/tests/test_world_search.py`, skipped without the patched engine. They check that:
+  - OwnView refuses the hidden state;
+  - each world shows exactly our view and keeps playing;
+  - two true states with the same view give the same world;
+  - a world-mode game runs with the real game's other-seat view and true-state forks made to raise.
+
 ## [Phase2-Kevinz_Champion_On_Polybots-112] - (2026-12-01)
 
 ### Scope (combat only, opt-in; Phase 1, the Tribes default and every existing opponent are untouched)

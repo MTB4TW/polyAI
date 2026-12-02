@@ -1,0 +1,210 @@
+"""The turn search on sampled worlds (tools/world_sampler.py, tools/search_polybots.py --worlds) never reads the
+true hidden state, and its worlds agree with our own view.
+
+Needs engine_fast with the PolyAI patch (Batch.export_state / import_state, tools/engine_patches/); skipped without.
+"""
+
+import math
+import unittest
+
+import numpy as np
+
+try:
+    import engine_fast  # noqa: F401
+
+    HAVE_PATCHED_ENGINE = hasattr(engine_fast.Batch(games=1, size=11), "import_state")
+except Exception:  # pragma: no cover
+    HAVE_PATCHED_ENGINE = False
+
+if HAVE_PATCHED_ENGINE:
+    from pol_env.Tribes.py import polybots_env as pe
+    from tools import search_polybots as sp
+    from tools import world_sampler as ws
+
+SKIPPED = ("Resign", "EndMatch", "PeaceTreaty", "BreakPeace")
+
+
+def random_index(turn, rng):
+    kinds = pe.move_kinds(turn)
+    ok = [i for i, k in enumerate(kinds) if k not in SKIPPED] or [0]
+    # end the turn now and then, so games reach later turns
+    if "EndTurn" in kinds and rng.random() < 0.08:
+        return kinds.index("EndTurn")
+    return int(rng.choice(ok))
+
+
+def play_until(game, rng, memories, stop):
+    """Random moves (both seats) until stop(game) is true; the mover's memory sees every one of its views."""
+    while game.playing() and not stop(game):
+        turn, me = game.turn(), game.mover()
+        memories[me].observe(turn)
+        index = random_index(turn, rng)
+        memories[me].played(turn, index)
+        game.play(index)
+
+
+@unittest.skipUnless(HAVE_PATCHED_ENGINE, "needs engine_fast with Batch.import_state (tools/engine_patches)")
+class WorldSamplerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ef = pe.import_engine()
+        cls.sampler = ws.WorldSampler(cls.ef, 11)
+
+    def new_game(self, seed, tribes):
+        g = sp.RecordingGame(pe.make_batch(self.ef, 11), self.ef)
+        g.reset(seed, tribes)
+        return g
+
+    def test_own_view_refuses_the_hidden_state(self):
+        g = self.new_game(3, [10, 4])
+        v = ws.OwnView(g)
+        for name in ("other_turn", "history", "batch", "reset_args", "slot", "_fork"):
+            with self.assertRaises(ws.LeakError, msg=name):
+                getattr(v, name)
+        with self.assertRaises(ws.LeakError):
+            v.turns_ended = {}
+        self.assertNotIn("seed", v.settings)
+        self.assertEqual(v.turn().tiles.tolist(), g.turn().tiles.tolist())
+
+    def test_world_shows_our_view_and_plays_on(self):
+        sim = pe.make_batch(self.ef, 11)
+        checks = move_differences = 0
+        for seed in range(1, 7):
+            g = self.new_game(seed, [10, 4] if seed % 2 else [4, 10])
+            rng = np.random.default_rng(seed)
+            memories = {1: ws.ViewMemory(), 2: ws.ViewMemory()}
+            for until in (2, 5, 9):
+                play_until(g, rng, memories, lambda g: g.turns_ended[g.mover()] >= until)
+                if not g.playing():
+                    break
+                me = g.mover()
+                memories[me].observe(g.turn())
+                world = self.sampler.sample(ws.OwnView(g), memories[me], rng)
+                sim.import_state(0, world.checkpoint)
+                f = pe.EngineGame(sim, self.ef, 0)
+                self.assertTrue(f.playing(), f.reason())
+                self.assertEqual(ws.view_differences(g.turn(), f.turn()), {}, f"seed {seed} turn {until}")
+                real = {tuple(r) for r in np.asarray(g.turn().moves)[:, :5].tolist()}
+                fake = {tuple(r) for r in np.asarray(f.turn().moves)[:, :5].tolist()}
+                # only moves into the clouds may differ (they depend on the terrain there)
+                kinds = {int(v): k for k, v in pe.engine_names(self.ef)["kinds"].items()}
+                self.assertTrue(all(kinds[m[0]] in ("Move", "Attack") for m in real ^ fake), real ^ fake)
+                move_differences += int(real != fake)
+                checks += 1
+                for _ in range(120):  # the world keeps playing, through the opponent's turn
+                    if not f.playing():
+                        break
+                    f.play(random_index(f.turn(), rng))
+                self.assertNotIn(f.status, (pe.STATUS_REFUSED, pe.STATUS_FAILED), f.reason())
+        self.assertGreater(checks, 10)
+
+    def test_world_depends_only_on_our_view(self):
+        """Two true states with the same view (the real game, and a sampled world of it) give the same world."""
+        g = self.new_game(5, [10, 4])
+        rng = np.random.default_rng(0)
+        memories = {1: ws.ViewMemory(), 2: ws.ViewMemory()}
+        play_until(g, rng, memories, lambda g: g.turns_ended[g.mover()] >= 6)
+        self.assertTrue(g.playing())
+        me = g.mover()
+        memories[me].observe(g.turn())
+        first = self.sampler.sample(ws.OwnView(g), memories[me], np.random.default_rng(42))
+        other = sp.RecordingGame(pe.make_batch(self.ef, 11), self.ef)
+        other.batch.import_state(0, first.checkpoint)
+        other.reset_args = g.reset_args  # the public settings (OwnView.settings drops the seed)
+        other.seats, other.turns_ended, other.kills = list(g.seats), dict(g.turns_ended), dict(g.kills)
+        hidden_differs = not np.array_equal(np.asarray(g.other_turn().tiles), np.asarray(other.other_turn().tiles))
+        self.assertTrue(hidden_differs, "the test needs a world whose hidden part differs from the truth")
+        again = self.sampler.sample(ws.OwnView(other), memories[me], np.random.default_rng(42))
+        self.assertEqual(first.checkpoint, again.checkpoint)
+
+
+class _RandomSeat:
+    def __init__(self, rng):
+        self.rng = rng
+
+    def move(self, turn, turns_ended):
+        return random_index(turn, self.rng)
+
+    def move_game(self, game):
+        return random_index(game.turn(), self.rng)
+
+
+class _Snap:
+    deterministic = True
+
+    def reseed(self, seed):
+        pass
+
+
+class _StubSearch(sp.TurnSearchSeat if HAVE_PATCHED_ENGINE else object):
+    """The world search with a random policy, a random reply model and a random critic (the plumbing only)."""
+
+    def _candidate_seat(self, k):
+        return _RandomSeat(self.world_rng)
+
+    def _reply_seat(self):
+        return _RandomSeat(self.world_rng)
+
+    def _score(self, fork):
+        return float(self.world_rng.normal())
+
+
+@unittest.skipUnless(HAVE_PATCHED_ENGINE, "needs engine_fast with Batch.import_state (tools/engine_patches)")
+class WorldSearchTests(unittest.TestCase):
+    def test_search_never_reads_the_true_game(self):
+        ef = pe.import_engine()
+        weights = {"win": 30.0, "loss": -10.0}
+        seat = _StubSearch.__new__(_StubSearch)
+        # TurnSearchSeat.__init__ without the reward host (the stub's score does not use it)
+        orig = pe.CombatReward
+        pe.CombatReward = lambda *a, **k: None
+        try:
+            sp.TurnSearchSeat.__init__(seat, _Snap(), None, None, weights, 20, ef, 11, None, 3, reply=True,
+                                       max_turns=6, reply_model="champion", worlds=2)
+        finally:
+            pe.CombatReward = orig
+        game = sp.RecordingGame(pe.make_batch(ef, 11), ef)
+
+        def leak(*_a, **_k):
+            raise AssertionError("the world search read the true state")
+
+        seat._fork = leak
+        game.other_turn = leak
+        game.batch = _NoOtherViews(game.batch)
+        opponent = np.random.default_rng(1)
+        for g_seed, learner in ((2, 1), (4, 2)):
+            game.reset(g_seed, [10, 4] if learner == 1 else [4, 10])
+            seat.reset(g_seed)
+            while game.playing() and game.turns_ended[game.mover()] < 6:
+                if game.mover() == learner:
+                    index = seat.move_game(game)
+                else:
+                    index = random_index(game.turn(), opponent)
+                game.play(index)
+        c = seat.counts
+        self.assertGreater(c["plans"], 4)
+        self.assertGreaterEqual(c["plans"], c["turns"])
+        self.assertEqual(c["world_view_mismatch"], 0)
+        self.assertEqual(c["world_refused"], 0)
+        self.assertGreater(c["replied"], 0)
+        self.assertTrue(math.isfinite(sum(c.values())))
+
+
+class _NoOtherViews:
+    """A batch whose other_views (the other seat's view: the hidden state) raises."""
+
+    def __init__(self, batch):
+        self._batch = batch
+
+    def other_views(self, *a, **k):
+        raise AssertionError("the world search read the other seat's view of the real game")
+
+    def __getattr__(self, name):
+        return getattr(self._batch, name)
+
+    def __len__(self):
+        return len(self._batch)
+
+
+if __name__ == "__main__":
+    unittest.main()

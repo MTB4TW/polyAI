@@ -120,6 +120,63 @@ polybots evaluation yet. Paired by game (same seed, seat and opponent); ± is on
 | 2026-11-15 | combat_v2b_s1_pcritic_warm_2m | 2M | 1, 2 (3 pending) | Devin (Claude agent) | `outputs/evaluations/20261115_combat_v2b_s1_pcritic_warm_2m_seed{1,2}_combat_eval_validation_canonical` | 84.3% (80.0 [74.7, 85.0], 88.5 [84.0, 92.5]) | 3.5% | 12.3% | 84.3% (81.0, 87.7) | Warm start from v2b seed 1 with `--privileged-critic --critic-warmup-steps 150000 --learning-rate 1e-4 --target-kl 0.015 --ent-coef 0.005`. Paired vs v2b seed 1: win −4.5 [−10.5, +1.3] and +4.0 [−1.3, +9.3] points, so no measurable change; the warm start keeps the policy near its source. Seed 3 trained (job 1986036) but its evaluation (job 1987832) had not run when this was recorded. Commit `11bcd1c`, W&B `ewyc9la3`, `ywdiu3qi` (seed 3 `4cll3jee`). |
 | 2026-11-14 | combat_cap_all_v2b_2m | 2M | 1, 2, 3 | Devin | `outputs/evaluations/20261114_combat_cap_all_v2b_2m_seed{1,2,3}_combat_eval_validation_canonical` | **76.1%** (84.5 [79.5, 89.3], 73.5 [67.7, 79.2], 70.2 [64.3, 75.7]) | 5.3% | 18.7% | 48.7% (65.3, 40.0, 40.8) | 2.15 rules, `spatial_resnet_composed`, `cluster/combat_cap_all_v2.env` (win 60, loss −15, timeout −10, early win 60, rider potential). First canonical combat result; no earlier checkpoint exists to pair against (Kevin's cap_all checkpoints are not shared; the 2.15 cap_all runs saved none). Paired vs `random_legal` (0.3%): +84.2, +73.2, +69.8 points, no map worse. Training-game diagnostic (last 500 games, final 250k steps): 60.2 / 37.0 / 37.2% win. W&B `eeocxup2`, `97zognmo`, `5m7758zh`. |
 
+### 2026-12-02: turn search on sampled worlds, with no hidden information (diagnostic)
+
+Run by Devin (Claude agent) on Devin's Mac (CPU, 6 processes), on the `oumaji_s1` final checkpoint
+(`model_checkpoint_6832896` of `PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974`). **Diagnostic, not
+canonical**: seeds 1–50 in both seats against the argmax champion (100 games), argmax learner, ± is one standard error
+of the paired difference.
+
+Settings are those of the fair K=32 row below (`--reply --reply-model champion --fog-critic`), plus `--worlds 4`.
+The forks are no longer the true game. Each candidate turn, and the reply model's turn after it, is played in 4 worlds
+built from our own view (`tools/world_sampler.py`), and the score is averaged over the worlds (a game that ends in a
+world scores the outcome reward: 30 for a win, −10 for a loss).
+- **How a world is built:** explored tiles, our stars, techs, tasks, units and cities are copied from our view. The
+  rest is sampled:
+  - unexplored terrain;
+  - the enemy capital (on one of the quadrant centres);
+  - other enemy cities and units (units last seen near where they walked into the clouds, plus enough to match our
+    unit count);
+  - enemy stars (what we had left at the end of our last turn) and enemy techs.
+- **Reading the real game:** the search reads it only through `OwnView`. Tests make the other seat's view and
+  true-state forks raise (`tools/tests/test_world_search.py`).
+- **Engine patch:** this needs the small patch to polybots-engine in `tools/engine_patches/` (state export/import).
+- **Replanning:** when the real game departs from the world the plan came from (a move into the clouds finds
+  something else, or the next move is not legal), the rest of the turn is planned again.
+
+| Search | K | Worlds | Win / loss / timeout | Paired Δ vs plain (7%) | Paired Δ vs fair, true-state forks (29%) | s per game | Evaluation |
+|---|---:|---:|---|---|---|---:|---|
+| Sampled worlds (no hidden information) | 32 | 4 | **13%** / 74% / 13% (seat 1: 16%, seat 2: 10%) | **+6 ± 4.0** (11 vs 5 games) | **−16 ± 4.9** (5 vs 21 games) | ~57 alone, 179 with 6 in parallel | `polybots_diag_worlds4_reply_k32_vs_champion_20261202` |
+
+Baselines: `polybots_diag_oumaji_s1_final_vs_champion_20261201` (plain) and
+`polybots_diag_fair_reply_k32_vs_champion_20261202` (fair, true-state forks).
+
+How good the worlds were (checked against the true state after each plan, by `WorldDiagnostics`; the search never
+sees these numbers):
+- **Our view:** every one of the 12,840 worlds showed exactly our real view. 6.8% of them offered different legal
+  moves: moves into the clouds, which depend on the terrain there. That part is the true game's legal-move list, which
+  the plain policy also gets.
+- **Hidden enemy units:** 37% of the true ones had a sampled unit within one tile (4,944 of 13,508, over worlds ×
+  plans). 41% of the sampled ones had a true one within one tile (4,772 of 11,572).
+- **Enemy capital:** when not yet seen, it was put on the right tile in 65% of worlds (3,609 of 5,560).
+- **Enemy stars:** off by 3.4 on average.
+- **Reply moves by hidden units:** 13% of the reply's unit moves came from units we cannot see, now sampled ones. The
+  fair search on true forks had 15% from true hidden units.
+- **Replanning:** 2.2 plans per turn. 1,592 replans came from the view departing from the world, and 167 from a planned
+  move not being legal. 77 moves were left to the plain policy after 8 replans in one turn.
+
+Results:
+- Without hidden information the search still helps (+6 points over the plain policy, about 1.5 standard errors), but
+  it keeps only about a quarter of the true-fork search's gain. So most of that search's +22 came from the hidden
+  information.
+- Losses rose to 74% (48% for the true-fork search). One likely cause is a confident plan built on a sampled position:
+  the plan "wins" in a world by taking a capital or a city that is not where it was sampled. Another is a reply that
+  misses the enemy units actually massing in the fog. Only 37% of hidden units are guessed within a tile.
+- Next steps that would test this:
+  - more worlds per turn (the average over 4 is noisy);
+  - a better unit prior (from the enemy's score and its turns of production, rather than our own unit count);
+  - scoring that discounts wins found only in some worlds.
+
 ### 2026-12-02: a fairer turn search against the champion (diagnostics)
 
 Run by Devin (Claude agent) on Devin's Azure VM (CPU), on the `oumaji_s1` final checkpoint, with the same settings
@@ -156,7 +213,7 @@ Results:
 - The fog critic costs nothing measurable: with the exact reply, it scores 30% against 29%.
 - An imperfect opponent model still helps. Against the sampling champion, the generic model predicts the reply on
   only 11% of turns, and the search still gains +12.
-- Not yet removed: forks on the true state. Fully fair worlds need a determinized state, which engine_fast cannot write.
+- Not yet removed: forks on the true state. Fully fair worlds need a determinized state, which engine_fast cannot write. (Done the same day with a small engine patch: see the section above.)
 
 **Expert iteration, round 1** (queued on the VM after these evaluations; `cluster/cloud/fair_search_next.sh`):
 - **Search games:** fair search, K=8, 8 workers, seeds 1001+ (apart from evaluation seeds). 2,880 games against our
