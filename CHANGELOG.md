@@ -12,6 +12,12 @@ All notable changes to this project are documented in this file.
 - New recipe `cluster/cloud/recipes/champion_mix.env` (mission H3): 56% champion:sample, 14% argmax champion, 7.5%
   rush, 22.5% league snapshots. New `cluster/cloud/rl_quickcheck.sh`: grades each 1M-step checkpoint on 100 games
   against champion:sample and rush, paired with B0 (polybots diagnostic, not canonical).
+- Reward (opt-in, combat training only): `cluster/cloud/train.sh` takes `REWARD_TIMEOUT` and
+  `REWARD_TERMINAL_POTENTIAL`, which override `POLYVISION_COMBAT_REWARD_TIMEOUT` (-10) and
+  `POLYVISION_COMBAT_REWARD_TERMINAL_POTENTIAL` (0.5) after the combat env files. Unset, nothing changes.
+  `champion_mix.env` sets -15 (a timeout costs as much as a loss) and 0.25: B0 times out in 52% of its games against
+  champion:sample (mission/audit.md). Observations and actions are unchanged, so there is no contract bump; the
+  critic gets a warm-up at launch for the new value scale.
 - `cluster/cloud/finish.sh` evaluates the learner in its recipe's tribe (an Oumaji run was evaluated as Bardur).
 - No contract bump: what a checkpoint sees and does is unchanged; only the training opponents' mix is new.
 - Test: `tools/tests/test_kevinz_champion.py::test_scripted_mix`.

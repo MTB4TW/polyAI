@@ -60,6 +60,10 @@ if [ "$LEAGUE" = "1" ]; then
 else
     source cluster/combat_cap_all_v2.env
 fi
+# Outcome-reward overrides (CHANGELOG 114; the env files above set the defaults): REWARD_TIMEOUT (-10) and
+# REWARD_TERMINAL_POTENTIAL (0.5, the share of the final lead paid at game end).
+[ -n "${REWARD_TIMEOUT:-}" ] && export POLYVISION_COMBAT_REWARD_TIMEOUT="$REWARD_TIMEOUT"
+[ -n "${REWARD_TERMINAL_POTENTIAL:-}" ] && export POLYVISION_COMBAT_REWARD_TERMINAL_POTENTIAL="$REWARD_TERMINAL_POTENTIAL"
 # combat_cap_all_v2.env turned INIT_FROM into --init-from in EXTRA_PPO_ARGS; a resume must not pass it.
 EXTRA_PPO_ARGS="$(echo "${EXTRA_PPO_ARGS:-}" | sed -E 's/--init-from [^ ]+//g')"
 
@@ -114,7 +118,7 @@ TRACK_ARGS=()
 read -r -a EXTRA_ARGS <<< "${EXTRA_PPO_ARGS:-}"
 
 echo "[CLOUD] $(date -u +%FT%TZ) host=$(hostname) cpus=$NPROC envs=$NUM_ENVS minibatches=$NUM_MINIBATCHES"
-env | grep -E '^POLYVISION_(POLYBOTS|ENGINE|COMBAT_LEAGUE)' | sort
+env | grep -E '^POLYVISION_(POLYBOTS|ENGINE|COMBAT_LEAGUE|COMBAT_REWARD_(TIMEOUT|LOSS|WIN|TERMINAL))' | sort
 # exec: signals (SIGTERM from spot_watch.sh, launch.sh stop-now or benchmark.sh's timeout) reach ppo.py directly.
 exec python py_rl/cleanrl/cleanrl/ppo.py \
     --total-timesteps "$TOTAL_TIMESTEPS" \
