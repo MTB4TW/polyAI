@@ -1,0 +1,25 @@
+[
+  {
+    "baseline": "outputs/evaluations/polybots_diag_mission_B0_dev100_20261202",
+    "by_opponent": {
+      "champion_polybots": {
+        "baseline_only_wins": 5,
+        "baseline_win_rate": 0.07,
+        "candidate_only_wins": 11,
+        "candidate_win_rate": 0.13,
+        "difference": 0.06,
+        "games": 100,
+        "standard_error": 0.03974667256259296
+      },
+      "rush": {
+        "baseline_only_wins": 2,
+        "baseline_win_rate": 0.97,
+        "candidate_only_wins": 3,
+        "candidate_win_rate": 0.98,
+        "difference": 0.01,
+        "games": 100,
+        "standard_error": 0.022450844172110854
+      }
+    }
+  }
+]

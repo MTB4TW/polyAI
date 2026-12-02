@@ -1,0 +1,51 @@
+{
+  "by_opponent": {
+    "champion_polybots": {
+      "games": 100,
+      "loss_rate": 0.74,
+      "mean_decisions": 306.28,
+      "mean_learner_turns": 14.56,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.13,
+      "win_rate": 0.13,
+      "win_rate_seat1": 0.16,
+      "win_rate_seat2": 0.1
+    },
+    "rush": {
+      "games": 100,
+      "loss_rate": 0.0,
+      "mean_decisions": 142.56,
+      "mean_learner_turns": 10.67,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.02,
+      "win_rate": 0.98,
+      "win_rate_seat1": 0.98,
+      "win_rate_seat2": 0.98
+    },
+    "snapshot:/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model": {
+      "games": 100,
+      "loss_rate": 0.17,
+      "mean_decisions": 239.74,
+      "mean_learner_turns": 13.38,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.19,
+      "win_rate": 0.64,
+      "win_rate_seat1": 0.62,
+      "win_rate_seat2": 0.66
+    }
+  },
+  "games": 300,
+  "label": "polybots diagnostic (not canonical); search on 4 sampled worlds per turn: the forks are worlds built from our own view (tools/world_sampler.py), never the true state, critic of our view, replies by a generic argmax champion",
+  "merged": "2026-12-02T23:26:05.867748+00:00",
+  "merged_from": [
+    "mission_b1_w0",
+    "mission_b1_w1",
+    "mission_b1_w2",
+    "mission_b1_w3",
+    "mission_b1_w4",
+    "mission_b1_w5",
+    "mission_b1_w6",
+    "mission_b1_w7"
+  ],
+  "schema_version": "polybots_eval_v1"
+}
