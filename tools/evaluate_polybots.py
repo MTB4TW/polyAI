@@ -97,6 +97,7 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
     this_turn = 0
     last_state = None
     turn_trace, traced_turn = [], -1
+    spend, turn_counts, start_stars = [], {}, None
     while game.playing():
         mover = game.mover()
         if game.turns_ended[mover] >= max_turns:
@@ -118,6 +119,14 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
         else:
             index = opponent(turn)
         kind = game.play(index)
+        if trace and mover == g.seat:  # what we did with our stars this turn (diagnostic only)
+            if start_stars is None:
+                start_stars = _stars(turn)
+            turn_counts[kind] = turn_counts.get(kind, 0) + 1
+            if kind == "EndTurn":
+                spend.append([int(game.turns_ended[mover]) - 1, start_stars, _stars(turn)] +
+                             [turn_counts.get(k, 0) for k in SPEND_KINDS])
+                turn_counts, start_stars = {}, None
         this_turn = 0 if kind == "EndTurn" else this_turn + 1
     status = game.status
     if status == pe.STATUS_ENDED:
@@ -138,6 +147,7 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
            "duration_seconds": round(time.perf_counter() - started, 3)}
     if trace:
         row["trace"] = turn_trace
+        row["spend"] = spend
     b = game.batch
     if hasattr(b, "capitals_held"):  # their engine: the true end state (not just the learner's view)
         held = b.capitals_held()
@@ -161,6 +171,15 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
 
 TRACE_FIELDS = ["turn", "own_cities", "enemy_cities", "kills_ours", "kills_theirs", "explored", "own_units",
                 "enemy_units", "own_score", "enemy_score"]
+
+
+SPEND_FIELDS = ["turn", "stars_start", "stars_unspent", "train", "research", "build", "capture", "city_reward",
+                "upgrade", "move", "attack"]
+SPEND_KINDS = ["Train", "Research", "Build", "Capture", "CityReward", "Upgrade", "Move", "Attack"]
+
+
+def _stars(turn) -> int:
+    return int(turn.scalars[list(turn.names["scalar_fields"]).index("stars")])
 
 
 def _trace_entry(turn_index, turn, state, seat) -> list:
