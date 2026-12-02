@@ -63,7 +63,7 @@ fi
 # combat_cap_all_v2.env turned INIT_FROM into --init-from in EXTRA_PPO_ARGS; a resume must not pass it.
 EXTRA_PPO_ARGS="$(echo "${EXTRA_PPO_ARGS:-}" | sed -E 's/--init-from [^ ]+//g')"
 
-NPROC=$(nproc 2>/dev/null || sysctl -n hw.ncpu)
+NPROC=$(nproc --all 2>/dev/null || sysctl -n hw.ncpu)
 NUM_ENVS="${USER_NUM_ENVS:-$(( NPROC > 4 ? NPROC - 2 : 2 ))}"
 NUM_STEPS="${NUM_STEPS:-128}"
 MINIBATCH_SIZE="${MINIBATCH_SIZE:-512}"
