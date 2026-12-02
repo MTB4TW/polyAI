@@ -698,6 +698,7 @@ def main(argv=None):
     p.add_argument("--record", type=Path, default=None,
                    help="write the search's chosen moves here as tools/kevinz_distill shards (for imitation)")
     p.add_argument("--worker", type=int, default=0, help="shard prefix and game ids with --record")
+    p.add_argument("--trace", action="store_true", help="per-learner-turn trace in each episode row (diagnostic)")
     p.add_argument("--first-seed", type=int, default=1, help="engine seeds first-seed .. first-seed + seeds - 1")
     p.add_argument("--fog-critic", type=Path, default=None,
                    help="score with this critic of our own view (tools/fog_critic.py) instead of phi + the privileged "
@@ -781,7 +782,7 @@ def main(argv=None):
                 opp = ev.make_opponent(g.opponent, encoder, g.seed)
             learner.opponent = opp
             t0 = time.perf_counter()
-            row = ev.play_game(game, g, seat, opp, max_turns)  # adds learner_kevinz_<count> (the search's counts)
+            row = ev.play_game(game, g, seat, opp, max_turns, trace=args.trace)  # adds learner_kevinz_<count> (the search's counts)
             rows.append(row)
             if writer is not None:
                 writer.end_game(row["outcome"])

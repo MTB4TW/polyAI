@@ -1,0 +1,23 @@
+{
+  "baseline": "outputs/evaluations/polybots_diag_oumaji_s1_final_vs_champion_20261201",
+  "by_opponent": {
+    "champion_polybots": {
+      "baseline_only_wins": 0,
+      "baseline_win_rate": 0.075,
+      "candidate_only_wins": 0,
+      "candidate_win_rate": 0.075,
+      "difference": 0.0,
+      "games": 200,
+      "standard_error": 0.0
+    },
+    "rush": {
+      "baseline_only_wins": 0,
+      "baseline_win_rate": 0.98,
+      "candidate_only_wins": 0,
+      "candidate_win_rate": 0.98,
+      "difference": 0.0,
+      "games": 200,
+      "standard_error": 0.0
+    }
+  }
+}

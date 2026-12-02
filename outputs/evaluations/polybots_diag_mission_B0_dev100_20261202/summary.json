@@ -1,0 +1,52 @@
+{
+  "by_opponent": {
+    "champion_polybots": {
+      "games": 200,
+      "loss_rate": 0.785,
+      "mean_decisions": 315.28,
+      "mean_learner_turns": 14.955,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.14,
+      "win_rate": 0.075,
+      "win_rate_seat1": 0.08,
+      "win_rate_seat2": 0.07
+    },
+    "champion_polybots:sample": {
+      "games": 200,
+      "loss_rate": 0.31,
+      "mean_decisions": 377.085,
+      "mean_learner_turns": 16.85,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.535,
+      "win_rate": 0.155,
+      "win_rate_seat1": 0.17,
+      "win_rate_seat2": 0.14
+    },
+    "rush": {
+      "games": 200,
+      "loss_rate": 0.015,
+      "mean_decisions": 130.46,
+      "mean_learner_turns": 10.125,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.005,
+      "win_rate": 0.98,
+      "win_rate_seat1": 0.97,
+      "win_rate_seat2": 0.99
+    },
+    "snapshot:/private/tmp/claude-501/-Users-devin-repos-polyAI/6d63d41b-cb1f-42e3-b802-08315d1e116a/scratchpad/evalckpt/model_checkpoint_6832896.cleanrl_model": {
+      "games": 200,
+      "loss_rate": 0.245,
+      "mean_decisions": 256.09,
+      "mean_learner_turns": 13.765,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.15,
+      "win_rate": 0.605,
+      "win_rate_seat1": 0.65,
+      "win_rate_seat2": 0.56
+    }
+  },
+  "finished": "2026-12-02T20:54:59.412541+00:00",
+  "games": 800,
+  "label": "polybots diagnostic (not canonical)",
+  "schema_version": "polybots_eval_v1"
+}

@@ -21,7 +21,7 @@ class ScheduleTest(unittest.TestCase):
 
 
 class PlayGameTest(unittest.TestCase):
-    def play(self, batch, seat, max_turns=4):
+    def play(self, batch, seat, max_turns=4, trace=False):
         game = pe.EngineGame(batch, FakeEngine)
         g = ev.Game("rush", 3, seat, 1, pe.TRIBE_BARDUR, pe.TRIBE_IMPERIUS, 0)
         tr_cache = {}
@@ -42,13 +42,19 @@ class PlayGameTest(unittest.TestCase):
 
         enc.encode = encode
         learner = pe.PolicySeat(enc, act)
-        return ev.play_game(game, g, learner, lambda turn: pe.rush_move(turn, None), max_turns)
+        return ev.play_game(game, g, learner, lambda turn: pe.rush_move(turn, None), max_turns, trace=trace)
 
     def test_win_when_the_learner_captures(self):
         row = self.play(FakeBatch(capture_seat=1, capture_turn=1), seat=1)
         self.assertEqual(row["outcome"], "win")
         self.assertEqual(row["learner_turns"], 1)
         self.assertEqual(row["own_cities"], 1)
+        self.assertNotIn("trace", row)
+
+    def test_trace(self):
+        row = self.play(FakeBatch(capture_seat=0), seat=1, max_turns=3, trace=True)
+        self.assertEqual([t[0] for t in row["trace"]], [0, 1, 2])
+        self.assertTrue(all(len(t) == len(ev.TRACE_FIELDS) for t in row["trace"]))
 
     def test_loss_and_timeout_and_seat_two(self):
         self.assertEqual(self.play(FakeBatch(capture_seat=2, capture_turn=1), seat=1)["outcome"], "loss")
@@ -79,6 +85,8 @@ class SummaryTest(unittest.TestCase):
     def test_cli_defaults(self):
         a = ev.parse_args(["--model-path", "x.cleanrl_model"])
         self.assertEqual((a.opponents, a.seeds, a.seats, a.map, a.policy), (["rush", "heuristic"], 100, [1, 2], 1, "argmax"))
+        self.assertEqual((a.first_seed, a.trace), (1, False))
+        self.assertEqual(ev.parse_args(["--model-path", "x", "--first-seed", "20001"]).first_seed, 20001)
 
 
 if __name__ == "__main__":
