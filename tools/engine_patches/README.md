@@ -23,7 +23,26 @@ cd /tmp/pe-patched/python && PATH="$HOME/.cargo/bin:$HOME/repos/polyAI/.venv/bin
 ~/repos/polyAI/.venv/bin/pip install --no-deps --target ~/engine-fast-patched /tmp/pe-wheels/engine_fast-0.2.0-*.whl
 ```
 
-Then run the world search with `PYTHONPATH=~/engine-fast-patched`. Everything else keeps the stock engine. Installing
+### Linux VM (no clone yet)
+
+The VM needs Rust and `maturin`. The repo's `cluster/` bootstrap installs Rust for the stock engine, and `pip install
+maturin` covers the rest.
+
+```bash
+git clone https://github.com/polybots-dev/polybots-engine ~/pe-patched && cd ~/pe-patched && git checkout -q 73c9bc3
+git apply ~/polyAI/tools/engine_patches/polybots-engine-0.2.0-export-import.patch
+cd python && ~/polyAI/.venv/bin/pip install -q maturin && PATH="$HOME/.cargo/bin:$HOME/polyAI/.venv/bin:$PATH" \
+  maturin build --release -o ~/pe-wheels
+~/polyAI/.venv/bin/pip install --no-deps --target ~/engine-fast-patched ~/pe-wheels/engine_fast-0.2.0-*.whl
+PYTHONPATH=~/engine-fast-patched ~/polyAI/.venv/bin/python -c "import engine_fast as e; print(hasattr(e.Batch(games=1), 'import_state'))"   # True
+```
+
+Check that the commit is `73c9bc3` (v0.2.0), the commit the patch was made against and the one reviewed in
+docs/polybots-engine.md.
+
+Then run the world search with `PYTHONPATH=~/engine-fast-patched`. It also needs the Java wrapper
+(`pol_env/Tribes/out` built with JDK 11, with `core/RulesVersion.class`) and the champion's weights
+(`KEVINZ_BOT_SRC`, or `KEVINZ_CHAMPION_WEIGHTS`) for the reply model. Everything else keeps the stock engine. Installing
 the wheel into the `.venv` instead is also safe: the patch only adds methods. The build takes about 30 s with the
 engine's `python/target` cache, or 2 min without it.
 

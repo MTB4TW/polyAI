@@ -689,6 +689,19 @@ class ChampionPolicy:
         t, lpt = self._pick(self.net.target_logits(tiles, g, f, s), cat.target_mask(f, s, n))
         return (f, s, t), float(lpf[f] + lps[s] + lpt[t]), float(value[0])
 
+    def act_batch(self, boards, globs, cats: List[Catalog], size: int) -> List[Tuple[int, int, int]]:
+        """`act` for many states at once: one trunk pass over the batch, then each state's three heads."""
+        n = size * size
+        with np.errstate(all="ignore"):
+            tiles, g, _ = self.net.encode(np.stack(boards), np.stack(globs))
+            out = []
+            for i, cat in enumerate(cats):
+                f, _ = self._pick(self.net.family_logits(g[i]), cat.family_mask())
+                s, _ = self._pick(self.net.source_logits(tiles[i], f), cat.source_mask(f, n))
+                t, _ = self._pick(self.net.target_logits(tiles[i], g[i], f, s), cat.target_mask(f, s, n))
+                out.append((f, s, t))
+        return out
+
     def log_probs(self, board, glob, cat: Catalog, size: int) -> Dict[Tuple[int, int, int], float]:
         """log p of every legal entry (the product of the three softmaxes): for validation against their server."""
         n = size * size
@@ -775,6 +788,17 @@ class ChampionSeat:
         return index
 
     def move(self, turn, other_turn=None, progression=None, city_work=None) -> int:
+        prepared = self.prepare(turn, other_turn, progression, city_work)
+        if isinstance(prepared, int):
+            return prepared
+        v, board, glob, cat = prepared
+        triple, _, _ = self.policy.act(board, glob, cat, int(turn.size))
+        return self.finish(turn, v, cat, triple)
+
+    def prepare(self, turn, other_turn=None, progression=None, city_work=None):
+        """The network's input for this turn, (view, board, glob, catalog), or the move index itself when the
+        catalog is empty (a fallback). `move` = prepare, the policy, then `finish`; batched callers (the turn
+        search's replies) run the policy on many prepared states at once."""
         v = build_view(turn, other_turn, self.memory, progression, city_work)
         size = int(turn.size)
         board, glob = encode(v, size)
@@ -785,7 +809,9 @@ class ChampionSeat:
 
             self.counts["fallback"] += 1
             return int(ab.heuristic_move(turn))
-        triple, _, _ = self.policy.act(board, glob, cat, size)
+        return v, board, glob, cat
+
+    def finish(self, turn, v, cat, triple) -> int:
         index = cat.entries[triple]
         kinds = {int(val): str(k) for k, val in turn.names["kinds"].items()}
         self.memory.played(np.asarray(turn.moves)[index], kinds, int(v["turn"]))
