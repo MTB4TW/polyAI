@@ -71,7 +71,9 @@ class TurnSearchSeat:
 
     def __init__(self, snap, encoder, critic, reward_weights, horizon, ef, size, rules_path, k, check_replay=True,
                  reply=False, max_turns=None, fog_critic=None, reply_model="exact", writer=None, worlds=0,
-                 max_replans=8, terminal="fixed", terminal_values=(100.0, -30.0)):
+                 max_replans=8, world_agg="mean", world_oracle=(), terminal="fixed", terminal_values=(100.0, -30.0),
+                 replay_missing="skip", keep_argmax="never", replan_on="all", research_candidates=0,
+                 spend_candidates=0, temperature=1.0, belief=None):
         import torch
 
         self.snap, self.encoder, self.critic = snap, encoder, critic
@@ -87,20 +89,45 @@ class TurnSearchSeat:
                 raise ValueError("--worlds needs --reply-model champion (the exact model reads the opponent's memory)")
             if writer is not None:
                 raise ValueError("--record reads the true state; it is not available with --worlds")
-            self.sampler = ws.WorldSampler(ef, size, rules_path)
+            self.sampler = ws.WorldSampler(ef, size, rules_path, belief=belief)
             self.memory = ws.ViewMemory()
             self.win_value = float(reward_weights.get("win", 30.0))
             self.loss_value = float(reward_weights.get("loss", -10.0))
         # How a world that ended is scored. "fixed": the outcome reward (win 30, loss -10). "critic": constants on
-        # the fog critic's own scale (default win 100, loss -30). The critic (phi + V) ranges from about -30 to 98 and
-        # scores the last turn of won games ~80 and of lost games ~-23, so a fixed 30 ranks a win below ordinary
-        # positions and -10 a loss above them.
+        # the fog critic's own scale (default win 100, loss -30; the critic, phi + V, ranges from about -30 to 98 and
+        # puts the last turn of won games near 80): with "fixed" a win ranks below ordinary positions and a loss
+        # above them. (From the value researcher, claude/mission-value-ceda0a a1c7053.)
         if terminal not in ("fixed", "critic"):
             raise ValueError(f"terminal {terminal!r}")
         if self.worlds and terminal == "critic":
             self.win_value, self.loss_value = (float(v) for v in terminal_values)
+        # replay_missing: a candidate move another world does not have is skipped ("skip", B1) or ends that
+        # world's replay of the candidate there ("stop": the real game would replan at that point)
+        # keep_argmax: "majority" plays the argmax candidate unless the best one beats it in most worlds
+        # replan_on: replan when any part of our view departs from the world ("all", B1) or only units, cities and
+        # stars ("decisions": newly seen terrain or resources do not drop the plan)
+        if replay_missing not in ("skip", "stop") or keep_argmax not in ("never", "majority") \
+                or replan_on not in ("all", "decisions"):
+            raise ValueError("replay_missing skip|stop, keep_argmax never|majority, replan_on all|decisions")
+        self.replay_missing, self.keep_argmax, self.replan_on = replay_missing, keep_argmax, replan_on
+        # structured candidates (the policy almost never researches or spends): the last `research_candidates`
+        # candidates open the turn with one research each (a different affordable tech, cheapest first), the
+        # `spend_candidates` before them first train units while any Train is affordable; the policy plays the rest
+        self.research_candidates, self.spend_candidates = int(research_candidates), int(spend_candidates)
+        if self.research_candidates + self.spend_candidates >= self.k:
+            raise ValueError("structured candidates must leave candidate 0 (the argmax) to the policy")
+        self.temperature = float(temperature)  # for the sampled candidates (k > 0): more varied turns
         self.max_replans = int(max_replans)
+        self.world_agg = parse_world_agg(world_agg)
+        # ORACLE ablation only: hidden components copied from the true state (`oracle_truth` is set by main)
+        self.world_oracle = tuple(world_oracle or ())
+        self.oracle_truth = None
         self.sim = pe.make_batch(ef, size, games=self.k * max(1, self.worlds), rules=rules_path)
+        # with worlds: forks finish in lockstep (one engine step for all, the reply model batched); needs the
+        # champion reply model and a fog critic or none (tests switch it off)
+        self.lockstep = bool(self.worlds) and bool(reply) and reply_model == "champion"
+        if self.worlds:
+            self.sim = CachedBatch(self.sim)
         self.check_replay = bool(check_replay)
         self.reply = bool(reply)  # score after the opponent's reply (needs `self.opponent`, a ChampionSeat)
         self.max_turns = max_turns
@@ -125,7 +152,8 @@ class TurnSearchSeat:
         if self.worlds:
             self.counts.update({"plans": 0, "replans_view": 0, "replans_missing": 0, "unplanned_moves": 0,
                                 "world_view_mismatch": 0, "world_move_mismatch": 0, "world_refused": 0,
-                                "world_replay_skipped": 0, "world_hidden_units": 0})
+                                "world_replay_skipped": 0, "world_hidden_units": 0, "duplicate_candidates": 0,
+                                "kept_argmax": 0})
         self.timing = {"replay": 0.0, "rollout": 0.0, "score": 0.0, "reply": 0.0}
         self.just_planned = False
         self.last_worlds = []
@@ -192,12 +220,22 @@ class TurnSearchSeat:
         return forks
 
     def _candidate_seat(self, k):
-        """The policy that plays candidate k: argmax for k == 0, sampled otherwise."""
-        return pe.PolicySeat(self.encoder.copy(), self._act(k == 0))
+        """The policy that plays candidate k: argmax for k == 0, sampled otherwise (the structured candidates
+        open with a research or with training, then sample)."""
+        seat = pe.PolicySeat(self.encoder.copy(), self._act(k == 0))
+        r0 = self.k - self.research_candidates
+        s0 = r0 - self.spend_candidates
+        if k >= r0:
+            return StructuredSeat(seat, "research", k - r0)
+        if k >= s0:
+            return StructuredSeat(seat, "spend", k - s0)
+        return seat
 
     def _act(self, deterministic):
         def act(vec, ids, valid, feats):
             self.snap.deterministic = deterministic
+            if hasattr(self.snap, "temperature"):
+                self.snap.temperature = 1.0 if deterministic else self.temperature
             gid = self.snap.act(vec, ids, valid, feats)
             self._last_enc = (np.array(vec, dtype=np.float32), np.array(ids), np.array(valid), np.array(feats), int(gid))
             return gid
@@ -369,7 +407,10 @@ class TurnSearchSeat:
             self.plan_turn, self.replans_this_turn = game_turn, 0
             self.queue, self.queue_views, self.check_view = [], [], None
         if self.check_view is not None and self.queue:
-            if view_differences(turn, self.check_view):
+            differs = view_differences(turn, self.check_view)
+            if self.replan_on == "decisions":
+                differs = {k: v for k, v in differs.items() if k in DECISION_PLANES}
+            if differs:
                 self.counts["replans_view"] += 1
                 self.queue, self.queue_views = [], []
         self.check_view = None
@@ -426,13 +467,14 @@ class TurnSearchSeat:
     def _plan_worlds(self, view):
         me = view.mover()
         n = self.worlds
-        worlds = [self.sampler.sample(view, self.memory, self.world_rng) for _ in range(n)]
+        truth = self.oracle_truth() if self.world_oracle else None
+        worlds = [self.sampler.sample(view, self.memory, self.world_rng, truth, self.world_oracle) for _ in range(n)]
         self.last_worlds = worlds
         self.counts["world_hidden_units"] += sum(len(w.hidden_units) for w in worlds)
         forks = self._world_forks(view, worlds)
         t0 = time.perf_counter()
         timed0 = self.timing["reply"] + self.timing["score"]  # timed on their own, taken out of the rollout below
-        candidates = []
+        candidates, plans = [], []
         for k in range(self.k):
             home = k % n
             fork = forks[k * n + home]
@@ -456,27 +498,36 @@ class TurnSearchSeat:
                              else fork.turn())
                 if kind == "EndTurn":
                     break
-            # the other worlds: the same moves, each looked up among that world's legal moves (skipped if absent)
-            for w in range(n):
-                if w == home:
-                    continue
-                f = forks[k * n + w]
-                for desc, kind in zip(descs, kinds):
-                    if not f.playing() or f.mover() != me:
-                        break
-                    if kind == "EndTurn" and not self.reply:
-                        break
-                    index = _find_move(f.turn(), desc)
-                    if index is None:
-                        self.counts["world_replay_skipped"] += 1
-                        continue
-                    f.play(index)
-                if self.reply and f.playing() and f.mover() == me:
-                    f.play(pe.end_turn_index(f.turn()))
-            scores = [self._world_value(forks[k * n + w], me) for w in range(n)]
-            candidates.append((float(np.mean(scores)), k, descs, kinds, views, scores))
+            plans.append((k, home, descs, kinds, views))
+        first = {}
+        unique = []
+        for plan in plans:  # identical candidates are finished once (they would score the same)
+            key = tuple(plan[2])
+            if key in first:
+                self.counts["duplicate_candidates"] += 1
+            else:
+                first[key] = plan[0]
+                unique.append(plan)
+        if self.lockstep:
+            scores = self._finish_lockstep(forks, unique, me)
+        else:
+            scores = {}
+            for k, home, descs, kinds, _ in unique:
+                for w in range(n):
+                    if w != home:
+                        self._replay(forks[k * n + w], descs, kinds, me)
+                scores[k] = [self._world_value(forks[k * n + w], me) for w in range(n)]
+        for k, home, descs, kinds, views in plans:
+            if k != first[tuple(descs)]:
+                continue
+            candidates.append((self.world_agg(scores[k]), k, descs, kinds, views, scores[k]))
         self.timing["rollout"] += time.perf_counter() - t0 - (self.timing["reply"] + self.timing["score"] - timed0)
         best = max(candidates, key=lambda c: (c[0], -c[1]))
+        if self.keep_argmax == "majority" and best[1] != 0:
+            base = next(c for c in candidates if c[1] == 0)
+            if sum(b > a for a, b in zip(base[5], best[5])) * 2 <= len(best[5]):
+                best = base
+                self.counts["kept_argmax"] += 1
         self.queue = list(best[2])
         self.queue_views = list(best[4]) + [None] * (len(best[2]) - len(best[4]))
         self.just_planned = True
@@ -488,6 +539,170 @@ class TurnSearchSeat:
         home = forks[best[1] * n + best[1] % n]
         self.counts["reply_unit_moves"] += int(getattr(home, "reply_unit_moves", 0))
         self.counts["reply_hidden_unit_moves"] += int(getattr(home, "reply_hidden_unit_moves", 0))
+
+    def _replay(self, f, descs, kinds, me):
+        """Candidate moves found in another world, looked up among this world's legal moves (skipped if absent)."""
+        for desc, kind in zip(descs, kinds):
+            if not f.playing() or f.mover() != me:
+                break
+            if kind == "EndTurn" and not self.reply:
+                break
+            index = _find_move(f.turn(), desc)
+            if index is None:
+                self.counts["world_replay_skipped"] += 1
+                if self.replay_missing == "stop":
+                    break
+                continue
+            f.play(index)
+        if self.reply and f.playing() and f.mover() == me:
+            f.play(pe.end_turn_index(f.turn()))
+
+    # Lockstep: every fork moves in the same engine call, so each of the batch's outputs (views, moves, the other
+    # seat's views, city incomes) is read once per step for all slots instead of once per fork, and the reply
+    # model's network runs on all forks' states as one batch. Same moves as the fork-by-fork path (up to float
+    # rounding in the batched network).
+
+    def _step_forks(self, pairs):
+        """Play move index i in fork f for every (f, i) in one engine step; returns the kinds."""
+        choice = np.full(len(self.sim), self.ef.SKIP, dtype=np.int32)
+        pre = []
+        for f, index in pairs:
+            t = f.turn()
+            kind = pe.move_kind(t, index)
+            kill = (kind == "Attack" and len(t.previews) > index
+                    and bool(int(t.previews[index][3]) & pe.PREVIEW_KILLS))
+            choice[f.slot] = int(index)
+            pre.append((f, int(index), kind, kill, f.mover(), int(t.moves[index][1]), int(t.moves[index][2])))
+        applied = np.asarray(self.sim.step(choice))
+        kinds = []
+        for f, index, kind, kill, mover, src, dst in pre:
+            if int(applied[f.slot]) != pe.APPLIED_TAKEN:
+                raise RuntimeError(f"engine rejected move {index} ({kind}) in slot {f.slot}")
+            if kill:
+                f.kills[mover] = f.kills.get(mover, 0) + 1
+            if kind == "EndTurn":
+                f.turns_ended[mover] = f.turns_ended.get(mover, 0) + 1
+            f.decisions += 1
+            f._turn = f._other = None
+            if kind == "Move" and src >= 0 and dst >= 0:
+                f._carry_id(src, dst)
+            elif kind == "Attack" and src >= 0 and dst >= 0 and f.playing() and f.mover() == mover:
+                p = ab.planes(f.turn())
+                sx, sy, dx, dy = src % f.size, src // f.size, dst % f.size, dst // f.size
+                if int(p["unit_owner"][dx, dy]) == mover and int(p["unit_owner"][sx, sy]) != mover:
+                    f._carry_id(src, dst)
+            kinds.append(kind)
+        return kinds
+
+    def _finish_lockstep(self, forks, plans, me):
+        """Replay each candidate into its other worlds, end the turn, play every reply and score: all in lockstep."""
+        n = self.worlds
+        jobs = [(forks[k * n + w], descs, kinds) for k, home, descs, kinds, _ in plans for w in range(n) if w != home]
+        at = [0] * len(jobs)
+        live = list(range(len(jobs)))
+        while live:
+            pairs, still = [], []
+            for j in live:
+                f, descs, kinds = jobs[j]
+                while at[j] < len(descs) and f.playing() and f.mover() == me:
+                    if kinds[at[j]] == "EndTurn" and not self.reply:
+                        at[j] = len(descs)
+                        break
+                    index = _find_move(f.turn(), descs[at[j]])
+                    at[j] += 1
+                    if index is None:
+                        self.counts["world_replay_skipped"] += 1
+                        if self.replay_missing == "stop":
+                            at[j] = len(descs)
+                            break
+                        continue
+                    pairs.append((f, index))
+                    still.append(j)
+                    break
+            if pairs:
+                self._step_forks(pairs)
+            live = still
+        used = [forks[k * n + w] for k, _, _, _, _ in plans for w in range(n)]
+        if self.reply:
+            ending = [(f, pe.end_turn_index(f.turn())) for f in used if f.playing() and f.mover() == me]
+            if ending:
+                self._step_forks(ending)
+            replied = self._replies_lockstep([f for f in used if f.playing() and f.mover() != me], me)
+        else:
+            replied = set()
+        values = {}
+        to_score = []
+        for f in used:
+            if f.status == pe.STATUS_ENDED:
+                values[f.slot] = self.win_value if f.winner() == me else self.loss_value
+            elif not f.playing():
+                values[f.slot] = self.loss_value
+            else:
+                to_score.append(f)
+        for f, v in zip(to_score, self._score_many(to_score)):
+            values[f.slot] = v
+        self.counts["replied"] += len(replied)
+        return {k: [values[forks[k * n + w].slot] for w in range(n)] for k, _, _, _, _ in plans}
+
+    def _replies_lockstep(self, forks, me):
+        """The reply model's whole turn in every fork, its network batched over the forks."""
+        from tools.kevinz_bot.champion import ChampionPolicy, ChampionSeat, _output_row, progression_row
+
+        t0 = time.perf_counter()
+        if self._model_policy is None:
+            self._model_policy = ChampionPolicy(sample=False)
+        policy = self._model_policy
+        other = 3 - me
+        seats = {f.slot: ChampionSeat(policy=policy) for f in forks}
+        this_turn = {f.slot: 0 for f in forks}
+        for f in forks:
+            f.reply_moves, f.reply_unit_moves, f.reply_hidden_unit_moves = [], 0, 0
+        live = list(forks)
+        while live:
+            pairs, batch, active = [], [], []
+            for f in live:
+                if self.max_turns is not None and f.turns_ended[other] >= self.max_turns:
+                    continue  # the real game stops here (play_game's turn cap)
+                active.append(f)
+                if this_turn[f.slot] >= ab.MAX_DECISIONS_PER_TURN:
+                    pairs.append((f, pe.end_turn_index(f.turn())))
+                    continue
+                turn = f.turn()
+                prepared = seats[f.slot].prepare(turn, f.other_turn(), progression_row(f), _output_row(f, "city_work"))
+                if isinstance(prepared, int):
+                    pairs.append((f, prepared))
+                else:
+                    batch.append((f, turn, prepared))
+            if batch:
+                triples = policy.act_batch([b[2][1] for b in batch], [b[2][2] for b in batch],
+                                           [b[2][3] for b in batch], self.size)
+                for (f, turn, (v, _, _, cat)), triple in zip(batch, triples):
+                    pairs.append((f, seats[f.slot].finish(turn, v, cat, triple)))
+            for f, index in pairs:
+                if this_turn[f.slot] < ab.MAX_DECISIONS_PER_TURN:
+                    self._note_reply_move(f, index, other)
+                f.reply_moves.append(int(index))
+            kinds = self._step_forks(pairs) if pairs else []
+            for (f, _), kind in zip(pairs, kinds):
+                this_turn[f.slot] = 0 if kind == "EndTurn" else this_turn[f.slot] + 1
+            live = [f for f in active if f.playing() and f.mover() == other]
+        self.timing["reply"] += time.perf_counter() - t0
+        return set(seats)
+
+    def _score_many(self, forks):
+        if self.fog_critic is None or not forks:
+            return [self._score(f) for f in forks]
+        t0 = time.perf_counter()
+        torch = self._torch
+        vecs = []
+        for f in forks:
+            me = f.mover()
+            vecs.append(self.encoder.array(ab.translate(f.turn(), f.turns_ended[me], with_moves=False).obs,
+                                           f.turns_ended[me]))
+        with torch.inference_mode():
+            v = self.fog_critic(torch.as_tensor(np.stack(vecs), dtype=torch.float32))[:, 0]
+        self.timing["score"] += time.perf_counter() - t0
+        return [float(x) for x in v]
 
     def _world_value(self, fork, me) -> float:
         """One world's score for a candidate: the outcome reward if the game ended (in our turn or the reply),
@@ -566,6 +781,63 @@ class SearchDataWriter:
         self.rows = []
 
 
+class CachedBatch:
+    """An engine_fast.Batch whose whole-batch outputs (views, moves, other views, previews, city incomes,
+    progression, status, winner) are read once between two steps and shared by every slot's EngineGame."""
+
+    CACHED = frozenset({"views", "other_views", "moves", "previews", "city_work", "progression", "status", "winner"})
+    WRITES = frozenset({"step", "reset", "import_state", "restart_finished", "step_table", "queue", "load"})
+
+    def __init__(self, batch):
+        self._batch, self._cache = batch, {}
+
+    def __len__(self):
+        return len(self._batch)
+
+    def __getattr__(self, name):
+        attr = getattr(self._batch, name)
+        if name in CachedBatch.CACHED:
+            def cached():
+                if name not in self._cache:
+                    self._cache[name] = attr()
+                return self._cache[name]
+            return cached
+        if name in CachedBatch.WRITES:
+            def write(*a, **k):
+                self._cache.clear()
+                return attr(*a, **k)
+            return write
+        return attr
+
+
+# what replan_on="decisions" compares: units, cities and villages, territory, and our stars
+DECISION_PLANES = frozenset({"unit_kind", "unit_owner", "unit_health", "unit_moved", "unit_attacked", "unit_passenger",
+                             "improvement", "improvement_level", "owner", "capital_of", "city_population", "scalars"})
+
+
+def _load_belief(path):
+    from tools.belief_model import load_belief  # the imitation researcher's model (H6)
+
+    return load_belief(str(path))
+
+
+def parse_world_agg(spec: str):
+    """How a candidate's scores over the worlds become one: mean, min, quantile:Q (e.g. quantile:0.25), or
+    meanstd:C (mean - C * standard deviation)."""
+    name, _, arg = str(spec).partition(":")
+    if name == "mean":
+        return lambda v: float(np.mean(v))
+    if name == "min":
+        return lambda v: float(np.min(v))
+    if name == "quantile":
+        q = float(arg)
+        return lambda v: float(np.quantile(v, q))
+    if name == "meanstd":
+        c = float(arg or 1.0)
+        return lambda v: float(np.mean(v) - c * np.std(v))
+    raise ValueError(f"--world-agg {spec!r}: mean, min, quantile:Q or meanstd:C")
+
+
 def _find_move(turn, desc):
     """The index of the legal move whose (kind, source, target, option, opponent) is `desc`, or None."""
     moves = np.asarray(turn.moves)
@@ -603,6 +875,81 @@ def load_critic(model_path: Path, obs_dim: int):
     critic.load_state_dict(sd, strict=True)
     critic.eval()
     return critic
+
+
+class StructuredSeat:
+    """A candidate that opens its turn with a fixed kind of move, then lets the policy play:
+    "research": the j-th affordable research (cheapest first, cycling), once; "spend": Train moves (the cheapest,
+    in the first city offering it) while any is affordable. Moves into a pending choice are left to the policy."""
+
+    def __init__(self, seat, mode: str, j: int):
+        self.seat, self.mode, self.j = seat, mode, int(j)
+        self.opened = False
+        self.counts = getattr(seat, "counts", {})
+
+    def move(self, turn, turns_ended):
+        if not self.opened:
+            index = self._opening(turn)
+            if index is not None:
+                if self.mode == "research":
+                    self.opened = True
+                return index
+            self.opened = True
+        return self.seat.move(turn, turns_ended)
+
+    def _opening(self, turn):
+        moves = np.asarray(turn.moves)
+        if not len(moves):
+            return None
+        names = list(turn.names["move_fields"])
+        kind_id = int(turn.names["kinds"]["Research" if self.mode == "research" else "Train"])
+        stars = int(turn.scalars[list(turn.names["scalar_fields"]).index("stars")])
+        price = moves[:, names.index("price")]
+        rows = [i for i in np.flatnonzero(moves[:, 0] == kind_id) if 0 <= int(price[i]) <= stars]
+        if not rows:
+            return None
+        rows.sort(key=lambda i: (int(price[i]), int(moves[i, 1]), int(moves[i, 2]), int(moves[i, 3])))
+        return int(rows[self.j % len(rows)]) if self.mode == "research" else int(rows[0])
+
+
+class WatchedOpponent:
+    """The opponent seat, wrapped so the world search hears of each of its moves as a human would see it: from
+    our own view at that moment (the other seat's view while the opponent moves is ours). Only a move of a unit
+    standing on a tile we see is used (world_sampler.ViewMemory.watch): we see where it stops, even in the clouds."""
+
+    def __init__(self, opponent, searcher):
+        self.opponent, self.searcher = opponent, searcher
+
+    def reset(self, *a, **k):
+        if hasattr(self.opponent, "reset"):
+            try:
+                self.opponent.reset(*a, **k)
+            except TypeError:
+                self.opponent.reset()
+
+    @property
+    def counts(self):
+        return getattr(self.opponent, "counts", {})
+
+    @counts.setter
+    def counts(self, value):
+        if hasattr(self.opponent, "counts"):
+            self.opponent.counts = value
+
+    def move_game(self, game) -> int:
+        opp, turn = self.opponent, game.turn()
+        if hasattr(opp, "move_game"):
+            index = opp.move_game(game)
+        elif hasattr(opp, "move"):
+            index = opp.move(turn, game.turns_ended[game.mover()])
+        else:
+            index = opp(turn)
+        kinds = {int(v): str(k) for k, v in turn.names["kinds"].items()}
+        self.searcher.memory.watch(game.other_turn(), np.asarray(turn.moves)[int(index)], kinds)
+        return int(index)
+
+    def __getattr__(self, name):
+        return getattr(self.opponent, name)
 
 
 class WorldDiagnostics:
@@ -674,10 +1021,21 @@ def search_label(args) -> str:
     """What this run's search may know, for config.json and summary.json."""
     parts = ["polybots diagnostic (not canonical)"]
     if getattr(args, "worlds", 0):
+        if getattr(args, "world_oracle", ""):
+            parts.append(f"ORACLE ablation: the sampled worlds take {args.world_oracle} from the true state")
         parts.append(f"search on {args.worlds} sampled worlds per turn: the forks are worlds built from our own view "
                      "(tools/world_sampler.py), never the true state"
                      + (", critic of our view" if args.fog_critic else ", privileged critic on the sampled world")
-                     + (", replies by a generic argmax champion" if args.reply else ""))
+                     + (", replies by a generic argmax champion" if args.reply else "")
+                     + (f", worlds aggregated by {args.world_agg}" if args.world_agg != "mean" else "")
+                     + (", watched moves (where seen enemy units stop)" if getattr(args, "watch_moves", False) else "")
+                     + (f", {args.research_candidates} research candidates" if getattr(args, "research_candidates", 0) else "")
+                     + (f", {args.spend_candidates} spend candidates" if getattr(args, "spend_candidates", 0) else "")
+                     + (f", temperature {args.temperature}" if getattr(args, "temperature", 1.0) != 1.0 else "")
+                     + (f", learned belief {args.belief}" if getattr(args, "belief", None) else "")
+                     + "".join(f", {k}={getattr(args, k)}" for k, d in (("terminal", "fixed"), ("replay_missing", "skip"),
+                                                                       ("keep_argmax", "never"), ("replan_on", "all"))
+                               if getattr(args, k, d) != d))
         return "; ".join(parts)
     if args.fog_critic and (not args.reply or args.reply_model == "champion"):
         parts.append("PARTLY ORACLE search: the score reads only our view"
@@ -721,11 +1079,36 @@ def main(argv=None):
                         "the patched engine, tools/engine_patches) and average the score; 0 = forks of the true game")
     p.add_argument("--max-replans", type=int, default=8,
                    help="with --worlds: plans per turn after the first, when the real game departs from the world")
+    p.add_argument("--no-lockstep", action="store_true",
+                   help="with --worlds: finish the forks one by one (the slower path, for checking the lockstep one)")
     p.add_argument("--terminal", choices=["fixed", "critic"], default="fixed",
-                   help="with --worlds: score a world that ended by the outcome reward (fixed: win 30 / loss -10) or by "
-                        "constants on the fog critic's scale (critic: --win-value / --loss-value)")
+                   help="with --worlds: score a world that ended by the outcome reward (fixed: win 30 / loss -10, B1) "
+                        "or by constants on the fog critic's scale (critic: --win-value / --loss-value)")
     p.add_argument("--win-value", type=float, default=100.0, help="with --terminal critic")
     p.add_argument("--loss-value", type=float, default=-30.0, help="with --terminal critic")
+    p.add_argument("--replay-missing", choices=["skip", "stop"], default="skip",
+                   help="with --worlds: a candidate move missing in another world is skipped (B1) or ends that replay")
+    p.add_argument("--keep-argmax", choices=["never", "majority"], default="never",
+                   help="with --worlds: majority = play the argmax turn unless the best candidate beats it in most worlds")
+    p.add_argument("--replan-on", choices=["all", "decisions"], default="all",
+                   help="with --worlds: replan on any view difference (B1) or on units, cities and stars only")
+    p.add_argument("--watch-moves", action="store_true",
+                   help="with --worlds: the search hears where enemy units it can see stop, also in the clouds, as "
+                        "a human watching the opponent's turn does (world_sampler.ViewMemory.watch)")
+    p.add_argument("--research-candidates", type=int, default=0,
+                   help="the last N candidates each open the turn with a different affordable research")
+    p.add_argument("--spend-candidates", type=int, default=0,
+                   help="M candidates (before the research ones) first train units while any is affordable")
+    p.add_argument("--temperature", type=float, default=1.0,
+                   help="sampling temperature of the sampled candidates (k > 0); candidate 0 stays the argmax")
+    p.add_argument("--belief", type=Path, default=None,
+                   help="with --worlds: a learned belief model (tools/belief_model.load_belief) for the sampler's "
+                        "hidden units, cities and capital")
+    p.add_argument("--world-agg", default="mean",
+                   help="with --worlds: mean, min, quantile:Q or meanstd:C over the worlds' scores")
+    p.add_argument("--world-oracle", default="",
+                   help="ORACLE ablation (never a fair agent): comma list of hidden components the sampler takes "
+                        "from the true state: " + ",".join(("units", "cities", "terrain", "economy")))
     p.add_argument("--eval-id", default=None)
     p.add_argument("--output-root", type=Path, default=REPO_ROOT / "outputs/evaluations")
     p.add_argument("--baseline", type=Path, default=None)
@@ -753,8 +1136,15 @@ def main(argv=None):
                              check_replay=not args.no_check_replay, reply=args.reply, max_turns=max_turns,
                              fog_critic=load_fog_critic(args.fog_critic, int(np.prod(encoder.observation_space.shape)))
                              if args.fog_critic else None, reply_model=args.reply_model, writer=writer,
-                             worlds=args.worlds, max_replans=args.max_replans, terminal=args.terminal,
-                             terminal_values=(args.win_value, args.loss_value))
+                             worlds=args.worlds, max_replans=args.max_replans, world_agg=args.world_agg,
+                             world_oracle=tuple(c for c in args.world_oracle.split(",") if c),
+                             terminal=args.terminal, terminal_values=(args.win_value, args.loss_value),
+                             replay_missing=args.replay_missing, keep_argmax=args.keep_argmax,
+                             replan_on=args.replan_on, research_candidates=args.research_candidates,
+                             spend_candidates=args.spend_candidates, temperature=args.temperature,
+                             belief=_load_belief(args.belief) if args.belief else None)
+    if args.no_lockstep:
+        learner.lockstep = False
     seat = WorldDiagnostics(learner) if args.worlds else learner
     game = RecordingGame(pe.make_batch(ef, 11, rules=rules_path), ef)
     games = ev.schedule(args.opponents, range(args.first_seed, args.first_seed + args.seeds), tuple(args.seats), args.map,
@@ -769,12 +1159,18 @@ def main(argv=None):
                                                + (" after the opponent's reply" if args.reply else ""),
                                                "fog_critic": str(args.fog_critic) if args.fog_critic else None,
                                                "reply": args.reply, "reply_model": args.reply_model if args.reply else None,
-                                               "worlds": args.worlds,
+                                               "worlds": args.worlds, "world_agg": args.world_agg,
+                                               "terminal": args.terminal, "win_value": args.win_value,
+                                               "loss_value": args.loss_value, "replay_missing": args.replay_missing,
+                                               "keep_argmax": args.keep_argmax, "replan_on": args.replan_on,
+                                               "lockstep": not args.no_lockstep, "watch_moves": args.watch_moves,
+                                               "research_candidates": args.research_candidates,
+                                               "spend_candidates": args.spend_candidates,
+                                               "temperature": args.temperature,
+                                               "belief": str(args.belief) if args.belief else None,
+                                               "world_oracle": args.world_oracle or None,
                                                "max_replans": args.max_replans if args.worlds else None,
-                                               "terminal": args.terminal if args.worlds else None,
-                                               "terminal_values": [args.win_value, args.loss_value]
-                                               if args.worlds and args.terminal == "critic" else None,
-                                               "oracle": not args.worlds},
+                                               "oracle": (not args.worlds) or bool(args.world_oracle)},
               "learner_tribe": args.learner_tribe, "model_path": str(model),
               "checkpoint_environment_version": meta.get("phase1_environment_version"),
               "opponents": args.opponents, "seeds": [args.first_seed, args.first_seed + args.seeds - 1], "record": str(args.record) if args.record else None, "seats": args.seats, "map": args.map,
@@ -797,6 +1193,10 @@ def main(argv=None):
             else:
                 opp = ev.make_opponent(g.opponent, encoder, g.seed)
             learner.opponent = opp
+            if args.watch_moves:
+                opp = WatchedOpponent(opp, learner)
+            if learner.world_oracle:  # ORACLE ablation: the true state, for the named components only
+                learner.oracle_truth = lambda: json.loads(game.batch.export_state(game.slot))
             t0 = time.perf_counter()
             row = ev.play_game(game, g, seat, opp, max_turns)  # adds learner_kevinz_<count> (the search's counts)
             rows.append(row)

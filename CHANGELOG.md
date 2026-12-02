@@ -25,6 +25,14 @@ All notable changes to this project are documented in this file.
   - two true states with the same view give the same world;
   - a world-mode game runs with the real game's other-seat view and true-state forks made to raise.
 
+### Later the same day (search mission; diagnostics)
+- `search_polybots.py --worlds`: lockstep forks with a batched champion reply, `--terminal critic`,
+  `--replay-missing stop`, `--keep-argmax majority`, `--replan-on decisions`, `--world-agg`, `--watch-moves`,
+  structured candidates (`--research-candidates`, `--spend-candidates`), `--temperature`, and the ORACLE ablation
+  `--world-oracle` (labelled ORACLE).
+- `pol_env/Tribes/py/combat_selfplay.py`: `SnapshotOpponent.temperature` (default 1.0, so no change). Only the
+  search's sampled candidates set it. No observation, action or reward change, so no contract bump.
+
 ## [Phase2-Kevinz_Champion_On_Polybots-112] - (2026-12-01)
 
 ### Scope (combat only, opt-in; Phase 1, the Tribes default and every existing opponent are untouched)

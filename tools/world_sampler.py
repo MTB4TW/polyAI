@@ -42,7 +42,7 @@ from __future__ import annotations
 import copy
 import json
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -156,6 +156,7 @@ class SeenUnit:
     veteran: int
     kills: int
     turn: int  # the game turn it was last seen on
+    exact: bool = False  # we watched it stop on this tile (it moved there from a tile we see)
 
 
 @dataclass
@@ -169,6 +170,24 @@ class ViewMemory:
     kinds_seen: Dict[int, int] = field(default_factory=dict)  # enemy unit kinds ever seen, counts of sightings
     stars_left: Optional[int] = None  # our stars when we last ended a turn
     city_rewards: Dict[int, List[int]] = field(default_factory=dict)  # our cities' chosen rewards, by tile
+    watched: List[Tuple[int, SeenUnit]] = field(default_factory=list)  # (from, unit at its stop) since our last view
+
+    def watch(self, ours, row, kinds: dict) -> None:
+        """An opponent move, seen from our own view at that moment (`ours`, our view during the opponent's turn).
+        A human sees where an enemy unit standing on a tile they can see stops, also when it walks into the clouds;
+        only such moves are recorded (a unit moving in the clouds is not seen)."""
+        kind = kinds.get(int(row[0]), "")
+        src, dst = int(row[1]), int(row[2])
+        if kind != "Move" or src < 0 or dst < 0:
+            return
+        p = planes(ours)
+        me = _field(ours, "scalar_fields", ours.scalars, "viewer")
+        owner, unit = int(p["unit_owner"][src]), int(p["unit_kind"][src])
+        if p["explored"][src] != 1 or unit <= 0 or owner in (0, me, NATURE):
+            return
+        now_turn = _field(ours, "scalar_fields", ours.scalars, "turn")
+        self.watched.append((src, SeenUnit(dst, unit, int(p["unit_health"][src]), int(p["unit_veteran"][src]),
+                                           int(p["unit_kills"][src]), now_turn, True)))
 
     def observe(self, turn) -> None:
         """Update from our view at one of our decisions."""
@@ -183,8 +202,27 @@ class ViewMemory:
         self.me = me
         left, appeared = _match(self.visible, units, size, reach=3 if now_turn != self.turn else 0)
         if now_turn != self.turn and self.turn >= 0:
-            # the opponent moved since: units we saw that are gone from view walked into the clouds (or died)
+            # the opponent moved since: units we saw that are gone from view walked into the clouds (or died). Those
+            # we watched stop on an unexplored tile are placed there exactly (the last stop of each watched unit).
+            explored = p["explored"] == 1
+            stops = {}
+            for src, u in self.watched:
+                prior = next((k for k, v in stops.items() if v.tile == src and v.kind == u.kind), None)
+                if prior is not None:
+                    stops.pop(prior)  # the same unit moved on
+                stops[(src, len(stops))] = u
+            for (src, _), u in stops.items():
+                if explored[u.tile]:
+                    continue  # it stopped where we see: in view (or gone)
+                j = next((j for j, v in enumerate(left) if v.kind == u.kind and v.tile == src), None)
+                if j is None:
+                    j = next((j for j, v in enumerate(left) if v.kind == u.kind), None)
+                if j is not None:
+                    left.pop(j)
+                u.turn = now_turn  # exact as of this turn; spreads out from here on later turns
+                self.hidden.append(u)
             self.hidden += left
+        self.watched = []
         # (within our own turn a unit that leaves the view was killed by us)
         # units in view that were not in view before: if we had lost one of that kind, it is no longer hidden
         self.hidden = _match_remove(self.hidden, appeared, size)
@@ -249,8 +287,13 @@ class World:
 class WorldSampler:
     """Builds worlds from an OwnView and a ViewMemory (see the module docstring)."""
 
-    def __init__(self, ef, size: int, rules: Optional[str] = None):
+    def __init__(self, ef, size: int, rules: Optional[str] = None, belief=None):
+        """`belief` (optional): a learned model with predict(turn, memory) -> {"unit", "city", "capital"}, per-tile
+        arrays for unexplored tiles (expected enemy units, P(enemy city), P(enemy capital)), from our view and
+        memory only; it replaces the hand-written priors for those three (see `_sample`)."""
         self.ef, self.size = ef, int(size)
+        self.belief = belief
+        self._belief_key, self._belief_out = None, None
         self.scratch = ef.Batch(games=1, size=self.size, rules=rules)
         if not hasattr(self.scratch, "export_state"):
             raise SystemExit("--worlds needs the patched polybots-engine (Batch.export_state/import_state): see "
@@ -261,7 +304,16 @@ class WorldSampler:
                            mode=settings["mode"], action_limit=settings["action_limit"])
         return json.loads(self.scratch.export_state(0))
 
-    def sample(self, view: OwnView, memory: ViewMemory, rng: np.random.Generator) -> World:
+    def sample(self, view: OwnView, memory: ViewMemory, rng: np.random.Generator, truth: Optional[dict] = None,
+               oracle: Sequence[str] = ()) -> World:
+        """One world. With `oracle` (ORACLE ablations only, never a fair agent): the named hidden components are
+        copied from `truth`, the real game's checkpoint (see `apply_oracle`)."""
+        world = self._sample(view, memory, rng)
+        if not oracle:
+            return world
+        return apply_oracle(world, truth, planes(view.turn()), oracle, self.size)
+
+    def _sample(self, view: OwnView, memory: ViewMemory, rng: np.random.Generator) -> World:
         turn = view.turn()
         size, n = self.size, self.size * self.size
         p = planes(turn)
@@ -273,6 +325,7 @@ class WorldSampler:
         st = cp["game"]["state"]
         dummy = st["board"]["tiles"]
         explored = p["explored"] == 1
+        bel = self._predict(turn, memory)
         prog = _progression(view.own_progression())
         revealed = prog.get("revealed_resources")
 
@@ -322,7 +375,8 @@ class WorldSampler:
         capital = next((i for i in range(n) if explored[i] and int(p["capital_of"][i]) == enemy), None)
         capital_seen = capital is not None
         if capital is None:
-            capital = self._sample_capital(p, me, known, size, rng)
+            capital = (self._draw(bel["capital"], ~explored, rng) if bel is not None
+                       else self._sample_capital(p, me, known, size, rng))
             # a known-by-border city at the sampled spot is the capital itself
         own_capital = next((i for i in range(n) if int(p["capital_of"][i]) == me), None)
         cap_level = int(p["improvement_level"][own_capital]) if own_capital is not None else 1
@@ -339,7 +393,16 @@ class WorldSampler:
             sites = [i for i in range(n) if not explored[i] and tiles[i]["improvement"] is not None
                      and int(tiles[i]["improvement"]["kind"]) == CITY and int(tiles[i]["owner"]) == 0
                      and all(_cheb(i, j, size) >= 2 for j in placed + enemy_cities + own_cities)]
-            sites.sort(key=lambda i: (_cheb(i, capital, size) if capital is not None else 0, rng.random()))
+            if bel is not None:  # learned: any free unexplored land tile, drawn by P(city)
+                sites = [i for i in range(n) if not explored[i] and int(tiles[i]["owner"]) == 0
+                         and int(tiles[i]["terrain"]) in (FIELD, FOREST)
+                         and all(_cheb(i, j, size) >= 2 for j in placed + enemy_cities + own_cities)]
+                w = np.array([max(float(bel["city"][i]), 0.0) for i in sites]) + 1e-9
+                order = list(rng.choice(len(sites), size=len(sites), replace=False, p=w / w.sum())) if sites else []
+                sites = [sites[i] for i in order]
+                want = min(want, int(round(float(np.clip(bel["city"], 0, 1)[~explored].sum()))) or want)
+            else:
+                sites.sort(key=lambda i: (_cheb(i, capital, size) if capital is not None else 0, rng.random()))
             for j in sites[:want]:
                 self._place_city(tiles, j, enemy, 1, False, explored, rng, size)
                 placed.append(j)
@@ -384,8 +447,34 @@ class WorldSampler:
                 and int(tiles[i]["terrain"]) in (FIELD, FOREST)]
         hidden_tiles = []
         now_turn = _field(turn, "scalar_fields", turn.scalars, "turn")
-        for u in memory.hidden:
-            reach = 2 + 2 * max(0, now_turn - u.turn)
+        kinds = sorted(memory.kinds_seen) or [WARRIOR]
+        weights = np.array([memory.kinds_seen.get(k, 1) for k in kinds], dtype=float)
+        if bel is not None:
+            # learned: units we watched stop stay exact; every other free unexplored tile holds an enemy unit with
+            # probability p["unit"] (the kind of the nearest remembered unit within its reach, else by sightings)
+            for u in [u for u in memory.hidden if u.exact and now_turn == u.turn]:
+                if u.tile in free:
+                    free.remove(u.tile)
+                    tiles[u.tile]["unit"] = add_unit(u.tile, enemy, u.kind, 10 * max(u.health, 1), u.veteran,
+                                                     u.kills, home=nearest_city(u.tile, enemy_cities))
+                    hidden_tiles.append(u.tile)
+            rest = [u for u in memory.hidden if not (u.exact and now_turn == u.turn)]
+            for i in list(free):
+                if rng.random() >= float(np.clip(bel["unit"][i], 0.0, 1.0)):
+                    continue
+                near = [u for u in rest if _cheb(u.tile, i, size) <= 2 + 2 * max(0, now_turn - u.turn)]
+                if near:
+                    u = min(near, key=lambda u: _cheb(u.tile, i, size))
+                    rest.remove(u)
+                    kind, health, vet, kills = u.kind, 10 * max(u.health, 1), u.veteran, u.kills
+                else:
+                    kind = int(rng.choice(kinds, p=weights / weights.sum()))
+                    health, vet, kills = _max_health(kind), 0, 0
+                free.remove(i)
+                tiles[i]["unit"] = add_unit(i, enemy, kind, health, vet, kills, home=nearest_city(i, enemy_cities))
+                hidden_tiles.append(i)
+        for u in (memory.hidden if bel is None else []):
+            reach = 0 if u.exact and now_turn == u.turn else 2 + 2 * max(0, now_turn - u.turn)
             spot = _pick_near(free, u.tile, reach, size, rng)
             if spot is None:
                 continue
@@ -395,10 +484,8 @@ class WorldSampler:
             hidden_tiles.append(spot)
         ours = int(((p["unit_kind"] > 0) & (p["unit_owner"] == me)).sum())
         theirs = int(((p["unit_kind"] > 0) & (p["unit_owner"] == enemy) & explored).sum()) + len(hidden_tiles)
-        kinds = sorted(memory.kinds_seen) or [WARRIOR]
-        weights = np.array([memory.kinds_seen.get(k, 1) for k in kinds], dtype=float)
         anchors = [c for c in enemy_cities if not explored[c]] or enemy_cities
-        for _ in range(max(0, ours - theirs)):
+        for _ in range(max(0, ours - theirs) if bel is None else 0):
             if not anchors:
                 break
             # on a hidden city first (a city usually has a unit at home), then around one
@@ -475,6 +562,27 @@ class WorldSampler:
         return World(json.dumps(cp), hidden_tiles, capital, capital_seen, enemy_stars)
 
     # --- pieces -------------------------------------------------------------------------------------------------
+
+    def _predict(self, turn, memory):
+        """The belief model's prediction for this decision (computed once, shared by the worlds of one plan)."""
+        if self.belief is None:
+            return None
+        key = (id(memory), np.asarray(turn.tiles).tobytes(), np.asarray(turn.scalars).tobytes(), len(memory.hidden))
+        if key != self._belief_key:
+            out = self.belief.predict(turn, memory)
+            n = self.size * self.size
+            self._belief_out = {k: np.asarray(out[k], dtype=float).reshape(n) for k in ("unit", "city", "capital")}
+            self._belief_key = key
+        return self._belief_out
+
+    @staticmethod
+    def _draw(p, mask, rng) -> Optional[int]:
+        w = np.where(mask, np.clip(np.asarray(p, dtype=float), 0.0, None), 0.0)
+        if w.sum() <= 0:
+            w = mask.astype(float)
+        if w.sum() <= 0:
+            return None
+        return int(rng.choice(len(w), p=w / w.sum()))
 
     def _seen_improvement(self, p, i, me, memory, view, dummy_tile, rng):
         kind = int(p["improvement"][i])
@@ -652,6 +760,116 @@ def _max_health(kind: int) -> int:
         return int(ab.UNIT_STATS.get(int(kind), (0, 0, 100))[2])
     except Exception:  # pragma: no cover
         return 100
+
+
+ORACLE_COMPONENTS = ("units", "cities", "terrain", "economy")
+
+
+def apply_oracle(world: World, truth: dict, p: Dict[str, np.ndarray], components: Sequence[str], size: int) -> World:
+    """ORACLE ablation: replace hidden components of a sampled world by the truth (the real game's checkpoint).
+
+    units:   the enemy units on tiles we have not explored (the sampled ones there are removed), and the hidden
+             internals of the ones we see (home city, effects, exact health)
+    cities:  owner, capital and ruling city of unexplored tiles, cities there (with their territory), and the
+             internals of every enemy city (population, progress, production, rewards); the enemy's start tile
+    terrain: terrain, climate, altitude, roads, resources, villages and ruins of unexplored tiles, and resources on explored
+             tiles that our tech does not show
+    economy: the enemy's stars, techs, tasks, score and explored area"""
+    bad = set(components) - set(ORACLE_COMPONENTS)
+    if bad:
+        raise ValueError(f"unknown oracle components {sorted(bad)}")
+    cp = json.loads(world.checkpoint)
+    st, ts = cp["game"]["state"], truth["game"]["state"]
+    tiles, ttiles = st["board"]["tiles"], ts["board"]["tiles"]
+    explored = p["explored"] == 1
+    me = int(st["players"][st["current_player_index"]]["action"]["id"])
+    enemy = next(int(pl["action"]["id"]) for pl in st["players"] if int(pl["action"]["id"]) not in (me, NATURE))
+    units, effects = st["unit_graph"]["units"], st["unit_graph"]["effect_lists"]
+    tunits, teffects = ts["unit_graph"]["units"], ts["unit_graph"]["effect_lists"]
+    hidden = list(world.hidden_units)
+    capital, capital_seen, stars = world.capital, world.capital_seen, world.enemy_stars
+
+    def city(m):
+        return m is not None and int(m["kind"]) == CITY
+
+    if "terrain" in components:
+        for i in range(len(tiles)):
+            t, u = tiles[i], ttiles[i]
+            if not explored[i]:
+                for k in ("terrain", "climate", "altitude", "resource", "has_road", "has_route"):
+                    t[k] = copy.deepcopy(u[k])
+                if not city(t["improvement"]) and not city(u["improvement"]):
+                    t["improvement"] = copy.deepcopy(u["improvement"])
+            elif int(p["resource"][i]) == 0 and int(p["improvement"][i]) == 0:
+                t["resource"] = copy.deepcopy(u["resource"])
+    if "cities" in components:
+        for i in range(len(tiles)):
+            t, u = tiles[i], ttiles[i]
+            if not explored[i]:
+                for k in ("owner", "capital_of", "ruling_city"):
+                    t[k] = copy.deepcopy(u[k])
+                if city(t["improvement"]) or city(u["improvement"]):
+                    t["improvement"] = copy.deepcopy(u["improvement"])
+                    if city(u["improvement"]):
+                        t["terrain"], t["altitude"] = u["terrain"], u["altitude"]
+            elif city(u["improvement"]) and int(u["owner"]) == enemy and city(t["improvement"]):
+                t["improvement"] = copy.deepcopy(u["improvement"])
+        tp = next(pl for pl in ts["players"] if int(pl["action"]["id"]) == enemy)
+        wp = next(pl for pl in st["players"] if int(pl["action"]["id"]) == enemy)
+        wp["start_tile"] = copy.deepcopy(tp["start_tile"])
+        wp["cities"] = sum(1 for t in tiles if city(t["improvement"]) and int(t["owner"]) == enemy
+                           and (t["ruling_city"] == t["coordinates"] or t["ruling_city"]["x"] < 0))
+        caps = [i for i, t in enumerate(ttiles) if int(t["capital_of"]) == enemy]
+        capital = caps[0] if caps else None
+        capital_seen = capital_seen or capital is None
+    if "units" in components:
+        for i in range(len(tiles)):
+            if explored[i]:
+                continue
+            node = tiles[i]["unit"]
+            if node is not None and int(units[node]["owner"]) != me:
+                units[node]["health"] = 0  # the record stays in the arena as a dead unit (as the engine keeps them)
+                tiles[i]["unit"] = None
+        hidden = []
+        next_id = max([int(u["id"]) for u in units] + [0]) + 1
+
+        def copy_unit(node):
+            nonlocal next_id
+            u = copy.deepcopy(tunits[node])
+            if u["passenger"] is not None:
+                u["passenger"] = copy_unit(int(u["passenger"]))
+            u["id"], next_id = next_id, next_id + 1
+            effects.append(copy.deepcopy(teffects[int(u["effects"])]))
+            u["effects"] = len(effects) - 1
+            units.append(u)
+            return len(units) - 1
+
+        for i in range(len(tiles)):
+            node = ttiles[i]["unit"]
+            if node is None or int(tunits[node]["owner"]) != enemy:
+                continue
+            if explored[i]:  # a seen enemy unit: its hidden internals (home city, effects, exact health)
+                w = tiles[i]["unit"]
+                if w is not None and int(units[w]["kind"]) == int(tunits[node]["kind"]):
+                    for k in ("home", "health", "moved", "attacked"):
+                        units[w][k] = copy.deepcopy(tunits[node][k])
+                    effects[int(units[w]["effects"])] = copy.deepcopy(teffects[int(tunits[node]["effects"])])
+                continue
+            tiles[i]["unit"] = copy_unit(int(node))
+            hidden.append(i)
+        st["current_unit_id"] = next_id
+    if "economy" in components:
+        tp = next(pl for pl in ts["players"] if int(pl["action"]["id"]) == enemy)
+        wp = next(pl for pl in st["players"] if int(pl["action"]["id"]) == enemy)
+        wp["action"]["currency"] = int(tp["action"]["currency"])
+        wp["action"]["tasks"] = copy.deepcopy(tp["action"]["tasks"])
+        wp["available_tech"] = copy.deepcopy(tp["available_tech"])
+        wp["score"] = int(tp["score"])
+        stars = int(tp["action"]["currency"])
+        for t, u in zip(tiles, ttiles):
+            mine = [e for e in t["explorers"] if int(e) != enemy]
+            t["explorers"] = sorted(set(mine) | ({enemy} if enemy in u["explorers"] else set()))
+    return World(json.dumps(cp), hidden, capital, capital_seen, stars)
 
 
 def view_differences(a, b) -> Dict[str, int]:
