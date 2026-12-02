@@ -207,19 +207,23 @@ def make_opponent(spec: str, encoder, game_seed: int, sampled: bool = False):
     raise ValueError(f"unknown opponent {spec!r}: rush, heuristic, random or snapshot:PATH")
 
 
-def train_bonus_seat(seat, snap, encoder, bonus: float, turns: int):
+def train_bonus_seat(seat, snap, encoder, bonus: float, turns: int, research_bonus: float = 0.0):
     """Probe (mission H3): bias the learner towards training units, `bonus` on the logit of every TRAIN action,
-    in its first `turns` turns (0: always). Inference only; the checkpoint is unchanged."""
+    in its first `turns` turns (0: always), and towards research, `research_bonus` on every RESEARCH_TECH action
+    (every turn). Inference only; the checkpoint is unchanged."""
     cat = encoder.wrapper._catalog
     lo = int(cat.offsets["TRAIN"])
     hi = lo + len(cat.train_unit_types) * int(cat.n_tiles)
+    rlo = int(cat.offsets["RESEARCH_TECH"])
+    rhi = rlo + len(cat.tech_types)
     state = {"turn": 0}
 
     def bias(ids):
         ids = np.asarray(ids)
-        if turns and state["turn"] >= turns:
-            return np.zeros(len(ids), dtype=np.float32)
-        return np.where((ids >= lo) & (ids < hi), bonus, 0.0).astype(np.float32)
+        out = np.where((ids >= rlo) & (ids < rhi), research_bonus, 0.0).astype(np.float32)
+        if not (turns and state["turn"] >= turns):
+            out += np.where((ids >= lo) & (ids < hi), bonus, 0.0).astype(np.float32)
+        return out
 
     snap.logit_bias = bias
     move = seat.move
@@ -256,6 +260,8 @@ def parse_args(argv=None):
                    help="inference-only probe: add this to the learner's logits of unit-training actions")
     p.add_argument("--train-bonus-turns", type=int, default=0,
                    help="with --train-bonus: only in the learner's first N turns (0: every turn)")
+    p.add_argument("--research-bonus", type=float, default=0.0,
+                   help="inference-only probe: add this to the learner's logits of tech research (every turn)")
     p.add_argument("--opponent-sampled", action="store_true", help="snapshot opponents sample instead of argmax")
     p.add_argument("--seed", type=int, default=42, help="base of the per-game sampling seeds (--policy sampled)")
     p.add_argument("--ids", choices=["rules", "adapter"], default="rules",
@@ -307,8 +313,9 @@ def main(argv=None):
         learner_snap = pe.load_snapshot(str(model), encoder)
         learner_snap.deterministic = args.policy == "argmax"
         learner = pe.PolicySeat(encoder.copy(), learner_snap.act)
-        if args.train_bonus:
-            learner = train_bonus_seat(learner, learner_snap, encoder, args.train_bonus, args.train_bonus_turns)
+        if args.train_bonus or args.research_bonus:
+            learner = train_bonus_seat(learner, learner_snap, encoder, args.train_bonus, args.train_bonus_turns,
+                                       args.research_bonus)
         origin = pe.checkpoint_origin(meta, encoder.metadata(actor_mode=meta["actor_mode"],
                                                             max_legal_actions=meta["max_legal_actions"]))
     else:
@@ -332,7 +339,7 @@ def main(argv=None):
               "engine_rules_version": ef.RULES if kevinz else pe.ENGINE_RULES_VERSION,
               "adapter_version": pe.ab.ADAPTER_VERSION,
               "opponents": args.opponents, "seeds": [1, args.seeds], "seats": args.seats, "map": args.map,
-              "policy": args.policy, "train_bonus": args.train_bonus, "train_bonus_turns": args.train_bonus_turns, "seed": args.seed, "max_turns": max_turns, "encoder_horizon": horizon, "ids": args.ids,
+              "policy": args.policy, "train_bonus": args.train_bonus, "train_bonus_turns": args.train_bonus_turns, "research_bonus": args.research_bonus, "seed": args.seed, "max_turns": max_turns, "encoder_horizon": horizon, "ids": args.ids,
               "id_changes_from_rule_data": id_changes, "interface": pe.checkpoint_interface(meta) if meta else {}, "removed_training_settings": removed,
               "started": datetime.now(timezone.utc).isoformat()}
     (out_dir / "config.json").write_text(json.dumps(config, indent=2, sort_keys=True, default=str) + "\n")
