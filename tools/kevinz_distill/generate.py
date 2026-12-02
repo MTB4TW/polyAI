@@ -458,12 +458,19 @@ def main(argv=None):
     stats = {"games": 0, "positions": 0, "no_valid_slot": 0, "unexpressed_sum": 0.0, "unexpressed_ge_10pct": 0,
              "unexpressed_by_kind": {}, "teacher_moves": 0, "teacher_unexpressed_moves": 0, "student_moves": 0,
              "student_wins": 0, "student_losses": 0, "wins_seat1": 0, "wins_seat2": 0, "label_seconds": 0.0,
-             "teacher_fallback": 0}
+             "teacher_fallback": 0, "skipped_games": 0}
     started = time.perf_counter()
     try:
         for g in range(args.games):
             seed = args.seed_base + args.worker * 1_000_000 + g
-            rows = play_game(game, teacher, encoders, args, g, seed, student, rng, stats)
+            try:
+                rows = play_game(game, teacher, encoders, args, g, seed, student, rng, stats)
+            except RuntimeError as exc:  # a position with more legal actions than the interface has slots
+                if "exceeded max_legal_actions" not in str(exc):
+                    raise
+                stats["skipped_games"] += 1
+                print(json.dumps({"worker": args.worker, "skipped_game": g, "seed": seed, "reason": str(exc)}), flush=True)
+                continue
             writer.add(rows)
             if (g + 1) % 5 == 0 or g + 1 == args.games:
                 el = time.perf_counter() - started

@@ -13,6 +13,8 @@ All notable changes to this project are documented in this file.
 - `ChampionPolicy.label` returns the log-probabilities of every legal entry and the value from one pass of the trunk.
   `log_probs` now calls it, with the same results.
 - `greedy_row` never picks a move row that has no label (moves outside the champion's catalog).
+- A game that reaches a position with more legal actions than the interface's slots (512) is skipped and
+  counted (`skipped_games`), not fatal. One Farmshare worker died on one with 582 actions.
 - Shards gain a per-position `tribe` field (the mover's game tribe id). Older shards have none, and `train.py`
   does not read it.
 - `cluster/kevinz_eval.sbatch` takes `ENGINE=polybots LEARNER_TRIBE=...`. Its opponents then default to
