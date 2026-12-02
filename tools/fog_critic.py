@@ -143,6 +143,13 @@ def collect(args):
             if g.opponent not in opponents:
                 opponents[g.opponent] = pe.make_kevinz_seat(g.opponent, ef, 11)
             opp = opponents[g.opponent]
+        elif g.opponent.startswith("snapshot:"):  # a checkpoint (e.g. our own): argmax in even seeds, sampled in odd
+            if g.opponent not in opponents:
+                osnap = ev.make_opponent(g.opponent, encoder, g.seed)
+                opponents[g.opponent] = (osnap, pe.PolicySeat(encoder.copy(), osnap.act))
+            osnap, opp = opponents[g.opponent]
+            osnap.reseed(args.seed * 100_003 + i)
+            osnap.deterministic = g.seed % 2 == 0
         else:
             opp = ev.make_opponent(g.opponent, encoder, g.seed)
         seat.rows = []
@@ -152,7 +159,8 @@ def collect(args):
             target = np.asarray([r[1] for r in seat.rows], dtype=np.float32)
             turns = np.asarray([r[2] for r in seat.rows], dtype=np.int16)
             phi = np.asarray([r[3] for r in seat.rows], dtype=np.float32)
-            name = f"{g.opponent.replace(':', '-')}_s{g.seed}_seat{g.seat}"
+            label = "snapshot-" + Path(g.opponent[9:]).stem if g.opponent.startswith("snapshot:") else g.opponent
+            name = f"{label.replace(':', '-')}_s{g.seed}_seat{g.seat}"
             np.savez_compressed(args.out / f"{name}.npz", obs=obs, target=target, turns=turns, phi=phi,
                                 outcome=np.asarray(row["outcome"]))
         print(f"[{i + 1}/{len(games)}] {g.opponent} seed {g.seed} seat {g.seat}: {row['outcome']}, "
@@ -171,17 +179,20 @@ def fit(args):
     n_val = max(1, int(round(len(files) * args.val_share)))
     val_files = {files[i] for i in order[:n_val]}
 
-    def load(names):
-        obs, target = [], []
+    def load(names, with_wins=False):
+        obs, target, wins = [], [], []
         for f in names:
             with np.load(f) as d:
                 obs.append(d["obs"])
                 target.append(targets(d, args.target, args.mix))
+                wins.append(np.full(len(d["target"]), str(d["outcome"]) == "win"))
+        if with_wins:
+            return np.concatenate(obs), np.concatenate(target), np.concatenate(wins)
         return np.concatenate(obs), np.concatenate(target)
 
 
     x_tr, y_tr = load([f for f in files if f not in val_files])
-    x_va, y_va = load(sorted(val_files))
+    x_va, y_va, w_va = load(sorted(val_files), with_wins=True)
     print(f"{len(files)} games: train {len(y_tr)} positions, held out {len(y_va)} ({n_val} games)", flush=True)
 
     from py_rl.cleanrl.cleanrl.privileged_critic import privileged_critic_path
@@ -208,7 +219,12 @@ def fit(args):
         critic.train()
         pred = torch.cat(out).numpy()
         mse = float(((pred - y) ** 2).mean())
-        return {"mse": round(mse, 3), "r2": round(1.0 - mse / float(y.var()), 4)}
+        row = {"mse": round(mse, 3), "r2": round(1.0 - mse / float(y.var()), 4)}
+        if len(y) == len(w_va) and 0 < w_va.sum() < len(w_va):  # held out: does the value rank won games' positions first?
+            rank = pred.argsort().argsort().astype(np.float64)
+            pos = w_va.astype(bool)
+            row["win_auc"] = round(float((rank[pos].mean() - (pos.sum() - 1) / 2) / (~pos).sum()), 4)
+        return row
 
     if args.target != "shaped" and not args.fresh:  # new target scale: refit the output statistics to it
         critic.return_mean.fill_(float(y_tr.mean()))
