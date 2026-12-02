@@ -12,6 +12,7 @@ source .venv/bin/activate
 J11=$(ls -d /usr/lib/jvm/java-11-openjdk-*/bin 2>/dev/null | head -n 1 || true)
 [ -n "$J11" ] && export PATH="$J11:$PATH"
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+export KEVINZ_BOT_SRC="${KEVINZ_BOT_SRC:-$HOME/kevinz-bot/src}"
 : "${EXP_NAME:?}" "${BASE:?}"
 EVERY="${EVERY:-1000000}"
 OPPONENTS=(${OPPONENTS:-champion_polybots:sample rush})
@@ -21,6 +22,7 @@ slug() { echo "$1" | tr ':' '_'; }
 evaluate() {  # model eval_id opponent [baseline]
     local base=()
     [ -n "${4:-}" ] && base=(--baseline "$4")
+    rm -rf "outputs/evaluations/$2"  # a run that failed half way
     nice -n 10 python tools/evaluate_polybots.py --model-path "$1" --opponents "$3" --learner-tribe oumaji \
         --map 1 --size 11 --max-turns 20 --policy argmax --seats 1 2 --seeds 50 --eval-id "$2" "${base[@]}" \
         > "logs/${2}.out" 2>&1
