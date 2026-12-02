@@ -71,7 +71,7 @@ class TurnSearchSeat:
 
     def __init__(self, snap, encoder, critic, reward_weights, horizon, ef, size, rules_path, k, check_replay=True,
                  reply=False, max_turns=None, fog_critic=None, reply_model="exact", writer=None, worlds=0,
-                 max_replans=8):
+                 max_replans=8, world_agg="mean", world_oracle=()):
         import torch
 
         self.snap, self.encoder, self.critic = snap, encoder, critic
@@ -92,6 +92,10 @@ class TurnSearchSeat:
             self.win_value = float(reward_weights.get("win", 30.0))
             self.loss_value = float(reward_weights.get("loss", -10.0))
         self.max_replans = int(max_replans)
+        self.world_agg = parse_world_agg(world_agg)
+        # ORACLE ablation only: hidden components copied from the true state (`oracle_truth` is set by main)
+        self.world_oracle = tuple(world_oracle or ())
+        self.oracle_truth = None
         self.sim = pe.make_batch(ef, size, games=self.k * max(1, self.worlds), rules=rules_path)
         self.check_replay = bool(check_replay)
         self.reply = bool(reply)  # score after the opponent's reply (needs `self.opponent`, a ChampionSeat)
@@ -418,7 +422,8 @@ class TurnSearchSeat:
     def _plan_worlds(self, view):
         me = view.mover()
         n = self.worlds
-        worlds = [self.sampler.sample(view, self.memory, self.world_rng) for _ in range(n)]
+        truth = self.oracle_truth() if self.world_oracle else None
+        worlds = [self.sampler.sample(view, self.memory, self.world_rng, truth, self.world_oracle) for _ in range(n)]
         self.last_worlds = worlds
         self.counts["world_hidden_units"] += sum(len(w.hidden_units) for w in worlds)
         forks = self._world_forks(view, worlds)
@@ -466,7 +471,7 @@ class TurnSearchSeat:
                 if self.reply and f.playing() and f.mover() == me:
                     f.play(pe.end_turn_index(f.turn()))
             scores = [self._world_value(forks[k * n + w], me) for w in range(n)]
-            candidates.append((float(np.mean(scores)), k, descs, kinds, views, scores))
+            candidates.append((self.world_agg(scores), k, descs, kinds, views, scores))
         self.timing["rollout"] += time.perf_counter() - t0 - (self.timing["reply"] + self.timing["score"] - timed0)
         best = max(candidates, key=lambda c: (c[0], -c[1]))
         self.queue = list(best[2])
@@ -556,6 +561,23 @@ class SearchDataWriter:
         np.savez_compressed(self.out / f"w{self.worker:03d}_s{self.index:04d}.npz", **data)
         self.index += 1
         self.rows = []
+
+
+def parse_world_agg(spec: str):
+    """How a candidate's scores over the worlds become one: mean, min, quantile:Q (e.g. quantile:0.25), or
+    meanstd:C (mean - C * standard deviation)."""
+    name, _, arg = str(spec).partition(":")
+    if name == "mean":
+        return lambda v: float(np.mean(v))
+    if name == "min":
+        return lambda v: float(np.min(v))
+    if name == "quantile":
+        q = float(arg)
+        return lambda v: float(np.quantile(v, q))
+    if name == "meanstd":
+        c = float(arg or 1.0)
+        return lambda v: float(np.mean(v) - c * np.std(v))
+    raise ValueError(f"--world-agg {spec!r}: mean, min, quantile:Q or meanstd:C")
 
 
 def _find_move(turn, desc):
@@ -666,10 +688,13 @@ def search_label(args) -> str:
     """What this run's search may know, for config.json and summary.json."""
     parts = ["polybots diagnostic (not canonical)"]
     if getattr(args, "worlds", 0):
+        if getattr(args, "world_oracle", ""):
+            parts.append(f"ORACLE ablation: the sampled worlds take {args.world_oracle} from the true state")
         parts.append(f"search on {args.worlds} sampled worlds per turn: the forks are worlds built from our own view "
                      "(tools/world_sampler.py), never the true state"
                      + (", critic of our view" if args.fog_critic else ", privileged critic on the sampled world")
-                     + (", replies by a generic argmax champion" if args.reply else ""))
+                     + (", replies by a generic argmax champion" if args.reply else "")
+                     + (f", worlds aggregated by {args.world_agg}" if args.world_agg != "mean" else ""))
         return "; ".join(parts)
     if args.fog_critic and (not args.reply or args.reply_model == "champion"):
         parts.append("PARTLY ORACLE search: the score reads only our view"
@@ -713,6 +738,11 @@ def main(argv=None):
                         "the patched engine, tools/engine_patches) and average the score; 0 = forks of the true game")
     p.add_argument("--max-replans", type=int, default=8,
                    help="with --worlds: plans per turn after the first, when the real game departs from the world")
+    p.add_argument("--world-agg", default="mean",
+                   help="with --worlds: mean, min, quantile:Q or meanstd:C over the worlds' scores")
+    p.add_argument("--world-oracle", default="",
+                   help="ORACLE ablation (never a fair agent): comma list of hidden components the sampler takes "
+                        "from the true state: " + ",".join(("units", "cities", "terrain", "economy")))
     p.add_argument("--eval-id", default=None)
     p.add_argument("--output-root", type=Path, default=REPO_ROOT / "outputs/evaluations")
     p.add_argument("--baseline", type=Path, default=None)
@@ -740,7 +770,8 @@ def main(argv=None):
                              check_replay=not args.no_check_replay, reply=args.reply, max_turns=max_turns,
                              fog_critic=load_fog_critic(args.fog_critic, int(np.prod(encoder.observation_space.shape)))
                              if args.fog_critic else None, reply_model=args.reply_model, writer=writer,
-                             worlds=args.worlds, max_replans=args.max_replans)
+                             worlds=args.worlds, max_replans=args.max_replans, world_agg=args.world_agg,
+                             world_oracle=tuple(c for c in args.world_oracle.split(",") if c))
     seat = WorldDiagnostics(learner) if args.worlds else learner
     game = RecordingGame(pe.make_batch(ef, 11, rules=rules_path), ef)
     games = ev.schedule(args.opponents, range(args.first_seed, args.first_seed + args.seeds), tuple(args.seats), args.map,
@@ -755,9 +786,10 @@ def main(argv=None):
                                                + (" after the opponent's reply" if args.reply else ""),
                                                "fog_critic": str(args.fog_critic) if args.fog_critic else None,
                                                "reply": args.reply, "reply_model": args.reply_model if args.reply else None,
-                                               "worlds": args.worlds,
+                                               "worlds": args.worlds, "world_agg": args.world_agg,
+                                               "world_oracle": args.world_oracle or None,
                                                "max_replans": args.max_replans if args.worlds else None,
-                                               "oracle": not args.worlds},
+                                               "oracle": (not args.worlds) or bool(args.world_oracle)},
               "learner_tribe": args.learner_tribe, "model_path": str(model),
               "checkpoint_environment_version": meta.get("phase1_environment_version"),
               "opponents": args.opponents, "seeds": [args.first_seed, args.first_seed + args.seeds - 1], "record": str(args.record) if args.record else None, "seats": args.seats, "map": args.map,
@@ -780,6 +812,8 @@ def main(argv=None):
             else:
                 opp = ev.make_opponent(g.opponent, encoder, g.seed)
             learner.opponent = opp
+            if learner.world_oracle:  # ORACLE ablation: the true state, for the named components only
+                learner.oracle_truth = lambda: json.loads(game.batch.export_state(game.slot))
             t0 = time.perf_counter()
             row = ev.play_game(game, g, seat, opp, max_turns)  # adds learner_kevinz_<count> (the search's counts)
             rows.append(row)
