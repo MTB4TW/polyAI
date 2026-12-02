@@ -228,6 +228,23 @@ class NetworkTest(unittest.TestCase):
         given = {"POLYVISION_COMBAT_LEAGUE_SCRIPTED": "champion_polybots"}
         self.assertNotIn("POLYVISION_COMBAT_LEAGUE_SCRIPTED", pe.league_environ(given))
 
+    def test_scripted_mix(self):
+        from pol_env.Tribes.py import polybots_env as pe
+
+        self.assertEqual(pe.parse_scripted_mix("champion_polybots:sample"), [])  # one spec: drawn as before
+        self.assertEqual(pe.parse_scripted_mix(None), [])
+        mix = pe.parse_scripted_mix("champion_polybots:sample, champion_polybots", "3,1")
+        self.assertEqual([s for s, _ in mix], ["champion_polybots:sample", "champion_polybots"])
+        self.assertAlmostEqual(mix[0][1], 0.75)
+        self.assertAlmostEqual(mix[1][1], 1.0)
+        self.assertAlmostEqual(pe.parse_scripted_mix("champion_polybots,champion_polybots:sample")[0][1], 0.5)
+        with self.assertRaises(ValueError):
+            pe.parse_scripted_mix("champion_polybots,kevinz:champion")
+        with self.assertRaises(ValueError):
+            pe.parse_scripted_mix("champion_polybots,champion_polybots:sample", "1")
+        mixed = {"POLYVISION_COMBAT_LEAGUE_SCRIPTED": "champion_polybots:sample,champion_polybots"}
+        self.assertNotIn("POLYVISION_COMBAT_LEAGUE_SCRIPTED", pe.league_environ(mixed))
+
 
 @unittest.skipUnless(HAVE_CLONE, "their clone (KEVINZ_BOT_SRC) with the champion's weights")
 class TheirCloneTest(unittest.TestCase):

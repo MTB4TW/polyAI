@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Champion_Mix-114] - (2026-12-02)
+
+### Scope (combat training only, opt-in; Phase 1, evaluation, observations, actions, reward and checkpoints unchanged)
+- `POLYVISION_COMBAT_LEAGUE_SCRIPTED` takes several comma-separated `champion_polybots[:sample]` specs, weighted by
+  the new `POLYVISION_COMBAT_LEAGUE_SCRIPTED_WEIGHTS` (default equal). In a scripted game (still a
+  `..._SCRIPTED_PROB` share), the env draws one of them per game; `combat_league_opponent` names the one drawn. With
+  one spec nothing changes, not even the random draws. A mix takes the in-process champion only (no `kevinz:` bots).
+- New recipe `cluster/cloud/recipes/champion_mix.env` (mission H3): 56% champion:sample, 14% argmax champion, 7.5%
+  rush, 22.5% league snapshots. New `cluster/cloud/rl_quickcheck.sh`: grades each 1M-step checkpoint on 100 games
+  against champion:sample and rush, paired with B0 (polybots diagnostic, not canonical).
+- No contract bump: what a checkpoint sees and does is unchanged; only the training opponents' mix is new.
+- Test: `tools/tests/test_kevinz_champion.py::test_scripted_mix`.
+
 ## [Phase2-World_Search-113] - (2026-12-02)
 
 ### Scope (evaluation tool only; no environment, observation, action, reward, network or training change)

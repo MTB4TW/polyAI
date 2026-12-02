@@ -41,6 +41,8 @@ Settings (environment variables; defaults in brackets):
   POLYVISION_COMBAT_LEAGUE_SCRIPTED []     with the league: champion_polybots or kevinz:BOT takes the snapshot's place
                                            in a share
   POLYVISION_COMBAT_LEAGUE_SCRIPTED_PROB [0.25]  of the games (an exploiter's mix of league and frozen champion)
+  POLYVISION_COMBAT_LEAGUE_SCRIPTED_WEIGHTS []    with several comma-separated champion_polybots[:sample] specs in
+                                           ..._SCRIPTED: their shares of the scripted games (default equal)
   POLYVISION_POLYBOTS_SWAP_PROB [0]        share of games where the learner is seat 2 (without the league; with
                                            it, POLYVISION_COMBAT_LEAGUE_SWAP_PROB decides)
   POLYVISION_POLYBOTS_ACTION_LIMIT [3000]  engine decisions (both seats) before a game is truncated
@@ -1058,6 +1060,27 @@ KEVINZ_PREFIX = "kevinz:"
 CHAMPION_SPEC = "champion_polybots"  # kevinz917's champion ported onto engine_fast (tools/kevinz_bot/champion.py)
 LEAGUE_SCRIPTED_ENV_VAR = "POLYVISION_COMBAT_LEAGUE_SCRIPTED"
 LEAGUE_SCRIPTED_PROB_ENV_VAR = "POLYVISION_COMBAT_LEAGUE_SCRIPTED_PROB"
+LEAGUE_SCRIPTED_WEIGHTS_ENV_VAR = "POLYVISION_COMBAT_LEAGUE_SCRIPTED_WEIGHTS"
+
+
+def parse_scripted_mix(spec: Optional[str], weights: Optional[str] = None) -> list:
+    """`a,b,...` (champion_polybots specs only: in-process) with weights `wa,wb,...` -> [(spec, cumulative share)];
+    [] for a single spec (or none), whose games are drawn exactly as before."""
+    specs = [s.strip() for s in str(spec or "").split(",") if s.strip()]
+    if len(specs) < 2:
+        return []
+    bad = [s for s in specs if not is_champion_spec(s)]
+    if bad:
+        raise ValueError(f"{LEAGUE_SCRIPTED_ENV_VAR}: a mix takes {CHAMPION_SPEC}[:sample] only, not {bad}")
+    w = [float(x) for x in str(weights).split(",")] if str(weights or "").strip() else [1.0] * len(specs)
+    if len(w) != len(specs) or min(w) < 0 or sum(w) <= 0:
+        raise ValueError(f"{LEAGUE_SCRIPTED_WEIGHTS_ENV_VAR}={weights!r}: one non-negative weight per spec in {specs}")
+    cum, total = 0.0, sum(w)
+    out = []
+    for s, x in zip(specs, w):
+        cum += x / total
+        out.append((s.lower(), cum))
+    return out
 
 
 def is_champion_spec(spec: Optional[str]) -> bool:
@@ -1168,8 +1191,15 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
                                  f"or {KEVINZ_PREFIX}BOT")
             self.kevinz_spec = scripted
             self.league_scripted_prob = float(os.environ.get(LEAGUE_SCRIPTED_PROB_ENV_VAR, "0.25"))
-        self._kevinz = None
-        if is_champion_spec(self.kevinz_spec):  # in-process and cheap: load it now, so missing weights fail here
+        # Several champions, comma-separated (e.g. "champion_polybots:sample,champion_polybots"), weighted by
+        # POLYVISION_COMBAT_LEAGUE_SCRIPTED_WEIGHTS (default equal): one is drawn per scripted game. CHANGELOG 114.
+        self._kevinz_mix = parse_scripted_mix(self.kevinz_spec, os.environ.get(LEAGUE_SCRIPTED_WEIGHTS_ENV_VAR))
+        self._kevinz_seats = {}
+        if self._kevinz_mix:
+            self._kevinz_seats = {spec: make_kevinz_seat(spec, self.ef, self.config.size) for spec, _ in self._kevinz_mix}
+            self.kevinz_spec = self._kevinz_mix[0][0]
+        self._kevinz = self._kevinz_seats.get(self.kevinz_spec)
+        if self._kevinz is None and is_champion_spec(self.kevinz_spec):  # in-process and cheap: load it now
             self._kevinz = make_kevinz_seat(self.kevinz_spec, self.ef, self.config.size)
         self.kevinz_game = False
         self._meta = self.encoder.info_metadata()
@@ -1191,6 +1221,10 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             learner_seat = 1 + int(self.league.choose_seat())
             if self.league_scripted_prob > 0 and self._rng.random() < self.league_scripted_prob:
                 self.snapshot, self.kevinz_game = None, True
+                if self._kevinz_mix:  # an extra draw only with a mix: a single champion's games stay as they were
+                    u = self._rng.random()
+                    spec = next((sp for sp, cum in self._kevinz_mix if u < cum), self._kevinz_mix[-1][0])
+                    self.kevinz_spec, self._kevinz = spec, self._kevinz_seats[spec]
         else:
             learner_seat = 2 if self._rng.random() < cfg.swap_prob else 1
         learner_seat = int(options.get("learner_seat", learner_seat))
