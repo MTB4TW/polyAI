@@ -296,6 +296,18 @@ The label takes 3 ms here, against 20 ms through their JAX server on their engin
 (the limit Devin's `polybots_diag_*_vs_champion_polybots_11` used; those played Bardur on seeds 1–50). Pair after
 the fact with `python tools/pair_polybots_evals.py CANDIDATE BASELINE`.
 
+**Baselines** (finished; polybots diagnostic, 400 games against each opponent; full table in docs/experiments.md):
+
+| Model | Wins against the champion | Wins against rush |
+|---|---:|---:|
+| Azure run 1 final | **19.3%** (paired against `d332k_sp`: **+18.0 ± 2.1**) | 99.5% |
+| `d332k_sp` | 1.3% | 91.5% |
+| riders 8M | 0.5% | 94.3% |
+
+So the bar for an Oumaji student is run 1, not `d332k_sp`. A student that distils a Bardur-trained champion's
+Oumaji play is unlikely to beat 19% on its own. It is meant as a better `INIT_FROM` for RL than `d332k_sp`, which
+started below 2%.
+
 **Jobs submitted 2026-12-01 (Kevin's Farmshare account, worktree `.claude/worktrees/distill`):**
 
 | Job | What | Writes |

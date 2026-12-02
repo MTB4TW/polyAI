@@ -91,6 +91,25 @@ Baselines on the same 250 validation maps: visible greedy 7.93, random legal 6.6
 
 ## Combat (Phase 2)
 
+### 2026-12-01: Oumaji against the champion ported to polybots-engine (polybots diagnostic, not canonical)
+
+`cluster/kevinz_eval.sbatch` with `ENGINE=polybots LEARNER_TRIBE=oumaji MAX_TURNS=30` runs
+`tools/evaluate_polybots.py --engine polybots --learner-tribe oumaji --opponents champion_polybots rush`. Our model
+plays Oumaji, the setup our polybots runs train in. kevinz917's champion (ported to numpy, #51) plays Bardur.
+Settings: seeds 1–200, both seats (400 games per opponent), argmax, 30 turns each. Run by Kevin's Claude agent on
+Farmshare, commit `edbb7c8`. Paired with `tools/pair_polybots_evals.py`; ± is one standard error.
+
+| Model | Champion: win / loss / timeout | Rush win | Paired vs | Champion Δ | Rush Δ |
+|---|---|---:|---|---|---|
+| Azure run 1 final (`polybots_az_cpu_oumaji_s1`, `model_checkpoint_6451200`: `d332k_sp` + 6.45M polybots steps as Oumaji) | **0.193** / 0.795 / 0.013 (seat 1 0.165, seat 2 0.22) | 0.995 | `d332k_sp` (its init) | **+18.0 ± 2.1** (77 / 5 games only one won) | +8.0 ± 1.4 (33 / 1) |
+| `d332k_sp` (distilled from the champion, Bardur data on its engine) | 0.013 / 0.973 / 0.015 | 0.915 | riders 8M | +0.8 | −2.8 |
+| riders 8M (`riders_final_4m`) | 0.005 / 0.973 / 0.023 | 0.943 | | | |
+
+Folders: `outputs/evaluations/polybots_diag_{polybots_az_cpu_oumaji_s1,distill_d332k_sp,riders8m}_oumaji_vs_champion_s200`.
+Run 1 learned a lot against the champion as Oumaji. An earlier diagnostic played it as Bardur on kevinz917's engine
+and found it worse than its init (−1.5 ± 0.6). That result is not comparable, because it played the wrong tribe
+on the wrong rules; see the NOTE.md in `kevinz_diag_polybots_az_cpu_oumaji_s1_vs_champion_raw_11_s200`.
+
 ### Combat on polybots-engine (diagnostics, real rules version 124)
 
 `tools/evaluate_polybots.py` (docs/polybots-engine.md): 100 engine seeds × 2 seats against each scripted bot
