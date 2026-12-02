@@ -73,7 +73,7 @@ class TurnSearchSeat:
                  reply=False, max_turns=None, fog_critic=None, reply_model="exact", writer=None, worlds=0,
                  max_replans=8, world_agg="mean", world_oracle=(), terminal="fixed", terminal_values=(100.0, -30.0),
                  replay_missing="skip", keep_argmax="never", replan_on="all", research_candidates=0,
-                 spend_candidates=0, temperature=1.0):
+                 spend_candidates=0, temperature=1.0, belief=None):
         import torch
 
         self.snap, self.encoder, self.critic = snap, encoder, critic
@@ -89,7 +89,7 @@ class TurnSearchSeat:
                 raise ValueError("--worlds needs --reply-model champion (the exact model reads the opponent's memory)")
             if writer is not None:
                 raise ValueError("--record reads the true state; it is not available with --worlds")
-            self.sampler = ws.WorldSampler(ef, size, rules_path)
+            self.sampler = ws.WorldSampler(ef, size, rules_path, belief=belief)
             self.memory = ws.ViewMemory()
             self.win_value = float(reward_weights.get("win", 30.0))
             self.loss_value = float(reward_weights.get("loss", -10.0))
@@ -815,6 +815,12 @@ DECISION_PLANES = frozenset({"unit_kind", "unit_owner", "unit_health", "unit_mov
                              "improvement", "improvement_level", "owner", "capital_of", "city_population", "scalars"})
 
 
+def _load_belief(path):
+    from tools.belief_model import load_belief  # the imitation researcher's model (H6)
+
+    return load_belief(str(path))
+
+
 def parse_world_agg(spec: str):
     """How a candidate's scores over the worlds become one: mean, min, quantile:Q (e.g. quantile:0.25), or
     meanstd:C (mean - C * standard deviation)."""
@@ -1026,6 +1032,7 @@ def search_label(args) -> str:
                      + (f", {args.research_candidates} research candidates" if getattr(args, "research_candidates", 0) else "")
                      + (f", {args.spend_candidates} spend candidates" if getattr(args, "spend_candidates", 0) else "")
                      + (f", temperature {args.temperature}" if getattr(args, "temperature", 1.0) != 1.0 else "")
+                     + (f", learned belief {args.belief}" if getattr(args, "belief", None) else "")
                      + "".join(f", {k}={getattr(args, k)}" for k, d in (("terminal", "fixed"), ("replay_missing", "skip"),
                                                                        ("keep_argmax", "never"), ("replan_on", "all"))
                                if getattr(args, k, d) != d))
@@ -1094,6 +1101,9 @@ def main(argv=None):
                    help="M candidates (before the research ones) first train units while any is affordable")
     p.add_argument("--temperature", type=float, default=1.0,
                    help="sampling temperature of the sampled candidates (k > 0); candidate 0 stays the argmax")
+    p.add_argument("--belief", type=Path, default=None,
+                   help="with --worlds: a learned belief model (tools/belief_model.load_belief) for the sampler's "
+                        "hidden units, cities and capital")
     p.add_argument("--world-agg", default="mean",
                    help="with --worlds: mean, min, quantile:Q or meanstd:C over the worlds' scores")
     p.add_argument("--world-oracle", default="",
@@ -1131,7 +1141,8 @@ def main(argv=None):
                              terminal=args.terminal, terminal_values=(args.win_value, args.loss_value),
                              replay_missing=args.replay_missing, keep_argmax=args.keep_argmax,
                              replan_on=args.replan_on, research_candidates=args.research_candidates,
-                             spend_candidates=args.spend_candidates, temperature=args.temperature)
+                             spend_candidates=args.spend_candidates, temperature=args.temperature,
+                             belief=_load_belief(args.belief) if args.belief else None)
     if args.no_lockstep:
         learner.lockstep = False
     seat = WorldDiagnostics(learner) if args.worlds else learner
@@ -1156,6 +1167,7 @@ def main(argv=None):
                                                "research_candidates": args.research_candidates,
                                                "spend_candidates": args.spend_candidates,
                                                "temperature": args.temperature,
+                                               "belief": str(args.belief) if args.belief else None,
                                                "world_oracle": args.world_oracle or None,
                                                "max_replans": args.max_replans if args.worlds else None,
                                                "oracle": (not args.worlds) or bool(args.world_oracle)},

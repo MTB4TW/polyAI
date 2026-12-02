@@ -123,6 +123,32 @@ class WorldSamplerTests(unittest.TestCase):
         self.assertGreater(total, 5)
         self.assertGreaterEqual(hits / total, 0.9, (hits, total))
 
+    def test_belief_hook_keeps_our_view(self):
+        """With a belief model (here a stub with flat probabilities) worlds still show exactly our view."""
+        class Flat:
+            calls = 0
+
+            def predict(self, turn, memory):
+                Flat.calls += 1
+                n = int(turn.size) ** 2
+                return {"unit": np.full(n, 0.1), "city": np.full(n, 0.05), "capital": np.full(n, 1.0 / n)}
+
+        sampler = ws.WorldSampler(self.ef, 11, belief=Flat())
+        sim = pe.make_batch(self.ef, 11)
+        g = self.new_game(4, [10, 4])
+        rng = np.random.default_rng(4)
+        memories = {1: ws.ViewMemory(), 2: ws.ViewMemory()}
+        play_until(g, rng, memories, lambda g: g.turns_ended[g.mover()] >= 4)
+        me = g.mover()
+        memories[me].observe(g.turn())
+        for _ in range(3):
+            world = sampler.sample(ws.OwnView(g), memories[me], rng)
+            sim.import_state(0, world.checkpoint)
+            f = pe.EngineGame(sim, self.ef, 0)
+            self.assertTrue(f.playing(), f.reason())
+            self.assertEqual(ws.view_differences(g.turn(), f.turn()), {})
+        self.assertEqual(Flat.calls, 1, "one prediction per decision")
+
     def test_world_depends_only_on_our_view(self):
         """Two true states with the same view (the real game, and a sampled world of it) give the same world."""
         g = self.new_game(5, [10, 4])
