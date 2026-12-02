@@ -1,0 +1,23 @@
+{
+  "baseline": "outputs/evaluations/polybots_diag_distill_d332k_sp_oumaji_vs_champion_s200",
+  "by_opponent": {
+    "champion_polybots": {
+      "baseline_only_wins": 5,
+      "baseline_win_rate": 0.0125,
+      "candidate_only_wins": 77,
+      "candidate_win_rate": 0.1925,
+      "difference": 0.18,
+      "games": 400,
+      "standard_error": 0.02079859258781914
+    },
+    "rush": {
+      "baseline_only_wins": 1,
+      "baseline_win_rate": 0.915,
+      "candidate_only_wins": 33,
+      "candidate_win_rate": 0.995,
+      "difference": 0.08,
+      "games": 400,
+      "standard_error": 0.014035400999009878
+    }
+  }
+}

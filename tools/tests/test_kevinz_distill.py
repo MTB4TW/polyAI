@@ -12,7 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tools.kevinz_distill.generate import greedy_row, teacher_over_slots  # noqa: E402
+from tools.kevinz_distill.generate import ChampionTeacher, greedy_row, parse_args, seat_tribes, teacher_over_slots  # noqa: E402
 from tools.kevinz_distill.train import CSR  # noqa: E402
 
 
@@ -52,6 +52,46 @@ class TeacherSlotsTest(unittest.TestCase):
         lp = np.log(np.array([0.15, 0.2, 0.2, 0.45]))
         self.assertIn(greedy_row(fam, src, lp), (1, 2))  # source 1 (0.4) beats source 0 (0.15)
 
+    def test_greedy_never_picks_an_unlabelled_row(self):
+        # rows outside the champion's catalog (Resign, a duplicate) have log p -inf and family -1
+        fam = np.array([-1, 0, 0])
+        src = np.array([-1, 3, 4])
+        lp = np.array([-np.inf, np.log(0.3), np.log(0.7)])
+        self.assertEqual(greedy_row(fam, src, lp), 2)
+
+
+class PolybotsSeatsTest(unittest.TestCase):
+    def test_learner_tribe_alternates_seats_against_bardur(self):
+        args = parse_args(["--out", "x", "--interface", "y", "--engine", "polybots"])
+        self.assertEqual((args.learner_tribe, args.record), ("oumaji", "learner"))
+        self.assertEqual(seat_tribes(args, 0), (1, (10, 4)))
+        self.assertEqual(seat_tribes(args, 1), (2, (4, 10)))
+
+    def test_their_engine_stays_a_bardur_mirror(self):
+        args = parse_args(["--out", "x", "--interface", "y"])
+        self.assertEqual(seat_tribes(args, 1), (2, (4, 4)))
+
+    def test_polybots_needs_the_champion(self):
+        with self.assertRaises(SystemExit):
+            parse_args(["--out", "x", "--interface", "y", "--engine", "polybots", "--teacher", "hero-1v1"])
+
+
+class ChampionTeacherTest(unittest.TestCase):
+    def test_label_maps_catalog_entries_to_move_rows(self):
+        from tools.kevinz_bot import champion as kc
+
+        teacher = ChampionTeacher.__new__(ChampionTeacher)
+        teacher.views = {}
+        cat = kc.Catalog({(0, 1, 2): 2, (0, 1, 3): 0}, {"Resign": 1}, 0)
+        teacher._view = lambda game, turn: ({"turn": 5}, None, None, cat)
+        teacher.policy = SimpleNamespace(label=lambda b, g, c, n: ({(0, 1, 2): np.log(0.25), (0, 1, 3): np.log(0.75)}, 0.4))
+        game = SimpleNamespace(mover=lambda: 2)
+        turn = SimpleNamespace(moves=np.zeros((3, 4)), size=11)
+        row_logp, value, fam, src, rnd = teacher.label(game, turn)
+        np.testing.assert_allclose(np.exp(row_logp), [0.75, 0.0, 0.25])
+        np.testing.assert_array_equal(fam, [0, -1, 0])
+        self.assertEqual((value, rnd, teacher.views), (0.4, 5, {2: 5}))
+
 
 class NetworkTest(unittest.TestCase):
     @classmethod
@@ -89,3 +129,79 @@ class NetworkTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class SetupEncoderTest(unittest.TestCase):
+    def test_interface_settings_come_from_the_checkpoint(self):
+        # setup_encoder with the JVM stubbed out. It once called a polybots_env helper that does not exist
+        # (checkpoint_wrapper_settings), which only failed when real data generation started.
+        import json
+        import shutil
+        import tempfile
+        from unittest import mock
+        from pol_env.Tribes.py import polybots_env as pe
+        from pol_env.Tribes.py.environment_contract import (
+            COMBAT_EXTRA_ACTIONS_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR, UNIT_STATUS_ENV_VAR,
+        )
+        from tools.kevinz_distill import generate
+
+        sidecar = Path(__file__).resolve().parent / "data" / "riders8m_action_interface.json"
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=False), \
+                mock.patch.object(pe, "start_tribes_wrapper", return_value="wrapper") as start, \
+                mock.patch.object(pe, "WrapperEncoder", side_effect=lambda w: ("encoder", w)):
+            model = Path(d) / "riders.cleanrl_model"
+            shutil.copy(sidecar, str(model) + ".action_interface.json")
+            encoder, meta, settings, horizon = generate.setup_encoder(model)
+            self.assertEqual(encoder, ("encoder", "wrapper"))
+            self.assertEqual(start.call_count, 1)
+            self.assertEqual(settings[UNIT_STATUS_ENV_VAR], "1")
+            self.assertIn("BUILD_ROAD", settings[COMBAT_EXTRA_ACTIONS_ENV_VAR])
+            self.assertEqual(len(settings[COMBAT_RULES_OFF_ENV_VAR].split(",")), 6)
+            self.assertEqual(os.environ[UNIT_STATUS_ENV_VAR], "1")
+        self.assertEqual(meta["phase1_environment_version"], json.loads(sidecar.read_text())["phase1_environment_version"])
+
+
+class RidersInterfaceNetworkTest(unittest.TestCase):
+    def test_make_networks_builds_the_riders_8m_network(self):
+        # The riders 8M's observation has unit-status planes (7,300 values); make_networks once applied only the
+        # rules, so the network expected the default layout and refused it.
+        import json
+        import torch
+        from unittest import mock
+        from tools.kevinz_distill import train
+
+        meta = json.loads((Path(__file__).resolve().parent / "data" / "riders8m_action_interface.json").read_text())
+        args = SimpleNamespace(network_arch="spatial_resnet_composed", init_from=None, no_priv_critic=True)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            agent, critic = train.make_networks(args, meta, torch)
+        self.assertEqual(agent.spatial_channels * 121, int(meta["observation_dim"]) - 161)  # 161 scalars (2.15 rules)
+        obs = torch.zeros(2, int(meta["observation_dim"]))
+        self.assertEqual(agent.encode_state(obs, return_grid=True)[0].shape[0], 2)
+        self.assertIsNone(critic)
+
+
+class PairAfterTheFactTest(unittest.TestCase):
+    def test_pairs_two_folders(self):
+        import json
+        import tempfile
+        from tools import pair_polybots_evals
+
+        def write(folder, wins):
+            folder.mkdir()
+            with open(folder / "episodes.jsonl", "w") as fh:
+                for seed, win in enumerate(wins, 1):
+                    fh.write(json.dumps({"opponent": "kevinz:champion", "seed": seed, "seat": 1, "map": 1,
+                                         "win": win}) + "\n")
+
+        with tempfile.TemporaryDirectory() as d:
+            cand, base = Path(d) / "cand", Path(d) / "base"
+            write(cand, [1, 1, 0, 0])
+            write(base, [0, 1, 0, 0])
+            out = pair_polybots_evals.main([str(cand), str(base)])["by_opponent"]["kevinz:champion"]
+            self.assertEqual((out["games"], out["candidate_only_wins"], out["baseline_only_wins"]), (4, 1, 0))
+            self.assertAlmostEqual(out["difference"], 0.25)
+            self.assertTrue((cand / "paired.json").is_file())
+            (base / "config.json").write_text(json.dumps({"engine": "polybots", "learner_tribe": "imperius"}))
+            with self.assertRaises(SystemExit):
+                pair_polybots_evals.main([str(cand), str(base), "--no-write"])

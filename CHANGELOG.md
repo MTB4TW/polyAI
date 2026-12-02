@@ -2,6 +2,40 @@
 
 All notable changes to this project are documented in this file.
 
+## [Tools-Kevinz_Distill_Oumaji_Polybots-114] - (2026-12-01)
+
+### Scope (distillation tooling and a diagnostic job; no environment, reward, observation, action or network change)
+- `tools/kevinz_distill/generate.py --engine polybots`: distillation data on polybots-engine (engine_fast, rules
+  124), the engine our polybots runs train on. The learner seat plays `--learner-tribe` (default Oumaji, the tribe
+  of the Azure runs), alternating seat 1 and 2 by game, against Bardur. The champion ported to numpy
+  (`tools/kevinz_bot/champion.py`, CHANGELOG 112) labels the positions and plays the moves, with no JAX server.
+  `--record learner` (default) keeps only the learner seat's positions. `--engine kevinz` (the default) is unchanged.
+- `ChampionPolicy.label` returns the log-probabilities of every legal entry and the value from one pass of the trunk.
+  `log_probs` now calls it, with the same results.
+- `greedy_row` never picks a move row that has no label (moves outside the champion's catalog).
+- A game that reaches a position with more legal actions than the interface's slots (512) is skipped and
+  counted (`skipped_games`), not fatal. One Farmshare worker died on one with 582 actions.
+- Shards gain a per-position `tribe` field (the mover's game tribe id). Older shards have none, and `train.py`
+  does not read it.
+- `cluster/kevinz_eval.sbatch` takes `ENGINE=polybots LEARNER_TRIBE=...`. Its opponents then default to
+  `champion_polybots rush`.
+
+### Why
+- Azure run 1 (`polybots_az_cpu_oumaji_s1`) and the runs after it train as Oumaji on polybots-engine. Distilling
+  from Bardur games on kevinz917's engine (CHANGELOG 109–111) taught the wrong tribe on the wrong rules. Evaluating
+  run 1 as Bardur there gave a number that means nothing; its folder carries a NOTE.md saying so.
+
+### Tests
+- `tools/tests/test_kevinz_distill.py`:
+  - seats and tribes for both engines;
+  - polybots needs the champion;
+  - the champion teacher maps catalog entries to move rows;
+  - unlabelled rows are never chosen.
+- Smoke runs on a Farmshare login node:
+  - 20 self-play games, 2,032 Oumaji positions;
+  - unexpressed mass: riders interface 1.7%, 4M interface 5.3%;
+  - 4 DAgger games with riders 8M as the Oumaji student.
+
 ## [Phase2-Kevinz_Champion_On_Polybots-112] - (2026-12-01)
 
 ### Scope (combat only, opt-in; Phase 1, the Tribes default and every existing opponent are untouched)
@@ -45,6 +79,57 @@ All notable changes to this project are documented in this file.
   process per env worker.
 - `tools/tests/test_kevinz_champion.py` (13 tests; the ones needing their clone, their engine or engine_fast skip
   without them).
+
+## [Eval-Arena_Adapter_Clear_Grow_Forest-111] - (2026-12-01)
+
+### Problem
+- `docs/distillation.md` counts 2.0% of kevinz917's champion's probability mass on ClearForest, the largest kind
+  our interface "cannot express". Every interface can express it: CLEAR_FOREST and GROW_FOREST are in the base
+  action catalog and in `ALLOWED_ACTION_TYPES`, and Tribes-trained checkpoints were offered them all along.
+- The gap was the adapter: the kevinz engine shim emits `ClearForest` / `GrowForest` moves (its own kinds 102 /
+  103), and `tools/arena_bot.translate` had no branch for them, so it skipped them.
+
+### Change
+- `arena_bot.translate` maps a `ClearForest` / `GrowForest` move on a tile ruled by one of our cities to
+  CLEAR_FOREST / GROW_FOREST, with the city and target fields `PythonEnv.java` writes. A tile outside every city
+  is still skipped.
+- `ADAPTER_VERSION` is `arena_adapter_v5`.
+- polybots-engine (the real game) is unchanged: it has no ClearForest kind, and whether it sends clear or grow
+  forest as a Build of some improvement id is not checked here (it needs the rule data).
+
+### Effect on checkpoints
+- No contract bump: no observation or catalog changes, and a checkpoint is offered moves its catalog always held.
+- On the kevinz engine, a policy now also sees clear and grow forest when they are legal. Teacher labels made from
+  now on put that mass on our slots instead of counting it as unexpressed. Games and evaluations from before and
+  after this change are not exactly comparable on the kevinz engine.
+
+### Validation
+- `tools/tests/test_arena_bot.py`: the moves map with the Java keys and fields, an out-of-city tile is skipped, and
+  with `POLYVISION_RUN_JAVA_TESTS=1` both get global ids in the riders 8M catalog.
+
+## [Fix-Kevinz_League_Scripted-110] - (2026-12-01)
+
+### Problem
+- With the league, `POLYVISION_COMBAT_LEAGUE_SCRIPTED=kevinz:champion` (kevinz917's champion in a share of the
+  games, the exploiter recipe) stopped every env worker at start: "POLYVISION_COMBAT_LEAGUE_SCRIPTED must be one
+  of ('polyfish',)". #44 (kevinz) and #45 (polyfish) both use that variable. In #45 the Tribes league
+  (`combat_selfplay.CombatLeague`) reads it as a Java opponent and refuses anything else. In #44 the polybots env
+  reads it itself. On main, with both merged, the polybots env's league read the kevinz spec too and refused it.
+
+### Fix (polybots env only; Tribes and Phase 1 unchanged)
+- `polybots_env.league_environ`: the league the polybots env builds no longer sees a `kevinz:` spec, which the
+  env still plays itself. A polyfish setting is passed on as before (the env refuses it, as on main).
+- Nothing a checkpoint sees or does changes, so no contract bump.
+- `cluster/cloud/recipes/kevinz_champion.env`: the recipe for training against the frozen champion on a cloud
+  VM (docs/azure.md "Run 2").
+
+### Validation
+- `tools/tests/test_kevinz_bot.py` `test_league_leaves_the_champion_to_the_env`: the league refuses the spec when
+  given it directly and accepts it through `league_environ`, with no scripted opponent. The polyfish setting is
+  passed through unchanged.
+- `test_kevinz_bot`, `test_polybots_env`, `test_combat_polyfish_opponent` and `test_combat_selfplay` pass.
+- Smoke test on the Azure VM: training against the champion and the league, then a checkpoint save and resume
+  (docs/azure.md "Run 2").
 
 ## [Phase2-Kevinz_Distillation-109] - (2026-11-30)
 

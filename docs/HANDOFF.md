@@ -144,6 +144,8 @@ nohup .venv/bin/python tools/play_vs_agent.py --player human1 --only-models \
 
 ## 7. Open threads
 
+- **Distillation of kevinz917's champion onto the riders interface (Kevin, from 2026-12-01, PR #50):** jobs queued on
+  Farmshare; the job table and the steps to finish are in `docs/distillation.md`, "The riders 8M interface, on Farmshare".
 - Merge #32 into `main` (§1). Before spending the Azure budget, run the review in `docs/azure-preflight-prompt.md`.
 - The engine flag `GameState.pushedUnitsStartFresh` (CHANGELOG 101) is on only in the play tool. Making it the training
   default is a rules revision (`polytopia_2_15` r3) that would invalidate current checkpoints. That is a decision to
