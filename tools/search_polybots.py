@@ -65,7 +65,7 @@ class TurnSearchSeat:
     """Our checkpoint with a best-of-K turn search (see the module docstring). Plays through `move_game(game)`."""
 
     def __init__(self, snap, encoder, critic, reward_weights, horizon, ef, size, rules_path, k, check_replay=True,
-                 reply=False, max_turns=None, fog_critic=None, reply_model="exact"):
+                 reply=False, max_turns=None, fog_critic=None, reply_model="exact", writer=None):
         import torch
 
         self.snap, self.encoder, self.critic = snap, encoder, critic
@@ -83,6 +83,9 @@ class TurnSearchSeat:
             raise ValueError(f"reply_model {reply_model!r}")
         self.reply_model = reply_model
         self._model_policy = None
+        self.writer = writer  # SearchDataWriter: record each chosen move for imitation (tools/kevinz_distill/train.py)
+        self._last_enc = None
+        self.queue_records: list = []
         self.queue: list = []
         self.queue_kinds: list = []
         self._torch = torch
@@ -93,7 +96,7 @@ class TurnSearchSeat:
         self.timing = {"replay": 0.0, "rollout": 0.0, "score": 0.0, "reply": 0.0}
 
     def reset(self, seed=0):
-        self.queue, self.queue_kinds = [], []
+        self.queue, self.queue_kinds, self.queue_records = [], [], []
         self.expected = None  # (history length, the moves we expect next: our plan, then the predicted reply)
         self.snap.reseed(int(seed))
 
@@ -103,9 +106,12 @@ class TurnSearchSeat:
         if not self.queue:
             self._plan(game)
         index, kind = self.queue.pop(0), self.queue_kinds.pop(0)
+        record = self.queue_records.pop(0) if self.queue_records else None
         actual = game.kind(index)
         if actual != kind:
             raise RuntimeError(f"replayed plan diverged: move {index} is {actual!r} in the game, {kind!r} in the fork")
+        if self.writer is not None and record is not None:
+            self.writer.add(game, self.encoder, record)
         return index
 
     # --- forks -----------------------------------------------------------------------------------------------
@@ -140,7 +146,9 @@ class TurnSearchSeat:
     def _act(self, deterministic):
         def act(vec, ids, valid, feats):
             self.snap.deterministic = deterministic
-            return self.snap.act(vec, ids, valid, feats)
+            gid = self.snap.act(vec, ids, valid, feats)
+            self._last_enc = (np.array(vec, dtype=np.float32), np.array(ids), np.array(valid), np.array(feats), int(gid))
+            return gid
         return act
 
     def _score(self, fork) -> float:
@@ -238,15 +246,17 @@ class TurnSearchSeat:
         candidates = []
         for k, fork in enumerate(forks):
             seat = pe.PolicySeat(self.encoder.copy(), self._act(k == 0))
-            moves, kinds, score = [], [], None
+            moves, kinds, records, score = [], [], [], None
             for _ in range(ab.MAX_DECISIONS_PER_TURN + 1):
                 if not fork.playing() or fork.mover() != me:
                     break
                 turn = fork.turn()
+                self._last_enc = None
                 if len(moves) >= ab.MAX_DECISIONS_PER_TURN:
                     index = pe.end_turn_index(turn)
                 else:
                     index = seat.move(turn, fork.turns_ended[me])
+                records.append(self._last_enc if self.writer is not None else None)
                 kind = fork.kind(index)
                 if kind == "EndTurn":
                     fork.revealed = int((_planes(turn, "explored") == 1).sum()) - explored0
@@ -267,13 +277,14 @@ class TurnSearchSeat:
                 t0 += time.perf_counter() - t1  # the reply is timed on its own
             elif score is None:  # the game stopped inside the turn: keep it, but behind every scored candidate
                 score = -math.inf
-            candidates.append((score, k, moves, kinds))
+            records += [None] * (len(moves) - len(records))
+            candidates.append((score, k, moves, kinds, records))
         self.timing["rollout"] += time.perf_counter() - t0
         best = max(candidates, key=lambda c: (c[0], -c[1]))  # ties: the lowest fork (0 = argmax)
         reply = getattr(forks[best[1]], "reply_moves", None)
         if reply is not None and math.isfinite(best[0]):
             self.expected = (len(game.history), list(best[2]) + reply)
-        self.queue, self.queue_kinds = list(best[2]), list(best[3])
+        self.queue, self.queue_kinds, self.queue_records = list(best[2]), list(best[3]), list(best[4])
         self.counts["turns"] += 1
         self.counts["searched_moves"] += len(best[2])
         self.counts["chose_sampled"] += int(best[1] != 0)
@@ -285,6 +296,67 @@ class TurnSearchSeat:
         self.counts["revealed_tiles"] += revealed
         self.counts["reply_unit_moves"] += int(getattr(chosen, "reply_unit_moves", 0))
         self.counts["reply_hidden_unit_moves"] += int(getattr(chosen, "reply_hidden_unit_moves", 0))
+
+
+class SearchDataWriter:
+    """The search's chosen moves as tools/kevinz_distill shards (one-hot teacher over our legal slots, the outcome,
+    and the privileged observation), so tools/kevinz_distill/train.py can fit the policy to the search."""
+
+    def __init__(self, out: Path, meta: dict, worker: int = 0, limit: int = 4000):
+        self.out, self.meta, self.worker, self.limit = Path(out), meta, int(worker), int(limit)
+        self.index, self.game_rows, self.rows = 0, [], []
+        self.games = 0
+
+    def add(self, game, encoder, record):
+        vec, ids, valid, feats, gid = record
+        slots = np.flatnonzero(valid)
+        hit = np.flatnonzero(ids[slots] == gid)
+        if not len(hit):
+            return
+        me = game.mover()
+        te = int(game.turns_ended[me])
+        merged = pe.merge_views(game.turn(), game.other_turn())
+        priv = encoder.array(ab.translate(merged, te).obs, te)
+        teacher = np.zeros(len(slots), np.float32)
+        teacher[int(hit[0])] = 1.0
+        b = game.batch
+        self.game_rows.append({"obs": vec, "priv": np.asarray(priv, np.float32), "seat": me, "turn": te,
+                               "round": int(b.turn_number()) if hasattr(b, "turn_number") else te,
+                               "ids": ids[slots], "feats": feats[slots], "teacher": teacher, "chosen": int(hit[0])})
+
+    def end_game(self, outcome: str):
+        value = {"win": 1, "loss": -1}.get(outcome, 0)
+        gid = self.worker * 1_000_000 + self.games
+        for r in self.game_rows:
+            r.update(outcome=value, game=gid)
+        self.rows += self.game_rows
+        self.game_rows = []
+        self.games += 1
+        if len(self.rows) >= self.limit:
+            self.flush()
+
+    def flush(self):
+        if not self.rows:
+            return
+        rows, n = self.rows, len(self.rows)
+        counts = np.array([len(r["ids"]) for r in rows], np.int64)
+        data = {"obs": np.stack([r["obs"] for r in rows]), "priv": np.stack([r["priv"] for r in rows]),
+                "value": np.zeros(n, np.float32), "unexpressed": np.zeros(n, np.float32),
+                "outcome": np.asarray([r["outcome"] for r in rows], np.int8),
+                "seat": np.asarray([r["seat"] for r in rows], np.int8), "role": np.zeros(n, np.int8),
+                "turn": np.asarray([r["turn"] for r in rows], np.int16),
+                "round": np.asarray([r["round"] for r in rows], np.int16),
+                "game": np.asarray([r["game"] for r in rows], np.int32),
+                "chosen": np.asarray([r["chosen"] for r in rows], np.int16),
+                "legal_start": np.concatenate([[0], np.cumsum(counts)]).astype(np.int64),
+                "ids": np.concatenate([r["ids"] for r in rows]).astype(np.int32),
+                "feats": np.concatenate([r["feats"] for r in rows]).astype(np.float32),
+                "teacher": np.concatenate([r["teacher"] for r in rows]).astype(np.float32),
+                "meta": np.array(json.dumps(self.meta, default=str))}
+        self.out.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(self.out / f"w{self.worker:03d}_s{self.index:04d}.npz", **data)
+        self.index += 1
+        self.rows = []
 
 
 def _planes(turn, name):
@@ -344,6 +416,10 @@ def main(argv=None):
     p.add_argument("--k", type=int, default=8, help="candidate turns (1 = the plain argmax policy)")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--no-check-replay", action="store_true")
+    p.add_argument("--record", type=Path, default=None,
+                   help="write the search's chosen moves here as tools/kevinz_distill shards (for imitation)")
+    p.add_argument("--worker", type=int, default=0, help="shard prefix and game ids with --record")
+    p.add_argument("--first-seed", type=int, default=1, help="engine seeds first-seed .. first-seed + seeds - 1")
     p.add_argument("--fog-critic", type=Path, default=None,
                    help="score with this critic of our own view (tools/fog_critic.py) instead of phi + the privileged "
                         "critic")
@@ -375,12 +451,13 @@ def main(argv=None):
     snap = pe.load_snapshot(str(model), encoder)
     critic = load_critic(model, int(np.prod(encoder.observation_space.shape)))
     weights = pe.load_combat_reward_weights()
+    writer = SearchDataWriter(args.record, meta, args.worker) if args.record else None
     learner = TurnSearchSeat(snap, encoder, critic, weights, horizon, ef, 11, rules_path, args.k,
                              check_replay=not args.no_check_replay, reply=args.reply, max_turns=max_turns,
                              fog_critic=load_fog_critic(args.fog_critic, int(np.prod(encoder.observation_space.shape)))
-                             if args.fog_critic else None, reply_model=args.reply_model)
+                             if args.fog_critic else None, reply_model=args.reply_model, writer=writer)
     game = RecordingGame(pe.make_batch(ef, 11, rules=rules_path), ef)
-    games = ev.schedule(args.opponents, range(1, args.seeds + 1), tuple(args.seats), args.map,
+    games = ev.schedule(args.opponents, range(args.first_seed, args.first_seed + args.seeds), tuple(args.seats), args.map,
                         learner_tribe=ev.LEARNER_TRIBES[args.learner_tribe])
     eval_id = args.eval_id or f"search_k{args.k}_{model.stem}_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     out_dir = args.output_root / eval_id
@@ -395,7 +472,7 @@ def main(argv=None):
                                                "oracle": True},
               "learner_tribe": args.learner_tribe, "model_path": str(model),
               "checkpoint_environment_version": meta.get("phase1_environment_version"),
-              "opponents": args.opponents, "seeds": [1, args.seeds], "seats": args.seats, "map": args.map,
+              "opponents": args.opponents, "seeds": [args.first_seed, args.first_seed + args.seeds - 1], "record": str(args.record) if args.record else None, "seats": args.seats, "map": args.map,
               "policy": "argmax", "seed": args.seed, "max_turns": max_turns, "encoder_horizon": horizon,
               "removed_training_settings": removed, "started": datetime.now(timezone.utc).isoformat()}
     (out_dir / "config.json").write_text(json.dumps(config, indent=2, sort_keys=True, default=str) + "\n")
@@ -406,16 +483,26 @@ def main(argv=None):
                 if g.opponent not in opponents:
                     opponents[g.opponent] = pe.make_kevinz_seat(g.opponent, ef, 11)
                 opp = opponents[g.opponent]
+            elif g.opponent.startswith("snapshot:"):  # another checkpoint, argmax (as evaluate_polybots)
+                if g.opponent not in opponents:
+                    snap_opp = ev.make_opponent(g.opponent, encoder, g.seed)
+                    opponents[g.opponent] = (snap_opp, pe.PolicySeat(encoder.copy(), snap_opp.act))
+                snap_opp, opp = opponents[g.opponent]
+                snap_opp.reseed(args.seed * 100_003 + g.index)
             else:
                 opp = ev.make_opponent(g.opponent, encoder, g.seed)
             learner.opponent = opp
             t0 = time.perf_counter()
             row = ev.play_game(game, g, learner, opp, max_turns)  # adds learner_kevinz_<count> (the search's counts)
             rows.append(row)
+            if writer is not None:
+                writer.end_game(row["outcome"])
             fh.write(json.dumps(row, sort_keys=True) + "\n")
             fh.flush()
             print(f"[{len(rows)}/{len(games)}] {g.opponent} seed {g.seed} seat {g.seat}: {row['outcome']} "
                   f"({time.perf_counter() - t0:.1f}s) {json.dumps(ev.summarize(rows))}", flush=True)
+    if writer is not None:
+        writer.flush()
     summary = {"schema_version": ev.SCHEMA_VERSION, "label": config["label"], "by_opponent": ev.summarize(rows),
                "games": len(rows), "timing_seconds": {k: round(v, 1) for k, v in learner.timing.items()},
                "finished": datetime.now(timezone.utc).isoformat()}
