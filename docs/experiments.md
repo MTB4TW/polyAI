@@ -120,6 +120,57 @@ polybots evaluation yet. Paired by game (same seed, seat and opponent); ± is on
 | 2026-11-15 | combat_v2b_s1_pcritic_warm_2m | 2M | 1, 2 (3 pending) | Devin (Claude agent) | `outputs/evaluations/20261115_combat_v2b_s1_pcritic_warm_2m_seed{1,2}_combat_eval_validation_canonical` | 84.3% (80.0 [74.7, 85.0], 88.5 [84.0, 92.5]) | 3.5% | 12.3% | 84.3% (81.0, 87.7) | Warm start from v2b seed 1 with `--privileged-critic --critic-warmup-steps 150000 --learning-rate 1e-4 --target-kl 0.015 --ent-coef 0.005`. Paired vs v2b seed 1: win −4.5 [−10.5, +1.3] and +4.0 [−1.3, +9.3] points, so no measurable change; the warm start keeps the policy near its source. Seed 3 trained (job 1986036) but its evaluation (job 1987832) had not run when this was recorded. Commit `11bcd1c`, W&B `ewyc9la3`, `ywdiu3qi` (seed 3 `4cll3jee`). |
 | 2026-11-14 | combat_cap_all_v2b_2m | 2M | 1, 2, 3 | Devin | `outputs/evaluations/20261114_combat_cap_all_v2b_2m_seed{1,2,3}_combat_eval_validation_canonical` | **76.1%** (84.5 [79.5, 89.3], 73.5 [67.7, 79.2], 70.2 [64.3, 75.7]) | 5.3% | 18.7% | 48.7% (65.3, 40.0, 40.8) | 2.15 rules, `spatial_resnet_composed`, `cluster/combat_cap_all_v2.env` (win 60, loss −15, timeout −10, early win 60, rider potential). First canonical combat result; no earlier checkpoint exists to pair against (Kevin's cap_all checkpoints are not shared; the 2.15 cap_all runs saved none). Paired vs `random_legal` (0.3%): +84.2, +73.2, +69.8 points, no map worse. Training-game diagnostic (last 500 games, final 250k steps): 60.2 / 37.0 / 37.2% win. W&B `eeocxup2`, `97zognmo`, `5m7758zh`. |
 
+### 2026-12-01: Oumaji on polybots-engine, and an oracle turn search against the champion (diagnostics)
+
+Ran by Devin (Claude agent): training on Devin's Azure VM (CPU), evaluations on the Mac. **Diagnostics, not
+canonical**: `tools/evaluate_polybots.py --learner-tribe oumaji`, seeds 1–100 (search: 1–50) in both seats, drylands,
+20 turns, argmax. Opponents are `champion_polybots` (kevinz917's champion ported onto polybots-engine, argmax;
+its strength is theirs) and the rush bot. ± is one standard error of the paired difference.
+
+**Training.** `polybots_az_cpu_oumaji_s1`: 6.83M steps from `distill_d332k_sp:v0` (Oumaji learner,
+`CRITIC_WARMUP=200000`), W&B run `gfvm1w4r`, `outputs/experiments/polybots_az_cpu_oumaji_s1.json`.
+`polybots_az_cpu_oumaji_vs_champion_s1` (still training when this was written) continues it against the champion;
+its 2M checkpoint was evaluated to decide whether to keep it.
+
+| Checkpoint | vs champion W / L / T | vs rush win | Paired vs `oumaji_s1` final | Evaluation |
+|---|---|---:|---|---|
+| `oumaji_s1` final (6.83M) | 7.5% / 78.5% / 14% | 98.0% | | `polybots_diag_oumaji_s1_final_vs_champion_20261201` |
+| `oumaji_vs_champion_s1` 2M | 6.0% / 86.5% / 7.5% | 92.5% | champion −1.5 ± 2.2 (8 / 11), rush −5.5 ± 2.0 (3 / 14) | `polybots_diag_oumaji_vs_champion_2m_vs_champion_20261201` |
+
+Head to head, 2M (A) against the `oumaji_s1` final (B), 200 games: A wins 45.5%, B 39.5%, timeout 15%
+(`polybots_diag_oumaji_vs_champion_2m_h2h_oumaji_s1_20261201`). Training against the champion had not
+helped by 2M steps (its training-game win rate against the champion stayed at 3–5%).
+
+**Oracle turn search** (`tools/search_polybots.py`, on the `oumaji_s1` final). At each of our turns the game is forked
+K times (reset with the same seed and a replay of every move; the engine is deterministic). Fork 0 plays the argmax
+turn, the others sample it. The best candidate is played. **ORACLE**: the forks are the true game, and the score uses
+the privileged critic (full board) and the opponent's own view. With `--reply` a copy of the real opponent (the argmax
+champion, with its own copy of the game memory) plays its whole reply in each fork, so the search knows the exact reply
+(the prediction matched the real reply in 2,645 of 2,645 checked turns). These are upper bounds for a fair search,
+never arena results. K=1 reproduces the plain policy (8 of 8 games identical,
+`polybots_diag_search_oracle_k1_check_20261201`). 100 games against the champion per row, paired with the plain policy
+on the same games (7%).
+
+| Score | K | vs champion win | Paired Δ (only search won / only plain won) | Loss / timeout | s per game | Evaluation |
+|---|---:|---:|---|---|---:|---|
+| φ + V before EndTurn | 8 | 10% | +3 ± 3.6 (8 / 5) | 65% / 25% | ~3 | `polybots_diag_search_oracle_k8_20261201` |
+| φ + V before EndTurn | 32 | 23% | +16 ± 4.7 (20 / 4) | 63% / 14% | ~5 | `polybots_diag_search_oracle_k32_20261201` |
+| φ + V before EndTurn | 64 | 7% | 0 ± 3.5 (6 / 6) | 71% / 22% | ~10 | `polybots_diag_search_oracle_k64_20261201` |
+| φ + V before EndTurn | 128 | 17% | +10 ± 4.1 (14 / 4) | 66% / 17% | ~20 | `polybots_diag_search_oracle_k128_20261201` |
+| φ + V after the reply | 8 | 26% | +19 ± 4.9 (23 / 4) | 63% / 11% | ~8 | `polybots_diag_search_oracle_reply_k8_20261201` |
+| φ + V after the reply | 32 | 36% | +29 ± 5.0 (31 / 2) | 45% / 19% | ~26 | `polybots_diag_search_oracle_reply_k32_20261201` |
+| φ + V after the reply | 64 | **40%** | **+33 ± 5.3** (36 / 3) | 38% / 22% | ~41 | `polybots_diag_search_oracle_reply_k64_20261201` |
+
+Results:
+- Scored before EndTurn, more candidates stop helping after K=32 (pooled K ≥ 32: about 16%, +9 points): picking the
+  best of many by a noisy score picks the critic's errors.
+- Scored after the opponent's reply, the gain grows with K. The before-EndTurn score could not see the
+  counterattack.
+- Against rush (K=8 and K=32, before EndTurn): 99% against 97%, +2.
+- Not yet measured: how much of the gain survives without hidden information (fog-only critic, φ from our own view,
+  a mismatched opponent model, commit up to the first reveal; fully fair worlds would need kevinz917's `belief.py`
+  sampler, since engine_fast cannot write a state).
+
 ### 2026-11-30: distillation of kevinz917's champion into the 4M interface (diagnostic)
 
 Ran by Devin (Claude agent), on the Mac. **The strength comes from kevinz917's champion** (Apache-2.0, 7.7B samples
