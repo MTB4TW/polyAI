@@ -1,0 +1,27 @@
+{
+  "engine": "polybots",
+  "label": "polybots diagnostic (not canonical)",
+  "learner": "hybrid:model-first:switch=10",
+  "learner_tribe": "oumaji",
+  "map": 1,
+  "max_turns": 20,
+  "model_path": "/private/tmp/claude-501/-Users-devin-repos-polyAI/6d63d41b-cb1f-42e3-b802-08315d1e116a/scratchpad/evalckpt/model_checkpoint_6832896.cleanrl_model",
+  "opponents": [
+    "champion_polybots",
+    "champion_polybots:sample",
+    "rush"
+  ],
+  "policy": "argmax",
+  "removed_training_settings": [],
+  "schema_version": "polybots_eval_v1",
+  "seats": [
+    1,
+    2
+  ],
+  "seed": 42,
+  "seeds": [
+    1,
+    50
+  ],
+  "started": "2026-12-02T20:49:14.806254+00:00"
+}
