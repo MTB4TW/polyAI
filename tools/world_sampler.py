@@ -42,7 +42,7 @@ from __future__ import annotations
 import copy
 import json
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -156,6 +156,7 @@ class SeenUnit:
     veteran: int
     kills: int
     turn: int  # the game turn it was last seen on
+    exact: bool = False  # we watched it stop on this tile (it moved there from a tile we see)
 
 
 @dataclass
@@ -169,6 +170,24 @@ class ViewMemory:
     kinds_seen: Dict[int, int] = field(default_factory=dict)  # enemy unit kinds ever seen, counts of sightings
     stars_left: Optional[int] = None  # our stars when we last ended a turn
     city_rewards: Dict[int, List[int]] = field(default_factory=dict)  # our cities' chosen rewards, by tile
+    watched: List[Tuple[int, SeenUnit]] = field(default_factory=list)  # (from, unit at its stop) since our last view
+
+    def watch(self, ours, row, kinds: dict) -> None:
+        """An opponent move, seen from our own view at that moment (`ours`, our view during the opponent's turn).
+        A human sees where an enemy unit standing on a tile they can see stops, also when it walks into the clouds;
+        only such moves are recorded (a unit moving in the clouds is not seen)."""
+        kind = kinds.get(int(row[0]), "")
+        src, dst = int(row[1]), int(row[2])
+        if kind != "Move" or src < 0 or dst < 0:
+            return
+        p = planes(ours)
+        me = _field(ours, "scalar_fields", ours.scalars, "viewer")
+        owner, unit = int(p["unit_owner"][src]), int(p["unit_kind"][src])
+        if p["explored"][src] != 1 or unit <= 0 or owner in (0, me, NATURE):
+            return
+        now_turn = _field(ours, "scalar_fields", ours.scalars, "turn")
+        self.watched.append((src, SeenUnit(dst, unit, int(p["unit_health"][src]), int(p["unit_veteran"][src]),
+                                           int(p["unit_kills"][src]), now_turn, True)))
 
     def observe(self, turn) -> None:
         """Update from our view at one of our decisions."""
@@ -183,8 +202,27 @@ class ViewMemory:
         self.me = me
         left, appeared = _match(self.visible, units, size, reach=3 if now_turn != self.turn else 0)
         if now_turn != self.turn and self.turn >= 0:
-            # the opponent moved since: units we saw that are gone from view walked into the clouds (or died)
+            # the opponent moved since: units we saw that are gone from view walked into the clouds (or died). Those
+            # we watched stop on an unexplored tile are placed there exactly (the last stop of each watched unit).
+            explored = p["explored"] == 1
+            stops = {}
+            for src, u in self.watched:
+                prior = next((k for k, v in stops.items() if v.tile == src and v.kind == u.kind), None)
+                if prior is not None:
+                    stops.pop(prior)  # the same unit moved on
+                stops[(src, len(stops))] = u
+            for (src, _), u in stops.items():
+                if explored[u.tile]:
+                    continue  # it stopped where we see: in view (or gone)
+                j = next((j for j, v in enumerate(left) if v.kind == u.kind and v.tile == src), None)
+                if j is None:
+                    j = next((j for j, v in enumerate(left) if v.kind == u.kind), None)
+                if j is not None:
+                    left.pop(j)
+                u.turn = now_turn  # exact as of this turn; spreads out from here on later turns
+                self.hidden.append(u)
             self.hidden += left
+        self.watched = []
         # (within our own turn a unit that leaves the view was killed by us)
         # units in view that were not in view before: if we had lost one of that kind, it is no longer hidden
         self.hidden = _match_remove(self.hidden, appeared, size)
@@ -394,7 +432,7 @@ class WorldSampler:
         hidden_tiles = []
         now_turn = _field(turn, "scalar_fields", turn.scalars, "turn")
         for u in memory.hidden:
-            reach = 2 + 2 * max(0, now_turn - u.turn)
+            reach = 0 if u.exact and now_turn == u.turn else 2 + 2 * max(0, now_turn - u.turn)
             spot = _pick_near(free, u.tile, reach, size, rng)
             if spot is None:
                 continue

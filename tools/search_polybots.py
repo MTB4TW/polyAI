@@ -853,6 +853,46 @@ def load_critic(model_path: Path, obs_dim: int):
     return critic
 
 
+class WatchedOpponent:
+    """The opponent seat, wrapped so the world search hears of each of its moves as a human would see it: from
+    our own view at that moment (the other seat's view while the opponent moves is ours). Only a move of a unit
+    standing on a tile we see is used (world_sampler.ViewMemory.watch): we see where it stops, even in the clouds."""
+
+    def __init__(self, opponent, searcher):
+        self.opponent, self.searcher = opponent, searcher
+
+    def reset(self, *a, **k):
+        if hasattr(self.opponent, "reset"):
+            try:
+                self.opponent.reset(*a, **k)
+            except TypeError:
+                self.opponent.reset()
+
+    @property
+    def counts(self):
+        return getattr(self.opponent, "counts", {})
+
+    @counts.setter
+    def counts(self, value):
+        if hasattr(self.opponent, "counts"):
+            self.opponent.counts = value
+
+    def move_game(self, game) -> int:
+        opp, turn = self.opponent, game.turn()
+        if hasattr(opp, "move_game"):
+            index = opp.move_game(game)
+        elif hasattr(opp, "move"):
+            index = opp.move(turn, game.turns_ended[game.mover()])
+        else:
+            index = opp(turn)
+        kinds = {int(v): str(k) for k, v in turn.names["kinds"].items()}
+        self.searcher.memory.watch(game.other_turn(), np.asarray(turn.moves)[int(index)], kinds)
+        return int(index)
+
+    def __getattr__(self, name):
+        return getattr(self.opponent, name)
+
+
 class WorldDiagnostics:
     """How good the sampled worlds were, against the true state: for the record only. It wraps the search seat
     for `play_game`, reads the true game after each plan (the search itself never sees these numbers), and
@@ -929,6 +969,7 @@ def search_label(args) -> str:
                      + (", critic of our view" if args.fog_critic else ", privileged critic on the sampled world")
                      + (", replies by a generic argmax champion" if args.reply else "")
                      + (f", worlds aggregated by {args.world_agg}" if args.world_agg != "mean" else "")
+                     + (", watched moves (where seen enemy units stop)" if getattr(args, "watch_moves", False) else "")
                      + "".join(f", {k}={getattr(args, k)}" for k, d in (("terminal", "fixed"), ("replay_missing", "skip"),
                                                                        ("keep_argmax", "never"), ("replan_on", "all"))
                                if getattr(args, k, d) != d))
@@ -988,6 +1029,9 @@ def main(argv=None):
                    help="with --worlds: majority = play the argmax turn unless the best candidate beats it in most worlds")
     p.add_argument("--replan-on", choices=["all", "decisions"], default="all",
                    help="with --worlds: replan on any view difference (B1) or on units, cities and stars only")
+    p.add_argument("--watch-moves", action="store_true",
+                   help="with --worlds: the search hears where enemy units it can see stop, also in the clouds, as "
+                        "a human watching the opponent's turn does (world_sampler.ViewMemory.watch)")
     p.add_argument("--world-agg", default="mean",
                    help="with --worlds: mean, min, quantile:Q or meanstd:C over the worlds' scores")
     p.add_argument("--world-oracle", default="",
@@ -1045,7 +1089,7 @@ def main(argv=None):
                                                "terminal": args.terminal, "win_value": args.win_value,
                                                "loss_value": args.loss_value, "replay_missing": args.replay_missing,
                                                "keep_argmax": args.keep_argmax, "replan_on": args.replan_on,
-                                               "lockstep": not args.no_lockstep,
+                                               "lockstep": not args.no_lockstep, "watch_moves": args.watch_moves,
                                                "world_oracle": args.world_oracle or None,
                                                "max_replans": args.max_replans if args.worlds else None,
                                                "oracle": (not args.worlds) or bool(args.world_oracle)},
@@ -1071,6 +1115,8 @@ def main(argv=None):
             else:
                 opp = ev.make_opponent(g.opponent, encoder, g.seed)
             learner.opponent = opp
+            if args.watch_moves:
+                opp = WatchedOpponent(opp, learner)
             if learner.world_oracle:  # ORACLE ablation: the true state, for the named components only
                 learner.oracle_truth = lambda: json.loads(game.batch.export_state(game.slot))
             t0 = time.perf_counter()

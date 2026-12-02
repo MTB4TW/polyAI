@@ -98,6 +98,31 @@ class WorldSamplerTests(unittest.TestCase):
                 self.assertNotIn(f.status, (pe.STATUS_REFUSED, pe.STATUS_FAILED), f.reason())
         self.assertGreater(checks, 10)
 
+    def test_watched_moves_place_units_where_they_stopped(self):
+        """A unit we see walk into the clouds is remembered exactly where it stopped (ViewMemory.watch)."""
+        hits = total = 0
+        for seed in range(1, 41):
+            g = self.new_game(seed, [10, 4])
+            rng = np.random.default_rng(seed)
+            memory = ws.ViewMemory()  # seat 1's memory
+            kinds = {int(v): k for k, v in pe.engine_names(self.ef)["kinds"].items()}
+            while g.playing() and g.turns_ended[g.mover()] < 12:
+                turn = g.turn()
+                index = random_index(turn, rng)
+                if g.mover() == 1:
+                    memory.observe(turn)
+                    for u in memory.hidden:
+                        if u.exact and u.turn == memory.turn:
+                            p = ws.planes(g.other_turn())
+                            total += 1
+                            hits += int(int(p["unit_kind"][u.tile]) == u.kind and int(p["unit_owner"][u.tile]) == 2)
+                        u.exact = False  # checked once
+                else:
+                    memory.watch(g.other_turn(), np.asarray(turn.moves)[index], kinds)
+                g.play(index)
+        self.assertGreater(total, 5)
+        self.assertGreaterEqual(hits / total, 0.9, (hits, total))
+
     def test_world_depends_only_on_our_view(self):
         """Two true states with the same view (the real game, and a sampled world of it) give the same world."""
         g = self.new_game(5, [10, 4])
