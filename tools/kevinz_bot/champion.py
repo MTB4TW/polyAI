@@ -691,9 +691,14 @@ class ChampionPolicy:
 
     def log_probs(self, board, glob, cat: Catalog, size: int) -> Dict[Tuple[int, int, int], float]:
         """log p of every legal entry (the product of the three softmaxes): for validation against their server."""
+        return self.label(board, glob, cat, size)[0]
+
+    def label(self, board, glob, cat: Catalog, size: int) -> Tuple[Dict[Tuple[int, int, int], float], float]:
+        """(log p of every legal entry, the value head's output), from one pass of the trunk: the distillation
+        teacher's labels (tools/kevinz_distill/generate.py --engine polybots)."""
         n = size * size
         with np.errstate(all="ignore"):
-            tiles, g, _ = self.net.encode(board[None], glob[None])
+            tiles, g, value = self.net.encode(board[None], glob[None])
         tiles, g = tiles[0], g[0]
         lpf = log_softmax_masked(self.net.family_logits(g), cat.family_mask())
         out = {}
@@ -704,7 +709,7 @@ class ChampionPolicy:
                                          cat.target_mask(int(f), int(s), n))
                 for t in np.flatnonzero(cat.target_mask(int(f), int(s), n)):
                     out[(int(f), int(s), int(t))] = float(lpf[f] + lps[s] + lpt[t])
-        return out
+        return out, float(np.asarray(value).reshape(-1)[0])
 
 
 SPEC = "champion_polybots"

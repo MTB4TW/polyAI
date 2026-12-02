@@ -213,7 +213,7 @@ On the GPU/Azure path:
 SHA-256 `acef01a7…4a877`):
 `python tools/wandb_checkpoint.py --entity polyai-stanford download distill_d332k_sp:latest --dest runs/init`.
 
-## The riders 8M interface, on Farmshare (Kevin, 2026-12-01; in progress)
+## The riders 8M interface, on Farmshare (Kevin, 2026-12-01; Bardur, superseded by the Oumaji section)
 
 The students above use the 4M interface, which cannot express 5.5% of the teacher's mass (10–13% on DAgger
 positions). The riders 8M interface (unit status, attack outcomes, extra actions, wrapper rules off; see
@@ -253,44 +253,72 @@ MODEL_PATH=runs/distill/riders_sp.cleanrl_model EVAL_ID=kevinz_diag_distill_ride
 
   Both have tests in `tools/tests/test_kevinz_distill.py`.
 
-Planned: two students on the riders interface (fresh, and initialised from the riders 8M's weights), then a DAgger
-round with the better one. 200-seed champion diagnostics of riders 8M, `d332k_sp` and Devin's Azure run 1 final
-(`polybots_az_cpu_oumaji_s1`) are queued, to pair everything on the same 400 games.
+**Superseded on 2026-12-01.** Our polybots runs train as Oumaji on polybots-engine (rules 124), not as Bardur on
+kevinz917's engine, so this Bardur data was the wrong target. The two Bardur students and their evaluations were
+cancelled before they ran (jobs 2050045, 2050046, 2050207, 2050208). The data (`runs/distill_data/riders_selfplay`,
+3,200 games, 2,312,412 positions, 0.86% unexpressed) is kept, and one Oumaji student mixes it in (below).
 
-**Jobs submitted 2026-12-01 (Kevin's Farmshare account, worktree `.claude/worktrees/distill`), and how to finish:**
+The three Bardur baselines did finish (kevinz diagnostic, kevinz917's engine, raw champion, seeds 1–200 in both
+seats, 400 games each, 30 turns):
+
+| Model | Wins | Losses | Timeouts | Folder |
+|---|---:|---:|---:|---|
+| `d332k_sp` | 1.5% | 81.3% | 17.3% | `kevinz_diag_distill_d332k_sp_vs_champion_raw_11_s200` |
+| riders 8M | 0.25% | 98.5% | 1.25% | `kevinz_diag_riders8m_vs_champion_raw_11_s200` |
+| Azure run 1 (not comparable: an Oumaji model played as Bardur, see the folder's NOTE.md) | 0% | 99.75% | 0.25% | `kevinz_diag_polybots_az_cpu_oumaji_s1_vs_champion_raw_11_s200` |
+
+`d332k_sp` against riders 8M, paired on the same 400 games: +1.3 ± 0.7 win points (6 games only one side won, 1
+the other way).
+
+## Oumaji on polybots-engine (Kevin, 2026-12-01; in progress)
+
+This matches what our polybots runs train in (Devin's Azure runs): the learner plays **Oumaji** on
+**polybots-engine** (engine_fast 0.2.0, rules 124, capital win), and the opponent is kevinz917's champion ported
+to numpy (`champion_polybots`, CHANGELOG 112), which plays Bardur, the only tribe it knows.
+
+**Data:** `generate.py --engine polybots` (CHANGELOG 113). The champion labels and plays. The learner seat is
+Oumaji, alternating seat 1 and 2 by game, and the other seat is Bardur. By default (`--record learner`) only the
+Oumaji positions are recorded. The champion has no tribe input and was trained on Bardur only, so as Oumaji it is
+playing a tribe it has not seen. Its labels there are its best guess, not an expert's: as Oumaji it loses to itself
+as Bardur in most games. Smoke runs (20 self-play games, 2,032 Oumaji positions; a diagnostic):
+
+| | riders interface | 4M interface (`d332k_sp`, Devin's RL runs) |
+|---|---:|---:|
+| unexpressed mass per position | **1.7%** (peace treaty 1.1%, Build 0.6%) | 5.3% (Move, Capture, Research, Build, ...) |
+| positions per game (Oumaji only) | about 100 | about 100 |
+| speed on a login node | about 75 positions/s per worker (label 3 ms) | the same |
+
+The label takes 3 ms here, against 20 ms through their JAX server on their engine. Adapter v5's forest moves
+(CHANGELOG 111) do not apply: polybots-engine has no ClearForest move.
+
+**Evaluation:** `ENGINE=polybots LEARNER_TRIBE=oumaji cluster/kevinz_eval.sbatch` runs `tools/evaluate_polybots.py
+--engine polybots --learner-tribe oumaji --opponents champion_polybots rush` on seeds 1–200, both seats, 30 turns
+(the limit Devin's `polybots_diag_*_vs_champion_polybots_11` used; those played Bardur on seeds 1–50). Pair after
+the fact with `python tools/pair_polybots_evals.py CANDIDATE BASELINE`.
+
+**Jobs submitted 2026-12-01 (Kevin's Farmshare account, worktree `.claude/worktrees/distill`):**
 
 | Job | What | Writes |
 |---|---|---|
-| 2049994 (array 100–131) | champion self-play data, riders interface | `runs/distill_data/riders_selfplay/` |
-| 2050045 / 2050046 (after 2049994) | students `riders_sp_fresh` / `riders_sp_riders_init`, 6 epochs | `runs/distill/riders_sp_*.cleanrl_model` |
-| 2050207 / 2050208 (after each student) | 200-seed champion diagnostic of each student | `outputs/evaluations/kevinz_diag_distill_riders_sp_*_vs_champion_raw_11_s200` |
-| 2050204 / 2050205 / 2050206 | the same for riders 8M, `d332k_sp`, Azure run 1's final | `outputs/evaluations/kevinz_diag_{riders8m,distill_d332k_sp,polybots_az_cpu_oumaji_s1}_vs_champion_raw_11_s200` |
+| 2053328 / 2053329 / 2053330 | Oumaji baselines: Azure run 1 final, `d332k_sp`, riders 8M | `outputs/evaluations/polybots_diag_{polybots_az_cpu_oumaji_s1,distill_d332k_sp,riders8m}_oumaji_vs_champion_s200` |
+| 2053360 (array 200–231, 600 games each) | Oumaji champion self-play data, riders interface | `runs/distill_data/oumaji_selfplay/` |
+| 2053410 (array 300–331, 600 games each) | the same, 4M interface | `runs/distill_data/oumaji_selfplay_4m/` |
+| 2053403 (after 2053360) | student `oumaji_sp_riders_init`: Oumaji data, from riders 8M's weights | `runs/distill/oumaji_sp_riders_init.cleanrl_model` |
+| 2053404 (after 2053360) | student `oumaji_mix_riders_init`: Oumaji plus the Bardur data, from riders 8M | `runs/distill/oumaji_mix_riders_init.cleanrl_model` |
+| 2053411 (after 2053410) | student `oumaji_sp_4m_d332k_init`: 4M interface, from `d332k_sp` (a drop-in `INIT_FROM` for Devin's runs) | `runs/distill/oumaji_sp_4m_d332k_init.cleanrl_model` |
+| 2053406 / 2053407 / 2053412 (after each student) | Oumaji evaluation of each student, paired with riders 8M (riders interface) or `d332k_sp` (4M) | `outputs/evaluations/polybots_diag_distill_<student>_oumaji_vs_champion_s200` |
 
-0. Time limits are short on purpose (3 h data, 12 h training, 6 h evaluations): the account's fair share is low, and
-   short jobs get backfilled sooner. Evaluations are champion-only (`OPPONENTS=kevinz:champion`); every model
-   here beats rush 99–100%.
-1. Check every job finished (`sacct -u kevlai -S 2026-12-01 -X -o jobid,jobname,state,elapsed | grep kz_`); logs in
-   `logs/`. If a generation task failed, the students still train on the shards that exist (`afterany`).
-2. `python tools/kevinz_distill/summarize.py runs/distill_data/riders_selfplay`: positions, unexpressed mass.
-3. Pair on the same games, after the fact: `python tools/pair_polybots_evals.py CANDIDATE BASELINE`, with each
-   student and run 1 against riders 8M and against `d332k_sp`, and each student against run 1.
-4. Commit the evaluation folders (CLAUDE.md rule 3), add `outputs/experiments/distill_riders_sp_*.json` and a
-   results table here and in `docs/experiments.md` (label: kevinz diagnostic, not canonical).
-5. Upload the better student: `python tools/wandb_checkpoint.py --entity polyai-stanford upload ...` (all three
-   files: model, sidecar, privileged critic).
-6. DAgger round with it (the champion labels the positions the student reaches), then retrain on both:
-
-   ```bash
-   INTERFACE=runs/init/riders_final_4m.cleanrl_model OUT=runs/distill_data/riders_dagger1 GAMES=50 \
-       ARGS="--mode student --student runs/distill/riders_sp_BEST.cleanrl_model --student-sampled" \
-       sbatch -A operator --array=200-231 cluster/kevinz_distill_generate.sbatch
-   DATA="runs/distill_data/riders_selfplay runs/distill_data/riders_dagger1" INTERFACE=runs/init/riders_final_4m.cleanrl_model \
-       OUT=runs/distill/riders_dagger1 INIT_FROM=runs/distill/riders_sp_BEST.cleanrl_model ARGS="--epochs 3" \
-       sbatch -A operator --dependency=afterany:GEN_JOB cluster/kevinz_distill_train.sbatch
-   ```
-7. Hand the result to Devin as an `INIT_FROM` for RL. It is a riders-interface checkpoint, so it can't be paired
-   or anchored against his 4M-interface ones (the evaluators and the anchor KL refuse a different interface); its
-   league snapshots must be riders-interface too.
+How to finish:
+1. Check that every job finished: `sacct -u kevlai -S 2026-12-01 -X -o jobid,jobname,state,elapsed | grep oj_`.
+2. Summarise the data: `python tools/kevinz_distill/summarize.py runs/distill_data/oumaji_selfplay` (and `_4m`).
+3. Pair: each student against its init and against run 1; run 1 against `d332k_sp`, its own init.
+4. Commit the evaluation folders. Add `outputs/experiments/distill_<student>.json` and a results table here and in
+   `docs/experiments.md`, labelled "polybots diagnostic, not canonical".
+5. Upload the best students with `tools/wandb_checkpoint.py` (model, sidecar, privileged critic).
+6. Run a DAgger round with the best one: `ARGS="--engine polybots --mode student --student
+   runs/distill/BEST.cleanrl_model --student-sampled"`. Here the student plays Oumaji and the champion Bardur.
+7. Hand the 4M-interface student to Devin as an `INIT_FROM` (in place of `d332k_sp`). The riders-interface
+   students need riders-interface league snapshots.
 
 ## Reproduce
 

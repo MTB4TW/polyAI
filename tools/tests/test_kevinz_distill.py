@@ -12,7 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tools.kevinz_distill.generate import greedy_row, teacher_over_slots  # noqa: E402
+from tools.kevinz_distill.generate import ChampionTeacher, greedy_row, parse_args, seat_tribes, teacher_over_slots  # noqa: E402
 from tools.kevinz_distill.train import CSR  # noqa: E402
 
 
@@ -51,6 +51,46 @@ class TeacherSlotsTest(unittest.TestCase):
         src = np.array([0, 1, 1, 0])
         lp = np.log(np.array([0.15, 0.2, 0.2, 0.45]))
         self.assertIn(greedy_row(fam, src, lp), (1, 2))  # source 1 (0.4) beats source 0 (0.15)
+
+    def test_greedy_never_picks_an_unlabelled_row(self):
+        # rows outside the champion's catalog (Resign, a duplicate) have log p -inf and family -1
+        fam = np.array([-1, 0, 0])
+        src = np.array([-1, 3, 4])
+        lp = np.array([-np.inf, np.log(0.3), np.log(0.7)])
+        self.assertEqual(greedy_row(fam, src, lp), 2)
+
+
+class PolybotsSeatsTest(unittest.TestCase):
+    def test_learner_tribe_alternates_seats_against_bardur(self):
+        args = parse_args(["--out", "x", "--interface", "y", "--engine", "polybots"])
+        self.assertEqual((args.learner_tribe, args.record), ("oumaji", "learner"))
+        self.assertEqual(seat_tribes(args, 0), (1, (10, 4)))
+        self.assertEqual(seat_tribes(args, 1), (2, (4, 10)))
+
+    def test_their_engine_stays_a_bardur_mirror(self):
+        args = parse_args(["--out", "x", "--interface", "y"])
+        self.assertEqual(seat_tribes(args, 1), (2, (4, 4)))
+
+    def test_polybots_needs_the_champion(self):
+        with self.assertRaises(SystemExit):
+            parse_args(["--out", "x", "--interface", "y", "--engine", "polybots", "--teacher", "hero-1v1"])
+
+
+class ChampionTeacherTest(unittest.TestCase):
+    def test_label_maps_catalog_entries_to_move_rows(self):
+        from tools.kevinz_bot import champion as kc
+
+        teacher = ChampionTeacher.__new__(ChampionTeacher)
+        teacher.views = {}
+        cat = kc.Catalog({(0, 1, 2): 2, (0, 1, 3): 0}, {"Resign": 1}, 0)
+        teacher._view = lambda game, turn: ({"turn": 5}, None, None, cat)
+        teacher.policy = SimpleNamespace(label=lambda b, g, c, n: ({(0, 1, 2): np.log(0.25), (0, 1, 3): np.log(0.75)}, 0.4))
+        game = SimpleNamespace(mover=lambda: 2)
+        turn = SimpleNamespace(moves=np.zeros((3, 4)), size=11)
+        row_logp, value, fam, src, rnd = teacher.label(game, turn)
+        np.testing.assert_allclose(np.exp(row_logp), [0.75, 0.0, 0.25])
+        np.testing.assert_array_equal(fam, [0, -1, 0])
+        self.assertEqual((value, rnd, teacher.views), (0.4, 5, {2: 5}))
 
 
 class NetworkTest(unittest.TestCase):

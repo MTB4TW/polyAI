@@ -2,6 +2,38 @@
 
 All notable changes to this project are documented in this file.
 
+## [Tools-Kevinz_Distill_Oumaji_Polybots-113] - (2026-12-01)
+
+### Scope (distillation tooling and a diagnostic job; no environment, reward, observation, action or network change)
+- `tools/kevinz_distill/generate.py --engine polybots`: distillation data on polybots-engine (engine_fast, rules
+  124), the engine our polybots runs train on. The learner seat plays `--learner-tribe` (default Oumaji, the tribe
+  of the Azure runs), alternating seat 1 and 2 by game, against Bardur. The champion ported to numpy
+  (`tools/kevinz_bot/champion.py`, CHANGELOG 112) labels the positions and plays the moves, with no JAX server.
+  `--record learner` (default) keeps only the learner seat's positions. `--engine kevinz` (the default) is unchanged.
+- `ChampionPolicy.label` returns the log-probabilities of every legal entry and the value from one pass of the trunk.
+  `log_probs` now calls it, with the same results.
+- `greedy_row` never picks a move row that has no label (moves outside the champion's catalog).
+- Shards gain a per-position `tribe` field (the mover's game tribe id). Older shards have none, and `train.py`
+  does not read it.
+- `cluster/kevinz_eval.sbatch` takes `ENGINE=polybots LEARNER_TRIBE=...`. Its opponents then default to
+  `champion_polybots rush`.
+
+### Why
+- Azure run 1 (`polybots_az_cpu_oumaji_s1`) and the runs after it train as Oumaji on polybots-engine. Distilling
+  from Bardur games on kevinz917's engine (CHANGELOG 109–111) taught the wrong tribe on the wrong rules. Evaluating
+  run 1 as Bardur there gave a number that means nothing; its folder carries a NOTE.md saying so.
+
+### Tests
+- `tools/tests/test_kevinz_distill.py`:
+  - seats and tribes for both engines;
+  - polybots needs the champion;
+  - the champion teacher maps catalog entries to move rows;
+  - unlabelled rows are never chosen.
+- Smoke runs on a Farmshare login node:
+  - 20 self-play games, 2,032 Oumaji positions;
+  - unexpressed mass: riders interface 1.7%, 4M interface 5.3%;
+  - 4 DAgger games with riders 8M as the Oumaji student.
+
 ## [Phase2-Kevinz_Champion_On_Polybots-112] - (2026-12-01)
 
 ### Scope (combat only, opt-in; Phase 1, the Tribes default and every existing opponent are untouched)
