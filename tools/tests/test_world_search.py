@@ -163,6 +163,7 @@ class WorldSearchTests(unittest.TestCase):
                                        max_turns=6, reply_model="champion", worlds=2)
         finally:
             pe.CombatReward = orig
+        seat.lockstep = False  # the stub reply model is random, not the batched champion
         game = sp.RecordingGame(pe.make_batch(ef, 11), ef)
 
         def leak(*_a, **_k):
