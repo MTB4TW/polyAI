@@ -225,6 +225,7 @@ class SnapshotOpponent:
         self._torch = torch
         self.generator = torch.Generator().manual_seed(0)
         self.deterministic = False  # True: highest-logit slot (head-to-head evaluation only; the league samples)
+        self.logit_bias = None  # evaluation only: run ids -> additive logit bias per slot (tools/evaluate_polybots.py)
 
     def reseed(self, seed: int):
         self.generator.manual_seed(int(seed) % (2**31 - 1))
@@ -246,8 +247,14 @@ class SnapshotOpponent:
                 legal_action_valid_mask=torch.as_tensor(valid, dtype=torch.bool).reshape(1, -1),
                 legal_action_features=torch.as_tensor(feats, dtype=torch.float32).unsqueeze(0),
             )
+            logits = dist.logits[0]
+            if self.logit_bias is not None:
+                bias = torch.as_tensor(self.logit_bias(run_ids), dtype=logits.dtype)
+                logits = torch.where(torch.as_tensor(valid, dtype=torch.bool), logits + bias, logits)
             if self.deterministic:
-                slot = int(torch.argmax(dist.logits[0]).item())
+                slot = int(torch.argmax(logits).item())
+            elif self.logit_bias is not None:
+                slot = int(torch.multinomial(torch.softmax(logits, -1), 1, generator=self.generator).item())
             else:
                 slot = int(torch.multinomial(dist.probs[0], 1, generator=self.generator).item())
         if not valid[slot]:

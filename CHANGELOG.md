@@ -19,6 +19,9 @@ All notable changes to this project are documented in this file.
   champion:sample (mission/audit.md). Observations and actions are unchanged, so there is no contract bump; the
   critic gets a warm-up at launch for the new value scale.
 - `cluster/cloud/finish.sh` evaluates the learner in its recipe's tribe (an Oumaji run was evaluated as Bardur).
+- `tools/evaluate_polybots.py --train-bonus B [--train-bonus-turns N]`: an inference-only probe that adds B to the
+  learner's logits of unit-training actions (in its first N turns; 0: all). `SnapshotOpponent.logit_bias` (default
+  None: unchanged) carries it. Training and league snapshots never set it.
 - No contract bump: what a checkpoint sees and does is unchanged; only the training opponents' mix is new.
 - Test: `tools/tests/test_kevinz_champion.py::test_scripted_mix`.
 
