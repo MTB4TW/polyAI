@@ -1,6 +1,9 @@
 #!/usr/bin/env python
-"""Sampled-world turn search (tools/search_polybots.py --worlds) where some of the K candidate turns come from
-kevinz917's champion (tools/kevinz_bot/champion.py) playing our tribe, instead of from our checkpoint.
+"""Sampled-world turn search (tools/search_polybots.py --worlds) with kevinz917's champion (tools/kevinz_bot/champion.py)
+as a proposer (--champion-k N: some of the K candidate turns come from it playing our tribe) and/or as the evaluator
+(--champion-value only | mix: each world after the reply is scored with the champion's value head on our own view of
+that world, mapped linearly from --champion-value-range LO,HI onto [loss value, win value]; mix = the mean of that
+and the fog critic).
 
     PYTHONPATH=<patched engine_fast> KEVINZ_BOT_SRC=... python tools/search_champion_candidates.py \
         --champion-k 8 <every tools/search_polybots.py flag>
@@ -19,6 +22,7 @@ from __future__ import annotations
 import copy
 import os
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -44,8 +48,9 @@ class _Recorded:
         return index
 
 
-def make_class(champion_k: int):
+def make_class(champion_k: int, value_mode: str = "off", value_range=(-1.0, 1.0)):
     base = sp.TurnSearchSeat
+    lo, hi = (float(x) for x in value_range)
 
     class ChampionCandidateSearch(base):
         def __init__(self, *a, **kw):
@@ -60,6 +65,11 @@ def make_class(champion_k: int):
             self._forks = None
             self.counts.update({"champion_candidates": 0, "chose_champion": 0, "chose_champion_only": 0})
             self._plans = []
+            self.value_mode = value_mode
+            self.ch_net = self.ch_argmax.net
+            self._me = None
+            if value_mode != "off" and self.fog_critic is None:
+                raise SystemExit("--champion-value needs --fog-critic (only: for the scale; mix: averaged with it)")
 
         def reset(self, seed=0):
             super().reset(seed)
@@ -86,7 +96,40 @@ def make_class(champion_k: int):
             return _Recorded(lambda turn, te: seat.move(turn, fork.other_turn(), ch.progression_row(fork),
                                                         ch._output_row(fork, "city_work")), self._plans, True)
 
+        def _champion_values(self, forks):
+            """The champion's value of each fork for us, from the view of the seat to move there (negated when
+            that is the opponent), mapped linearly so that value_range -> [loss_value, win_value]."""
+            boards, globs, signs = [], [], []
+            for f in forks:
+                turn = f.turn()
+                v = ch.build_view(turn, f.other_turn(), copy.deepcopy(self.ch_memory), ch.progression_row(f),
+                                  ch._output_row(f, "city_work"))
+                b, g = ch.encode(v, int(turn.size))
+                boards.append(b)
+                globs.append(g)
+                signs.append(1.0 if self._me is None or f.mover() == self._me else -1.0)
+            with np.errstate(all="ignore"):
+                _, _, value = self.ch_net.encode(np.stack(boards), np.stack(globs))
+            x = np.clip((np.asarray(value, np.float64) * np.asarray(signs) - lo) / (hi - lo), 0.0, 1.0)
+            return [float(self.loss_value + t * (self.win_value - self.loss_value)) for t in x]
+
+        def _score_many(self, forks):
+            if self.value_mode == "off" or not forks:
+                return super()._score_many(forks)
+            t0 = time.perf_counter()
+            champ = self._champion_values(forks)
+            self.timing["score"] += time.perf_counter() - t0
+            if self.value_mode == "only":
+                return champ
+            return [(a + b) / 2 for a, b in zip(super()._score_many(forks), champ)]
+
+        def _score(self, fork):
+            if self.value_mode == "off":
+                return super()._score(fork)
+            return self._score_many([fork])[0]
+
         def _plan_worlds(self, view):
+            self._me = view.mover()
             self._plans = []
             super()._plan_worlds(view)
             self._forks = None
@@ -110,17 +153,28 @@ def make_class(champion_k: int):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    champion_k = 0
-    if "--champion-k" in argv:
-        i = argv.index("--champion-k")
-        champion_k = int(argv[i + 1])
+    def pop(flag, default, cast=str):
+        if flag not in argv:
+            return default
+        i = argv.index(flag)
+        value = cast(argv[i + 1])
         del argv[i:i + 2]
-    if champion_k > 0:
-        sp.TurnSearchSeat = make_class(champion_k)
+        return value
+
+    champion_k = pop("--champion-k", 0, int)
+    value_mode = pop("--champion-value", "off")
+    value_range = tuple(float(x) for x in pop("--champion-value-range", "-1,1").split(","))
+    if value_mode not in ("off", "only", "mix"):
+        raise SystemExit("--champion-value off | only | mix")
+    if champion_k > 0 or value_mode != "off":
+        sp.TurnSearchSeat = make_class(champion_k, value_mode, value_range)
         label = sp.search_label
+        extra = ([f"{champion_k} of K candidates from the champion playing our tribe"] if champion_k else []) + (
+            [f"score: the champion's value of our view ({value_mode}, range {value_range} -> loss..win)"]
+            if value_mode != "off" else [])
 
         def search_label(args):  # say so in every output folder's label
-            return f"{label(args)}; {champion_k} of K candidates from the champion playing our tribe"
+            return "; ".join([label(args)] + extra)
 
         sp.search_label = search_label
     sp.main(argv)
