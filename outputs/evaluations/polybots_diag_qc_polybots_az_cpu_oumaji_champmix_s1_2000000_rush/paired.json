@@ -1,0 +1,14 @@
+{
+  "baseline": "outputs/evaluations/polybots_diag_qc_B0_rush",
+  "by_opponent": {
+    "rush": {
+      "baseline_only_wins": 9,
+      "baseline_win_rate": 0.97,
+      "candidate_only_wins": 3,
+      "candidate_win_rate": 0.91,
+      "difference": -0.06,
+      "games": 100,
+      "standard_error": 0.03428932159955306
+    }
+  }
+}
