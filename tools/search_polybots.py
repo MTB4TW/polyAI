@@ -889,9 +889,23 @@ def _planes(turn, name):
 
 
 def load_fog_critic(path: Path, obs_dim: int):
+    """A fog critic (tools/fog_critic.py), or the mean of several given as comma-separated paths (an ensemble)."""
     import torch
     from py_rl.cleanrl.cleanrl.privileged_critic import PrivilegedCritic
 
+    paths = [x for x in str(path).split(",") if x]
+    if len(paths) > 1:
+        members = torch.nn.ModuleList([load_fog_critic(Path(x), obs_dim) for x in paths])
+
+        class FogCriticMean(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.members = members
+
+            def forward(self, x):
+                return torch.stack([m(x) for m in self.members]).mean(0)
+
+        return FogCriticMean().eval()
     sd = torch.load(path, map_location="cpu", weights_only=True)
     critic = PrivilegedCritic(obs_dim, norm_obs=any(k.startswith("obs_normalizer") for k in sd), value_norm=True)
     critic.load_state_dict(sd, strict=True)
@@ -1103,7 +1117,7 @@ def main(argv=None):
     p.add_argument("--first-seed", type=int, default=1, help="engine seeds first-seed .. first-seed + seeds - 1")
     p.add_argument("--fog-critic", type=Path, default=None,
                    help="score with this critic of our own view (tools/fog_critic.py) instead of phi + the privileged "
-                        "critic")
+                        "critic; several comma-separated paths score with their mean")
     p.add_argument("--reply-model", choices=["exact", "champion"], default="exact",
                    help="with --reply: exact = a copy of the real opponent (champion_polybots argmax, with its game "
                         "memory; ORACLE); champion = a generic argmax champion with fresh memory, against any opponent")
