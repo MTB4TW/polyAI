@@ -274,6 +274,11 @@ class Belief:
         return out
 
 
+def load_belief(path) -> Belief:
+    """The entry point world_sampler's hook (search_polybots --belief PATH) loads."""
+    return Belief(path)
+
+
 def _probs(logits, unexplored):
     sig = 1.0 / (1.0 + np.exp(-logits[:2]))
     cap = np.where(unexplored, logits[2], -np.inf)

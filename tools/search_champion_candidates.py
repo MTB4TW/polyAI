@@ -170,7 +170,10 @@ def main(argv=None):
     champion_k = pop("--champion-k", 0, int)
     value_mode = pop("--champion-value", "off")
     value_range = tuple(float(x) for x in pop("--champion-value-range", "-1,1").split(","))
-    belief = pop("--belief", None)
+    # --belief PATH goes to search_polybots' own hook (world_sampler's belief: capital, cities, units) unless
+    # --belief-impl subclass asks for this file's BeliefSampler (capital and units only; the first H6 runs)
+    belief_impl = pop("--belief-impl", "native")
+    belief = pop("--belief", None) if belief_impl == "subclass" else None
     belief_parts = tuple(pop("--belief-parts", "units,capital").split(","))
     if value_mode not in ("off", "only", "mix"):
         raise SystemExit("--champion-value off | only | mix")
