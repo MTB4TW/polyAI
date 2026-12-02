@@ -65,7 +65,7 @@ class TurnSearchSeat:
     """Our checkpoint with a best-of-K turn search (see the module docstring). Plays through `move_game(game)`."""
 
     def __init__(self, snap, encoder, critic, reward_weights, horizon, ef, size, rules_path, k, check_replay=True,
-                 reply=False, max_turns=None):
+                 reply=False, max_turns=None, fog_critic=None, reply_model="exact"):
         import torch
 
         self.snap, self.encoder, self.critic = snap, encoder, critic
@@ -76,12 +76,20 @@ class TurnSearchSeat:
         self.reply = bool(reply)  # score after the opponent's reply (needs `self.opponent`, a ChampionSeat)
         self.max_turns = max_turns
         self.opponent = None  # set by main() before each game
+        # Fairer settings: a critic that reads only our own view (its value already includes phi, see
+        # tools/fog_critic.py), and a reply model that is a generic argmax champion with no memory of this game.
+        self.fog_critic = fog_critic
+        if reply_model not in ("exact", "champion"):
+            raise ValueError(f"reply_model {reply_model!r}")
+        self.reply_model = reply_model
+        self._model_policy = None
         self.queue: list = []
         self.queue_kinds: list = []
         self._torch = torch
         self.counts = {"turns": 0, "searched_moves": 0, "chose_sampled": 0, "replay_steps": 0, "won_in_search": 0,
                        "lost_in_reply": 0, "replied": 0,
-                       "reply_checked": 0, "reply_matched": 0}
+                       "reply_checked": 0, "reply_matched": 0, "plan_reveals": 0, "revealed_tiles": 0,
+                       "reply_unit_moves": 0, "reply_hidden_unit_moves": 0}
         self.timing = {"replay": 0.0, "rollout": 0.0, "score": 0.0, "reply": 0.0}
 
     def reset(self, seed=0):
@@ -139,7 +147,14 @@ class TurnSearchSeat:
         t0 = time.perf_counter()
         torch = self._torch
         me = fork.mover()
-        lt, ot = fork.turn(), fork.other_turn()
+        lt = fork.turn()
+        if self.fog_critic is not None:  # our own view only
+            vec = self.encoder.array(ab.translate(lt, fork.turns_ended[me], with_moves=False).obs, fork.turns_ended[me])
+            with torch.inference_mode():
+                v = float(self.fog_critic(torch.as_tensor(vec, dtype=torch.float32).reshape(1, -1))[0, 0])
+            self.timing["score"] += time.perf_counter() - t0
+            return v
+        ot = fork.other_turn()
         state = pe.combat_state_from_views(lt, ot, fork.kills, unit_id=fork.unit_id)
         h = self.reward.host
         h._turn_count = int(fork.turns_ended[me])
@@ -156,6 +171,12 @@ class TurnSearchSeat:
         from tools.kevinz_bot.champion import ChampionSeat
 
         opp = self.opponent
+        if self.reply_model == "champion":  # a generic opponent model: the argmax champion, fresh memory
+            if self._model_policy is None:
+                from tools.kevinz_bot.champion import ChampionPolicy
+
+                self._model_policy = ChampionPolicy(sample=False)
+            return ChampionSeat(policy=self._model_policy)
         if not isinstance(opp, ChampionSeat) or opp.policy.sample:
             return None
         seat = ChampionSeat(policy=opp.policy)
@@ -167,8 +188,9 @@ class TurnSearchSeat:
         t0 = time.perf_counter()
         seat = self._reply_seat()
         fork.reply_moves = []
+        fork.reply_unit_moves = fork.reply_hidden_unit_moves = 0
         if seat is None:
-            raise SystemExit("--reply needs a champion_polybots opponent (argmax)")
+            raise SystemExit("--reply with --reply-model exact needs a champion_polybots opponent (argmax)")
         other = 3 - me
         this_turn = 0
         while fork.playing() and fork.mover() == other:
@@ -178,6 +200,7 @@ class TurnSearchSeat:
                 index = pe.end_turn_index(fork.turn())
             else:
                 index = seat.move_game(fork)
+                self._note_reply_move(fork, index, other)
             fork.reply_moves.append(int(index))
             kind = fork.play(index)
             this_turn = 0 if kind == "EndTurn" else this_turn + 1
@@ -186,6 +209,20 @@ class TurnSearchSeat:
         if fork.status == pe.STATUS_ENDED:
             return math.inf if fork.winner() == me else -math.inf
         return self._score(fork)
+
+    UNIT_KINDS = frozenset({"Move", "Attack", "Capture", "Recover", "HealOthers", "Disband", "Promote", "Upgrade",
+                            "Explode", "Boost", "Disembark", "Swarm", "ExamineRuins", "FreezeArea", "BreakIce",
+                            "Decompose", "Destroy", "ClearTileEffect"})
+
+    def _note_reply_move(self, fork, index, other):
+        """Count reply moves made by an opponent unit that our own view does not show (the leak left in the forks)."""
+        if fork.kind(index) not in self.UNIT_KINDS:
+            return
+        source = int(np.asarray(fork.turn().moves)[index][1])
+        ours = fork.other_turn()  # while the opponent moves, the other seat's view is ours
+        owner = _planes(ours, "unit_owner")
+        fork.reply_unit_moves += 1
+        fork.reply_hidden_unit_moves += int(not (0 <= source < owner.size and int(owner[source]) == other))
 
     def _plan(self, game):
         me = game.mover()
@@ -196,6 +233,7 @@ class TurnSearchSeat:
                                                 and len(game.history) == start + len(moves))
             self.expected = None
         forks = self._fork(game)
+        explored0 = int((_planes(game.turn(), "explored") == 1).sum())
         t0 = time.perf_counter()
         candidates = []
         for k, fork in enumerate(forks):
@@ -210,6 +248,8 @@ class TurnSearchSeat:
                 else:
                     index = seat.move(turn, fork.turns_ended[me])
                 kind = fork.kind(index)
+                if kind == "EndTurn":
+                    fork.revealed = int((_planes(turn, "explored") == 1).sum()) - explored0
                 if kind == "EndTurn" and not self.reply:
                     t1 = time.perf_counter()
                     score = self._score(fork)
@@ -239,6 +279,28 @@ class TurnSearchSeat:
         self.counts["chose_sampled"] += int(best[1] != 0)
         self.counts["won_in_search"] += int(best[0] == math.inf)
         self.counts["lost_in_reply"] += int(best[0] == -math.inf and self.reply)
+        chosen = forks[best[1]]
+        revealed = int(getattr(chosen, "revealed", 0))
+        self.counts["plan_reveals"] += int(revealed > 0)
+        self.counts["revealed_tiles"] += revealed
+        self.counts["reply_unit_moves"] += int(getattr(chosen, "reply_unit_moves", 0))
+        self.counts["reply_hidden_unit_moves"] += int(getattr(chosen, "reply_hidden_unit_moves", 0))
+
+
+def _planes(turn, name):
+    names = list(turn.names["tile_planes"])
+    return np.asarray(turn.tiles)[names.index(name)]
+
+
+def load_fog_critic(path: Path, obs_dim: int):
+    import torch
+    from py_rl.cleanrl.cleanrl.privileged_critic import PrivilegedCritic
+
+    sd = torch.load(path, map_location="cpu", weights_only=True)
+    critic = PrivilegedCritic(obs_dim, norm_obs=any(k.startswith("obs_normalizer") for k in sd), value_norm=True)
+    critic.load_state_dict(sd, strict=True)
+    critic.eval()
+    return critic
 
 
 def load_critic(model_path: Path, obs_dim: int):
@@ -255,6 +317,22 @@ def load_critic(model_path: Path, obs_dim: int):
     return critic
 
 
+def search_label(args) -> str:
+    """What this run's search may know, for config.json and summary.json."""
+    parts = ["polybots diagnostic (not canonical)"]
+    if args.fog_critic and (not args.reply or args.reply_model == "champion"):
+        parts.append("PARTLY ORACLE search: the score reads only our view"
+                     + (" and the reply model is a generic argmax champion with no game memory" if args.reply else "")
+                     + ", but the forks are still the true state (hidden units and terrain under fog take part)")
+    else:
+        parts.append("ORACLE search: forks the true state"
+                     + (", critic sees our view only" if args.fog_critic else ", critic sees all"))
+        if args.reply:
+            parts.append("replies played by the real opponent policy" if args.reply_model == "exact"
+                         else "replies by a generic argmax champion")
+    return "; ".join(parts)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--model-path", type=Path, required=True)
@@ -266,6 +344,12 @@ def main(argv=None):
     p.add_argument("--k", type=int, default=8, help="candidate turns (1 = the plain argmax policy)")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--no-check-replay", action="store_true")
+    p.add_argument("--fog-critic", type=Path, default=None,
+                   help="score with this critic of our own view (tools/fog_critic.py) instead of phi + the privileged "
+                        "critic")
+    p.add_argument("--reply-model", choices=["exact", "champion"], default="exact",
+                   help="with --reply: exact = a copy of the real opponent (champion_polybots argmax, with its game "
+                        "memory; ORACLE); champion = a generic argmax champion with fresh memory, against any opponent")
     p.add_argument("--reply", action="store_true",
                    help="score each candidate after the opponent's whole reply (champion_polybots only; ORACLE: "
                         "the forks use the real opponent policy)")
@@ -292,7 +376,9 @@ def main(argv=None):
     critic = load_critic(model, int(np.prod(encoder.observation_space.shape)))
     weights = pe.load_combat_reward_weights()
     learner = TurnSearchSeat(snap, encoder, critic, weights, horizon, ef, 11, rules_path, args.k,
-                             check_replay=not args.no_check_replay, reply=args.reply, max_turns=max_turns)
+                             check_replay=not args.no_check_replay, reply=args.reply, max_turns=max_turns,
+                             fog_critic=load_fog_critic(args.fog_critic, int(np.prod(encoder.observation_space.shape)))
+                             if args.fog_critic else None, reply_model=args.reply_model)
     game = RecordingGame(pe.make_batch(ef, 11, rules=rules_path), ef)
     games = ev.schedule(args.opponents, range(1, args.seeds + 1), tuple(args.seats), args.map,
                         learner_tribe=ev.LEARNER_TRIBES[args.learner_tribe])
@@ -300,12 +386,13 @@ def main(argv=None):
     out_dir = args.output_root / eval_id
     out_dir.mkdir(parents=True, exist_ok=False)
     config = {"schema_version": ev.SCHEMA_VERSION,
-              "label": "polybots diagnostic (not canonical); ORACLE search: forks the true state, critic sees all"
-                       + ("; replies played by the real opponent policy" if args.reply else ""),
+              "label": search_label(args),
               "engine": "polybots", "search": {"kind": "best_of_k_turns", "k": args.k,
-                                               "score": "phi + privileged critic"
+                                               "score": ("fog critic" if args.fog_critic else "phi + privileged critic")
                                                + (" after the opponent's reply" if args.reply else ""),
-                                               "reply": args.reply, "oracle": True},
+                                               "fog_critic": str(args.fog_critic) if args.fog_critic else None,
+                                               "reply": args.reply, "reply_model": args.reply_model if args.reply else None,
+                                               "oracle": True},
               "learner_tribe": args.learner_tribe, "model_path": str(model),
               "checkpoint_environment_version": meta.get("phase1_environment_version"),
               "opponents": args.opponents, "seeds": [1, args.seeds], "seats": args.seats, "map": args.map,
