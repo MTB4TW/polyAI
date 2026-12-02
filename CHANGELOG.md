@@ -1029,7 +1029,6 @@ All notable changes to this project are documented in this file.
   far, including the teacher seeds) now loads into a normalised critic with statistics mean 0, std 1 marked as
   initialised, so V(s) is exactly as saved and PopArt rescales from there. The reverse folds the statistics into
   the output layer.
-- `cluster/cloud/finish.sh` evaluates the learner in its recipe's tribe (an Oumaji run was evaluated as Bardur).
 - No contract bump: what a checkpoint sees in seat 0 is unchanged, seat-1 inputs use the same encoding, and the
   evaluators never enable the league.
 
