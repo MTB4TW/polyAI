@@ -22,12 +22,23 @@ def rows(folder: Path) -> list[dict]:
     return [json.loads(line) for line in open(folder / "episodes.jsonl") if line.strip()]
 
 
+def config(folder: Path) -> dict:
+    path = folder / "config.json"
+    return json.loads(path.read_text()) if path.is_file() else {}
+
+
 def main(argv=None) -> dict:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("candidate", type=Path)
     p.add_argument("baseline", type=Path)
     p.add_argument("--no-write", action="store_true", help="print only")
     args = p.parse_args(argv)
+    # games are keyed on (opponent, seed, seat, map): evaluations of different learner tribes or engines would pair
+    # different games without any error, so refuse them
+    for key, default in (("learner_tribe", "bardur"), ("engine", "polybots")):
+        a, b = (config(f).get(key) or default for f in (args.candidate, args.baseline))
+        if a != b:
+            raise SystemExit(f"{key} differs ({a} vs {b}): the games are not the same games")
     pair = {"baseline": str(args.baseline), "by_opponent": paired(rows(args.candidate), rows(args.baseline))}
     if not pair["by_opponent"]:
         raise SystemExit("no games in common: the two evaluations used different opponents, seeds, seats or maps")

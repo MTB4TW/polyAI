@@ -162,3 +162,6 @@ class PairAfterTheFactTest(unittest.TestCase):
             self.assertEqual((out["games"], out["candidate_only_wins"], out["baseline_only_wins"]), (4, 1, 0))
             self.assertAlmostEqual(out["difference"], 0.25)
             self.assertTrue((cand / "paired.json").is_file())
+            (base / "config.json").write_text(json.dumps({"engine": "polybots", "learner_tribe": "imperius"}))
+            with self.assertRaises(SystemExit):
+                pair_polybots_evals.main([str(cand), str(base), "--no-write"])
