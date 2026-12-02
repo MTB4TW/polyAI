@@ -276,7 +276,7 @@ This matches what our polybots runs train in (Devin's Azure runs): the learner p
 **polybots-engine** (engine_fast 0.2.0, rules 124, capital win), and the opponent is kevinz917's champion ported
 to numpy (`champion_polybots`, CHANGELOG 112), which plays Bardur, the only tribe it knows.
 
-**Data:** `generate.py --engine polybots` (CHANGELOG 113). The champion labels and plays. The learner seat is
+**Data:** `generate.py --engine polybots` (CHANGELOG 114). The champion labels and plays. The learner seat is
 Oumaji, alternating seat 1 and 2 by game, and the other seat is Bardur. By default (`--record learner`) only the
 Oumaji positions are recorded. The champion has no tribe input and was trained on Bardur only, so as Oumaji it is
 playing a tribe it has not seen. Its labels there are its best guess, not an expert's: as Oumaji it loses to itself

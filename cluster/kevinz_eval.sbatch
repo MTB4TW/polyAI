@@ -11,6 +11,7 @@
 #       sbatch -A operator cluster/kevinz_eval.sbatch
 #
 # (opponents default to `champion_polybots rush` there, and the turn limit to the checkpoint's horizon, 20).
+# POLICY=sampled samples our moves as training does (default argmax).
 # A W&B artifact instead of a path: ARTIFACT=distill_d332k_sp:latest (downloaded to runs/wandb_eval/NAME).
 # These are diagnostics, not canonical results (CLAUDE.md rule 2). Commit the evaluation folder afterwards.
 #SBATCH --job-name=kz_eval
@@ -42,4 +43,4 @@ fi
 echo "[KZ_EVAL] host=$(hostname) engine=$ENGINE model=$MODEL_PATH seeds=${SEEDS:-200} commit=$(git rev-parse --short HEAD)"
 exec .venv/bin/python tools/evaluate_polybots.py --engine "$ENGINE" --model-path "$MODEL_PATH" \
     --opponents $OPPONENTS --seeds "${SEEDS:-200}" "${ENGINE_ARGS[@]}" \
-    --eval-id "$EVAL_ID" ${BASELINE:+--baseline "$BASELINE"}
+    ${POLICY:+--policy "$POLICY"} --eval-id "$EVAL_ID" ${BASELINE:+--baseline "$BASELINE"}

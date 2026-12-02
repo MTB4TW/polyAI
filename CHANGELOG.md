@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented in this file.
 
-## [Tools-Kevinz_Distill_Oumaji_Polybots-113] - (2026-12-01)
+## [Tools-Kevinz_Distill_Oumaji_Polybots-114] - (2026-12-01)
 
 ### Scope (distillation tooling and a diagnostic job; no environment, reward, observation, action or network change)
 - `tools/kevinz_distill/generate.py --engine polybots`: distillation data on polybots-engine (engine_fast, rules
