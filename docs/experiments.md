@@ -106,6 +106,11 @@ Farmshare, commit `edbb7c8`. Paired with `tools/pair_polybots_evals.py`; ± is o
 | riders 8M (`riders_final_4m`) | 0.005 / 0.973 / 0.023 | 0.943 | | | |
 
 Folders: `outputs/evaluations/polybots_diag_{polybots_az_cpu_oumaji_s1,distill_d332k_sp,riders8m}_oumaji_vs_champion_s200`.
+Run 1 with **sampled** moves, as in training (`--policy sampled`, champion only,
+`polybots_diag_polybots_az_cpu_oumaji_s1_oumaji_vs_champion_s200_sampled`): win 0.125 / loss 0.853 / timeout 0.023.
+Paired against its argmax play: −6.8 ± 2.3 points (31 / 58 games only one won). Of its 50 wins, 49 come within 20
+turns. Its training log reads about 2% against the champion, so sampling and the 30-turn limit explain only part of
+the gap.
 Run 1 learned a lot against the champion as Oumaji. An earlier diagnostic played it as Bardur on kevinz917's engine
 and found it worse than its init (−1.5 ± 0.6). That result is not comparable, because it played the wrong tribe
 on the wrong rules; see the NOTE.md in `kevinz_diag_polybots_az_cpu_oumaji_s1_vs_champion_raw_11_s200`.
