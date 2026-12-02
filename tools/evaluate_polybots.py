@@ -6,8 +6,10 @@
 
 Plays map seeds 1..--seeds (training uses seeds from 1,000,000 up, so these games are never trained on) on 11x11
 Drylands, each seed in both seats, against every opponent in --opponents: `rush` (the scripted attacker),
-`heuristic` (the arena adapter's fallback), `random`, or `snapshot:PATH` (a fixed checkpoint, highest-logit action).
-The learner is Bardur; the opponent's tribe cycles Imperius, Xin-xi, Oumaji with the seed. The checkpoint plays its
+`heuristic` (the arena adapter's fallback), `random`, `snapshot:PATH` (a fixed checkpoint, highest-logit action), or
+`champion_polybots` (kevinz917's champion, raw argmax policy, ported onto this engine: tools/kevinz_bot/champion.py).
+The learner is Bardur unless --learner-tribe says otherwise; the opponent's tribe cycles Imperius, Xin-xi, Oumaji
+with the seed (the champion: Bardur). The checkpoint plays its
 highest-logit action (`--policy sampled` samples with a per-game seed derived from --seed). Every game is a pure
 function of (opponent, map seed, seat, policy), so two evaluations with the same settings are paired game by game:
 `--baseline DIR` writes the paired difference in win rate against an earlier evaluation.
@@ -46,6 +48,8 @@ from pol_env.Tribes.py import polybots_env as pe  # noqa: E402
 
 SCHEMA_VERSION = "polybots_eval_v1"
 OPPONENT_TRIBES = (pe.TRIBE_IMPERIUS, pe.TRIBE_XIN_XI, pe.TRIBE_OUMAJI)
+LEARNER_TRIBES = {"bardur": pe.TRIBE_BARDUR, "imperius": pe.TRIBE_IMPERIUS, "xinxi": pe.TRIBE_XIN_XI,
+                  "oumaji": pe.TRIBE_OUMAJI}
 OUTCOMES = ("win", "loss", "timeout", "stopped")
 
 
@@ -72,8 +76,9 @@ def schedule(opponents, seeds, seats=(1, 2), map_preset=1, learner_tribe=pe.TRIB
             for seat in seats:
                 if seed >= pe.TRAINING_SEED_BASE:
                     raise ValueError(f"seed {seed} is a training seed (>= {pe.TRAINING_SEED_BASE})")
-                games.append(Game(opp, int(seed), int(seat), int(map_preset), int(learner_tribe),
-                                  int(opponent_tribes[(int(seed) - 1) % len(opponent_tribes)]), len(games)))
+                tribe = (pe.TRIBE_BARDUR if pe.is_champion_spec(opp)  # the ported champion plays Bardur only
+                         else int(opponent_tribes[(int(seed) - 1) % len(opponent_tribes)]))
+                games.append(Game(opp, int(seed), int(seat), int(map_preset), int(learner_tribe), tribe, len(games)))
     return games
 
 
@@ -207,7 +212,8 @@ def parse_args(argv=None):
     p.add_argument("--model-path", type=Path, default=None, help="X.cleanrl_model (its sidecar beside it)")
     p.add_argument("--learner", default=None, help="instead of --model-path, with --engine kevinz: kevinz:BOT[+search]")
     p.add_argument("--opponents", nargs="+", default=["rush", "heuristic"],
-                   help="rush | heuristic | random | snapshot:PATH | kevinz:BOT[+search] (--engine kevinz) "
+                   help="rush | heuristic | random | snapshot:PATH | champion_polybots[:sample] | "
+                        "kevinz:BOT[+search] (--engine kevinz) "
                         "(each plays every seed in both seats)")
     p.add_argument("--engine", choices=["polybots", "kevinz"], default="polybots",
                    help="polybots-engine (rules 124) or kevinz917's engine-rs (rules 123, Bardur only)")
@@ -217,6 +223,8 @@ def parse_args(argv=None):
     p.add_argument("--max-rounds", type=int, default=200, help="--engine kevinz: their engine's own round cap")
     p.add_argument("--seeds", type=int, default=100, help="map seeds 1..N")
     p.add_argument("--seats", type=int, nargs="+", default=[1, 2], choices=[1, 2])
+    p.add_argument("--learner-tribe", choices=sorted(LEARNER_TRIBES), default="bardur",
+                   help="the tribe our checkpoint plays (polybots engine only; their engine is Bardur only)")
     p.add_argument("--map", type=int, default=1, choices=sorted(pe.MAP_PRESETS), help="map preset (1 drylands)")
     p.add_argument("--policy", choices=["argmax", "sampled"], default="argmax")
     p.add_argument("--opponent-sampled", action="store_true", help="snapshot opponents sample instead of argmax")
@@ -234,6 +242,9 @@ def parse_args(argv=None):
         p.error("--learner takes kevinz:BOT and needs --engine kevinz")
     if any(o.startswith("kevinz:") for o in args.opponents) and args.engine != "kevinz":
         p.error("kevinz:BOT opponents need --engine kevinz")
+    if any(pe.is_champion_spec(o) for o in args.opponents) and args.engine != "polybots":
+        p.error("champion_polybots (the champion ported onto engine_fast) needs --engine polybots; "
+                "on their engine use kevinz:champion")
     if args.model_path is not None and args.size != 11:
         p.error("our checkpoints are 11x11")
     return args
@@ -273,14 +284,17 @@ def main(argv=None):
         learner_snap, origin = None, "kevinz"
         learner = make_kevinz_seat(args.learner, args.size, args.max_rounds)
     game = pe.EngineGame(pe.make_batch(ef, args.size, rules=rules_path), ef)
-    tribes = dict(learner_tribe=4, opponent_tribes=(4,)) if kevinz else {}  # their engine: Bardur only
+    if kevinz and args.learner_tribe != "bardur":
+        p.error("--engine kevinz plays Bardur only (--learner-tribe bardur)")
+    tribes = (dict(learner_tribe=4, opponent_tribes=(4,)) if kevinz  # their engine: Bardur only
+              else dict(learner_tribe=LEARNER_TRIBES[args.learner_tribe]))
     games = schedule(args.opponents, range(1, args.seeds + 1), tuple(args.seats), args.map, **tribes)
     stem = model.stem if model else args.learner.replace(":", "_").replace("+", "_")
     eval_id = args.eval_id or f"{args.engine}_{stem}_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     out_dir = args.output_root / eval_id
     out_dir.mkdir(parents=True, exist_ok=False)
     config = {"schema_version": SCHEMA_VERSION, "label": f"{args.engine} diagnostic (not canonical)",
-              "engine": args.engine, "size": args.size, "max_rounds": args.max_rounds if kevinz else None,
+              "engine": args.engine, "learner_tribe": args.learner_tribe, "size": args.size, "max_rounds": args.max_rounds if kevinz else None,
               "model_path": str(model) if model else None, "learner": args.learner, "checkpoint_origin": origin,
               "checkpoint_environment_version": meta.get("phase1_environment_version") if meta else None,
               "environment_version": encoder.metadata()["phase1_environment_version"] if encoder else None,
@@ -299,6 +313,8 @@ def main(argv=None):
                 opponents[g.opponent] = (snap, pe.PolicySeat(encoder.copy(), snap.act))
             if g.opponent.startswith("kevinz:") and g.opponent not in opponents:
                 opponents[g.opponent] = (None, make_kevinz_seat(g.opponent, args.size, args.max_rounds))
+            if pe.is_champion_spec(g.opponent) and g.opponent not in opponents:
+                opponents[g.opponent] = (None, pe.make_kevinz_seat(g.opponent, ef, args.size))
             if g.opponent in opponents:
                 snap, opp = opponents[g.opponent]
                 if snap is not None:

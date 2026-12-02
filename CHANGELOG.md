@@ -2,6 +2,50 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Kevinz_Champion_On_Polybots-112] - (2026-12-01)
+
+### Scope (combat only, opt-in; Phase 1, the Tribes default and every existing opponent are untouched)
+- New `tools/kevinz_bot/champion.py`: kevinz917's champion (raw policy, Apache-2.0, audited commit 03b8dd2) plays a
+  seat of a polybots-engine game (engine_fast, the game's rules 124) against any tribe. Before this it ran only on
+  their own engine (rules 123, Bardur only). In numpy, in the env worker's process (no JAX, no policy server):
+  - their observation (engine-rs `kernels.rs observe`, the fields observation version 1 reads), built from the
+    engine_fast view of the seat to move, the other seat's view (for `detect` only), the mover's progression row
+    (embassies, monuments) and city incomes (workshops of captured cities), and a per-game memory of the
+    champion's own moves and views (city rewards, temples, resources under improvements)
+  - their feature encoder (`rl/observation.encode_view`, 138 board channels, 397 globals)
+  - their network (normalized-v2, 2 x 64 residual blocks, 519,267 parameters; weights read at run time from their
+    clone or `KEVINZ_CHAMPION_WEIGHTS`, SHA-256 checked, never committed)
+  - their 17-family action catalog over engine_fast's move rows (family, then source, then target, each masked to
+    the legal entries), argmax by default
+  - the champion always plays Bardur; the learner can be any tribe
+- `pol_env/Tribes/py/polybots_env.py`:
+  - `POLYVISION_POLYBOTS_OPPONENT=champion_polybots[:sample]` (fixed opponent), and
+    `POLYVISION_COMBAT_LEAGUE_SCRIPTED=champion_polybots` with the league (a `_PROB` share of the games). Logged as
+    the kevinz bots are (`combat_end_raw_win_vs_kevinz`, `combat_league_opponent=champion_polybots`).
+  - `make_batch` also asks engine_fast for the `progression` and `city_work` outputs. They are read only by the
+    ported champion; no observation, action or reward of ours changes, so no contract bump.
+  - The env loads the champion when it starts, so missing weights fail at once.
+- `tools/evaluate_polybots.py`: `--opponents champion_polybots` (the champion's tribe is Bardur in those games).
+- `tools/kevinz_bot/validate_champion.py`: validation against their engine (below).
+- `cluster/cloud/recipes/champion_polybots.env`: league recipe for an Oumaji learner against the ported champion.
+- Docs: docs/kevinz-bot.md, "The champion on polybots-engine".
+
+### Validation (kevinz diagnostics / polybots diagnostics, not canonical)
+- Against their engine, 24,502 positions of 20 games (`outputs/kevinz_champion_port/validation_11x11.json`):
+  - the action catalog built from engine_fast-format rows equals their legal mask at every position
+  - numpy against their JAX network (their policy server's label op, 6,125 positions, 415,769 legal entries):
+    largest log-probability difference 2.9e-5, same argmax at every position
+  - observation fields: 35 of 40 identical everywhere; the rest differ only where engine_fast hides something
+    (see the docs)
+  - the champion's argmax move from the engine_fast-built view equals its move from their own view at 99.8% of
+    positions
+- On polybots-engine (`outputs/evaluations/polybots_diag_*_vs_champion_polybots_11`, 100 games each, 30 turns):
+  riders 8M wins 1, d332k_sp 3; on their engine they won 0 and 9.
+- The champion costs 0.6 ms a move on one Mac core. Their JAX server cost 2.0 ms a move here, plus a 300-400 MB
+  process per env worker.
+- `tools/tests/test_kevinz_champion.py` (13 tests; the ones needing their clone, their engine or engine_fast skip
+  without them).
+
 ## [Eval-Arena_Adapter_Clear_Grow_Forest-111] - (2026-12-01)
 
 ### Problem
