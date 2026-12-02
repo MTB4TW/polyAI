@@ -71,7 +71,7 @@ class RecordingSeat:
         self.reward = pe.CombatReward(pe.load_combat_reward_weights(), horizon)
         self.every, self.rng, self._torch = int(every), rng, torch
         self.seat = None
-        self.rows = []  # (obs float16, target, turns_ended)
+        self.rows = []  # (obs float16, target, turns_ended, phi)
         self.counts = {"recorded": 0}
         self._last_turns = None
 
@@ -102,8 +102,33 @@ class RecordingSeat:
         fog = self.encoder.array(ab.translate(turn, te, with_moves=False).obs, te)
         with torch.inference_mode():
             v = float(self.critic(torch.as_tensor(full, dtype=torch.float32).reshape(1, -1))[0, 0])
-        self.rows.append((np.asarray(fog, dtype=np.float16), phi + v, te))
+        self.rows.append((np.asarray(fog, dtype=np.float16), phi + v, te, phi))
         self.counts["recorded"] += 1
+
+
+def final_phi(seat, game, me) -> float:
+    """phi of the game's last state, from our seat (with the outcome reward: the undiscounted return-to-go target)."""
+    a, b = game.turn(), game.other_turn()
+    lt, ot = (a, b) if a.seat == me else (b, a)
+    state = pe.combat_state_from_views(lt, ot, game.kills, unit_id=game.unit_id)
+    h = seat.reward.host
+    h._turn_count = int(game.turns_ended.get(me, 0))
+    return float(sum(h._combat_phi_terms(state).values()))
+
+
+def targets(d, kind: str, mix: float, weights: dict) -> np.ndarray:
+    """Training target of one game file. shaped: phi + V_privileged (the original). mc: phi(final) + outcome reward,
+    the undiscounted Monte-Carlo value of the same quantity (pairs with search_polybots --terminal phi). mix: mix * mc
+    + (1 - mix) * shaped."""
+    shaped = d["target"].astype(np.float32)
+    if kind == "shaped":
+        return shaped
+    o = str(d["outcome"])
+    reward = {"win": weights["win"], "loss": weights["loss"], "timeout": weights["timeout"]}.get(o, 0.0)
+    mc = np.full_like(shaped, float(d["final_phi"]) * weights.get("terminal_potential", 1.0) + reward)
+    if kind == "mc":
+        return mc
+    return mix * mc + (1.0 - mix) * shaped
 
 
 def parse_seeds(text: str):
@@ -135,8 +160,10 @@ def collect(args):
             obs = np.stack([r[0] for r in seat.rows])
             target = np.asarray([r[1] for r in seat.rows], dtype=np.float32)
             turns = np.asarray([r[2] for r in seat.rows], dtype=np.int16)
+            phi = np.asarray([r[3] for r in seat.rows], dtype=np.float32)
             name = f"{g.opponent.replace(':', '-')}_s{g.seed}_seat{g.seat}"
-            np.savez_compressed(args.out / f"{name}.npz", obs=obs, target=target, turns=turns,
+            np.savez_compressed(args.out / f"{name}.npz", obs=obs, target=target, turns=turns, phi=phi,
+                                final_phi=np.float32(final_phi(seat, game, g.seat)),
                                 outcome=np.asarray(row["outcome"]))
         print(f"[{i + 1}/{len(games)}] {g.opponent} seed {g.seed} seat {g.seat}: {row['outcome']}, "
               f"{len(seat.rows)} positions ({time.perf_counter() - t0:.0f}s)", flush=True)
@@ -146,7 +173,7 @@ def fit(args):
     import torch
 
     model = args.model_path.resolve()
-    files = sorted(glob.glob(str(args.data / "*.npz")))
+    files = sorted(f for f in glob.glob(str(args.data / "*.npz")) if args.data_filter in f)
     if not files:
         raise SystemExit(f"no .npz files in {args.data}")
     rng = np.random.default_rng(args.seed)
@@ -154,13 +181,18 @@ def fit(args):
     n_val = max(1, int(round(len(files) * args.val_share)))
     val_files = {files[i] for i in order[:n_val]}
 
+    weights = pe.load_combat_reward_weights()
+
     def load(names):
         obs, target = [], []
         for f in names:
             with np.load(f) as d:
+                if args.target != "shaped" and "final_phi" not in d:
+                    continue  # collected before final phi was recorded
                 obs.append(d["obs"])
-                target.append(d["target"])
+                target.append(targets(d, args.target, args.mix, weights))
         return np.concatenate(obs), np.concatenate(target)
+
 
     x_tr, y_tr = load([f for f in files if f not in val_files])
     x_va, y_va = load(sorted(val_files))
@@ -192,7 +224,11 @@ def fit(args):
         mse = float(((pred - y) ** 2).mean())
         return {"mse": round(mse, 3), "r2": round(1.0 - mse / float(y.var()), 4)}
 
+    if args.target != "shaped" and not args.fresh:  # new target scale: refit the output statistics to it
+        critic.return_mean.fill_(float(y_tr.mean()))
+        critic.return_sq_mean.fill_(float((y_tr.astype(np.float64) ** 2).mean()))
     log = {"privileged_critic": privileged_critic_path(str(model)), "train_positions": int(len(y_tr)),
+           "target": args.target, "mix": args.mix, "data": str(args.data),
            "held_out_positions": int(len(y_va)), "held_out_games": int(n_val), "target_std": float(y_tr.std()),
            "epochs": []}
     print("start: held out", evaluate(x_va, y_va), flush=True)
@@ -241,6 +277,9 @@ def main(argv=None):
     f.add_argument("--val-share", type=float, default=0.1)
     f.add_argument("--fresh", action="store_true", help="start from random weights, not the privileged critic's")
     f.add_argument("--device", default="cpu")
+    f.add_argument("--target", choices=["shaped", "mc", "mix"], default="shaped")
+    f.add_argument("--mix", type=float, default=0.5, help="with --target mix: weight of the Monte-Carlo target")
+    f.add_argument("--data-filter", default="", help="only files whose path contains this text")
     f.add_argument("--seed", type=int, default=0)
     args = p.parse_args(argv)
     {"collect": collect, "fit": fit}[args.cmd](args)

@@ -71,7 +71,7 @@ class TurnSearchSeat:
 
     def __init__(self, snap, encoder, critic, reward_weights, horizon, ef, size, rules_path, k, check_replay=True,
                  reply=False, max_turns=None, fog_critic=None, reply_model="exact", writer=None, worlds=0,
-                 max_replans=8):
+                 max_replans=8, terminal="fixed"):
         import torch
 
         self.snap, self.encoder, self.critic = snap, encoder, critic
@@ -91,6 +91,13 @@ class TurnSearchSeat:
             self.memory = ws.ViewMemory()
             self.win_value = float(reward_weights.get("win", 30.0))
             self.loss_value = float(reward_weights.get("loss", -10.0))
+        # How a world that ended is scored. "fixed": the outcome reward alone (win 30, loss -10). "phi": on the
+        # critic's own scale, phi(final state) + outcome reward, which is what the critic's target (phi + V) is worth
+        # at the end of a game (positions in won games score ~75 by the critic, so a fixed 30 ranks a win below them).
+        if terminal not in ("fixed", "phi"):
+            raise ValueError(f"terminal {terminal!r}")
+        self.terminal = terminal
+        self.reward_weights = dict(reward_weights)
         self.max_replans = int(max_replans)
         self.sim = pe.make_batch(ef, size, games=self.k * max(1, self.worlds), rules=rules_path)
         self.check_replay = bool(check_replay)
@@ -485,17 +492,32 @@ class TurnSearchSeat:
         """One world's score for a candidate: the outcome reward if the game ended (in our turn or the reply),
         else the critic after the reply (with --reply) or at the end of our moves."""
         if fork.status == pe.STATUS_ENDED:
-            return self.win_value if fork.winner() == me else self.loss_value
+            return self._terminal_value(fork, me, fork.winner() == me)
         if not fork.playing():
             return self.loss_value  # stopped inside the turn: behind every scored candidate
         if self.reply and fork.mover() != me:
             v = self._play_reply(fork, me)
             if v == math.inf:
-                return self.win_value
+                return self._terminal_value(fork, me, True)
             if v == -math.inf:
-                return self.loss_value
+                return self._terminal_value(fork, me, False)
             return v
         return self._score(fork)
+
+    def _terminal_value(self, fork, me, won: bool) -> float:
+        outcome = self.win_value if won else self.loss_value
+        if self.terminal == "fixed":
+            return outcome
+        # phi of the world's final state (the world is ours: built from our view and the sampler, no hidden state)
+        a, b = fork.turn(), fork.other_turn()
+        lt, ot = (a, b) if a.seat == me else (b, a)
+        state = pe.combat_state_from_views(lt, ot, fork.kills, unit_id=fork.unit_id)
+        h = self.reward.host
+        h._turn_count = int(fork.turns_ended.get(me, 0))
+        phi = float(sum(h._combat_phi_terms(state).values()))
+        self.counts["terminal_phi_sum"] = self.counts.get("terminal_phi_sum", 0.0) + phi
+        self.counts["terminal_phi_n"] = self.counts.get("terminal_phi_n", 0) + 1
+        return float(self.reward_weights.get("terminal_potential", 1.0)) * phi + outcome
 
 class SearchDataWriter:
     """The search's chosen moves as tools/kevinz_distill shards (one-hot teacher over our legal slots, the outcome,
@@ -713,6 +735,9 @@ def main(argv=None):
                         "the patched engine, tools/engine_patches) and average the score; 0 = forks of the true game")
     p.add_argument("--max-replans", type=int, default=8,
                    help="with --worlds: plans per turn after the first, when the real game departs from the world")
+    p.add_argument("--terminal", choices=["fixed", "phi"], default="fixed",
+                   help="with --worlds: score a world that ended by the outcome reward alone (fixed, win 30 / loss -10) "
+                        "or by phi(final state) + outcome reward, the critic's own scale (phi)")
     p.add_argument("--eval-id", default=None)
     p.add_argument("--output-root", type=Path, default=REPO_ROOT / "outputs/evaluations")
     p.add_argument("--baseline", type=Path, default=None)
@@ -740,7 +765,7 @@ def main(argv=None):
                              check_replay=not args.no_check_replay, reply=args.reply, max_turns=max_turns,
                              fog_critic=load_fog_critic(args.fog_critic, int(np.prod(encoder.observation_space.shape)))
                              if args.fog_critic else None, reply_model=args.reply_model, writer=writer,
-                             worlds=args.worlds, max_replans=args.max_replans)
+                             worlds=args.worlds, max_replans=args.max_replans, terminal=args.terminal)
     seat = WorldDiagnostics(learner) if args.worlds else learner
     game = RecordingGame(pe.make_batch(ef, 11, rules=rules_path), ef)
     games = ev.schedule(args.opponents, range(args.first_seed, args.first_seed + args.seeds), tuple(args.seats), args.map,
@@ -757,6 +782,7 @@ def main(argv=None):
                                                "reply": args.reply, "reply_model": args.reply_model if args.reply else None,
                                                "worlds": args.worlds,
                                                "max_replans": args.max_replans if args.worlds else None,
+                                               "terminal": args.terminal if args.worlds else None,
                                                "oracle": not args.worlds},
               "learner_tribe": args.learner_tribe, "model_path": str(model),
               "checkpoint_environment_version": meta.get("phase1_environment_version"),
