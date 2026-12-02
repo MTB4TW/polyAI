@@ -225,6 +225,7 @@ class SnapshotOpponent:
         self._torch = torch
         self.generator = torch.Generator().manual_seed(0)
         self.deterministic = False  # True: highest-logit slot (head-to-head evaluation only; the league samples)
+        self.temperature = 1.0  # sampling temperature (only tools/search_polybots.py --temperature changes it)
 
     def reseed(self, seed: int):
         self.generator.manual_seed(int(seed) % (2**31 - 1))
@@ -248,6 +249,9 @@ class SnapshotOpponent:
             )
             if self.deterministic:
                 slot = int(torch.argmax(dist.logits[0]).item())
+            elif self.temperature != 1.0:
+                probs = torch.softmax(dist.logits[0] / float(self.temperature), dim=-1)
+                slot = int(torch.multinomial(probs, 1, generator=self.generator).item())
             else:
                 slot = int(torch.multinomial(dist.probs[0], 1, generator=self.generator).item())
         if not valid[slot]:

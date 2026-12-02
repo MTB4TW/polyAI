@@ -72,7 +72,8 @@ class TurnSearchSeat:
     def __init__(self, snap, encoder, critic, reward_weights, horizon, ef, size, rules_path, k, check_replay=True,
                  reply=False, max_turns=None, fog_critic=None, reply_model="exact", writer=None, worlds=0,
                  max_replans=8, world_agg="mean", world_oracle=(), terminal="fixed", terminal_values=(100.0, -30.0),
-                 replay_missing="skip", keep_argmax="never", replan_on="all"):
+                 replay_missing="skip", keep_argmax="never", replan_on="all", research_candidates=0,
+                 spend_candidates=0, temperature=1.0, belief=None):
         import torch
 
         self.snap, self.encoder, self.critic = snap, encoder, critic
@@ -88,7 +89,7 @@ class TurnSearchSeat:
                 raise ValueError("--worlds needs --reply-model champion (the exact model reads the opponent's memory)")
             if writer is not None:
                 raise ValueError("--record reads the true state; it is not available with --worlds")
-            self.sampler = ws.WorldSampler(ef, size, rules_path)
+            self.sampler = ws.WorldSampler(ef, size, rules_path, belief=belief)
             self.memory = ws.ViewMemory()
             self.win_value = float(reward_weights.get("win", 30.0))
             self.loss_value = float(reward_weights.get("loss", -10.0))
@@ -109,6 +110,13 @@ class TurnSearchSeat:
                 or replan_on not in ("all", "decisions"):
             raise ValueError("replay_missing skip|stop, keep_argmax never|majority, replan_on all|decisions")
         self.replay_missing, self.keep_argmax, self.replan_on = replay_missing, keep_argmax, replan_on
+        # structured candidates (the policy almost never researches or spends): the last `research_candidates`
+        # candidates open the turn with one research each (a different affordable tech, cheapest first), the
+        # `spend_candidates` before them first train units while any Train is affordable; the policy plays the rest
+        self.research_candidates, self.spend_candidates = int(research_candidates), int(spend_candidates)
+        if self.research_candidates + self.spend_candidates >= self.k:
+            raise ValueError("structured candidates must leave candidate 0 (the argmax) to the policy")
+        self.temperature = float(temperature)  # for the sampled candidates (k > 0): more varied turns
         self.max_replans = int(max_replans)
         self.world_agg = parse_world_agg(world_agg)
         # ORACLE ablation only: hidden components copied from the true state (`oracle_truth` is set by main)
@@ -212,12 +220,22 @@ class TurnSearchSeat:
         return forks
 
     def _candidate_seat(self, k):
-        """The policy that plays candidate k: argmax for k == 0, sampled otherwise."""
-        return pe.PolicySeat(self.encoder.copy(), self._act(k == 0))
+        """The policy that plays candidate k: argmax for k == 0, sampled otherwise (the structured candidates
+        open with a research or with training, then sample)."""
+        seat = pe.PolicySeat(self.encoder.copy(), self._act(k == 0))
+        r0 = self.k - self.research_candidates
+        s0 = r0 - self.spend_candidates
+        if k >= r0:
+            return StructuredSeat(seat, "research", k - r0)
+        if k >= s0:
+            return StructuredSeat(seat, "spend", k - s0)
+        return seat
 
     def _act(self, deterministic):
         def act(vec, ids, valid, feats):
             self.snap.deterministic = deterministic
+            if hasattr(self.snap, "temperature"):
+                self.snap.temperature = 1.0 if deterministic else self.temperature
             gid = self.snap.act(vec, ids, valid, feats)
             self._last_enc = (np.array(vec, dtype=np.float32), np.array(ids), np.array(valid), np.array(feats), int(gid))
             return gid
@@ -797,6 +815,12 @@ DECISION_PLANES = frozenset({"unit_kind", "unit_owner", "unit_health", "unit_mov
                              "improvement", "improvement_level", "owner", "capital_of", "city_population", "scalars"})
 
 
+def _load_belief(path):
+    from tools.belief_model import load_belief  # the imitation researcher's model (H6)
+
+    return load_belief(str(path))
+
+
 def parse_world_agg(spec: str):
     """How a candidate's scores over the worlds become one: mean, min, quantile:Q (e.g. quantile:0.25), or
     meanstd:C (mean - C * standard deviation)."""
@@ -851,6 +875,41 @@ def load_critic(model_path: Path, obs_dim: int):
     critic.load_state_dict(sd, strict=True)
     critic.eval()
     return critic
+
+
+class StructuredSeat:
+    """A candidate that opens its turn with a fixed kind of move, then lets the policy play:
+    "research": the j-th affordable research (cheapest first, cycling), once; "spend": Train moves (the cheapest,
+    in the first city offering it) while any is affordable. Moves into a pending choice are left to the policy."""
+
+    def __init__(self, seat, mode: str, j: int):
+        self.seat, self.mode, self.j = seat, mode, int(j)
+        self.opened = False
+        self.counts = getattr(seat, "counts", {})
+
+    def move(self, turn, turns_ended):
+        if not self.opened:
+            index = self._opening(turn)
+            if index is not None:
+                if self.mode == "research":
+                    self.opened = True
+                return index
+            self.opened = True
+        return self.seat.move(turn, turns_ended)
+
+    def _opening(self, turn):
+        moves = np.asarray(turn.moves)
+        if not len(moves):
+            return None
+        names = list(turn.names["move_fields"])
+        kind_id = int(turn.names["kinds"]["Research" if self.mode == "research" else "Train"])
+        stars = int(turn.scalars[list(turn.names["scalar_fields"]).index("stars")])
+        price = moves[:, names.index("price")]
+        rows = [i for i in np.flatnonzero(moves[:, 0] == kind_id) if 0 <= int(price[i]) <= stars]
+        if not rows:
+            return None
+        rows.sort(key=lambda i: (int(price[i]), int(moves[i, 1]), int(moves[i, 2]), int(moves[i, 3])))
+        return int(rows[self.j % len(rows)]) if self.mode == "research" else int(rows[0])
 
 
 class WatchedOpponent:
@@ -970,6 +1029,10 @@ def search_label(args) -> str:
                      + (", replies by a generic argmax champion" if args.reply else "")
                      + (f", worlds aggregated by {args.world_agg}" if args.world_agg != "mean" else "")
                      + (", watched moves (where seen enemy units stop)" if getattr(args, "watch_moves", False) else "")
+                     + (f", {args.research_candidates} research candidates" if getattr(args, "research_candidates", 0) else "")
+                     + (f", {args.spend_candidates} spend candidates" if getattr(args, "spend_candidates", 0) else "")
+                     + (f", temperature {args.temperature}" if getattr(args, "temperature", 1.0) != 1.0 else "")
+                     + (f", learned belief {args.belief}" if getattr(args, "belief", None) else "")
                      + "".join(f", {k}={getattr(args, k)}" for k, d in (("terminal", "fixed"), ("replay_missing", "skip"),
                                                                        ("keep_argmax", "never"), ("replan_on", "all"))
                                if getattr(args, k, d) != d))
@@ -1032,6 +1095,15 @@ def main(argv=None):
     p.add_argument("--watch-moves", action="store_true",
                    help="with --worlds: the search hears where enemy units it can see stop, also in the clouds, as "
                         "a human watching the opponent's turn does (world_sampler.ViewMemory.watch)")
+    p.add_argument("--research-candidates", type=int, default=0,
+                   help="the last N candidates each open the turn with a different affordable research")
+    p.add_argument("--spend-candidates", type=int, default=0,
+                   help="M candidates (before the research ones) first train units while any is affordable")
+    p.add_argument("--temperature", type=float, default=1.0,
+                   help="sampling temperature of the sampled candidates (k > 0); candidate 0 stays the argmax")
+    p.add_argument("--belief", type=Path, default=None,
+                   help="with --worlds: a learned belief model (tools/belief_model.load_belief) for the sampler's "
+                        "hidden units, cities and capital")
     p.add_argument("--world-agg", default="mean",
                    help="with --worlds: mean, min, quantile:Q or meanstd:C over the worlds' scores")
     p.add_argument("--world-oracle", default="",
@@ -1068,7 +1140,9 @@ def main(argv=None):
                              world_oracle=tuple(c for c in args.world_oracle.split(",") if c),
                              terminal=args.terminal, terminal_values=(args.win_value, args.loss_value),
                              replay_missing=args.replay_missing, keep_argmax=args.keep_argmax,
-                             replan_on=args.replan_on)
+                             replan_on=args.replan_on, research_candidates=args.research_candidates,
+                             spend_candidates=args.spend_candidates, temperature=args.temperature,
+                             belief=_load_belief(args.belief) if args.belief else None)
     if args.no_lockstep:
         learner.lockstep = False
     seat = WorldDiagnostics(learner) if args.worlds else learner
@@ -1090,6 +1164,10 @@ def main(argv=None):
                                                "loss_value": args.loss_value, "replay_missing": args.replay_missing,
                                                "keep_argmax": args.keep_argmax, "replan_on": args.replan_on,
                                                "lockstep": not args.no_lockstep, "watch_moves": args.watch_moves,
+                                               "research_candidates": args.research_candidates,
+                                               "spend_candidates": args.spend_candidates,
+                                               "temperature": args.temperature,
+                                               "belief": str(args.belief) if args.belief else None,
                                                "world_oracle": args.world_oracle or None,
                                                "max_replans": args.max_replans if args.worlds else None,
                                                "oracle": (not args.worlds) or bool(args.world_oracle)},

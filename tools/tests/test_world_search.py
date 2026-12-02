@@ -123,6 +123,32 @@ class WorldSamplerTests(unittest.TestCase):
         self.assertGreater(total, 5)
         self.assertGreaterEqual(hits / total, 0.9, (hits, total))
 
+    def test_belief_hook_keeps_our_view(self):
+        """With a belief model (here a stub with flat probabilities) worlds still show exactly our view."""
+        class Flat:
+            calls = 0
+
+            def predict(self, turn, memory):
+                Flat.calls += 1
+                n = int(turn.size) ** 2
+                return {"unit": np.full(n, 0.1), "city": np.full(n, 0.05), "capital": np.full(n, 1.0 / n)}
+
+        sampler = ws.WorldSampler(self.ef, 11, belief=Flat())
+        sim = pe.make_batch(self.ef, 11)
+        g = self.new_game(4, [10, 4])
+        rng = np.random.default_rng(4)
+        memories = {1: ws.ViewMemory(), 2: ws.ViewMemory()}
+        play_until(g, rng, memories, lambda g: g.turns_ended[g.mover()] >= 4)
+        me = g.mover()
+        memories[me].observe(g.turn())
+        for _ in range(3):
+            world = sampler.sample(ws.OwnView(g), memories[me], rng)
+            sim.import_state(0, world.checkpoint)
+            f = pe.EngineGame(sim, self.ef, 0)
+            self.assertTrue(f.playing(), f.reason())
+            self.assertEqual(ws.view_differences(g.turn(), f.turn()), {})
+        self.assertEqual(Flat.calls, 1, "one prediction per decision")
+
     def test_world_depends_only_on_our_view(self):
         """Two true states with the same view (the real game, and a sampled world of it) give the same world."""
         g = self.new_game(5, [10, 4])
@@ -214,6 +240,26 @@ class WorldSearchTests(unittest.TestCase):
         self.assertEqual(c["world_refused"], 0)
         self.assertGreater(c["replied"], 0)
         self.assertTrue(math.isfinite(sum(c.values())))
+
+
+@unittest.skipUnless(HAVE_PATCHED_ENGINE, "needs engine_fast with Batch.import_state (tools/engine_patches)")
+class StructuredCandidateTests(unittest.TestCase):
+    def test_research_and_spend_openings(self):
+        ef = pe.import_engine()
+        g = sp.RecordingGame(pe.make_batch(ef, 11), ef)
+        g.reset(3, [10, 4])
+        rng = np.random.default_rng(0)
+        turn = g.turn()
+        kinds = pe.move_kinds(turn)
+        research = [i for i, k in enumerate(kinds) if k == "Research"]
+        self.assertTrue(research)
+        firsts = {sp.StructuredSeat(_RandomSeat(rng), "research", j).move(turn, 0) for j in range(len(research))}
+        self.assertEqual(firsts, set(research) & firsts)
+        self.assertGreater(len(firsts), 1, "different j open with different techs")
+        seat = sp.StructuredSeat(_RandomSeat(rng), "spend", 0)
+        first = seat.move(turn, 0)
+        if "Train" in kinds:
+            self.assertEqual(kinds[first], "Train")
 
 
 class _NoOtherViews:

@@ -287,8 +287,13 @@ class World:
 class WorldSampler:
     """Builds worlds from an OwnView and a ViewMemory (see the module docstring)."""
 
-    def __init__(self, ef, size: int, rules: Optional[str] = None):
+    def __init__(self, ef, size: int, rules: Optional[str] = None, belief=None):
+        """`belief` (optional): a learned model with predict(turn, memory) -> {"unit", "city", "capital"}, per-tile
+        arrays for unexplored tiles (expected enemy units, P(enemy city), P(enemy capital)), from our view and
+        memory only; it replaces the hand-written priors for those three (see `_sample`)."""
         self.ef, self.size = ef, int(size)
+        self.belief = belief
+        self._belief_key, self._belief_out = None, None
         self.scratch = ef.Batch(games=1, size=self.size, rules=rules)
         if not hasattr(self.scratch, "export_state"):
             raise SystemExit("--worlds needs the patched polybots-engine (Batch.export_state/import_state): see "
@@ -320,6 +325,7 @@ class WorldSampler:
         st = cp["game"]["state"]
         dummy = st["board"]["tiles"]
         explored = p["explored"] == 1
+        bel = self._predict(turn, memory)
         prog = _progression(view.own_progression())
         revealed = prog.get("revealed_resources")
 
@@ -369,7 +375,8 @@ class WorldSampler:
         capital = next((i for i in range(n) if explored[i] and int(p["capital_of"][i]) == enemy), None)
         capital_seen = capital is not None
         if capital is None:
-            capital = self._sample_capital(p, me, known, size, rng)
+            capital = (self._draw(bel["capital"], ~explored, rng) if bel is not None
+                       else self._sample_capital(p, me, known, size, rng))
             # a known-by-border city at the sampled spot is the capital itself
         own_capital = next((i for i in range(n) if int(p["capital_of"][i]) == me), None)
         cap_level = int(p["improvement_level"][own_capital]) if own_capital is not None else 1
@@ -386,7 +393,16 @@ class WorldSampler:
             sites = [i for i in range(n) if not explored[i] and tiles[i]["improvement"] is not None
                      and int(tiles[i]["improvement"]["kind"]) == CITY and int(tiles[i]["owner"]) == 0
                      and all(_cheb(i, j, size) >= 2 for j in placed + enemy_cities + own_cities)]
-            sites.sort(key=lambda i: (_cheb(i, capital, size) if capital is not None else 0, rng.random()))
+            if bel is not None:  # learned: any free unexplored land tile, drawn by P(city)
+                sites = [i for i in range(n) if not explored[i] and int(tiles[i]["owner"]) == 0
+                         and int(tiles[i]["terrain"]) in (FIELD, FOREST)
+                         and all(_cheb(i, j, size) >= 2 for j in placed + enemy_cities + own_cities)]
+                w = np.array([max(float(bel["city"][i]), 0.0) for i in sites]) + 1e-9
+                order = list(rng.choice(len(sites), size=len(sites), replace=False, p=w / w.sum())) if sites else []
+                sites = [sites[i] for i in order]
+                want = min(want, int(round(float(np.clip(bel["city"], 0, 1)[~explored].sum()))) or want)
+            else:
+                sites.sort(key=lambda i: (_cheb(i, capital, size) if capital is not None else 0, rng.random()))
             for j in sites[:want]:
                 self._place_city(tiles, j, enemy, 1, False, explored, rng, size)
                 placed.append(j)
@@ -431,7 +447,33 @@ class WorldSampler:
                 and int(tiles[i]["terrain"]) in (FIELD, FOREST)]
         hidden_tiles = []
         now_turn = _field(turn, "scalar_fields", turn.scalars, "turn")
-        for u in memory.hidden:
+        kinds = sorted(memory.kinds_seen) or [WARRIOR]
+        weights = np.array([memory.kinds_seen.get(k, 1) for k in kinds], dtype=float)
+        if bel is not None:
+            # learned: units we watched stop stay exact; every other free unexplored tile holds an enemy unit with
+            # probability p["unit"] (the kind of the nearest remembered unit within its reach, else by sightings)
+            for u in [u for u in memory.hidden if u.exact and now_turn == u.turn]:
+                if u.tile in free:
+                    free.remove(u.tile)
+                    tiles[u.tile]["unit"] = add_unit(u.tile, enemy, u.kind, 10 * max(u.health, 1), u.veteran,
+                                                     u.kills, home=nearest_city(u.tile, enemy_cities))
+                    hidden_tiles.append(u.tile)
+            rest = [u for u in memory.hidden if not (u.exact and now_turn == u.turn)]
+            for i in list(free):
+                if rng.random() >= float(np.clip(bel["unit"][i], 0.0, 1.0)):
+                    continue
+                near = [u for u in rest if _cheb(u.tile, i, size) <= 2 + 2 * max(0, now_turn - u.turn)]
+                if near:
+                    u = min(near, key=lambda u: _cheb(u.tile, i, size))
+                    rest.remove(u)
+                    kind, health, vet, kills = u.kind, 10 * max(u.health, 1), u.veteran, u.kills
+                else:
+                    kind = int(rng.choice(kinds, p=weights / weights.sum()))
+                    health, vet, kills = _max_health(kind), 0, 0
+                free.remove(i)
+                tiles[i]["unit"] = add_unit(i, enemy, kind, health, vet, kills, home=nearest_city(i, enemy_cities))
+                hidden_tiles.append(i)
+        for u in (memory.hidden if bel is None else []):
             reach = 0 if u.exact and now_turn == u.turn else 2 + 2 * max(0, now_turn - u.turn)
             spot = _pick_near(free, u.tile, reach, size, rng)
             if spot is None:
@@ -442,10 +484,8 @@ class WorldSampler:
             hidden_tiles.append(spot)
         ours = int(((p["unit_kind"] > 0) & (p["unit_owner"] == me)).sum())
         theirs = int(((p["unit_kind"] > 0) & (p["unit_owner"] == enemy) & explored).sum()) + len(hidden_tiles)
-        kinds = sorted(memory.kinds_seen) or [WARRIOR]
-        weights = np.array([memory.kinds_seen.get(k, 1) for k in kinds], dtype=float)
         anchors = [c for c in enemy_cities if not explored[c]] or enemy_cities
-        for _ in range(max(0, ours - theirs)):
+        for _ in range(max(0, ours - theirs) if bel is None else 0):
             if not anchors:
                 break
             # on a hidden city first (a city usually has a unit at home), then around one
@@ -522,6 +562,27 @@ class WorldSampler:
         return World(json.dumps(cp), hidden_tiles, capital, capital_seen, enemy_stars)
 
     # --- pieces -------------------------------------------------------------------------------------------------
+
+    def _predict(self, turn, memory):
+        """The belief model's prediction for this decision (computed once, shared by the worlds of one plan)."""
+        if self.belief is None:
+            return None
+        key = (id(memory), np.asarray(turn.tiles).tobytes(), np.asarray(turn.scalars).tobytes(), len(memory.hidden))
+        if key != self._belief_key:
+            out = self.belief.predict(turn, memory)
+            n = self.size * self.size
+            self._belief_out = {k: np.asarray(out[k], dtype=float).reshape(n) for k in ("unit", "city", "capital")}
+            self._belief_key = key
+        return self._belief_out
+
+    @staticmethod
+    def _draw(p, mask, rng) -> Optional[int]:
+        w = np.where(mask, np.clip(np.asarray(p, dtype=float), 0.0, None), 0.0)
+        if w.sum() <= 0:
+            w = mask.astype(float)
+        if w.sum() <= 0:
+            return None
+        return int(rng.choice(len(w), p=w / w.sum()))
 
     def _seen_improvement(self, p, i, me, memory, view, dummy_tile, rng):
         kind = int(p["improvement"][i])
