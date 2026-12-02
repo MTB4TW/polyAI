@@ -120,6 +120,57 @@ polybots evaluation yet. Paired by game (same seed, seat and opponent); ± is on
 | 2026-11-15 | combat_v2b_s1_pcritic_warm_2m | 2M | 1, 2 (3 pending) | Devin (Claude agent) | `outputs/evaluations/20261115_combat_v2b_s1_pcritic_warm_2m_seed{1,2}_combat_eval_validation_canonical` | 84.3% (80.0 [74.7, 85.0], 88.5 [84.0, 92.5]) | 3.5% | 12.3% | 84.3% (81.0, 87.7) | Warm start from v2b seed 1 with `--privileged-critic --critic-warmup-steps 150000 --learning-rate 1e-4 --target-kl 0.015 --ent-coef 0.005`. Paired vs v2b seed 1: win −4.5 [−10.5, +1.3] and +4.0 [−1.3, +9.3] points, so no measurable change; the warm start keeps the policy near its source. Seed 3 trained (job 1986036) but its evaluation (job 1987832) had not run when this was recorded. Commit `11bcd1c`, W&B `ewyc9la3`, `ywdiu3qi` (seed 3 `4cll3jee`). |
 | 2026-11-14 | combat_cap_all_v2b_2m | 2M | 1, 2, 3 | Devin | `outputs/evaluations/20261114_combat_cap_all_v2b_2m_seed{1,2,3}_combat_eval_validation_canonical` | **76.1%** (84.5 [79.5, 89.3], 73.5 [67.7, 79.2], 70.2 [64.3, 75.7]) | 5.3% | 18.7% | 48.7% (65.3, 40.0, 40.8) | 2.15 rules, `spatial_resnet_composed`, `cluster/combat_cap_all_v2.env` (win 60, loss −15, timeout −10, early win 60, rider potential). First canonical combat result; no earlier checkpoint exists to pair against (Kevin's cap_all checkpoints are not shared; the 2.15 cap_all runs saved none). Paired vs `random_legal` (0.3%): +84.2, +73.2, +69.8 points, no map worse. Training-game diagnostic (last 500 games, final 250k steps): 60.2 / 37.0 / 37.2% win. W&B `eeocxup2`, `97zognmo`, `5m7758zh`. |
 
+### 2026-12-02: a fairer turn search against the champion (diagnostics)
+
+Run by Devin (Claude agent) on Devin's Azure VM (CPU), on the `oumaji_s1` final checkpoint, with the same settings
+as the 2026-12-01 section below. **Diagnostics, not canonical**: seeds 1–50 in both seats (100 games per row), argmax
+learner, ± is one standard error of the paired difference. The search scores each candidate after the opponent's
+whole reply. Two of the oracle's three leaks are removed:
+- **Fog critic** (`tools/fog_critic.py`, `--fog-critic`): the critic reads only our observation. It was trained to
+  predict φ + V_privileged on the true state, warm-started from the privileged critic, on 3,000 games
+  (179k positions; seeds kept apart from these). Held-out R² is 0.966, against 0.786 for the privileged weights
+  applied to the fogged input.
+- **Generic reply model** (`--reply-model champion`): the reply comes from a fresh argmax champion with no game
+  memory, not a copy of the real opponent.
+
+**PARTLY ORACLE**: the forks still play out on the true state, so units and terrain under fog take part in the reply.
+About 15% of the reply's unit moves came from units we could not see (`reply_hidden_unit_moves`). On 0.5 of our turns
+per game the plan revealed new tiles, about 11 tiles each time (`plan_reveals`).
+
+| Search | K | Opponent | Plain | Search win / loss / timeout | Paired Δ | Reply matched the real one | s per game | Evaluation |
+|---|---:|---|---:|---|---|---|---:|---|
+| Fair (fog critic, generic reply) | 32 | champion | 7% | 29% / 48% / 23% | +22 ± 4.4 | 1,278 / 1,381 | ~40 | `polybots_diag_fair_reply_k32_vs_champion_20261202` |
+| Fair | 64 | champion | 7% | **32%** / 53% / 15% | **+25 ± 5.2** | 1,258 / 1,352 | ~54 | `polybots_diag_fair_reply_k64_vs_champion_20261202` |
+| Fog critic, exact reply | 32 | champion | 7% | 30% / 48% / 22% | +23 ± 4.5 | 1,365 / 1,365 | ~40 | `polybots_diag_fogcritic_exactreply_k32_vs_champion_20261202` |
+| Fair | 32 | champion:sample | 18% | 30% / 20% / 50% | +12 ± 5.6 | 167 / 1,556 | ~39 | `polybots_diag_fair_reply_k32_vs_sample_20261202` |
+| Privileged critic, generic reply | 32 | champion:sample | 18% | 33% / 16% / 51% | +15 ± 5.8 | 181 / 1,515 | ~39 | `polybots_diag_oracle_modelreply_k32_vs_sample_20261202` |
+| Fair | 32 | rush | 97% | 99% / 0% / 1% | +2 ± 2.0 | | ~21 | `polybots_diag_fair_reply_k32_vs_rush_20261202` |
+| Plain policy (K=1) | 1 | champion:sample | | 18% / 30% / 52% | | | ~1 | `polybots_diag_plain_k1_vs_sample_20261202` |
+
+"Plain" is the same checkpoint without search on the same games. For the argmax champion that is
+`polybots_diag_oumaji_s1_final_vs_champion_20261201`.
+
+Results:
+- Most of the oracle's gain survives. Fair K=32 against the argmax champion is −7 ± 5.7 points from the full oracle
+  (36%, `polybots_diag_search_oracle_reply_k32_20261201`).
+- The fog critic costs nothing measurable: with the exact reply, it scores 30% against 29%.
+- An imperfect opponent model still helps. Against the sampling champion, the generic model predicts the reply on
+  only 11% of turns, and the search still gains +12.
+- Not yet removed: forks on the true state. Fully fair worlds need a determinized state, which engine_fast cannot write.
+
+**Expert iteration, round 1** (queued on the VM after these evaluations; `cluster/cloud/fair_search_next.sh`):
+- **Search games:** fair search, K=8, 8 workers, seeds 1001+ (apart from evaluation seeds). 2,880 games against our
+  own final snapshot, rush and both champions, 93 shards (`fair/out/searchdata_r1_w*` on the VM, not committed).
+  The search won about 68% against our snapshot, 98% against rush, about 20% against the argmax champion and about
+  24% against the sampling one.
+- **Imitation:** `tools/kevinz_distill/train.py --init-from` the final checkpoint, 2 epochs, `--value-mix 0`.
+  **It learned nothing measurable.** On held-out positions, agreement with the search's move was 64.8% before
+  training and 63.4% after, and cross-entropy went from 1.197 to 1.211. At K=8 the search mostly keeps the argmax
+  turn, and the moves where it differs are not ones the policy could predict from its observation.
+- **PPO:** league run `polybots_az_cpu_oumaji_searchimit_s1` from the imitated policy, with the champion in 10% of
+  games and $5 capped. Since imitation changed little, this is in effect a league continuation of `oumaji_s1`. It was
+  still training when this was written; it will be recorded when it finishes.
+
 ### 2026-12-01: Oumaji on polybots-engine, and an oracle turn search against the champion (diagnostics)
 
 Ran by Devin (Claude agent): training on Devin's Azure VM (CPU), evaluations on the Mac. **Diagnostics, not
