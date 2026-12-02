@@ -130,6 +130,14 @@ All notable changes to this project are documented in this file.
 - The existing suites pass: polybots env and speed, arena bot, unit status, init-from, seat swap, optional rules,
   anchor KL, PPO options, resume, learner speed, and the CI tests.
 
+### Review fixes
+- `--privileged-critic` without the tribe guess no longer drops `POLYVISION_PRIVILEGED_OBS` (the clearing `elif` had
+  moved under the tribe-guess `if`); the setup is now `ppo._configure_privileged_obs_and_tribe_guess`, with a test.
+- Tribes engine: contact means the opponent's id is in `tribesMet`. Under `tribes_2020` a tribe meets itself at load,
+  which showed the opponent's tribe and score from turn 0.
+- `--teacher checkpoint:...` cannot anchor a tribe-input run with a checkpoint trained without them (different
+  `observation_dim`; `anchor_kl.check_interface` refuses it). There is no tribe-input adapter for anchors yet.
+
 ## [Phase2-Kevinz_Distillation-109] - (2026-11-30)
 
 ### Scope (combat only, opt-in; Phase 1 and the Tribes default are untouched)

@@ -26,7 +26,7 @@ Architecture change from spatial_resnet_local to spatial_resnet_composed is allo
 scorer are copied by name. Moving to the composed network, each action-type embedding starts as the mean of the
 source's per-id embeddings of that type (same type name in both catalogs); types new to the target stay fresh.
 
-Combat tribe inputs (POLYVISION_TRIBE_INPUTS=1) append 32 scalars at the end of the observation: the same block
+Combat tribe inputs (POLYVISION_TRIBE_INPUTS=1) append 50 scalars at the end of the observation: the same block
 remapping gives them zero weight, so a warm-started model chooses exactly as its source, and `reset="auto"` keeps
 the critic (the inputs are new, the game and reward are not).
 

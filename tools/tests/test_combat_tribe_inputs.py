@@ -119,6 +119,16 @@ class EncoderTests(unittest.TestCase):
         with self.assertRaises(Exception):  # no contact state: fail closed
             self.scalars({"0": {"type": 3}, "1": {"type": 1}}, 0)
 
+    def test_tribes_2020_self_meeting_is_not_contact(self):
+        # Under tribes_2020 a tribe meets itself while the level loads, so tribesMet holds our own id from turn 0.
+        selfmet = {"0": {"type": 3, "score": 400, "tribesMet": [0]}, "1": {"type": 1, "score": 700, "tribesMet": [1]}}
+        self.assertEqual(self.scalars(selfmet, 0), (10, None, 0.0, 0.0))
+        self.assertEqual(self.scalars(selfmet, 1), (7, None, 0.0, 0.0))
+        both = {"0": {"type": 3, "score": 400, "tribesMet": [0, 1]}, "1": {"type": 1, "score": 700, "tribesMet": [1, 0]}}
+        self.assertEqual(self.scalars(both, 0), (10, 7, 1.0, 0.7))
+        self.assertEqual(self.scalars(both, 1), (7, 10, 1.0, 0.4))
+
+
     def test_arena_translation(self):
         from tools import arena_bot as ab
         from tools.tests.test_arena_bot import scenario
@@ -152,6 +162,28 @@ class EncoderTests(unittest.TestCase):
             obs = ab.translate(turn, with_moves=False, game_tribes=(4, 10)).obs
         self.assertEqual(self.scalars(obs["tribes"], 0), (4, None, 0.0, 0.0))
         self.assertEqual(self.scalars(obs["tribes"], 0, reveal=True)[:3], (4, 10, 0.0))
+
+
+class PrivilegedObsFlagTests(unittest.TestCase):
+    """--privileged-critic must set POLYVISION_PRIVILEGED_OBS whatever the tribe-guess flags (review of #53)."""
+
+    def run_config(self, privileged, aux=0.0, env=None):
+        import types
+        from unittest import mock
+        from py_rl.cleanrl.cleanrl.ppo import _configure_privileged_obs_and_tribe_guess
+        from pol_env.Tribes.py.environment_contract import PRIVILEGED_OBS_ENV_VAR
+        args = types.SimpleNamespace(privileged_critic=privileged, actor_mode="legal_only",
+                                     opponent_tribe_aux_coef=aux, network_arch="spatial_resnet")
+        with mock.patch.dict(os.environ, env or {}, clear=False):
+            os.environ.pop(PRIVILEGED_OBS_ENV_VAR, None) if env is None else None
+            _configure_privileged_obs_and_tribe_guess(args, True)
+            return os.environ.get(PRIVILEGED_OBS_ENV_VAR)
+
+    def test_privileged_critic_alone_keeps_the_variable(self):
+        self.assertEqual(self.run_config(True), "1")
+
+    def test_stray_variable_is_cleared_without_the_flag(self):
+        self.assertIsNone(self.run_config(False, env={"POLYVISION_PRIVILEGED_OBS": "1"}))
 
 
 class _Combat215(unittest.TestCase):
@@ -366,6 +398,27 @@ class TribesEngineTests(unittest.TestCase):
         env = TribesGymWrapper()
         self.addCleanup(env.close)
         return env
+
+    def test_tribes_2020_hides_the_opponent_at_reset(self):
+        # Under tribes_2020 each tribe meets itself while the level loads; that is not contact (review of #53).
+        env = self.make_env(True, POLYVISION_RULES="tribes_2020", POLYVISION_COMBAT_LEAGUE="1",
+                            POLYVISION_COMBAT_LEAGUE_SIMPLE_PROB="1", POLYVISION_COMBAT_LEAGUE_SWAP_PROB="0.5")
+        layout = C.observation_layout(11, 11, "tribes_2020", False, False, True)
+        seats, hidden = set(), 0
+        for seed in range(10):
+            obs, _ = env.reset(seed=seed)
+            seat = int(env.tribes_env.learner_seat)
+            seats.add(seat)
+            raw = env.tribes_env.get_observation(relabel=False)["tribes"]
+            self.assertIn(seat, raw[str(seat)]["tribesMet"])  # the self-meeting this guards against
+            met = (1 - seat) in raw[str(seat)]["tribesMet"]  # real contact (capitals in sight)
+            _, opp, met_bit, score = tribe_block(obs, layout)
+            self.assertEqual(met_bit, 1.0 if met else 0.0, f"seed {seed}")
+            if not met:
+                hidden += 1
+                self.assertEqual((game_id_of(opp), score), (None, 0.0), f"seed {seed}")
+        self.assertEqual(seats, {0, 1})
+        self.assertGreater(hidden, 0)
 
     def test_opponent_hidden_until_contact_then_true_in_both_seats(self):
         env = self.make_env(True, POLYVISION_COMBAT_LEAGUE="1", POLYVISION_COMBAT_LEAGUE_SIMPLE_PROB="1",

@@ -92,6 +92,9 @@ def swap_tribes(obs: dict, actions: Sequence[dict], a: int = 0, b: int = 1, inpl
                 for name, values in info["diplomacy"].items():
                     if isinstance(values, list) and max(a, b) < len(values):
                         values[a], values[b] = values[b], values[a]
+            if isinstance(info, dict) and isinstance(info.get("tribesMet"), list):  # tribe inputs (first contact)
+                # a new dict: the record may be shared with the engine's cached raw view, which must stay unswapped
+                info = {**info, "tribesMet": [_swap_id(t, a, b) for t in info["tribesMet"]]}
             swapped[new_key] = info
         obs["tribes"] = swapped
     for unit in (obs.get("unit") or {}).values():

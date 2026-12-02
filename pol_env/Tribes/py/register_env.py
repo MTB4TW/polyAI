@@ -6646,8 +6646,11 @@ class TribesGymWrapper(gym.Env):
         opp_rec = (tribes_info.get(others[0]) or {}) if others else {}
         if MET_FIELD in opp_rec:  # arena / polybots translation: the opponent is in the view's player table
             met = bool(opp_rec[MET_FIELD])
-        elif TRIBES_MET_FIELD in own_rec:  # Tribes engine (setTribesMetDetail); 1v1: any met tribe is the opponent
-            met = len(own_rec[TRIBES_MET_FIELD] or []) > 0
+        elif TRIBES_MET_FIELD in own_rec:  # Tribes engine (setTribesMetDetail)
+            # Test for the opponent's id, not a non-empty list: under tribes_2020 a tribe meets itself while the level
+            # loads (Tribe.meetTribe skips that only under the modern rules), so tribesMet is never empty there.
+            met_ids = {int(t) for t in (own_rec[TRIBES_MET_FIELD] or [])}
+            met = bool(others) and int(others[0]) in met_ids
         elif not others:
             met = False
         else:

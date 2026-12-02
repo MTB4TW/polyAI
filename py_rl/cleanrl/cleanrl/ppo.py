@@ -1751,6 +1751,31 @@ def _validate_action_interface(
         env.close()
 
 
+def _configure_privileged_obs_and_tribe_guess(args, _combat_run):
+    """Set or clear POLYVISION_PRIVILEGED_OBS from --privileged-critic, and check the opponent-tribe guess flags
+    (which need the privileged observation for their label). Kept separate so a test can pin the pairing."""
+    from pol_env.Tribes.py.environment_contract import PRIVILEGED_OBS_ENV_VAR
+    if args.privileged_critic:
+        if not _combat_run:
+            raise SystemExit("--privileged-critic is combat-only (set POLYVISION_COMBAT_MODE=1 / POLYVISION_PHASE=2)")
+        if args.actor_mode == "dense_debug":
+            raise SystemExit("--privileged-critic does not support --actor-mode dense_debug")
+        os.environ[PRIVILEGED_OBS_ENV_VAR] = "1"
+        print("[PRIVILEGED_CRITIC] advantages from a full-information critic (training only)")
+    elif os.environ.pop(PRIVILEGED_OBS_ENV_VAR, None) not in (None, "", "0"):
+        print(f"[PRIVILEGED_CRITIC] ignoring {PRIVILEGED_OBS_ENV_VAR} from the environment; use --privileged-critic")
+    if float(args.opponent_tribe_aux_coef) > 0.0:
+        from pol_env.Tribes.py.environment_contract import TRIBE_GUESS_ARCH_SUFFIX, resolve_tribe_inputs
+        if not (_combat_run and resolve_tribe_inputs() and args.privileged_critic):
+            raise SystemExit("--opponent-tribe-aux-coef needs combat, POLYVISION_TRIBE_INPUTS=1 and --privileged-critic "
+                             "(the label is the opponent's tribe in the privileged observation)")
+        if not args.network_arch.endswith(TRIBE_GUESS_ARCH_SUFFIX):
+            args.network_arch = args.network_arch + TRIBE_GUESS_ARCH_SUFFIX
+        print(f"[TRIBE_GUESS] opponent-tribe guess head, aux coef {args.opponent_tribe_aux_coef}; arch {args.network_arch}")
+    elif str(args.network_arch).endswith("+tribe_guess"):
+        raise SystemExit("network_arch ...+tribe_guess needs --opponent-tribe-aux-coef > 0")
+
+
 if __name__ == "__main__":
     args = tyro.cli(Args)
     args.actor_mode = str(args.actor_mode).strip().lower()
@@ -1927,26 +1952,7 @@ if __name__ == "__main__":
     if teacher_mode is not None:
         os.environ[TEACHER_ENV_VAR] = teacher_mode
         print(f"[TEACHER] mode={teacher_mode} coef={args.teacher_coef} decay_frac={args.teacher_decay_frac}")
-    from pol_env.Tribes.py.environment_contract import PRIVILEGED_OBS_ENV_VAR
-    if args.privileged_critic:
-        if not _combat_run:
-            raise SystemExit("--privileged-critic is combat-only (set POLYVISION_COMBAT_MODE=1 / POLYVISION_PHASE=2)")
-        if args.actor_mode == "dense_debug":
-            raise SystemExit("--privileged-critic does not support --actor-mode dense_debug")
-        os.environ[PRIVILEGED_OBS_ENV_VAR] = "1"
-        print("[PRIVILEGED_CRITIC] advantages from a full-information critic (training only)")
-    if float(args.opponent_tribe_aux_coef) > 0.0:
-        from pol_env.Tribes.py.environment_contract import TRIBE_GUESS_ARCH_SUFFIX, resolve_tribe_inputs
-        if not (_combat_run and resolve_tribe_inputs() and args.privileged_critic):
-            raise SystemExit("--opponent-tribe-aux-coef needs combat, POLYVISION_TRIBE_INPUTS=1 and --privileged-critic "
-                             "(the label is the opponent's tribe in the privileged observation)")
-        if not args.network_arch.endswith(TRIBE_GUESS_ARCH_SUFFIX):
-            args.network_arch = args.network_arch + TRIBE_GUESS_ARCH_SUFFIX
-        print(f"[TRIBE_GUESS] opponent-tribe guess head, aux coef {args.opponent_tribe_aux_coef}; arch {args.network_arch}")
-    elif str(args.network_arch).endswith("+tribe_guess"):
-        raise SystemExit("network_arch ...+tribe_guess needs --opponent-tribe-aux-coef > 0")
-    elif os.environ.pop(PRIVILEGED_OBS_ENV_VAR, None) not in (None, "", "0"):
-        print(f"[PRIVILEGED_CRITIC] ignoring {PRIVILEGED_OBS_ENV_VAR} from the environment; use --privileged-critic")
+    _configure_privileged_obs_and_tribe_guess(args, _combat_run)
     from py_rl.cleanrl.cleanrl.shared_rows import ENV_VAR as SHM_PRIVILEGED_OBS_ENV_VAR
     # Spawned workers inherit os.environ; only --shm-privileged-obs turns this on.
     os.environ[SHM_PRIVILEGED_OBS_ENV_VAR] = "1" if (args.shm_privileged_obs and args.privileged_critic) else "0"
