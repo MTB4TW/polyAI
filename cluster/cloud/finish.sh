@@ -29,13 +29,19 @@ case "$(basename "$INIT_FROM")" in
 esac
 BASELINE_ARGS=()
 [ -n "${EVAL_BASELINE:-}" ] && BASELINE_ARGS=(--baseline "$EVAL_BASELINE")
+# The learner's tribe from the recipe: an Oumaji run is evaluated as Oumaji (without a recipe: Bardur, as before).
+TRIBE_ARGS=()
+LEARNER_TRIBES=$( (if [ -n "${RECIPE:-}" ]; then source "$RECIPE"; fi; echo "${POLYVISION_POLYBOTS_LEARNER_TRIBES:-4}") 2>/dev/null | tail -n 1)
+case "${LEARNER_TRIBES%%,*}" in
+    7) TRIBE_ARGS=(--learner-tribe imperius);; 10) TRIBE_ARGS=(--learner-tribe oumaji);; 13) TRIBE_ARGS=(--learner-tribe xinxi);;
+esac
 
 echo "[FINISH] $(date -u +%FT%TZ) evaluating $MODEL as $EVAL_ID"
-python tools/evaluate_polybots.py --model-path "$MODEL" --opponents "${OPPONENTS[@]}" \
+python tools/evaluate_polybots.py --model-path "$MODEL" --opponents "${OPPONENTS[@]}" ${TRIBE_ARGS[@]+"${TRIBE_ARGS[@]}"} \
     --eval-id "$EVAL_ID" ${BASELINE_ARGS[@]+"${BASELINE_ARGS[@]}"} || echo "[FINISH] evaluation failed (rerun it by hand)"
 if [ -f "$INIT_FROM" ]; then
     # Head to head against the checkpoint it started from (both seats, 100 maps).
-    python tools/evaluate_polybots.py --model-path "$MODEL" --opponents "snapshot:$INIT_FROM" \
+    python tools/evaluate_polybots.py --model-path "$MODEL" --opponents "snapshot:$INIT_FROM" ${TRIBE_ARGS[@]+"${TRIBE_ARGS[@]}"} \
         --eval-id "${EVAL_ID/_scripted_/_vs_init_}" || echo "[FINISH] head-to-head evaluation failed"
 fi
 
