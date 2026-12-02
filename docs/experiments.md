@@ -165,8 +165,9 @@ Results:
   24% against the sampling one.
 - **Imitation:** `tools/kevinz_distill/train.py --init-from` the final checkpoint, 2 epochs, `--value-mix 0`.
   **It learned nothing measurable.** On held-out positions, agreement with the search's move was 64.8% before
-  training and 63.4% after, and cross-entropy went from 1.197 to 1.211. At K=8 the search mostly keeps the argmax
-  turn, and the moves where it differs are not ones the policy could predict from its observation.
+  training and 63.4% after, and cross-entropy went from 1.197 to 1.211. The search picks a sampled turn over the argmax
+  one on most turns (88% at K=32), but a sampled turn differs from the argmax one in only some of its moves, and
+  which sample wins depends on the replayed forks, so the policy cannot predict it from its observation.
 - **PPO:** league run `polybots_az_cpu_oumaji_searchimit_s1` from the imitated policy, with the champion in 10% of
   games and $5 capped. Since imitation changed little, this is in effect a league continuation of `oumaji_s1`. It was
   still training when this was written; it will be recorded when it finishes.
