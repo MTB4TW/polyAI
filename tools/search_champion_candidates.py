@@ -48,7 +48,8 @@ class _Recorded:
         return index
 
 
-def make_class(champion_k: int, value_mode: str = "off", value_range=(-1.0, 1.0)):
+def make_class(champion_k: int, value_mode: str = "off", value_range=(-1.0, 1.0), belief=None,
+               belief_parts=("units", "capital")):
     base = sp.TurnSearchSeat
     lo, hi = (float(x) for x in value_range)
 
@@ -56,7 +57,12 @@ def make_class(champion_k: int, value_mode: str = "off", value_range=(-1.0, 1.0)
         def __init__(self, *a, **kw):
             super().__init__(*a, **kw)
             if not self.worlds:
-                raise SystemExit("--champion-k needs --worlds (the fair search)")
+                raise SystemExit("--champion-k / --champion-value / --belief need --worlds (the fair search)")
+            if belief is not None:  # the learned belief over the hidden enemy (tools/belief_model.py)
+                from tools.belief_model import Belief, belief_sampler_class
+
+                rules_path = a[7] if len(a) > 7 else kw.get("rules_path")
+                self.sampler = belief_sampler_class()(self.ef, self.size, rules_path, Belief(belief), belief_parts)
             self.champion_k = min(int(champion_k), self.k - 1)  # candidate 0 stays our argmax
             params = ch.load_params()
             self.ch_argmax = ch.ChampionPolicy(params)
@@ -164,14 +170,17 @@ def main(argv=None):
     champion_k = pop("--champion-k", 0, int)
     value_mode = pop("--champion-value", "off")
     value_range = tuple(float(x) for x in pop("--champion-value-range", "-1,1").split(","))
+    belief = pop("--belief", None)
+    belief_parts = tuple(pop("--belief-parts", "units,capital").split(","))
     if value_mode not in ("off", "only", "mix"):
         raise SystemExit("--champion-value off | only | mix")
-    if champion_k > 0 or value_mode != "off":
-        sp.TurnSearchSeat = make_class(champion_k, value_mode, value_range)
+    if champion_k > 0 or value_mode != "off" or belief:
+        sp.TurnSearchSeat = make_class(champion_k, value_mode, value_range, belief, belief_parts)
         label = sp.search_label
         extra = ([f"{champion_k} of K candidates from the champion playing our tribe"] if champion_k else []) + (
             [f"score: the champion's value of our view ({value_mode}, range {value_range} -> loss..win)"]
-            if value_mode != "off" else [])
+            if value_mode != "off" else []) + (
+            [f"sampled worlds from the learned belief {belief} ({','.join(belief_parts)})"] if belief else [])
 
         def search_label(args):  # say so in every output folder's label
             return "; ".join([label(args)] + extra)

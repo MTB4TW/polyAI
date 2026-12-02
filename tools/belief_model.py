@@ -339,6 +339,106 @@ def train(args):
     print(f"wrote {args.out}")
 
 
+# --- the sampler with the belief -------------------------------------------------------------------------------------
+
+def belief_sampler_class():
+    class BeliefSampler(ws.WorldSampler):
+        """world_sampler.WorldSampler whose unseen enemy capital and hidden enemy units come from the belief:
+        the capital is drawn from its capital distribution; every hidden enemy unit the base sampler placed is
+        replaced by one Bernoulli(p_unit) draw per free unexplored tile, except units we watched stop on a tile
+        this turn (kept where they are). Explored tiles are untouched (copied from our view by the base)."""
+
+        def __init__(self, ef, size, rules=None, belief=None, parts=("units", "capital")):
+            super().__init__(ef, size, rules)
+            self.belief, self.parts = belief, tuple(parts)
+            self._pred = None
+
+        def _sample(self, view, memory, rng):
+            turn = view.turn()
+            self._pred = self.belief.predict(turn, memory)
+            world = super()._sample(view, memory, rng)
+            if "units" in self.parts:
+                world = self._reunit(world, turn, memory, rng)
+            return world
+
+        def _sample_capital(self, p, me, known, size, rng):
+            if "capital" not in self.parts or self._pred is None or self._pred["capital"].sum() <= 0:
+                return ws.WorldSampler._sample_capital(p, me, known, size, rng)
+            c = self._pred["capital"]
+            return int(rng.choice(len(c), p=c / c.sum()))
+
+        def _reunit(self, world, turn, memory, rng):
+            cp = json.loads(world.checkpoint)
+            st = cp["game"]["state"]
+            tiles, graph = st["board"]["tiles"], st["unit_graph"]
+            units, effects = graph["units"], graph["effect_lists"]
+            p = ws.planes(turn)
+            me = _field(turn, "scalar_fields", turn.scalars, "viewer")
+            enemy = 3 - me
+            now = _field(turn, "scalar_fields", turn.scalars, "turn")
+            explored = p["explored"] == 1
+            keep_tiles = {u.tile for u in memory.hidden if u.exact and u.turn == now}
+            drop = {int(tiles[t]["unit"]) for t in world.hidden_units
+                    if tiles[t]["unit"] is not None and t not in keep_tiles}
+            # rebuild the unit list without the dropped units (indices are list positions; ids are position + 1)
+            remap, new_units, new_effects = {}, [], []
+            for k, u in enumerate(units):
+                if k in drop:
+                    continue
+                remap[k] = len(new_units)
+                new_units.append(u)
+            for k, u in enumerate(new_units):
+                u["id"] = k + 1
+                if u.get("passenger") is not None:
+                    u["passenger"] = remap[int(u["passenger"])]
+                new_effects.append(effects[int(u["effects"])])
+                u["effects"] = k
+            for t in tiles:
+                if t["unit"] is not None:
+                    t["unit"] = remap.get(int(t["unit"]))
+            size = self.size
+            enemy_cities = [i for i, t in enumerate(tiles)
+                            if t["improvement"] is not None and int(t["improvement"]["kind"]) == ws.CITY
+                            and int(t["owner"]) == enemy]
+            kinds = sorted(memory.kinds_seen) or [ws.WARRIOR]
+            weights = np.array([memory.kinds_seen.get(k, 1) for k in kinds], dtype=float)
+            hidden = list(memory.hidden)
+            placed = [t for t in world.hidden_units if t in keep_tiles]
+            pu = self._pred["unit"]
+            for i in np.flatnonzero(rng.random(len(pu)) < pu):
+                i = int(i)
+                t = tiles[i]
+                if explored[i] or t["unit"] is not None or int(t["terrain"]) not in (ws.FIELD, ws.FOREST):
+                    continue
+                near = [u for u in hidden if _cheb(u.tile, i, size) <= 2 + 2 * max(0, now - u.turn)]
+                if near:
+                    u = min(near, key=lambda u: _cheb(u.tile, i, size))
+                    hidden.remove(u)
+                    kind, health, vet, kills = u.kind, 10 * max(u.health, 1), u.veteran, u.kills
+                else:
+                    kind = int(rng.choice(kinds, p=weights / weights.sum()))
+                    health, vet, kills = ws._max_health(kind), 0, 0
+                home = min(enemy_cities, key=lambda c: _cheb(c, i, size)) if enemy_cities else None
+                xy = ws._xy(i, size)
+                new_units.append({"id": len(new_units) + 1, "leader": 0, "follower": 0, "owner": enemy,
+                                  "kind": int(kind), "previous_turn_end_coordinates": xy, "coordinates": xy,
+                                  "home": ws._xy(home, size) if home is not None else {"x": -1, "y": -1},
+                                  "passenger": None, "health": int(health), "promotion_level": int(bool(vet)),
+                                  "xp": int(kills), "moved": False, "attacked": False, "direction": 0,
+                                  "flipped": False, "created_turn": 0, "effects": len(new_effects),
+                                  "is_temporary_explorer": False, "birth_climate": 0, "birth_climate_skin": 0})
+                new_effects.append([])
+                t["unit"] = len(new_units) - 1
+                placed.append(i)
+            graph["units"], graph["effect_lists"] = new_units, new_effects
+            st["current_unit_id"] = len(new_units) + 1
+            world.checkpoint = json.dumps(cp)
+            world.hidden_units = placed
+            return world
+
+    return BeliefSampler
+
+
 # --- evaluation: guess quality, as tools/search_polybots.WorldDiagnostics counts it -----------------------------------
 
 def _quality(true_units, guesses, size=SIZE):
