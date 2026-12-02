@@ -106,26 +106,17 @@ class RecordingSeat:
         self.counts["recorded"] += 1
 
 
-def final_phi(seat, game, me) -> float:
-    """phi of the game's last state, from our seat (with the outcome reward: the undiscounted return-to-go target)."""
-    a, b = game.turn(), game.other_turn()
-    lt, ot = (a, b) if a.seat == me else (b, a)
-    state = pe.combat_state_from_views(lt, ot, game.kills, unit_id=game.unit_id)
-    h = seat.reward.host
-    h._turn_count = int(game.turns_ended.get(me, 0))
-    return float(sum(h._combat_phi_terms(state).values()))
+MC_WIN, MC_OTHER = 90.0, -25.0  # the critic's own scale: last turn of won games ~80, of lost or timed-out ones ~-23
 
 
-def targets(d, kind: str, mix: float, weights: dict) -> np.ndarray:
-    """Training target of one game file. shaped: phi + V_privileged (the original). mc: phi(final) + outcome reward,
-    the undiscounted Monte-Carlo value of the same quantity (pairs with search_polybots --terminal phi). mix: mix * mc
-    + (1 - mix) * shaped."""
+def targets(d, kind: str, mix: float) -> np.ndarray:
+    """Training target of one game file. shaped: phi + V_privileged (the original). mc: the game's outcome on the
+    critic's scale (win MC_WIN, loss or timeout MC_OTHER: the benchmark counts a timeout as not a win). mix: mix * mc
+    + (1 - mix) * shaped. Pairs with search_polybots --terminal critic."""
     shaped = d["target"].astype(np.float32)
     if kind == "shaped":
         return shaped
-    o = str(d["outcome"])
-    reward = {"win": weights["win"], "loss": weights["loss"], "timeout": weights["timeout"]}.get(o, 0.0)
-    mc = np.full_like(shaped, float(d["final_phi"]) * weights.get("terminal_potential", 1.0) + reward)
+    mc = np.full_like(shaped, MC_WIN if str(d["outcome"]) == "win" else MC_OTHER)
     if kind == "mc":
         return mc
     return mix * mc + (1.0 - mix) * shaped
@@ -163,7 +154,6 @@ def collect(args):
             phi = np.asarray([r[3] for r in seat.rows], dtype=np.float32)
             name = f"{g.opponent.replace(':', '-')}_s{g.seed}_seat{g.seat}"
             np.savez_compressed(args.out / f"{name}.npz", obs=obs, target=target, turns=turns, phi=phi,
-                                final_phi=np.float32(final_phi(seat, game, g.seat)),
                                 outcome=np.asarray(row["outcome"]))
         print(f"[{i + 1}/{len(games)}] {g.opponent} seed {g.seed} seat {g.seat}: {row['outcome']}, "
               f"{len(seat.rows)} positions ({time.perf_counter() - t0:.0f}s)", flush=True)
@@ -181,16 +171,12 @@ def fit(args):
     n_val = max(1, int(round(len(files) * args.val_share)))
     val_files = {files[i] for i in order[:n_val]}
 
-    weights = pe.load_combat_reward_weights()
-
     def load(names):
         obs, target = [], []
         for f in names:
             with np.load(f) as d:
-                if args.target != "shaped" and "final_phi" not in d:
-                    continue  # collected before final phi was recorded
                 obs.append(d["obs"])
-                target.append(targets(d, args.target, args.mix, weights))
+                target.append(targets(d, args.target, args.mix))
         return np.concatenate(obs), np.concatenate(target)
 
 
