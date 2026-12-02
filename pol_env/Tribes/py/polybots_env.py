@@ -31,11 +31,15 @@ Settings (environment variables; defaults in brackets):
   POLYVISION_POLYBOTS_MODE [4]             game mode: 4 might (win by capturing the capitals, our CAPITALS mode)
   POLYVISION_POLYBOTS_LEARNER_TRIBES [4]   game tribe ids for the learner (4 Bardur), drawn per game
   POLYVISION_POLYBOTS_OPPONENT_TRIBES [7,13,10]  the opponent's (Imperius, Xin-xi, Oumaji: our training mix)
-  POLYVISION_POLYBOTS_OPPONENT [rush]      rush | heuristic | random | kevinz:BOT[+search] (league games replace it
-                                           by snapshots). kevinz:champion is kevinz917's frozen champion, on its own
-                                           policy server; it needs POLYVISION_POLYBOTS_ENGINE_MODULE=
-                                           tools.kevinz_bot.engine (their engine, rules 123). docs/kevinz-bot.md
-  POLYVISION_COMBAT_LEAGUE_SCRIPTED []     with the league: kevinz:BOT[+search] takes the snapshot's place in a share
+  POLYVISION_POLYBOTS_OPPONENT [rush]      rush | heuristic | random | champion_polybots[:sample] | kevinz:BOT[+search]
+                                           (league games replace it by snapshots). champion_polybots is kevinz917's
+                                           frozen champion (raw policy) ported onto this engine (tools/kevinz_bot/
+                                           champion.py: numpy, in-process); it always plays Bardur. kevinz:champion
+                                           is the same bot on its own policy server; it needs
+                                           POLYVISION_POLYBOTS_ENGINE_MODULE=tools.kevinz_bot.engine (their engine,
+                                           rules 123). docs/kevinz-bot.md
+  POLYVISION_COMBAT_LEAGUE_SCRIPTED []     with the league: champion_polybots or kevinz:BOT takes the snapshot's place
+                                           in a share
   POLYVISION_COMBAT_LEAGUE_SCRIPTED_PROB [0.25]  of the games (an exploiter's mix of league and frozen champion)
   POLYVISION_POLYBOTS_SWAP_PROB [0]        share of games where the learner is seat 2 (without the league; with
                                            it, POLYVISION_COMBAT_LEAGUE_SWAP_PROB decides)
@@ -219,9 +223,11 @@ def engine_names(ef) -> dict:
 
 
 def make_batch(ef, size: int, games: int = 1, workers: int = 1, rules: Optional[str] = None):
-    """A Batch with the outputs the env reads: attack previews (kills, the rush bot) and the other seat's view
-    (the reward's true totals and the privileged critic's input)."""
-    return ef.Batch(games=games, size=size, workers=workers, outputs=("previews", "other_view"), rules=rules)
+    """A Batch with the outputs the env reads: attack previews (kills, the rush bot), the other seat's view (the
+    reward's true totals and the privileged critic's input), and the mover's progression row and city incomes (the
+    ported champion's observation, tools/kevinz_bot/champion.py: embassies, monuments, workshops)."""
+    return ef.Batch(games=games, size=size, workers=workers,
+                    outputs=("previews", "other_view", "progression", "city_work"), rules=rules)
 
 
 class EngineGame:
@@ -1035,9 +1041,9 @@ class PolybotsConfig:
         for t in self.learner_tribes + self.opponent_tribes:
             if not 2 <= t <= 17:
                 raise ValueError(f"tribe id {t}: the game's tribe ids are 2 to 17")
-        if self.opponent not in SCRIPTED and not self.opponent.startswith(KEVINZ_PREFIX):
-            raise ValueError(f"POLYVISION_POLYBOTS_OPPONENT={self.opponent!r}: expected one of {sorted(SCRIPTED)} "
-                             f"or {KEVINZ_PREFIX}BOT")
+        if self.opponent not in SCRIPTED and not is_frozen_bot(self.opponent):
+            raise ValueError(f"POLYVISION_POLYBOTS_OPPONENT={self.opponent!r}: expected one of {sorted(SCRIPTED)}, "
+                             f"{CHAMPION_SPEC}[:sample] or {KEVINZ_PREFIX}BOT")
         if not 0.0 <= self.swap_prob <= 1.0:
             raise ValueError("POLYVISION_POLYBOTS_SWAP_PROB must be between 0 and 1")
         if self.ids not in ("rules", "adapter"):
@@ -1049,8 +1055,18 @@ class PolybotsConfig:
 # --- kevinz917's bots as opponents (tools/kevinz_bot) -------------------------------------------------------------
 
 KEVINZ_PREFIX = "kevinz:"
+CHAMPION_SPEC = "champion_polybots"  # kevinz917's champion ported onto engine_fast (tools/kevinz_bot/champion.py)
 LEAGUE_SCRIPTED_ENV_VAR = "POLYVISION_COMBAT_LEAGUE_SCRIPTED"
 LEAGUE_SCRIPTED_PROB_ENV_VAR = "POLYVISION_COMBAT_LEAGUE_SCRIPTED_PROB"
+
+
+def is_champion_spec(spec: Optional[str]) -> bool:
+    return bool(spec) and str(spec).strip().lower().split(":")[0] == CHAMPION_SPEC
+
+
+def is_frozen_bot(spec: Optional[str]) -> bool:
+    """A kevinz917 bot the env plays itself: champion_polybots[:sample] or kevinz:BOT[+search]."""
+    return is_champion_spec(spec) or str(spec or "").strip().startswith(KEVINZ_PREFIX)
 
 
 def league_environ(environ=None) -> dict:
@@ -1058,14 +1074,21 @@ def league_environ(environ=None) -> dict:
     POLYVISION_COMBAT_LEAGUE_SCRIPTED is played by the env itself, not by the league, whose scripted opponents are
     Tribes Java agents (polyfish, which it would refuse the kevinz spec for): the league does not see it."""
     environ = dict(os.environ if environ is None else environ)
-    if str(environ.get(LEAGUE_SCRIPTED_ENV_VAR, "") or "").strip().startswith(KEVINZ_PREFIX):
+    if is_frozen_bot(environ.get(LEAGUE_SCRIPTED_ENV_VAR)):
         environ.pop(LEAGUE_SCRIPTED_ENV_VAR)
     return environ
 
 
 def make_kevinz_seat(spec: str, ef, size: int, max_rounds: int = 200):
-    """One of kevinz917's bots (`kevinz:champion`, `kevinz:champion+search`, ...) on its own policy server. Their
-    policy plays their engine's actions, so the engine must be tools.kevinz_bot.engine."""
+    """One of kevinz917's bots: `champion_polybots[:sample]` (the champion ported onto engine_fast, in-process) or
+    `kevinz:champion`, `kevinz:champion+search`, ... on its own policy server; their policy plays their engine's
+    actions, so the engine must then be tools.kevinz_bot.engine."""
+    if is_champion_spec(spec):
+        if getattr(ef, "KEVINZ_ENGINE", False):
+            raise SystemExit(f"{spec} plays on engine_fast; on kevinz917's own engine use kevinz:champion")
+        from tools.kevinz_bot.champion import ChampionSeat, parse_spec as parse_champion
+
+        return ChampionSeat(sample=parse_champion(spec.strip().lower())["sample"])
     if not getattr(ef, "KEVINZ_ENGINE", False):
         raise SystemExit(f"{spec} plays on kevinz917's engine: set POLYVISION_POLYBOTS_ENGINE_MODULE="
                          "tools.kevinz_bot.engine (docs/kevinz-bot.md)")
@@ -1136,15 +1159,18 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         self.league = league
         # kevinz917's frozen bot: the fixed opponent (POLYVISION_POLYBOTS_OPPONENT=kevinz:...) or, with the league,
         # the opponent of a POLYVISION_COMBAT_LEAGUE_SCRIPTED_PROB share of the games. Started on first use.
-        self.kevinz_spec = self.config.opponent if self.config.opponent.startswith(KEVINZ_PREFIX) else None
+        self.kevinz_spec = self.config.opponent if is_frozen_bot(self.config.opponent) else None
         self.league_scripted_prob = 0.0
         scripted = str(os.environ.get(LEAGUE_SCRIPTED_ENV_VAR, "") or "").strip()
         if scripted and self.league is not None:
-            if not scripted.startswith(KEVINZ_PREFIX):
-                raise ValueError(f"{LEAGUE_SCRIPTED_ENV_VAR}={scripted!r}: the polybots env takes {KEVINZ_PREFIX}BOT")
+            if not is_frozen_bot(scripted):
+                raise ValueError(f"{LEAGUE_SCRIPTED_ENV_VAR}={scripted!r}: the polybots env takes {CHAMPION_SPEC} "
+                                 f"or {KEVINZ_PREFIX}BOT")
             self.kevinz_spec = scripted
             self.league_scripted_prob = float(os.environ.get(LEAGUE_SCRIPTED_PROB_ENV_VAR, "0.25"))
         self._kevinz = None
+        if is_champion_spec(self.kevinz_spec):  # in-process and cheap: load it now, so missing weights fail here
+            self._kevinz = make_kevinz_seat(self.kevinz_spec, self.ef, self.config.size)
         self.kevinz_game = False
         self._meta = self.encoder.info_metadata()
         self._rng = np.random.default_rng()
@@ -1192,6 +1218,8 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         mine = int(options.get("learner_tribe", cfg.learner_tribes[int(self._rng.integers(0, len(cfg.learner_tribes)))]))
         theirs = int(options.get("opponent_tribe",
                                  cfg.opponent_tribes[int(self._rng.integers(0, len(cfg.opponent_tribes)))]))
+        if self.kevinz_game and is_champion_spec(self.kevinz_spec) and "opponent_tribe" not in options:
+            theirs = TRIBE_BARDUR  # the champion trained as Bardur only (their engine has no other tribe)
         tribes = [mine, theirs] if learner_seat == 1 else [theirs, mine]
         self.learner_seat, self.opponent_seat = learner_seat, 3 - learner_seat
         self.episode_info = {"polybots_map_seed": map_seed, "polybots_map": map_preset, "polybots_learner_tribe": mine,
