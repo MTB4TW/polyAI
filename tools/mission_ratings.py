@@ -121,7 +121,8 @@ def collect(root: Path, aliases: dict, held_out: bool, include_oracle: bool):
             seen.add(key)
             used[d.name] += 1
             games.append({"a": a, "b": b, "seed": seed, "seat": int(r["seat"]), "s": SCORE[r["outcome"]],
-                          "outcome": r["outcome"], "folder": d.name})
+                          "outcome": r["outcome"], "folder": d.name,
+                          "snapshot": r["opponent"].startswith("snapshot:")})
     return games, dict(used)
 
 
@@ -211,6 +212,8 @@ def main(argv=None):
     p.add_argument("--anchor", default="B0")
     p.add_argument("--refs", nargs="+", default=["B0", "B1"], help="paired differences against these agents")
     p.add_argument("--boot", type=int, default=500)
+    p.add_argument("--with-snapshots", action="store_true", help="also fit on games against snapshot: opponents "
+                   "(biased: the learner seat beats the same checkpoint as a snapshot 60.5%%)")
     p.add_argument("--markdown", type=Path, default=None, help="write the tables here")
     p.add_argument("--json", type=Path, default=None)
     args = p.parse_args(argv)
@@ -219,22 +222,26 @@ def main(argv=None):
     games, used = collect(args.root, aliases, args.held_out, args.include_oracle)
     if not games:
         sys.exit("no games")
-    players = sorted({g["a"] for g in games} | {g["b"] for g in games})
+    fit = [g for g in games if args.with_snapshots or not g.get("snapshot")]
+    players = sorted({g["a"] for g in fit} | {g["b"] for g in fit})
     if args.anchor not in players:
         sys.exit(f"anchor {args.anchor} has no games")
-    elo = fit_bt(games, players, args.anchor)
-    ci = bootstrap(games, players, args.anchor, args.boot, np.random.default_rng(0))
+    elo = fit_bt(fit, players, args.anchor)
+    ci = bootstrap(fit, players, args.anchor, args.boot, np.random.default_rng(0))
     rec = records(games)
+    for g in games:  # agents seen only as snapshot opponents
+        elo.setdefault(g["b"], float("nan"))
     count = defaultdict(int)
-    for g in games:
+    for g in fit:
         count[g["a"]] += 1
         count[g["b"]] += 1
 
     lines = [f"Bradley-Terry Elo ({'held-out seeds 20000-29999' if args.held_out else 'DEV seeds 1-100'}; "
              f"timeout = draw; {args.anchor} = 1000; 95% bootstrap over map seeds, {args.boot} resamples; "
-             f"{len(games)} games). Polybots diagnostic (not canonical).", "",
+             f"{len(fit)} games{'' if args.with_snapshots else ', games against snapshot: opponents left out of the fit'}). "
+             f"Polybots diagnostic (not canonical).", "",
              "| Agent | Elo | 95% interval | Games |", "|---|---:|---|---:|"]
-    for pl in sorted(players, key=lambda x: -elo[x]):
+    for pl in sorted(players, key=lambda x: -elo[x]):  # fitted players only
         lo, hi = ci.get(pl, (float("nan"), float("nan")))
         lines.append(f"| {pl} | {elo[pl]:.0f} | {lo:.0f} to {hi:.0f} | {count[pl]} |")
     lines += ["", "Records (W/L/T, win rate, seat 1 / seat 2 win rate) and paired win-rate differences "
@@ -242,7 +249,7 @@ def main(argv=None):
               "| Agent | Opponent | Games | W/L/T | Win | Seat 1 | Seat 2 | " +
               " | ".join(f"vs {r} (paired)" for r in args.refs) + " |",
               "|---|---|---:|---|---:|---:|---:|" + "---:|" * len(args.refs)]
-    for a in sorted(rec, key=lambda x: -elo[x]):
+    for a in sorted(rec, key=lambda x: -(elo.get(x) if elo.get(x) == elo.get(x) else -1e9)):
         for b in sorted(rec[a]):
             r = rec[a][b]
             s1 = f"{r['w1'] / r['n1']:.0%}" if r.get("n1") else "-"
