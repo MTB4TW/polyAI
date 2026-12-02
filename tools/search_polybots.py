@@ -73,7 +73,7 @@ class TurnSearchSeat:
                  reply=False, max_turns=None, fog_critic=None, reply_model="exact", writer=None, worlds=0,
                  max_replans=8, world_agg="mean", world_oracle=(), terminal="fixed", terminal_values=(100.0, -30.0),
                  replay_missing="skip", keep_argmax="never", replan_on="all", research_candidates=0,
-                 spend_candidates=0):
+                 spend_candidates=0, temperature=1.0):
         import torch
 
         self.snap, self.encoder, self.critic = snap, encoder, critic
@@ -116,6 +116,7 @@ class TurnSearchSeat:
         self.research_candidates, self.spend_candidates = int(research_candidates), int(spend_candidates)
         if self.research_candidates + self.spend_candidates >= self.k:
             raise ValueError("structured candidates must leave candidate 0 (the argmax) to the policy")
+        self.temperature = float(temperature)  # for the sampled candidates (k > 0): more varied turns
         self.max_replans = int(max_replans)
         self.world_agg = parse_world_agg(world_agg)
         # ORACLE ablation only: hidden components copied from the true state (`oracle_truth` is set by main)
@@ -233,6 +234,8 @@ class TurnSearchSeat:
     def _act(self, deterministic):
         def act(vec, ids, valid, feats):
             self.snap.deterministic = deterministic
+            if hasattr(self.snap, "temperature"):
+                self.snap.temperature = 1.0 if deterministic else self.temperature
             gid = self.snap.act(vec, ids, valid, feats)
             self._last_enc = (np.array(vec, dtype=np.float32), np.array(ids), np.array(valid), np.array(feats), int(gid))
             return gid
@@ -1022,6 +1025,7 @@ def search_label(args) -> str:
                      + (", watched moves (where seen enemy units stop)" if getattr(args, "watch_moves", False) else "")
                      + (f", {args.research_candidates} research candidates" if getattr(args, "research_candidates", 0) else "")
                      + (f", {args.spend_candidates} spend candidates" if getattr(args, "spend_candidates", 0) else "")
+                     + (f", temperature {args.temperature}" if getattr(args, "temperature", 1.0) != 1.0 else "")
                      + "".join(f", {k}={getattr(args, k)}" for k, d in (("terminal", "fixed"), ("replay_missing", "skip"),
                                                                        ("keep_argmax", "never"), ("replan_on", "all"))
                                if getattr(args, k, d) != d))
@@ -1088,6 +1092,8 @@ def main(argv=None):
                    help="the last N candidates each open the turn with a different affordable research")
     p.add_argument("--spend-candidates", type=int, default=0,
                    help="M candidates (before the research ones) first train units while any is affordable")
+    p.add_argument("--temperature", type=float, default=1.0,
+                   help="sampling temperature of the sampled candidates (k > 0); candidate 0 stays the argmax")
     p.add_argument("--world-agg", default="mean",
                    help="with --worlds: mean, min, quantile:Q or meanstd:C over the worlds' scores")
     p.add_argument("--world-oracle", default="",
@@ -1125,7 +1131,7 @@ def main(argv=None):
                              terminal=args.terminal, terminal_values=(args.win_value, args.loss_value),
                              replay_missing=args.replay_missing, keep_argmax=args.keep_argmax,
                              replan_on=args.replan_on, research_candidates=args.research_candidates,
-                             spend_candidates=args.spend_candidates)
+                             spend_candidates=args.spend_candidates, temperature=args.temperature)
     if args.no_lockstep:
         learner.lockstep = False
     seat = WorldDiagnostics(learner) if args.worlds else learner
@@ -1149,6 +1155,7 @@ def main(argv=None):
                                                "lockstep": not args.no_lockstep, "watch_moves": args.watch_moves,
                                                "research_candidates": args.research_candidates,
                                                "spend_candidates": args.spend_candidates,
+                                               "temperature": args.temperature,
                                                "world_oracle": args.world_oracle or None,
                                                "max_replans": args.max_replans if args.worlds else None,
                                                "oracle": (not args.worlds) or bool(args.world_oracle)},
