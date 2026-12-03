@@ -1569,6 +1569,8 @@ def main(argv=None):
         # the search's own encoders keep the proposer's interface.
         record_meta = read_checkpoint_metadata(str(args.record_unit_status.resolve()))
         saved = dict(os.environ)
+        for key in pe.checkpoint_interface(meta):
+            os.environ.pop(key, None)  # the proposer's interface, set above; the recording one replaces it
         real_encoder = pe.WrapperEncoder(pe.start_tribes_wrapper(rules=rules, max_turns=horizon,
                                                                  max_legal_actions=max_legal, meta=record_meta))
         os.environ.clear()
