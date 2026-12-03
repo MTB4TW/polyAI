@@ -1,0 +1,43 @@
+{
+  "by_opponent": {
+    "champion_polybots": {
+      "games": 50,
+      "loss_rate": 0.32,
+      "mean_decisions": 264.54,
+      "mean_learner_turns": 12.86,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.2,
+      "win_rate": 0.48,
+      "win_rate_seat1": 0.48,
+      "win_rate_seat2": 0.48
+    }
+  },
+  "finished": "2026-12-03T03:31:10.985243+00:00",
+  "games": 50,
+  "label": "polybots diagnostic (not canonical); PARTLY ORACLE search: the score reads only our view and the reply model is a generic argmax champion with no game memory, but the forks are still the true state (hidden units and terrain under fog take part); two-ply scoring: after the reply our next turn is played by the argmax policy",
+  "mean_seconds_per_game": 56.5,
+  "schema_version": "polybots_eval_v1",
+  "search_counts": {
+    "chose_sampled": 533,
+    "lost_in_reply": 16,
+    "plan_reveals": 313,
+    "replay_steps": 84180,
+    "replied": 20576,
+    "reply_checked": 593,
+    "reply_hidden_unit_moves": 709,
+    "reply_matched": 546,
+    "reply_unit_moves": 4788,
+    "revealed_tiles": 4173,
+    "searched_moves": 5803,
+    "turns": 667,
+    "two_ply": 19712,
+    "won_in_search": 48
+  },
+  "timing_seconds": {
+    "replay": 98.0,
+    "reply": 586.3,
+    "rollout": 1048.1,
+    "score": 58.1,
+    "two_ply": 1012.5
+  }
+}

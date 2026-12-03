@@ -226,9 +226,39 @@ class SnapshotOpponent:
         self.generator = torch.Generator().manual_seed(0)
         self.deterministic = False  # True: highest-logit slot (head-to-head evaluation only; the league samples)
         self.temperature = 1.0  # sampling temperature (only tools/search_polybots.py --temperature changes it)
+        self.pick_rank = 0  # with deterministic: 0 = the highest logit, 1 = the second (search deviation candidates)
 
     def reseed(self, seed: int):
         self.generator.manual_seed(int(seed) % (2**31 - 1))
+
+    def act_batch(self, items) -> list:
+        """Argmax `act` for many states at once (items: (vec, ids, valid, feats)); one network call. Used by the
+        turn search's two-ply follow-up turns."""
+        torch = self._torch
+        vecs, idss, valids, featss, runs = [], [], [], [], []
+        for vec, ids, valid, feats in items:
+            if self.strip is not None:
+                (start, end), base = self.strip
+                vec = np.concatenate([np.asarray(vec).reshape(-1)[:start], np.asarray(vec).reshape(-1)[end:]])
+                feats = np.asarray(feats)[:, :base]
+            run_ids = np.asarray(ids)
+            if self.id_map is not None:
+                ids, keep = self.id_map(run_ids)
+                valid = np.asarray(valid, dtype=bool) & keep
+            vecs.append(np.asarray(vec, dtype=np.float32).reshape(-1))
+            idss.append(np.asarray(ids))
+            valids.append(np.asarray(valid, dtype=bool))
+            featss.append(np.asarray(feats, dtype=np.float32))
+            runs.append(run_ids)
+        with torch.inference_mode():
+            dist = self.agent.get_action_distribution(
+                torch.as_tensor(np.stack(vecs)),
+                legal_global_ids=torch.as_tensor(np.stack(idss), dtype=torch.long),
+                legal_action_valid_mask=torch.as_tensor(np.stack(valids)),
+                legal_action_features=torch.as_tensor(np.stack(featss)),
+            )
+            slots = torch.argmax(dist.logits, dim=-1).tolist()
+        return [int(run[int(sl)]) for run, sl in zip(runs, slots)]
 
     def act(self, vec, ids, valid, feats) -> int:
         torch = self._torch
@@ -247,7 +277,10 @@ class SnapshotOpponent:
                 legal_action_valid_mask=torch.as_tensor(valid, dtype=torch.bool).reshape(1, -1),
                 legal_action_features=torch.as_tensor(feats, dtype=torch.float32).unsqueeze(0),
             )
-            if self.deterministic:
+            if self.deterministic and self.pick_rank:
+                order = torch.argsort(dist.logits[0], descending=True)
+                slot = int(order[min(int(self.pick_rank), int(np.asarray(valid).sum()) - 1)].item())
+            elif self.deterministic:
                 slot = int(torch.argmax(dist.logits[0]).item())
             elif self.temperature != 1.0:
                 probs = torch.softmax(dist.logits[0] / float(self.temperature), dim=-1)

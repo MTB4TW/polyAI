@@ -73,7 +73,8 @@ class TurnSearchSeat:
                  reply=False, max_turns=None, fog_critic=None, reply_model="exact", writer=None, worlds=0,
                  max_replans=8, world_agg="mean", world_oracle=(), terminal="fixed", terminal_values=(100.0, -30.0),
                  replay_missing="skip", keep_argmax="never", replan_on="all", research_candidates=0,
-                 spend_candidates=0, temperature=1.0, belief=None):
+                 spend_candidates=0, temperature=1.0, belief=None, phase_budget=None, deviation_candidates=0,
+                 two_ply=False, extra_cycles=0):
         import torch
 
         self.snap, self.encoder, self.critic = snap, encoder, critic
@@ -116,6 +117,8 @@ class TurnSearchSeat:
         self.research_candidates, self.spend_candidates = int(research_candidates), int(spend_candidates)
         if self.research_candidates + self.spend_candidates >= self.k:
             raise ValueError("structured candidates must leave candidate 0 (the argmax) to the policy")
+        self.two_ply = bool(two_ply)
+        self.extra_cycles = int(extra_cycles)  # (our turn, reply) cycles after the first reply, before the score  # rank 7: score after our own next turn (argmax policy), not after the reply
         self.temperature = float(temperature)  # for the sampled candidates (k > 0): more varied turns
         self.max_replans = int(max_replans)
         self.world_recorder = None  # {"dir", "share", "rows"}: set by main() with --record-worlds
@@ -123,12 +126,25 @@ class TurnSearchSeat:
         # ORACLE ablation only: hidden components copied from the true state (`oracle_truth` is set by main)
         self.world_oracle = tuple(world_oracle or ())
         self.oracle_truth = None
+        # phase_budget: [(first turn, last turn or None, K, worlds)], by our turns ended; each budget gets its own
+        # batch (so later turns do not read the outputs of an opening-sized batch)
+        self.phase_budget = list(phase_budget or [])
+        self._rules_path, self._sims = rules_path, {}
+        # deviation_candidates: candidates 1..N play the argmax turn except at one decision (candidate j: decision
+        # j - 1), where they take the policy's second-ranked choice
+        self.deviation_candidates = int(deviation_candidates)
+        if self.phase_budget:
+            if self.deviation_candidates >= min(b[2] for b in self.phase_budget):
+                raise ValueError("deviation candidates must leave candidate 0 in every phase")
+        elif self.deviation_candidates >= self.k:
+            raise ValueError("deviation candidates must leave candidate 0 (the argmax) to the policy")
         self.sim = pe.make_batch(ef, size, games=self.k * max(1, self.worlds), rules=rules_path)
         # with worlds: forks finish in lockstep (one engine step for all, the reply model batched); needs the
         # champion reply model and a fog critic or none (tests switch it off)
         self.lockstep = bool(self.worlds) and bool(reply) and reply_model == "champion"
         if self.worlds:
             self.sim = CachedBatch(self.sim)
+            self._sims[(self.k, self.worlds)] = self.sim
         self.check_replay = bool(check_replay)
         self.reply = bool(reply)  # score after the opponent's reply (needs `self.opponent`, a ChampionSeat)
         self.max_turns = max_turns
@@ -179,7 +195,19 @@ class TurnSearchSeat:
         if self.worlds:
             from tools.world_sampler import OwnView
 
-            return self._move_worlds(OwnView(game))
+            t0 = time.perf_counter()
+            view = OwnView(game)
+            turn = view.turn()
+            game_turn = int(turn.scalars[list(turn.names["scalar_fields"]).index("turn")])
+            index = self._move_worlds(view)
+            # per game (play_game zeroes the counts after each game): our turns' wall time, total and slowest
+            ms = (time.perf_counter() - t0) * 1000.0
+            if game_turn != getattr(self, "_timed_turn", None):
+                self._timed_turn, self._turn_ms = game_turn, 0.0
+            self._turn_ms += ms
+            self.counts["turn_ms_total"] = self.counts.get("turn_ms_total", 0) + int(ms)
+            self.counts["turn_ms_max"] = max(self.counts.get("turn_ms_max", 0), int(self._turn_ms))
+            return index
         if not self.queue:
             self._plan(game)
         index, kind = self.queue.pop(0), self.queue_kinds.pop(0)
@@ -223,6 +251,8 @@ class TurnSearchSeat:
     def _candidate_seat(self, k):
         """The policy that plays candidate k: argmax for k == 0, sampled otherwise (the structured candidates
         open with a research or with training, then sample)."""
+        if 1 <= k <= self.deviation_candidates:
+            return pe.PolicySeat(self.encoder.copy(), self._deviate_act(k - 1))
         seat = pe.PolicySeat(self.encoder.copy(), self._act(k == 0))
         r0 = self.k - self.research_candidates
         s0 = r0 - self.spend_candidates
@@ -231,6 +261,23 @@ class TurnSearchSeat:
         if k >= s0:
             return StructuredSeat(seat, "spend", k - s0)
         return seat
+
+    def _deviate_act(self, at: int):
+        """argmax at every decision but decision `at` of the turn, where the second-ranked choice is taken."""
+        step = [0]
+
+        def act(vec, ids, valid, feats):
+            self.snap.deterministic = True
+            rank = 1 if step[0] == at and int(np.asarray(valid).sum()) > 1 else 0
+            step[0] += 1
+            self.snap.pick_rank = rank
+            try:
+                gid = self.snap.act(vec, ids, valid, feats)
+            finally:
+                self.snap.pick_rank = 0
+            self._last_enc = (np.array(vec, dtype=np.float32), np.array(ids), np.array(valid), np.array(feats), int(gid))
+            return gid
+        return act
 
     def _act(self, deterministic):
         def act(vec, ids, valid, feats):
@@ -282,7 +329,7 @@ class TurnSearchSeat:
         seat.memory = copy.deepcopy(opp.memory)
         return seat
 
-    def _play_reply(self, fork, me) -> float:
+    def _play_reply(self, fork, me, depth: int = 0) -> float:
         """Play the opponent's whole turn in the fork, then score from our side (+inf won, -inf lost)."""
         t0 = time.perf_counter()
         seat = self._reply_seat()
@@ -307,7 +354,84 @@ class TurnSearchSeat:
         self.counts["replied"] += 1
         if fork.status == pe.STATUS_ENDED:
             return math.inf if fork.winner() == me else -math.inf
+        if depth < self.extra_cycles and fork.playing() and fork.mover() == me \
+                and not (self.max_turns is not None and fork.turns_ended[me] >= self.max_turns):
+            # deeper lookahead (true-fork path): our whole next turn by the argmax policy, then another reply
+            self._play_our_next_turn(fork, me)
+            if fork.playing() and fork.mover() == me:
+                fork.play(pe.end_turn_index(fork.turn()))
+            if fork.status == pe.STATUS_ENDED:
+                return math.inf if fork.winner() == me else -math.inf
+            return self._play_reply(fork, me, depth + 1)
+        if self.two_ply:
+            self._play_our_next_turn(fork, me)
+            if fork.status == pe.STATUS_ENDED:
+                return math.inf if fork.winner() == me else -math.inf
         return self._score(fork)
+
+    def _next_turns_lockstep(self, forks, me):
+        """`_play_our_next_turn` for many forks at once: each step the policy runs once on every fork still in its
+        turn (SnapshotOpponent.act_batch), and the moves are played in one engine step. Same moves as one by one
+        (argmax), up to float rounding in the batched network."""
+        t0 = time.perf_counter()
+        live = [f for f in forks if not (self.max_turns is not None and f.turns_ended[me] >= self.max_turns)]
+        pending = {f.slot: None for f in live}  # the env's held-back village captures, as PolicySeat keeps them
+        for _ in range(ab.MAX_DECISIONS_PER_TURN):
+            pairs, need = [], []
+            for f in live:
+                turn = f.turn()
+                te = f.turns_ended[me]
+                if pending[f.slot] is not None:
+                    i = pe.deferred_capture_index(turn, te, pending[f.slot])
+                    if i is not None:
+                        pairs.append((f, i))
+                    continue  # (no capture left: the turn ends here)
+                tr = ab.translate(turn, te)
+                if not tr.legal:
+                    continue
+                enc = self.encoder.encode(tr.obs, tr.legal, te)
+                if not enc.valid.any():
+                    continue
+                need.append((f, turn, te, tr, enc))
+            if need:
+                gids = self.snap.act_batch([(e.vec, e.ids, e.valid, e.feats) for _, _, _, _, e in need])
+                for (f, turn, te, tr, enc), gid in zip(need, gids):
+                    index = int(tr.arena_index[int(enc.id_to_raw[int(gid)])])
+                    if pe.move_kind(turn, index) == "EndTurn":
+                        if enc.queued:
+                            pending[f.slot] = set(enc.queued)
+                            i = pe.deferred_capture_index(turn, te, pending[f.slot])
+                            if i is not None:
+                                pairs.append((f, i))
+                        continue
+                    pairs.append((f, index))
+            if not pairs:
+                break
+            self._step_forks(pairs)
+            live = [f for f, _ in pairs if f.playing() and f.mover() == me]
+        self.counts["two_ply"] = self.counts.get("two_ply", 0) + len(forks)
+        self.timing["two_ply"] = self.timing.get("two_ply", 0.0) + time.perf_counter() - t0
+
+    def _play_our_next_turn(self, fork, me):
+        """Two-ply scoring (rank 7): after the reply, the argmax policy plays our next turn up to its EndTurn (which
+        is not played), so the critic scores where our follow-up leaves us rather than the position after the
+        reply."""
+        if not (fork.playing() and fork.mover() == me):
+            return
+        if self.max_turns is not None and fork.turns_ended[me] >= self.max_turns:
+            return
+        t0 = time.perf_counter()
+        seat = pe.PolicySeat(self.encoder.copy(), self._act(True))
+        for _ in range(ab.MAX_DECISIONS_PER_TURN):
+            if not fork.playing() or fork.mover() != me:
+                break
+            turn = fork.turn()
+            index = seat.move(turn, fork.turns_ended[me])
+            if fork.kind(index) == "EndTurn":
+                break
+            fork.play(index)
+        self.counts["two_ply"] = self.counts.get("two_ply", 0) + 1
+        self.timing["two_ply"] = self.timing.get("two_ply", 0.0) + time.perf_counter() - t0
 
     UNIT_KINDS = frozenset({"Move", "Attack", "Capture", "Recover", "HealOthers", "Disband", "Promote", "Upgrade",
                             "Explode", "Boost", "Disembark", "Swarm", "ExamineRuins", "FreezeArea", "BreakIce",
@@ -465,8 +589,23 @@ class TurnSearchSeat:
         self.timing["replay"] += time.perf_counter() - t0
         return forks
 
+    def _use_budget(self, turns_ended: int):
+        """Set K and the number of worlds for this turn (--phase-budget), with that budget's own batch."""
+        for first, last, k, n in self.phase_budget:
+            if turns_ended >= first and (last is None or turns_ended <= last):
+                if (k, n) not in self._sims:
+                    # one batch at a time: an engine slot holds ~11 MB, so keeping the opening's batch next to
+                    # the later ones runs a 16 GB VM out of memory (the rank-2 test on polyai-search, 2026-12-03)
+                    self._sims.clear()
+                    self._sims[(k, n)] = CachedBatch(pe.make_batch(self.ef, self.size, games=k * n,
+                                                                   rules=self._rules_path))
+                self.k, self.worlds, self.sim = k, n, self._sims[(k, n)]
+                return
+
     def _plan_worlds(self, view):
         me = view.mover()
+        if self.phase_budget:
+            self._use_budget(int(view.turns_ended[me]))
         n = self.worlds
         truth = self.oracle_truth() if self.world_oracle else None
         worlds = [self.sampler.sample(view, self.memory, self.world_rng, truth, self.world_oracle) for _ in range(n)]
@@ -629,6 +768,23 @@ class TurnSearchSeat:
             if ending:
                 self._step_forks(ending)
             replied = self._replies_lockstep([f for f in used if f.playing() and f.mover() != me], me)
+            for _ in range(self.extra_cycles):  # deeper lookahead: our whole next turn (argmax), then another reply
+                nxt = [f for f in used if f.playing() and f.mover() == me
+                       and not (self.max_turns is not None and f.turns_ended[me] >= self.max_turns)]
+                if not nxt:
+                    break
+                self._next_turns_lockstep(nxt, me)
+                ending = [(f, pe.end_turn_index(f.turn())) for f in nxt if f.playing() and f.mover() == me]
+                if ending:
+                    self._step_forks(ending)
+                self._replies_lockstep([f for f in used if f.playing() and f.mover() != me], me)
+            if self.two_ply:  # rank 7: our next turn by the argmax policy in each world, then the score
+                nxt = [f for f in used if f.playing() and f.mover() == me]
+                if hasattr(self.snap, "act_batch") and not os.environ.get("POLYAI_TWOPLY_SEQUENTIAL"):
+                    self._next_turns_lockstep(nxt, me)
+                else:
+                    for f in nxt:
+                        self._play_our_next_turn(f, me)
         else:
             replied = set()
         values = {}
@@ -849,6 +1005,17 @@ class CachedBatch:
 # what replan_on="decisions" compares: units, cities and villages, territory, and our stars
 DECISION_PLANES = frozenset({"unit_kind", "unit_owner", "unit_health", "unit_moved", "unit_attacked", "unit_passenger",
                              "improvement", "improvement_level", "owner", "capital_of", "city_population", "scalars"})
+
+
+def parse_phase_budget(spec: str):
+    """ "0-7:64x8,8-12:32x4,13-:16x2" -> [(0, 7, 64, 8), (8, 12, 32, 4), (13, None, 16, 2)]."""
+    out = []
+    for part in [p for p in str(spec).split(",") if p.strip()]:
+        turns, _, budget = part.strip().partition(":")
+        a, _, b = turns.partition("-")
+        k, _, n = budget.partition("x")
+        out.append((int(a), int(b) if b else None, int(k), int(n)))
+    return out
 
 
 def _load_belief(path):
@@ -1083,6 +1250,8 @@ def search_label(args) -> str:
                      + (f", {args.spend_candidates} spend candidates" if getattr(args, "spend_candidates", 0) else "")
                      + (f", temperature {args.temperature}" if getattr(args, "temperature", 1.0) != 1.0 else "")
                      + (f", learned belief {args.belief}" if getattr(args, "belief", None) else "")
+                     + (f", phase budget {args.phase_budget}" if getattr(args, "phase_budget", "") else "")
+                     + (f", {args.deviation_candidates} deviation candidates" if getattr(args, "deviation_candidates", 0) else "")
                      + "".join(f", {k}={getattr(args, k)}" for k, d in (("terminal", "fixed"), ("replay_missing", "skip"),
                                                                        ("keep_argmax", "never"), ("replan_on", "all"))
                                if getattr(args, k, d) != d))
@@ -1154,6 +1323,15 @@ def main(argv=None):
     p.add_argument("--belief", type=Path, default=None,
                    help="with --worlds: a learned belief model (tools/belief_model.load_belief) for the sampler's "
                         "hidden units, cities and capital")
+    p.add_argument("--phase-budget", default="",
+                   help='with --worlds: K and worlds by our turn, e.g. "0-7:64x8,8-12:32x4,13-:16x2" (overrides --k, '
+                        "--worlds on the turns it covers)")
+    p.add_argument("--deviation-candidates", type=int, default=0,
+                   help="candidates 1..N: the argmax turn with the second-ranked choice at decision N-1")
+    p.add_argument("--two-ply", action="store_true",
+                   help="with --reply: after the reply, the argmax policy plays our next turn and the critic scores that")
+    p.add_argument("--extra-cycles", type=int, default=0,
+                   help="after the reply, N more (our argmax turn, reply) cycles before the score")
     p.add_argument("--world-agg", default="mean",
                    help="with --worlds: mean, min, quantile:Q or meanstd:C over the worlds' scores")
     p.add_argument("--world-oracle", default="",
@@ -1196,7 +1374,10 @@ def main(argv=None):
                              replay_missing=args.replay_missing, keep_argmax=args.keep_argmax,
                              replan_on=args.replan_on, research_candidates=args.research_candidates,
                              spend_candidates=args.spend_candidates, temperature=args.temperature,
-                             belief=_load_belief(args.belief) if args.belief else None)
+                             belief=_load_belief(args.belief) if args.belief else None,
+                             phase_budget=parse_phase_budget(args.phase_budget),
+                             deviation_candidates=args.deviation_candidates, two_ply=args.two_ply,
+                             extra_cycles=args.extra_cycles)
     if args.no_lockstep:
         learner.lockstep = False
     if args.record_worlds is not None:
@@ -1212,7 +1393,8 @@ def main(argv=None):
     out_dir = args.output_root / eval_id
     out_dir.mkdir(parents=True, exist_ok=False)
     config = {"schema_version": ev.SCHEMA_VERSION,
-              "label": search_label(args),
+              "label": search_label(args) + ("; two-ply scoring: after the reply our next turn is played by the argmax policy" if args.two_ply else "")
+              + (f"; {args.extra_cycles} extra (our turn, reply) cycles before the score" if args.extra_cycles else ""),
               "engine": "polybots", "search": {"kind": "best_of_k_turns", "k": args.k,
                                                "score": ("fog critic" if args.fog_critic else "phi + privileged critic")
                                                + (" after the opponent's reply" if args.reply else ""),
@@ -1227,6 +1409,9 @@ def main(argv=None):
                                                "spend_candidates": args.spend_candidates,
                                                "temperature": args.temperature,
                                                "belief": str(args.belief) if args.belief else None,
+                                               "phase_budget": args.phase_budget or None,
+                                               "deviation_candidates": args.deviation_candidates,
+                                               "two_ply": args.two_ply, "extra_cycles": args.extra_cycles,
                                                "world_oracle": args.world_oracle or None,
                                                "max_replans": args.max_replans if args.worlds else None,
                                                "oracle": (not args.worlds) or bool(args.world_oracle)},
