@@ -1,0 +1,26 @@
+{
+  "schema_version": "polybots_eval_v1",
+  "label": "polybots diagnostic (not canonical); search on 4 sampled worlds per turn: the forks are worlds built from our own view (tools/world_sampler.py), never the true state, critic of our view, replies by a generic argmax champion, 12 tactical candidates in duplicate slots, terminal=critic, replay_missing=stop, replan_on=decisions; score: the champion's value of our view (mix, range (-1.0, 1.0) -> loss..win); two-ply scoring: after the reply our next turn is played by the argmax policy",
+  "by_opponent": {
+    "champion_polybots": {
+      "games": 95,
+      "win_rate": 0.18947368421052632,
+      "loss_rate": 0.7052631578947368,
+      "timeout_rate": 0.10526315789473684,
+      "stopped_rate": 0.0,
+      "mean_decisions": 319.9789473684211,
+      "mean_learner_turns": 14.852631578947369,
+      "win_rate_seat1": 0.1568627450980392,
+      "win_rate_seat2": 0.22727272727272727
+    }
+  },
+  "games": 95,
+  "timing_seconds": {
+    "replay": 542.0,
+    "reply": 1348.2,
+    "rollout": 4611.4,
+    "score": 183.3,
+    "two_ply": 2617.7
+  },
+  "note": "diagnostic (not canonical); merged shards; stopped shards (finished games kept): ['h1t12_s17', 'h1t12_s29', 'h1t12_s41', 'h1t12_s45', 'h1t12_s5', 'h1t12_s53', 'h1t12_s57', 'h1t12_s61', 'h1t12_s69', 'h1t12_s9']"
+}

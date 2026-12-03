@@ -120,6 +120,29 @@ polybots evaluation yet. Paired by game (same seed, seat and opponent); ± is on
 | 2026-11-15 | combat_v2b_s1_pcritic_warm_2m | 2M | 1, 2 (3 pending) | Devin (Claude agent) | `outputs/evaluations/20261115_combat_v2b_s1_pcritic_warm_2m_seed{1,2}_combat_eval_validation_canonical` | 84.3% (80.0 [74.7, 85.0], 88.5 [84.0, 92.5]) | 3.5% | 12.3% | 84.3% (81.0, 87.7) | Warm start from v2b seed 1 with `--privileged-critic --critic-warmup-steps 150000 --learning-rate 1e-4 --target-kl 0.015 --ent-coef 0.005`. Paired vs v2b seed 1: win −4.5 [−10.5, +1.3] and +4.0 [−1.3, +9.3] points, so no measurable change; the warm start keeps the policy near its source. Seed 3 trained (job 1986036) but its evaluation (job 1987832) had not run when this was recorded. Commit `11bcd1c`, W&B `ewyc9la3`, `ywdiu3qi` (seed 3 `4cll3jee`). |
 | 2026-11-14 | combat_cap_all_v2b_2m | 2M | 1, 2, 3 | Devin | `outputs/evaluations/20261114_combat_cap_all_v2b_2m_seed{1,2,3}_combat_eval_validation_canonical` | **76.1%** (84.5 [79.5, 89.3], 73.5 [67.7, 79.2], 70.2 [64.3, 75.7]) | 5.3% | 18.7% | 48.7% (65.3, 40.0, 40.8) | 2.15 rules, `spatial_resnet_composed`, `cluster/combat_cap_all_v2.env` (win 60, loss −15, timeout −10, early win 60, rider potential). First canonical combat result; no earlier checkpoint exists to pair against (Kevin's cap_all checkpoints are not shared; the 2.15 cap_all runs saved none). Paired vs `random_legal` (0.3%): +84.2, +73.2, +69.8 points, no map worse. Training-game diagnostic (last 500 games, final 250k steps): 60.2 / 37.0 / 37.2% win. W&B `eeocxup2`, `97zognmo`, `5m7758zh`. |
 
+### 2026-12-03: H1 tactical candidates from exact attack previews (diagnostic)
+
+Search agent f3 (B0 + 4 sampled worlds, champion replies, fog/champion score, two-ply) with health-aware tactics
+from the engine's attack previews (`tools/search_polybots.py` TacticalSeat, branch `claude/h1-tactical`). DEV seeds
+1-100 both seats vs `champion_polybots` (argmax), untimed, traced (`mission_health_diag` d1dc376), paired game by game
+with the evaluator's f3 baseline at 1b4651d (`polybots_diag_mission_h0_f3base_dev_1_100_20261203` on
+`claude/mission-eval-76a9dd`, 25.0%; N=0 reproduces its traces line for line). ± is one SE. Ran by Devin (Claude agent).
+**Diagnostics, not canonical.**
+
+| Arm | Commit | Games | Win | Paired vs f3 | Notes | Evaluation |
+|---|---|---:|---:|---|---|---|
+| TK kill_only (`--tactical-all kill_only`) | acb1632 | 200 | 29.5% | **+4.5 ± 3.8** (33 / 24) | every candidate takes a kill its attacker survives as soon as one is legal; kill opportunities taken 82% -> 99%, our kills +0.6 ± 0.3, theirs -1.0 ± 0.9, kill ratio 0.38 -> 0.43, losing-trade rate unchanged 0.38; +20 at 44 games regressed | `outputs/evaluations/polybots_diag_h1_tk_kill_only_vs_champion_dev_20261203` |
+| TK kill_soften_only | acb1632 | 200 | 28.0% | +3.0 ± 3.7 (30 / 24) | as kill_only, plus soften-then-kill | `outputs/evaluations/polybots_diag_h1_tk_kill_soften_only_vs_champion_dev_20261203` |
+| T6 (`--tactical-candidates 6`, duplicate slots) | 10b5422 | 97 | 21.6% | -2.1 ± 3.3 | tactical candidates chosen in ~2% of plans; killed at the 50-game rule | `outputs/evaluations/polybots_diag_h1_t6_dup6_vs_champion_dev_20261203` |
+| T12 (6 argmax + 6 sampled bases) | 10b5422 | 95 | 18.9% | -4.2 ± 5.4 | killed | `outputs/evaluations/polybots_diag_h1_t12_dup12_vs_champion_dev_20261203` |
+| TA kill_soften (masking in every candidate) | 944c6ce | 73 | 15.1% | -8.2 ± 5.4 | masking losing/suicidal attacks makes B0 passive: attacks 21 -> 7 per game, our kills halved; killed | `outputs/evaluations/polybots_diag_h1_ta_kill_soften_vs_champion_dev_20261203` |
+| TA filter (mask only) | 944c6ce | 70 | 12.9% | -10.0 ± 5.4 | losing-trade rate 0.39 -> 0.05 but army at t8 -6; killed | `outputs/evaluations/polybots_diag_h1_ta_filter_vs_champion_dev_20261203` |
+
+Fairness: previews are read only in the sampled worlds (health = the view's tens, which are exact: engine health is
+always whole points); with `--tactical-all` the real game's unplanned moves use the plain policy (82c7068);
+`tools/tests/test_tactical_fair.py`. T6/T12/TA shards were stopped at the kill rule: finished games kept
+(`stopped_shards` in config.json).
+
 ### 2026-12-02: turn search on sampled worlds, with no hidden information (diagnostic)
 
 Run by Devin (Claude agent) on Devin's Mac (CPU, 6 processes), on the `oumaji_s1` final checkpoint
