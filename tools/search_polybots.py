@@ -118,7 +118,7 @@ class TurnSearchSeat:
         if self.research_candidates + self.spend_candidates >= self.k:
             raise ValueError("structured candidates must leave candidate 0 (the argmax) to the policy")
         self.two_ply = bool(two_ply)
-        self.extra_cycles = int(extra_cycles)  # true-fork path only: (our turn, reply) cycles after the first reply  # rank 7: score after our own next turn (argmax policy), not after the reply
+        self.extra_cycles = int(extra_cycles)  # (our turn, reply) cycles after the first reply, before the score  # rank 7: score after our own next turn (argmax policy), not after the reply
         self.temperature = float(temperature)  # for the sampled candidates (k > 0): more varied turns
         self.max_replans = int(max_replans)
         self.world_agg = parse_world_agg(world_agg)
@@ -767,6 +767,16 @@ class TurnSearchSeat:
             if ending:
                 self._step_forks(ending)
             replied = self._replies_lockstep([f for f in used if f.playing() and f.mover() != me], me)
+            for _ in range(self.extra_cycles):  # deeper lookahead: our whole next turn (argmax), then another reply
+                nxt = [f for f in used if f.playing() and f.mover() == me
+                       and not (self.max_turns is not None and f.turns_ended[me] >= self.max_turns)]
+                if not nxt:
+                    break
+                self._next_turns_lockstep(nxt, me)
+                ending = [(f, pe.end_turn_index(f.turn())) for f in nxt if f.playing() and f.mover() == me]
+                if ending:
+                    self._step_forks(ending)
+                self._replies_lockstep([f for f in used if f.playing() and f.mover() != me], me)
             if self.two_ply:  # rank 7: our next turn by the argmax policy in each world, then the score
                 nxt = [f for f in used if f.playing() and f.mover() == me]
                 if hasattr(self.snap, "act_batch") and not os.environ.get("POLYAI_TWOPLY_SEQUENTIAL"):
@@ -1271,7 +1281,7 @@ def main(argv=None):
     p.add_argument("--two-ply", action="store_true",
                    help="with --reply: after the reply, the argmax policy plays our next turn and the critic scores that")
     p.add_argument("--extra-cycles", type=int, default=0,
-                   help="true forks only: after the reply, N more (our argmax turn, reply) cycles before the score")
+                   help="after the reply, N more (our argmax turn, reply) cycles before the score")
     p.add_argument("--world-agg", default="mean",
                    help="with --worlds: mean, min, quantile:Q or meanstd:C over the worlds' scores")
     p.add_argument("--world-oracle", default="",
