@@ -38,9 +38,9 @@ from tools.kevinz_bot import champion as ch  # noqa: E402
 class _Recorded:
     """A candidate's seat that remembers the moves it played (to tell which candidate the search chose)."""
 
-    def __init__(self, move, plans: list, champion: bool):
+    def __init__(self, move, plans: list, label: str):
         self._move, self.descs = move, []
-        plans.append((champion, self.descs))
+        plans.append((label, self.descs))
 
     def move(self, turn, turns_ended):
         index = self._move(turn, turns_ended)
@@ -48,8 +48,66 @@ class _Recorded:
         return index
 
 
+# --macro-candidates N: the last N candidates (before the --champion-k ones) cycle through these sources
+MACRO_SOURCES = ("research:0", "champion", "spend", "strike", "research:1", "temperature", "champion_sample",
+                 "research:2", "research:3", "temperature")
+STRIKE_REACH = 6  # a capital strike is tried when one of our units is this close to the enemy capital (Chebyshev)
+
+
+def _cheb(a: int, b: int, size: int) -> int:
+    return max(abs(a % size - b % size), abs(a // size - b // size))
+
+
+class CapitalStrikeSeat:
+    """A turn that drives at the enemy capital of the world it plays in (the world's capital: from our view plus the
+    sampler's guess, never the real game): capture it if a move offers that, else attack next to it, else move the
+    unit that gets closest to it (units within STRIKE_REACH); when none applies, the fallback policy plays the rest."""
+
+    def __init__(self, fallback, fork, me: int):
+        self.fallback, self.fork, self.me = fallback, fork, int(me)
+        self.done = False
+
+    def _capital(self):
+        from tools import world_sampler as ws
+
+        p = ws.planes(self.fork.other_turn())  # the world's enemy view (sampled world: fair); flat, as move tiles
+        cap = np.flatnonzero(p["capital_of"] == 3 - self.me)
+        return int(cap[0]) if len(cap) else None
+
+    def move(self, turn, turns_ended):
+        if not self.done:
+            i = self._strike(turn)
+            if i is not None:
+                return i
+            self.done = True
+        return self.fallback.move(turn, turns_ended)
+
+    def _strike(self, turn):
+        cap = self._capital()
+        if cap is None:
+            return None
+        size = int(turn.size)
+        moves = np.asarray(turn.moves)
+        kinds = sp.pe.move_kinds(turn)
+        best, key = None, None
+        for i, (kind, row) in enumerate(zip(kinds, moves)):
+            s, t = int(row[1]), int(row[2])
+            if kind == "Capture" and cap in (s, t):
+                return i
+            if kind == "Attack" and t >= 0 and _cheb(t, cap, size) <= 1:
+                k = (0, _cheb(t, cap, size))
+            elif kind == "Move" and s >= 0 and t >= 0 and _cheb(s, cap, size) <= STRIKE_REACH \
+                    and _cheb(t, cap, size) < _cheb(s, cap, size):
+                k = (1, _cheb(t, cap, size), _cheb(s, cap, size))
+            else:
+                continue
+            if key is None or k < key:
+                best, key = i, k
+        return best
+
+
 def make_class(champion_k: int, value_mode: str = "off", value_range=(-1.0, 1.0), belief=None,
-               belief_parts=("units", "capital")):
+               belief_parts=("units", "capital"), macro: int = 0, macro_temperature: float = 2.0):
     base = sp.TurnSearchSeat
     lo, hi = (float(x) for x in value_range)
 
@@ -64,12 +122,16 @@ def make_class(champion_k: int, value_mode: str = "off", value_range=(-1.0, 1.0)
                 rules_path = a[7] if len(a) > 7 else kw.get("rules_path")
                 self.sampler = belief_sampler_class()(self.ef, self.size, rules_path, Belief(belief), belief_parts)
             self.champion_k = min(int(champion_k), self.k - 1)  # candidate 0 stays our argmax
+            self.macro = min(int(macro), self.k - 1 - self.champion_k)
             params = ch.load_params()
             self.ch_argmax = ch.ChampionPolicy(params)
             self.ch_sample = ch.ChampionPolicy(params, sample=True)
             self.ch_memory = ch.Memory()
             self._forks = None
-            self.counts.update({"champion_candidates": 0, "chose_champion": 0, "chose_champion_only": 0})
+            self.counts.update({"champion_candidates": 0, "chose_champion": 0, "chose_champion_only": 0,
+                                "macro_candidates": 0, "chose_macro_only": 0})
+            for src in set(MACRO_SOURCES):
+                self.counts[f"macro_chose_{src.split(':')[0]}"] = 0
             self._plans = []
             self.value_mode = value_mode
             self.ch_net = self.ch_argmax.net
@@ -92,15 +154,52 @@ def make_class(champion_k: int, value_mode: str = "off", value_range=(-1.0, 1.0)
         def _candidate_seat(self, k):
             if self._forks is None:  # outside a plan (unplanned moves): our argmax
                 return super()._candidate_seat(k)
+            m0 = self.k - self.champion_k - self.macro
+            if self.macro and m0 <= k < self.k - self.champion_k:
+                return self._macro_seat(k, MACRO_SOURCES[(k - m0) % len(MACRO_SOURCES)])
             if not self._is_champion(k):
-                return _Recorded(super()._candidate_seat(k).move, self._plans, False)
+                return _Recorded(super()._candidate_seat(k).move, self._plans, "policy")
             self.counts["champion_candidates"] += 1
             policy = self.ch_argmax if k == self.k - self.champion_k else self.ch_sample
             seat = ch.ChampionSeat(policy)
             seat.memory = copy.deepcopy(self.ch_memory)
             fork = self._forks[k * self.worlds + k % self.worlds]
             return _Recorded(lambda turn, te: seat.move(turn, fork.other_turn(), ch.progression_row(fork),
-                                                        ch._output_row(fork, "city_work")), self._plans, True)
+                                                        ch._output_row(fork, "city_work")), self._plans, "champion")
+
+        def _argmax_seat(self):
+            return sp.pe.PolicySeat(self.encoder.copy(), self._act(True))
+
+        def _temperature_act(self, temperature):
+            def act(vec, ids, valid, feats):
+                self.snap.deterministic, self.snap.temperature = False, float(temperature)
+                try:
+                    return self.snap.act(vec, ids, valid, feats)
+                finally:
+                    self.snap.temperature = 1.0
+            return act
+
+        def _macro_seat(self, k, src):
+            """Candidate k from a macro source: research-then-argmax (one per affordable tech, cheapest first),
+            all-in unit production then argmax, a capital strike, the champion playing our tribe, or our policy at
+            a higher temperature."""
+            self.counts["macro_candidates"] += 1
+            fork = self._forks[k * self.worlds + k % self.worlds]
+            name, _, j = src.partition(":")
+            if name == "research":
+                seat = sp.StructuredSeat(self._argmax_seat(), "research", int(j))
+            elif name == "spend":
+                seat = sp.StructuredSeat(self._argmax_seat(), "spend", 0)
+            elif name == "strike":
+                seat = CapitalStrikeSeat(self._argmax_seat(), fork, self._me)
+            elif name == "temperature":
+                seat = sp.pe.PolicySeat(self.encoder.copy(), self._temperature_act(macro_temperature))
+            else:  # champion, champion_sample
+                cs = ch.ChampionSeat(self.ch_argmax if name == "champion" else self.ch_sample)
+                cs.memory = copy.deepcopy(self.ch_memory)
+                return _Recorded(lambda turn, te: cs.move(turn, fork.other_turn(), ch.progression_row(fork),
+                                                          ch._output_row(fork, "city_work")), self._plans, name)
+            return _Recorded(seat.move, self._plans, name)
 
         def _champion_values(self, forks):
             """The champion's value of each fork for us, from the view of the seat to move there (negated when
@@ -140,10 +239,16 @@ def make_class(champion_k: int, value_mode: str = "off", value_range=(-1.0, 1.0)
             super()._plan_worlds(view)
             self._forks = None
             chosen = tuple(self.queue)
-            ours = any(tuple(d) == chosen for c, d in self._plans if c is False)
-            theirs = any(tuple(d) == chosen for c, d in self._plans if c is True)
+            labels = {c for c, d in self._plans if tuple(d) == chosen}
+            ours = "policy" in labels
+            theirs = bool(labels & {"champion", "champion_sample"})
             self.counts["chose_champion"] += int(theirs)
             self.counts["chose_champion_only"] += int(theirs and not ours)
+            if not ours and labels:
+                macro_labels = {c for c in labels if c.split(":")[0] in {m.split(":")[0] for m in MACRO_SOURCES}}
+                self.counts["chose_macro_only"] += int(self.macro > 0 and bool(macro_labels))
+                for c in macro_labels:  # a turn several sources proposed counts for each
+                    self.counts[f"macro_chose_{c.split(':')[0]}"] += 1
 
         def _move_worlds(self, view):
             turn = view.turn()
@@ -172,18 +277,23 @@ def main(argv=None):
     value_range = tuple(float(x) for x in pop("--champion-value-range", "-1,1").split(","))
     # --belief PATH goes to search_polybots' own hook (world_sampler's belief: capital, cities, units) unless
     # --belief-impl subclass asks for this file's BeliefSampler (capital and units only; the first H6 runs)
+    macro = pop("--macro-candidates", 0, int)
+    macro_temperature = pop("--macro-temperature", 2.0, float)
     belief_impl = pop("--belief-impl", "native")
     belief = pop("--belief", None) if belief_impl == "subclass" else None
     belief_parts = tuple(pop("--belief-parts", "units,capital").split(","))
     if value_mode not in ("off", "only", "mix"):
         raise SystemExit("--champion-value off | only | mix")
-    if champion_k > 0 or value_mode != "off" or belief:
-        sp.TurnSearchSeat = make_class(champion_k, value_mode, value_range, belief, belief_parts)
+    if champion_k > 0 or value_mode != "off" or belief or macro:
+        sp.TurnSearchSeat = make_class(champion_k, value_mode, value_range, belief, belief_parts, macro,
+                                       macro_temperature)
         label = sp.search_label
         extra = ([f"{champion_k} of K candidates from the champion playing our tribe"] if champion_k else []) + (
             [f"score: the champion's value of our view ({value_mode}, range {value_range} -> loss..win)"]
             if value_mode != "off" else []) + (
-            [f"sampled worlds from the learned belief {belief} ({','.join(belief_parts)})"] if belief else [])
+            [f"sampled worlds from the learned belief {belief} ({','.join(belief_parts)})"] if belief else []) + (
+            [f"{macro} macro candidates ({', '.join(MACRO_SOURCES[:macro])}; temperature {macro_temperature})"]
+            if macro else [])
 
         def search_label(args):  # say so in every output folder's label
             return "; ".join([label(args)] + extra)
