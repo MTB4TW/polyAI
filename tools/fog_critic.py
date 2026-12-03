@@ -109,6 +109,27 @@ class RecordingSeat:
 MC_WIN, MC_OTHER = 90.0, -25.0  # the critic's own scale: last turn of won games ~80, of lost or timed-out ones ~-23
 
 
+# B0's training reward (cluster/cloud/train.sh recipe; mission/audit.md): outcome, early win, potential paid out at the
+# end with terminal_potential, a per-turn penalty, gamma 0.99 per turn. Per-step events are not stored, so not included.
+REALIZED = {"win": 60.0, "loss": -15.0, "timeout": -10.0, "early_win": 60.0, "terminal_potential": 0.5,
+            "turn_penalty": 0.25, "gamma": 0.99, "max_turns": 20}
+
+
+def realized_return(d) -> np.ndarray:
+    """The return the game actually realised from each recorded position, on the critic's scale (phi + V):
+    gamma^(T-t) x (outcome + early win + terminal_potential x phi(last)) + (1 - gamma^(T-t)) x phi(t) - penalty x (T-t),
+    with T the game's last turn and phi(last) the potential at the last recorded turn start. Needs the 'phi' field."""
+    w = REALIZED
+    t = d["turns"].astype(np.float64)
+    T = float(t.max()) + 1.0
+    o = str(d["outcome"])
+    phi = d["phi"].astype(np.float64)
+    term = w.get(o, 0.0) + (w["early_win"] * max(0.0, 1.0 - T / w["max_turns"]) if o == "win" else 0.0)
+    term += w["terminal_potential"] * float(phi[-1])
+    g = w["gamma"] ** (T - t)
+    return (g * term + (1.0 - g) * phi - w["turn_penalty"] * (T - t)).astype(np.float32)
+
+
 def targets(d, kind: str, mix: float) -> np.ndarray:
     """Training target of one game file. shaped: phi + V_privileged (the original). mc: the game's outcome on the
     critic's scale (win MC_WIN, loss or timeout MC_OTHER: the benchmark counts a timeout as not a win). mix: mix * mc
@@ -116,6 +137,9 @@ def targets(d, kind: str, mix: float) -> np.ndarray:
     shaped = d["target"].astype(np.float32)
     if kind == "shaped":
         return shaped
+    if kind in ("realized", "realized_mix"):
+        real = realized_return(d)
+        return real if kind == "realized" else (mix * real + (1.0 - mix) * shaped).astype(np.float32)
     mc = np.full_like(shaped, MC_WIN if str(d["outcome"]) == "win" else MC_OTHER)
     if kind == "mc":
         return mc
@@ -183,6 +207,8 @@ def fit(args):
         obs, target, wins = [], [], []
         for f in names:
             with np.load(f) as d:
+                if args.target.startswith("realized") and "phi" not in d:
+                    continue  # collected before phi was stored
                 obs.append(d["obs"])
                 target.append(targets(d, args.target, args.mix))
                 wins.append(np.full(len(d["target"]), str(d["outcome"]) == "win"))
@@ -279,7 +305,9 @@ def main(argv=None):
     f.add_argument("--val-share", type=float, default=0.1)
     f.add_argument("--fresh", action="store_true", help="start from random weights, not the privileged critic's")
     f.add_argument("--device", default="cpu")
-    f.add_argument("--target", choices=["shaped", "mc", "mix"], default="shaped")
+    f.add_argument("--target", choices=["shaped", "mc", "mix", "realized", "realized_mix"], default="shaped",
+                   help="realized: the return each game actually realised (needs data with 'phi'); realized_mix: "
+                        "--mix x realized + (1 - --mix) x shaped")
     f.add_argument("--mix", type=float, default=0.5, help="with --target mix: weight of the Monte-Carlo target")
     f.add_argument("--data-filter", default="", help="only files whose path contains this text")
     f.add_argument("--seed", type=int, default=0)
