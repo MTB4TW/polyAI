@@ -227,6 +227,8 @@ def fit(args):
     _, _, _, _, critic, _, obs_dim = setup(model)  # warm start: the privileged critic's weights and return statistics
     if x_tr.shape[1] != obs_dim:
         raise SystemExit(f"positions have {x_tr.shape[1]} features, the checkpoint's observation {obs_dim}")
+    if args.init is not None:  # warm start from a fog critic instead (same network and input)
+        critic.load_state_dict(torch.load(args.init, map_location="cpu"))
     if args.fresh:
         from py_rl.cleanrl.cleanrl.privileged_critic import PrivilegedCritic
 
@@ -252,11 +254,13 @@ def fit(args):
             row["win_auc"] = round(float((rank[pos].mean() - (pos.sum() - 1) / 2) / (~pos).sum()), 4)
         return row
 
-    if args.target != "shaped" and not args.fresh:  # new target scale: refit the output statistics to it
+    # new target scale: refit the output statistics to it (not with --init: start from the fog critic's exact outputs)
+    if args.target != "shaped" and not args.fresh and args.init is None:
         critic.return_mean.fill_(float(y_tr.mean()))
         critic.return_sq_mean.fill_(float((y_tr.astype(np.float64) ** 2).mean()))
     log = {"privileged_critic": privileged_critic_path(str(model)), "train_positions": int(len(y_tr)),
            "target": args.target, "mix": args.mix, "data": str(args.data),
+           "init": str(args.init) if args.init else None,
            "held_out_positions": int(len(y_va)), "held_out_games": int(n_val), "target_std": float(y_tr.std()),
            "epochs": []}
     print("start: held out", evaluate(x_va, y_va), flush=True)
@@ -304,6 +308,7 @@ def main(argv=None):
     f.add_argument("--lr", type=float, default=3e-4)
     f.add_argument("--val-share", type=float, default=0.1)
     f.add_argument("--fresh", action="store_true", help="start from random weights, not the privileged critic's")
+    f.add_argument("--init", type=Path, default=None, help="warm start from this fog critic (e.g. the original one)")
     f.add_argument("--device", default="cpu")
     f.add_argument("--target", choices=["shaped", "mc", "mix", "realized", "realized_mix"], default="shaped",
                    help="realized: the return each game actually realised (needs data with 'phi'); realized_mix: "
