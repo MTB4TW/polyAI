@@ -1,0 +1,18 @@
+{
+  "by_opponent": {
+    "champion_polybots": {
+      "games": 100,
+      "loss_rate": 0.53,
+      "mean_decisions": 316.92,
+      "mean_learner_turns": 14.8,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.21,
+      "win_rate": 0.26,
+      "win_rate_seat1": 0.22,
+      "win_rate_seat2": 0.3
+    }
+  },
+  "games": 100,
+  "label": "polybots diagnostic (not canonical); search on 4 sampled worlds per turn: the forks are worlds built from our own view (tools/world_sampler.py), never the true state, critic of our view, replies by a generic argmax champion, terminal=critic, replay_missing=stop, replan_on=decisions; score: the champion's value of our view (mix, range (-1.0, 1.0) -> loss..win); two-ply scoring: after the reply our next turn is played by the argmax policy",
+  "schema_version": "polybots_eval_v1"
+}
