@@ -372,15 +372,40 @@ def install_hooks(ev, sp, pe, out_dir: Path):
         # the batch (and K, worlds) may change inside (--phase-budget): read them when the first fork plays
         orig_world_forks = self._world_forks
 
+        patched = []
+
         def world_forks(v, worlds):
             forks = orig_world_forks(v, worlds)
-            cand["sim"], cand["n"] = self.sim, self.worlds
+            sim = self.sim
+            cand["sim"], cand["n"] = sim, self.worlds
+            # a slot re-imported later in the plan (H1's tactical candidates replay a duplicate's slot) starts
+            # that candidate's turn again: its earlier kills are superseded
+            orig_import = getattr(sim, "import_state")
+
+            def import_state(slot, state):
+                n = cand["n"]
+                k, w = divmod(int(slot), n)
+                if w == k % n:
+                    cand["att"].pop(k, None)
+                    cand["kill"].pop(k, None)
+                    cand["ended"].discard(int(slot))
+                return orig_import(slot, state)
+            try:
+                sim.import_state = import_state
+                patched.append(sim)
+            except (AttributeError, TypeError):
+                pass  # an engine batch without instance attributes: no re-imports to follow
             return forks
         self._world_forks = world_forks
         try:
             return _orig_plan_worlds(self, view)
         finally:
             del self._world_forks
+            for sim in patched:
+                try:
+                    del sim.import_state
+                except AttributeError:
+                    pass
             cand["on"] = False
 
     sp.TurnSearchSeat._plan_worlds = plan_worlds
