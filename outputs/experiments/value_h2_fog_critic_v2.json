@@ -1,0 +1,428 @@
+{
+  "experiment": "value_h2_fog_critic_v2",
+  "owner": "value (Devin's agent)",
+  "date": "2026-12-03",
+  "label": "polybots diagnostic (not canonical); fits only, weights on polyai-value/x4:~/h2/critics and the Mac scratchpad, not in git",
+  "data": "tools/fog_critic.py collect, B0 (oumaji_s1 6832896) vs champion_polybots, champion_polybots:sample, rush; data seeds 30000-30499 x seats 1,2 (3000 games, 119787 positions); held out 300 whole games",
+  "v1": "fog_critic_oumaji_s1.pt (W&B fog_critic_oumaji_s1:v0)",
+  "fits": {
+    "fog_critic_ctrl_realmix": {
+      "what": "control with --target realized_mix: --init v1, no health",
+      "train_positions": 107785,
+      "target": "realized_mix",
+      "mix": 0.5,
+      "data": "data seeds 30000-30499 (see above)",
+      "init": "v1 fog_critic_oumaji_s1.pt",
+      "held_out_positions": 12002,
+      "held_out_games": 300,
+      "target_std": 40.26022720336914,
+      "epochs": [
+        {
+          "epoch": 1,
+          "train_loss": 0.1108,
+          "held_out": {
+            "mse": 276.772,
+            "r2": 0.8303,
+            "win_auc": 0.9384
+          }
+        },
+        {
+          "epoch": 2,
+          "train_loss": 0.0793,
+          "held_out": {
+            "mse": 298.398,
+            "r2": 0.817,
+            "win_auc": 0.9361
+          }
+        },
+        {
+          "epoch": 3,
+          "train_loss": 0.0633,
+          "held_out": {
+            "mse": 316.067,
+            "r2": 0.8062,
+            "win_auc": 0.9338
+          }
+        },
+        {
+          "epoch": 4,
+          "train_loss": 0.0533,
+          "held_out": {
+            "mse": 293.77,
+            "r2": 0.8198,
+            "win_auc": 0.9372
+          }
+        },
+        {
+          "epoch": 5,
+          "train_loss": 0.0464,
+          "held_out": {
+            "mse": 299.457,
+            "r2": 0.8164,
+            "win_auc": 0.9327
+          }
+        },
+        {
+          "epoch": 6,
+          "train_loss": 0.0404,
+          "held_out": {
+            "mse": 304.748,
+            "r2": 0.8131,
+            "win_auc": 0.9359
+          }
+        }
+      ],
+      "train": {
+        "mse": 52.133,
+        "r2": 0.9173
+      }
+    },
+    "fog_critic_v1ft_ctrl": {
+      "what": "control: --init v1, no health (shaped)",
+      "train_positions": 107785,
+      "target": "shaped",
+      "mix": 0.5,
+      "data": "data seeds 30000-30499 (see above)",
+      "init": "v1 fog_critic_oumaji_s1.pt",
+      "held_out_positions": 12002,
+      "held_out_games": 300,
+      "target_std": 41.926876068115234,
+      "epochs": [
+        {
+          "epoch": 1,
+          "train_loss": 0.0277,
+          "held_out": {
+            "mse": 71.973,
+            "r2": 0.9588,
+            "win_auc": 0.8999
+          }
+        },
+        {
+          "epoch": 2,
+          "train_loss": 0.0186,
+          "held_out": {
+            "mse": 69.436,
+            "r2": 0.9602,
+            "win_auc": 0.9037
+          }
+        },
+        {
+          "epoch": 3,
+          "train_loss": 0.0143,
+          "held_out": {
+            "mse": 67.2,
+            "r2": 0.9615,
+            "win_auc": 0.9016
+          }
+        },
+        {
+          "epoch": 4,
+          "train_loss": 0.0118,
+          "held_out": {
+            "mse": 67.477,
+            "r2": 0.9613,
+            "win_auc": 0.9033
+          }
+        },
+        {
+          "epoch": 5,
+          "train_loss": 0.0101,
+          "held_out": {
+            "mse": 67.945,
+            "r2": 0.9611,
+            "win_auc": 0.9051
+          }
+        },
+        {
+          "epoch": 6,
+          "train_loss": 0.009,
+          "held_out": {
+            "mse": 64.367,
+            "r2": 0.9631,
+            "win_auc": 0.9035
+          }
+        }
+      ],
+      "train": {
+        "mse": 13.893,
+        "r2": 0.9898
+      }
+    },
+    "fog_critic_v2_frozen": {
+      "what": "v2 health branch only: --init v1 --health --freeze-base (shaped)",
+      "train_positions": 107785,
+      "target": "shaped",
+      "mix": 0.5,
+      "data": "data seeds 30000-30499 (see above)",
+      "init": "v1 fog_critic_oumaji_s1.pt",
+      "held_out_positions": 12002,
+      "held_out_games": 300,
+      "target_std": 41.926876068115234,
+      "epochs": [
+        {
+          "epoch": 1,
+          "train_loss": 0.0395,
+          "held_out": {
+            "mse": 96.043,
+            "r2": 0.945,
+            "win_auc": 0.8929
+          }
+        },
+        {
+          "epoch": 2,
+          "train_loss": 0.0393,
+          "held_out": {
+            "mse": 95.828,
+            "r2": 0.9451,
+            "win_auc": 0.8927
+          }
+        },
+        {
+          "epoch": 3,
+          "train_loss": 0.0391,
+          "held_out": {
+            "mse": 95.919,
+            "r2": 0.9451,
+            "win_auc": 0.8925
+          }
+        },
+        {
+          "epoch": 4,
+          "train_loss": 0.0389,
+          "held_out": {
+            "mse": 95.84,
+            "r2": 0.9451,
+            "win_auc": 0.892
+          }
+        },
+        {
+          "epoch": 5,
+          "train_loss": 0.0387,
+          "held_out": {
+            "mse": 95.877,
+            "r2": 0.9451,
+            "win_auc": 0.8923
+          }
+        },
+        {
+          "epoch": 6,
+          "train_loss": 0.0385,
+          "held_out": {
+            "mse": 96.512,
+            "r2": 0.9447,
+            "win_auc": 0.8932
+          }
+        }
+      ],
+      "train": {
+        "mse": 70.243,
+        "r2": 0.9484
+      },
+      "ablation": {
+        "zero": {
+          "mse": 98.467,
+          "r2": 0.9436,
+          "win_auc": 0.895,
+          "mean_abs_change": 1.43,
+          "p90_abs_change": 2.532
+        },
+        "shuffle": {
+          "mse": 99.914,
+          "r2": 0.9428,
+          "win_auc": 0.8946,
+          "mean_abs_change": 1.801,
+          "p90_abs_change": 3.813
+        }
+      },
+      "health_delta_std": 1.6
+    },
+    "fog_critic_v2_health": {
+      "what": "v2: --init v1 --health (shaped label, as v1)",
+      "train_positions": 107785,
+      "target": "shaped",
+      "mix": 0.5,
+      "data": "data seeds 30000-30499 (see above)",
+      "init": "v1 fog_critic_oumaji_s1.pt",
+      "held_out_positions": 12002,
+      "held_out_games": 300,
+      "target_std": 41.926876068115234,
+      "epochs": [
+        {
+          "epoch": 1,
+          "train_loss": 0.0277,
+          "held_out": {
+            "mse": 72.115,
+            "r2": 0.9587,
+            "win_auc": 0.8998
+          }
+        },
+        {
+          "epoch": 2,
+          "train_loss": 0.0184,
+          "held_out": {
+            "mse": 69.948,
+            "r2": 0.9599,
+            "win_auc": 0.9031
+          }
+        },
+        {
+          "epoch": 3,
+          "train_loss": 0.0142,
+          "held_out": {
+            "mse": 65.98,
+            "r2": 0.9622,
+            "win_auc": 0.9021
+          }
+        },
+        {
+          "epoch": 4,
+          "train_loss": 0.0118,
+          "held_out": {
+            "mse": 66.587,
+            "r2": 0.9619,
+            "win_auc": 0.9039
+          }
+        },
+        {
+          "epoch": 5,
+          "train_loss": 0.0101,
+          "held_out": {
+            "mse": 66.241,
+            "r2": 0.9621,
+            "win_auc": 0.9048
+          }
+        },
+        {
+          "epoch": 6,
+          "train_loss": 0.0089,
+          "held_out": {
+            "mse": 64.817,
+            "r2": 0.9629,
+            "win_auc": 0.9042
+          }
+        }
+      ],
+      "train": {
+        "mse": 12.615,
+        "r2": 0.9907
+      },
+      "ablation": {
+        "zero": {
+          "mse": 70.365,
+          "r2": 0.9597,
+          "win_auc": 0.9037,
+          "mean_abs_change": 1.248,
+          "p90_abs_change": 3.915
+        },
+        "shuffle": {
+          "mse": 71.801,
+          "r2": 0.9589,
+          "win_auc": 0.9028,
+          "mean_abs_change": 1.73,
+          "p90_abs_change": 4.404
+        }
+      },
+      "health_delta_std": 1.777
+    },
+    "fog_critic_v2_realmix": {
+      "what": "v2 with --target realized_mix: --init v1 --health",
+      "train_positions": 107785,
+      "target": "realized_mix",
+      "mix": 0.5,
+      "data": "data seeds 30000-30499 (see above)",
+      "init": "v1 fog_critic_oumaji_s1.pt",
+      "held_out_positions": 12002,
+      "held_out_games": 300,
+      "target_std": 40.26022720336914,
+      "epochs": [
+        {
+          "epoch": 1,
+          "train_loss": 0.1108,
+          "held_out": {
+            "mse": 287.781,
+            "r2": 0.8235,
+            "win_auc": 0.938
+          }
+        },
+        {
+          "epoch": 2,
+          "train_loss": 0.0793,
+          "held_out": {
+            "mse": 285.444,
+            "r2": 0.8249,
+            "win_auc": 0.9373
+          }
+        },
+        {
+          "epoch": 3,
+          "train_loss": 0.0626,
+          "held_out": {
+            "mse": 290.681,
+            "r2": 0.8217,
+            "win_auc": 0.9361
+          }
+        },
+        {
+          "epoch": 4,
+          "train_loss": 0.053,
+          "held_out": {
+            "mse": 283.802,
+            "r2": 0.826,
+            "win_auc": 0.938
+          }
+        },
+        {
+          "epoch": 5,
+          "train_loss": 0.046,
+          "held_out": {
+            "mse": 303.267,
+            "r2": 0.814,
+            "win_auc": 0.9337
+          }
+        },
+        {
+          "epoch": 6,
+          "train_loss": 0.0403,
+          "held_out": {
+            "mse": 314.851,
+            "r2": 0.8069,
+            "win_auc": 0.9335
+          }
+        }
+      ],
+      "train": {
+        "mse": 47.821,
+        "r2": 0.9241
+      },
+      "ablation": {
+        "zero": {
+          "mse": 326.924,
+          "r2": 0.7995,
+          "win_auc": 0.9311,
+          "mean_abs_change": 1.746,
+          "p90_abs_change": 3.641
+        },
+        "shuffle": {
+          "mse": 331.142,
+          "r2": 0.7969,
+          "win_auc": 0.9313,
+          "mean_abs_change": 2.483,
+          "p90_abs_change": 5.122
+        }
+      },
+      "health_delta_std": 2.215
+    }
+  },
+  "v1_on_the_same_held_out": {
+    "shaped_label": {
+      "mse": 96.942,
+      "r2": 0.9445,
+      "win_auc": 0.895
+    },
+    "realized_mix_label": {
+      "mse": 506.664,
+      "r2": 0.6893,
+      "win_auc": 0.895
+    }
+  }
+}
