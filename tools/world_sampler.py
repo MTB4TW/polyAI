@@ -45,6 +45,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+from types import SimpleNamespace
 
 CITY, RUIN, LIGHTHOUSE = 1, 2, 47
 FIELD, MOUNTAIN, FOREST = 3, 4, 5
@@ -60,6 +61,29 @@ class LeakError(RuntimeError):
     """The search asked for something only the true game knows."""
 
 
+HIDDEN_PREVIEW_READS = {"turns": 0}  # real-game turns whose hidden previews the searcher asked for (diagnostic)
+
+
+class _PreviewlessTurn(SimpleNamespace):
+    """A real-game turn as OwnView hands it out: every field of the engine's turn but `previews`, which reads as zeros
+    (same shape: no preview present on any move)."""
+
+    def __init__(self, turn):
+        fields = {k: v for k, v in vars(turn).items() if k != "previews"}
+        super().__init__(**fields)
+        real = np.asarray(getattr(turn, "previews", np.zeros((0, 4), dtype=np.int16)))
+        object.__setattr__(self, "_had_previews", bool(real.size and np.any(real[:, 0] != 0)) if real.ndim == 2 else False)
+        object.__setattr__(self, "_zeros", np.zeros(real.shape if real.ndim == 2 else (0, 4), dtype=np.int16))
+        object.__setattr__(self, "_counted", False)
+
+    @property
+    def previews(self):
+        if self._had_previews and not self._counted:
+            object.__setattr__(self, "_counted", True)
+            HIDDEN_PREVIEW_READS["turns"] += 1
+        return self._zeros
+
+
 class OwnView:
     """What the searcher may read of the real game: its own view and legal moves, the public settings and turn
     counts, its own city incomes. Anything else (the other seat's view, the history, the seed, the batch) raises."""
@@ -71,7 +95,11 @@ class OwnView:
         object.__setattr__(self, "_game", game)
 
     def turn(self):
-        return self._game.turn()
+        """Our view and legal moves, without the attack previews: the engine computes those on the true state (the
+        defence bonus reads the enemy's techs and poison status, which our view does not show), so the searcher gets
+        a turn whose previews are all zero (no preview present); reading them on a move that had one is counted in
+        HIDDEN_PREVIEW_READS. The worlds' own previews (forks built from our view) are untouched."""
+        return _PreviewlessTurn(self._game.turn())
 
     def mover(self) -> int:
         return self._game.mover()

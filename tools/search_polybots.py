@@ -123,6 +123,8 @@ class TurnSearchSeat:
         # duplicate candidates' slots are refilled with turns that open by attacking the attacker, moving the
         # threatened unit away from it, or retreating it toward our nearest city (the argmax policy plays the rest)
         self.counter_candidates = int(counter_candidates or 0)
+        if self.counter_candidates and worlds:
+            raise ValueError("--counter-candidates reads the real turn's attack previews: not with --worlds")
         # H1: up to this many duplicate candidates' slots are refilled with the argmax policy's turn re-played with
         # attacks chosen from the engine's exact attack previews (TacticalSeat, one weighting per slot; slots past
         # the six weightings re-play a sampled policy turn with them)
@@ -218,7 +220,10 @@ class TurnSearchSeat:
         if self.worlds:
             from tools.world_sampler import OwnView
 
+            from tools import world_sampler as _ws
+
             t0 = time.perf_counter()
+            reads0 = _ws.HIDDEN_PREVIEW_READS["turns"]
             view = OwnView(game)
             turn = view.turn()
             game_turn = int(turn.scalars[list(turn.names["scalar_fields"]).index("turn")])
@@ -231,6 +236,9 @@ class TurnSearchSeat:
             if self.turn_deadline is not None and not self._turn_late and self._turn_ms > 1000 * self.turn_deadline:
                 self._turn_late = True  # a turn whose search time went past the deadline (counted once)
                 self.counts["deadline_turns"] = self.counts.get("deadline_turns", 0) + 1
+            hidden = _ws.HIDDEN_PREVIEW_READS["turns"] - reads0
+            if hidden:  # the searcher asked for the real game's previews (it got zeros)
+                self.counts["hidden_preview_reads"] = self.counts.get("hidden_preview_reads", 0) + hidden
             self.counts["turn_ms_total"] = self.counts.get("turn_ms_total", 0) + int(ms)
             self.counts["turn_ms_max"] = max(self.counts.get("turn_ms_max", 0), int(self._turn_ms))
             return index
@@ -585,7 +593,10 @@ class TurnSearchSeat:
             if not self.queue:
                 if self.replans_this_turn > self.max_replans or (self.replans_this_turn and self._no_time_to_replan()):
                     self.counts["unplanned_moves"] += 1
-                    index = self._fallback_seat().move(turn, view.turns_ended[me])
+                    seat = self._fallback_seat()
+                    index = seat.move(turn, view.turns_ended[me])
+                    if getattr(seat, "counts", {}).get("heuristic"):  # ab.heuristic_move on the real turn
+                        self.counts["real_heuristic_moves"] = self.counts.get("real_heuristic_moves", 0) + 1
                     break
                 self.counts["turns"] += int(self.replans_this_turn == 0)
                 t_plan = time.perf_counter()

@@ -189,6 +189,51 @@ class TacticalFairness(unittest.TestCase):
         self.assertEqual(moves[0], moves[1], "the tactical search played differently on the enemy's techs")
         self.assertEqual(queues[0], queues[1], "the tactical search planned differently on the enemy's techs")
 
+    def test_real_turn_fallback_sees_no_previews(self):
+        """max_replans=-1: every move is an unplanned move played on the real game's turn, here by the tactical
+        rule itself (stricter than the plain policy). OwnView hands out that turn with zero previews, so the
+        enemy-tech twins play the same moves. Positive control: the real previews differ, and the rule on the true
+        turn would read them (attack_options is not empty there)."""
+        from tools.world_sampler import OwnView
+
+        ef = pe.import_engine()
+        ga, gb = self._tech_twins(ef)
+        self.assertNotEqual(sp.attack_options(ga.turn()), sp.attack_options(gb.turn()), "positive control")
+        self.assertEqual(sp.attack_options(OwnView(ga).turn()), [], "OwnView hides the real previews")
+        played = []
+        for g in (ga, gb):
+            orig = pe.CombatReward
+            pe.CombatReward = lambda *a, **k: None
+            try:
+                seat = _StubTacticalSearch(_Snap(), None, None, {"win": 30.0, "loss": -10.0}, 20, ef, 11, None, 4,
+                                           reply=False, max_turns=14, worlds=2, tactical_all="kill_only",
+                                           max_replans=-1)
+            finally:
+                pe.CombatReward = orig
+            seat.lockstep = False
+            seat.reset(7)
+            moves, me = [], g.mover()
+            while g.playing() and g.mover() == me and len(moves) < 40:
+                i = seat.move_game(g)
+                moves.append(i)
+                if g.play(i) == "EndTurn":
+                    break
+            self.assertEqual(seat.counts["plans"], 0, "no plan: every move was a fallback")
+            self.assertGreater(seat.counts.get("hidden_preview_reads", 0), 0)
+            played.append(moves)
+        self.assertEqual(played[0], played[1], "real-turn fallbacks played differently on the enemy's techs")
+
+    def test_counter_candidates_refused_with_worlds(self):
+        ef = pe.import_engine()
+        orig = pe.CombatReward
+        pe.CombatReward = lambda *a, **k: None
+        try:
+            with self.assertRaises(ValueError):
+                sp.TurnSearchSeat(_Snap(), None, None, {"win": 30.0, "loss": -10.0}, 20, ef, 11, None, 4,
+                                  reply=False, max_turns=14, worlds=2, counter_candidates=2)
+        finally:
+            pe.CombatReward = orig
+
     def test_fallback_is_the_plain_policy(self):
         seat = sp.TurnSearchSeat.__new__(sp.TurnSearchSeat)
         seat.tactical_all = {"name": "kill_only"}
