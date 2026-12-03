@@ -513,6 +513,9 @@ class TurnSearchSeat:
         for first, last, k, n in self.phase_budget:
             if turns_ended >= first and (last is None or turns_ended <= last):
                 if (k, n) not in self._sims:
+                    # one batch at a time: an engine slot holds ~11 MB, so keeping the opening's batch next to
+                    # the later ones runs a 16 GB VM out of memory (the rank-2 test on polyai-search, 2026-12-03)
+                    self._sims.clear()
                     self._sims[(k, n)] = CachedBatch(pe.make_batch(self.ef, self.size, games=k * n,
                                                                    rules=self._rules_path))
                 self.k, self.worlds, self.sim = k, n, self._sims[(k, n)]
