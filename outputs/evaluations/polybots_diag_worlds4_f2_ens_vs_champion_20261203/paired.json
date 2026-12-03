@@ -1,0 +1,35 @@
+{
+  "../world-search-467a10/outputs/evaluations/polybots_diag_worlds4_f1_vs_champion_20261202": {
+    "champion_polybots": {
+      "baseline_only_wins": 8,
+      "baseline_win_rate": 0.12,
+      "candidate_only_wins": 14,
+      "candidate_win_rate": 0.18,
+      "difference": 0.06,
+      "games": 100,
+      "standard_error": 0.04675316658643119
+    }
+  },
+  "outputs/evaluations/polybots_diag_oumaji_s1_final_vs_champion_20261201": {
+    "champion_polybots": {
+      "baseline_only_wins": 5,
+      "baseline_win_rate": 0.07,
+      "candidate_only_wins": 16,
+      "candidate_win_rate": 0.18,
+      "difference": 0.11,
+      "games": 100,
+      "standard_error": 0.044710064851103716
+    }
+  },
+  "outputs/evaluations/polybots_diag_worlds4_f1_champvalue_mix_vs_champion_20261202": {
+    "champion_polybots": {
+      "baseline_only_wins": 7,
+      "baseline_win_rate": 0.18,
+      "candidate_only_wins": 7,
+      "candidate_win_rate": 0.18,
+      "difference": 0.0,
+      "games": 100,
+      "standard_error": 0.03760507165451775
+    }
+  }
+}

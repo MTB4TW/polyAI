@@ -1,0 +1,62 @@
+{
+  "checkpoint_environment_version": "combat_v5_scaled_scalars_horizon_20+polybots_r124_v1+rules_polytopia_2_15_r2",
+  "encoder_horizon": 20,
+  "engine": "polybots",
+  "label": "polybots diagnostic (not canonical); search on 4 sampled worlds per turn: the forks are worlds built from our own view (tools/world_sampler.py), never the true state, critic of our view, replies by a generic argmax champion, terminal=critic, replay_missing=stop, replan_on=decisions; score: the champion's value of our view (mix, range (-1.0, 1.0) -> loss..win)",
+  "learner_tribe": "oumaji",
+  "map": 1,
+  "max_turns": 20,
+  "merged": "2026-12-03T02:29:36.676123+00:00",
+  "merged_from": [
+    "/private/tmp/claude-501/-Users-devin-repos-polyAI--claude-worktrees-mission-imitation-154c17/8bb7b187-7360-498f-b8d0-b9fede42d64c/scratchpad/vm/ens_champ_s1",
+    "/private/tmp/claude-501/-Users-devin-repos-polyAI--claude-worktrees-mission-imitation-154c17/8bb7b187-7360-498f-b8d0-b9fede42d64c/scratchpad/vm/ens_champ_s16",
+    "/private/tmp/claude-501/-Users-devin-repos-polyAI--claude-worktrees-mission-imitation-154c17/8bb7b187-7360-498f-b8d0-b9fede42d64c/scratchpad/vm/ens_champ_s23",
+    "/private/tmp/claude-501/-Users-devin-repos-polyAI--claude-worktrees-mission-imitation-154c17/8bb7b187-7360-498f-b8d0-b9fede42d64c/scratchpad/vm/ens_champ_s30",
+    "/private/tmp/claude-501/-Users-devin-repos-polyAI--claude-worktrees-mission-imitation-154c17/8bb7b187-7360-498f-b8d0-b9fede42d64c/scratchpad/vm/ens_champ_s37",
+    "/private/tmp/claude-501/-Users-devin-repos-polyAI--claude-worktrees-mission-imitation-154c17/8bb7b187-7360-498f-b8d0-b9fede42d64c/scratchpad/vm/ens_champ_s44",
+    "/private/tmp/claude-501/-Users-devin-repos-polyAI--claude-worktrees-mission-imitation-154c17/8bb7b187-7360-498f-b8d0-b9fede42d64c/scratchpad/vm/ens_champ_s9"
+  ],
+  "model_path": "/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model",
+  "opponents": [
+    "champion_polybots"
+  ],
+  "policy": "argmax",
+  "record": null,
+  "removed_training_settings": [],
+  "schema_version": "polybots_eval_v1",
+  "search": {
+    "belief": null,
+    "fog_critic": "fog_critic_oumaji_s1.pt,fog_critic_shaped.pt",
+    "k": 32,
+    "keep_argmax": "never",
+    "kind": "best_of_k_turns",
+    "lockstep": true,
+    "loss_value": -30.0,
+    "max_replans": 8,
+    "oracle": false,
+    "replan_on": "decisions",
+    "replay_missing": "stop",
+    "reply": true,
+    "reply_model": "champion",
+    "research_candidates": 0,
+    "score": "fog critic after the opponent's reply",
+    "spend_candidates": 0,
+    "temperature": 1.0,
+    "terminal": "critic",
+    "watch_moves": false,
+    "win_value": 100.0,
+    "world_agg": "mean",
+    "world_oracle": null,
+    "worlds": 4
+  },
+  "seats": [
+    1,
+    2
+  ],
+  "seed": 42,
+  "seeds": [
+    1,
+    50
+  ],
+  "started": "2026-12-03T02:00:26.330451+00:00"
+}
