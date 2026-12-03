@@ -1,0 +1,861 @@
+{
+  "checkpoint_environment_version": "combat_v5_scaled_scalars_horizon_20+polybots_r124_v1+rules_polytopia_2_15_r2",
+  "encoder_horizon": 20,
+  "engine": "polybots",
+  "label": "polybots diagnostic (not canonical); search on 4 sampled worlds per turn: the forks are worlds built from our own view (tools/world_sampler.py), never the true state, critic of our view, replies by a generic argmax champion, terminal=critic, replay_missing=stop, replan_on=decisions; score: the champion's value of our view (mix, range (-1.0, 1.0) -> loss..win); two-ply scoring: after the reply our next turn is played by the argmax policy; turn deadline 24.0 s (wall clock)",
+  "learner_tribe": "oumaji",
+  "map": 1,
+  "max_turns": 20,
+  "model_path": "/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model",
+  "opponents": [
+    "champion_polybots"
+  ],
+  "policy": "argmax",
+  "record": null,
+  "removed_training_settings": [],
+  "schema_version": "polybots_eval_v1",
+  "search": {
+    "belief": null,
+    "cap_fallback": "plan",
+    "deviation_candidates": 0,
+    "extra_cycles": 0,
+    "fog_critic": "/home/azureuser/polyAI/fog_critic_oumaji_s1.pt",
+    "halving": null,
+    "k": 32,
+    "keep_argmax": "never",
+    "kind": "best_of_k_turns",
+    "lockstep": true,
+    "loss_value": -30.0,
+    "max_replans": 8,
+    "oracle": false,
+    "phase_budget": null,
+    "replan_on": "decisions",
+    "replay_missing": "stop",
+    "reply": true,
+    "reply_model": "champion",
+    "research_candidates": 0,
+    "score": "fog critic after the opponent's reply",
+    "spend_candidates": 0,
+    "temperature": 1.0,
+    "terminal": "critic",
+    "turn_deadline": 24.0,
+    "two_ply": true,
+    "watch_moves": false,
+    "win_value": 100.0,
+    "world_agg": "mean",
+    "world_oracle": null,
+    "worlds": 4
+  },
+  "seats": [
+    1,
+    2
+  ],
+  "seed": 42,
+  "seeds": [
+    20001,
+    20500
+  ],
+  "started": "2026-12-03T13:02:04.264392+00:00",
+  "workers": [
+    {
+      "folder": "fin_f3_champion_s20001",
+      "seeds": [
+        20001,
+        20005
+      ],
+      "started": "2026-12-03T13:02:04.264392+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20006",
+      "seeds": [
+        20006,
+        20010
+      ],
+      "started": "2026-12-03T11:50:07.883188+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20011",
+      "seeds": [
+        20011,
+        20015
+      ],
+      "started": "2026-12-03T12:44:58.252067+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20016",
+      "seeds": [
+        20016,
+        20020
+      ],
+      "started": "2026-12-03T13:03:08.358352+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20021",
+      "seeds": [
+        20021,
+        20025
+      ],
+      "started": "2026-12-03T12:46:16.332726+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20026",
+      "seeds": [
+        20026,
+        20030
+      ],
+      "started": "2026-12-03T12:46:17.019536+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20031",
+      "seeds": [
+        20031,
+        20035
+      ],
+      "started": "2026-12-03T12:38:56.538500+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20036",
+      "seeds": [
+        20036,
+        20040
+      ],
+      "started": "2026-12-03T12:46:38.054868+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20041",
+      "seeds": [
+        20041,
+        20045
+      ],
+      "started": "2026-12-03T12:46:17.123150+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20046",
+      "seeds": [
+        20046,
+        20050
+      ],
+      "started": "2026-12-03T12:46:17.796899+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20051",
+      "seeds": [
+        20051,
+        20055
+      ],
+      "started": "2026-12-03T12:47:03.860466+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20056",
+      "seeds": [
+        20056,
+        20060
+      ],
+      "started": "2026-12-03T12:46:39.291786+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20061",
+      "seeds": [
+        20061,
+        20065
+      ],
+      "started": "2026-12-03T13:02:04.198285+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20066",
+      "seeds": [
+        20066,
+        20070
+      ],
+      "started": "2026-12-03T11:50:07.749489+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20071",
+      "seeds": [
+        20071,
+        20075
+      ],
+      "started": "2026-12-03T12:44:58.269214+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20076",
+      "seeds": [
+        20076,
+        20080
+      ],
+      "started": "2026-12-03T13:03:08.239346+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20081",
+      "seeds": [
+        20081,
+        20085
+      ],
+      "started": "2026-12-03T12:46:16.337342+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20086",
+      "seeds": [
+        20086,
+        20090
+      ],
+      "started": "2026-12-03T12:46:16.769615+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20091",
+      "seeds": [
+        20091,
+        20095
+      ],
+      "started": "2026-12-03T12:38:56.278370+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20096",
+      "seeds": [
+        20096,
+        20100
+      ],
+      "started": "2026-12-03T12:46:38.565069+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20101",
+      "seeds": [
+        20101,
+        20105
+      ],
+      "started": "2026-12-03T12:46:17.076760+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20106",
+      "seeds": [
+        20106,
+        20110
+      ],
+      "started": "2026-12-03T12:46:18.058451+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20111",
+      "seeds": [
+        20111,
+        20115
+      ],
+      "started": "2026-12-03T12:47:03.453495+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20116",
+      "seeds": [
+        20116,
+        20120
+      ],
+      "started": "2026-12-03T12:46:39.328555+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20121",
+      "seeds": [
+        20121,
+        20125
+      ],
+      "started": "2026-12-03T13:02:03.931351+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20126",
+      "seeds": [
+        20126,
+        20130
+      ],
+      "started": "2026-12-03T11:50:07.700997+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20131",
+      "seeds": [
+        20131,
+        20135
+      ],
+      "started": "2026-12-03T12:44:58.250235+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20136",
+      "seeds": [
+        20136,
+        20140
+      ],
+      "started": "2026-12-03T13:03:08.375703+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20141",
+      "seeds": [
+        20141,
+        20145
+      ],
+      "started": "2026-12-03T12:46:16.275534+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20146",
+      "seeds": [
+        20146,
+        20150
+      ],
+      "started": "2026-12-03T12:46:17.082606+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20151",
+      "seeds": [
+        20151,
+        20155
+      ],
+      "started": "2026-12-03T12:38:56.458784+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20156",
+      "seeds": [
+        20156,
+        20160
+      ],
+      "started": "2026-12-03T12:46:38.579629+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20161",
+      "seeds": [
+        20161,
+        20165
+      ],
+      "started": "2026-12-03T12:46:17.054833+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20166",
+      "seeds": [
+        20166,
+        20170
+      ],
+      "started": "2026-12-03T12:46:18.167022+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20171",
+      "seeds": [
+        20171,
+        20175
+      ],
+      "started": "2026-12-03T12:47:03.809250+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20176",
+      "seeds": [
+        20176,
+        20180
+      ],
+      "started": "2026-12-03T12:46:39.284037+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20181",
+      "seeds": [
+        20181,
+        20185
+      ],
+      "started": "2026-12-03T13:02:04.378970+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20186",
+      "seeds": [
+        20186,
+        20190
+      ],
+      "started": "2026-12-03T11:50:07.574220+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20191",
+      "seeds": [
+        20191,
+        20195
+      ],
+      "started": "2026-12-03T12:44:58.255279+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20196",
+      "seeds": [
+        20196,
+        20200
+      ],
+      "started": "2026-12-03T13:03:08.226670+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20201",
+      "seeds": [
+        20201,
+        20205
+      ],
+      "started": "2026-12-03T12:46:16.174590+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20206",
+      "seeds": [
+        20206,
+        20210
+      ],
+      "started": "2026-12-03T12:46:17.125920+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20211",
+      "seeds": [
+        20211,
+        20215
+      ],
+      "started": "2026-12-03T12:38:56.419282+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20216",
+      "seeds": [
+        20216,
+        20220
+      ],
+      "started": "2026-12-03T12:46:38.582001+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20221",
+      "seeds": [
+        20221,
+        20225
+      ],
+      "started": "2026-12-03T12:46:17.081534+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20226",
+      "seeds": [
+        20226,
+        20230
+      ],
+      "started": "2026-12-03T12:46:18.164197+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20231",
+      "seeds": [
+        20231,
+        20235
+      ],
+      "started": "2026-12-03T12:47:03.889273+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20236",
+      "seeds": [
+        20236,
+        20240
+      ],
+      "started": "2026-12-03T12:46:39.452528+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20241",
+      "seeds": [
+        20241,
+        20245
+      ],
+      "started": "2026-12-03T13:02:04.372788+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20246",
+      "seeds": [
+        20246,
+        20250
+      ],
+      "started": "2026-12-03T11:50:07.653062+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20251",
+      "seeds": [
+        20251,
+        20255
+      ],
+      "started": "2026-12-03T12:44:58.276643+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20256",
+      "seeds": [
+        20256,
+        20260
+      ],
+      "started": "2026-12-03T13:03:08.414061+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20261",
+      "seeds": [
+        20261,
+        20265
+      ],
+      "started": "2026-12-03T12:46:16.170609+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20266",
+      "seeds": [
+        20266,
+        20270
+      ],
+      "started": "2026-12-03T12:46:16.921238+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20271",
+      "seeds": [
+        20271,
+        20275
+      ],
+      "started": "2026-12-03T12:38:56.361806+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20276",
+      "seeds": [
+        20276,
+        20280
+      ],
+      "started": "2026-12-03T12:46:38.495397+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20281",
+      "seeds": [
+        20281,
+        20285
+      ],
+      "started": "2026-12-03T12:46:17.030665+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20286",
+      "seeds": [
+        20286,
+        20290
+      ],
+      "started": "2026-12-03T12:46:18.120401+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20291",
+      "seeds": [
+        20291,
+        20295
+      ],
+      "started": "2026-12-03T12:47:03.778691+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20296",
+      "seeds": [
+        20296,
+        20300
+      ],
+      "started": "2026-12-03T12:46:39.442773+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20301",
+      "seeds": [
+        20301,
+        20305
+      ],
+      "started": "2026-12-03T13:02:04.363920+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20306",
+      "seeds": [
+        20306,
+        20310
+      ],
+      "started": "2026-12-03T12:06:36.144012+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20311",
+      "seeds": [
+        20311,
+        20315
+      ],
+      "started": "2026-12-03T12:44:58.240060+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20316",
+      "seeds": [
+        20316,
+        20320
+      ],
+      "started": "2026-12-03T13:03:07.951026+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20321",
+      "seeds": [
+        20321,
+        20325
+      ],
+      "started": "2026-12-03T12:46:16.416114+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20326",
+      "seeds": [
+        20326,
+        20330
+      ],
+      "started": "2026-12-03T12:46:17.061379+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20331",
+      "seeds": [
+        20331,
+        20335
+      ],
+      "started": "2026-12-03T12:38:56.346237+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20336",
+      "seeds": [
+        20336,
+        20340
+      ],
+      "started": "2026-12-03T12:46:38.518490+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20341",
+      "seeds": [
+        20341,
+        20345
+      ],
+      "started": "2026-12-03T12:46:17.103917+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20346",
+      "seeds": [
+        20346,
+        20350
+      ],
+      "started": "2026-12-03T12:46:18.143918+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20351",
+      "seeds": [
+        20351,
+        20355
+      ],
+      "started": "2026-12-03T12:47:03.940801+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20356",
+      "seeds": [
+        20356,
+        20360
+      ],
+      "started": "2026-12-03T12:46:39.329767+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20361",
+      "seeds": [
+        20361,
+        20365
+      ],
+      "started": "2026-12-03T13:02:04.424580+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20366",
+      "seeds": [
+        20366,
+        20370
+      ],
+      "started": "2026-12-03T12:07:22.980339+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20371",
+      "seeds": [
+        20371,
+        20375
+      ],
+      "started": "2026-12-03T12:44:58.274111+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20376",
+      "seeds": [
+        20376,
+        20380
+      ],
+      "started": "2026-12-03T13:03:08.084000+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20381",
+      "seeds": [
+        20381,
+        20385
+      ],
+      "started": "2026-12-03T12:46:16.241963+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20386",
+      "seeds": [
+        20386,
+        20390
+      ],
+      "started": "2026-12-03T12:46:17.108890+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20391",
+      "seeds": [
+        20391,
+        20395
+      ],
+      "started": "2026-12-03T12:38:56.259483+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20396",
+      "seeds": [
+        20396,
+        20400
+      ],
+      "started": "2026-12-03T12:46:38.468979+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20401",
+      "seeds": [
+        20401,
+        20405
+      ],
+      "started": "2026-12-03T12:46:17.128237+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20406",
+      "seeds": [
+        20406,
+        20410
+      ],
+      "started": "2026-12-03T12:46:18.143922+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20411",
+      "seeds": [
+        20411,
+        20415
+      ],
+      "started": "2026-12-03T13:01:24.321255+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20416",
+      "seeds": [
+        20416,
+        20420
+      ],
+      "started": "2026-12-03T12:46:39.027985+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20421",
+      "seeds": [
+        20421,
+        20425
+      ],
+      "started": "2026-12-03T13:16:43.054169+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20426",
+      "seeds": [
+        20426,
+        20430
+      ],
+      "started": "2026-12-03T12:07:34.891575+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20431",
+      "seeds": [
+        20431,
+        20435
+      ],
+      "started": "2026-12-03T13:01:19.497226+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20436",
+      "seeds": [
+        20436,
+        20440
+      ],
+      "started": "2026-12-03T13:17:48.170996+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20441",
+      "seeds": [
+        20441,
+        20445
+      ],
+      "started": "2026-12-03T13:03:20.099520+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20446",
+      "seeds": [
+        20446,
+        20450
+      ],
+      "started": "2026-12-03T12:58:45.721768+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20451",
+      "seeds": [
+        20451,
+        20455
+      ],
+      "started": "2026-12-03T12:50:16.855574+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20456",
+      "seeds": [
+        20456,
+        20460
+      ],
+      "started": "2026-12-03T13:06:02.311223+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20461",
+      "seeds": [
+        20461,
+        20465
+      ],
+      "started": "2026-12-03T13:02:00.451899+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20466",
+      "seeds": [
+        20466,
+        20470
+      ],
+      "started": "2026-12-03T13:01:48.156259+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20471",
+      "seeds": [
+        20471,
+        20475
+      ],
+      "started": "2026-12-03T13:03:18.087119+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20476",
+      "seeds": [
+        20476,
+        20480
+      ],
+      "started": "2026-12-03T12:59:52.492344+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20481",
+      "seeds": [
+        20481,
+        20485
+      ],
+      "started": "2026-12-03T13:21:42.734803+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20486",
+      "seeds": [
+        20486,
+        20490
+      ],
+      "started": "2026-12-03T12:10:20.944411+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20491",
+      "seeds": [
+        20491,
+        20495
+      ],
+      "started": "2026-12-03T13:03:01.372164+00:00"
+    },
+    {
+      "folder": "fin_f3_champion_s20496",
+      "seeds": [
+        20496,
+        20500
+      ],
+      "started": "2026-12-03T13:18:17.021540+00:00"
+    }
+  ]
+}

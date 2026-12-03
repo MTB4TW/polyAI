@@ -1,0 +1,497 @@
+{
+  "checkpoint_environment_version": "combat_v5_scaled_scalars_horizon_20+polybots_r124_v1+rules_polytopia_2_15_r2",
+  "encoder_horizon": 20,
+  "engine": "polybots",
+  "label": "polybots diagnostic (not canonical); search on 4 sampled worlds per turn: the forks are worlds built from our own view (tools/world_sampler.py), never the true state, critic of our view, replies by a generic argmax champion, terminal=critic, replay_missing=stop, replan_on=decisions; score: the champion's value of our view (mix, range (-1.0, 1.0) -> loss..win)",
+  "learner_tribe": "oumaji",
+  "map": 1,
+  "max_turns": 20,
+  "model_path": "/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model",
+  "opponents": [
+    "champion_polybots",
+    "champion_polybots:sample",
+    "rush",
+    "snapshot:/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model"
+  ],
+  "policy": "argmax",
+  "record": null,
+  "removed_training_settings": [],
+  "schema_version": "polybots_eval_v1",
+  "search": {
+    "belief": null,
+    "fog_critic": "/home/azureuser/polyAI/fog_critic_oumaji_s1.pt",
+    "k": 32,
+    "keep_argmax": "never",
+    "kind": "best_of_k_turns",
+    "lockstep": true,
+    "loss_value": -30.0,
+    "max_replans": 8,
+    "oracle": false,
+    "replan_on": "decisions",
+    "replay_missing": "stop",
+    "reply": true,
+    "reply_model": "champion",
+    "research_candidates": 0,
+    "score": "fog critic after the opponent's reply",
+    "spend_candidates": 0,
+    "temperature": 1.0,
+    "terminal": "critic",
+    "watch_moves": false,
+    "win_value": 100.0,
+    "world_agg": "mean",
+    "world_oracle": null,
+    "worlds": 4
+  },
+  "seats": [
+    1,
+    2
+  ],
+  "seed": 42,
+  "seeds": [
+    20001,
+    20100
+  ],
+  "started": "2026-12-03T02:13:14.730690+00:00",
+  "workers": [
+    {
+      "folder": "ho_f2_championpolybots_20001",
+      "opponents": [
+        "champion_polybots"
+      ],
+      "seeds": [
+        20001,
+        20010
+      ],
+      "started": "2026-12-03T02:13:14.730690+00:00"
+    },
+    {
+      "folder": "ho_f2_championpolybots_20011",
+      "opponents": [
+        "champion_polybots"
+      ],
+      "seeds": [
+        20011,
+        20020
+      ],
+      "started": "2026-12-03T02:14:49.212801+00:00"
+    },
+    {
+      "folder": "ho_f2_championpolybots_20021",
+      "opponents": [
+        "champion_polybots"
+      ],
+      "seeds": [
+        20021,
+        20030
+      ],
+      "started": "2026-12-03T02:15:50.423358+00:00"
+    },
+    {
+      "folder": "ho_f2_championpolybots_20031",
+      "opponents": [
+        "champion_polybots"
+      ],
+      "seeds": [
+        20031,
+        20040
+      ],
+      "started": "2026-12-03T02:17:44.360553+00:00"
+    },
+    {
+      "folder": "ho_f2_championpolybots_20041",
+      "opponents": [
+        "champion_polybots"
+      ],
+      "seeds": [
+        20041,
+        20050
+      ],
+      "started": "2026-12-03T02:18:00.389377+00:00"
+    },
+    {
+      "folder": "ho_f2_championpolybots_20051",
+      "opponents": [
+        "champion_polybots"
+      ],
+      "seeds": [
+        20051,
+        20060
+      ],
+      "started": "2026-12-03T02:19:35.140398+00:00"
+    },
+    {
+      "folder": "ho_f2_championpolybots_20061",
+      "opponents": [
+        "champion_polybots"
+      ],
+      "seeds": [
+        20061,
+        20070
+      ],
+      "started": "2026-12-03T02:43:39.047213+00:00"
+    },
+    {
+      "folder": "ho_f2_championpolybots_20071",
+      "opponents": [
+        "champion_polybots"
+      ],
+      "seeds": [
+        20071,
+        20080
+      ],
+      "started": "2026-12-03T02:45:28.023431+00:00"
+    },
+    {
+      "folder": "ho_f2_championpolybots_20081",
+      "opponents": [
+        "champion_polybots"
+      ],
+      "seeds": [
+        20081,
+        20090
+      ],
+      "started": "2026-12-03T02:47:00.370662+00:00"
+    },
+    {
+      "folder": "ho_f2_championpolybots_20091",
+      "opponents": [
+        "champion_polybots"
+      ],
+      "seeds": [
+        20091,
+        20100
+      ],
+      "started": "2026-12-03T02:49:28.061628+00:00"
+    },
+    {
+      "folder": "ho_f2_championpolybotssample_20001",
+      "opponents": [
+        "champion_polybots:sample"
+      ],
+      "seeds": [
+        20001,
+        20010
+      ],
+      "started": "2026-12-03T01:32:56.298092+00:00"
+    },
+    {
+      "folder": "ho_f2_championpolybotssample_20011",
+      "opponents": [
+        "champion_polybots:sample"
+      ],
+      "seeds": [
+        20011,
+        20020
+      ],
+      "started": "2026-12-03T01:32:56.618118+00:00"
+    },
+    {
+      "folder": "ho_f2_championpolybotssample_20021",
+      "opponents": [
+        "champion_polybots:sample"
+      ],
+      "seeds": [
+        20021,
+        20030
+      ],
+      "started": "2026-12-03T01:32:56.264560+00:00"
+    },
+    {
+      "folder": "ho_f2_championpolybotssample_20031",
+      "opponents": [
+        "champion_polybots:sample"
+      ],
+      "seeds": [
+        20031,
+        20040
+      ],
+      "started": "2026-12-03T01:32:56.326495+00:00"
+    },
+    {
+      "folder": "ho_f2_championpolybotssample_20041",
+      "opponents": [
+        "champion_polybots:sample"
+      ],
+      "seeds": [
+        20041,
+        20050
+      ],
+      "started": "2026-12-03T01:32:56.291414+00:00"
+    },
+    {
+      "folder": "ho_f2_championpolybotssample_20051",
+      "opponents": [
+        "champion_polybots:sample"
+      ],
+      "seeds": [
+        20051,
+        20060
+      ],
+      "started": "2026-12-03T01:32:56.332817+00:00"
+    },
+    {
+      "folder": "ho_f2_championpolybotssample_20061",
+      "opponents": [
+        "champion_polybots:sample"
+      ],
+      "seeds": [
+        20061,
+        20070
+      ],
+      "started": "2026-12-03T01:32:56.734040+00:00"
+    },
+    {
+      "folder": "ho_f2_championpolybotssample_20071",
+      "opponents": [
+        "champion_polybots:sample"
+      ],
+      "seeds": [
+        20071,
+        20080
+      ],
+      "started": "2026-12-03T01:32:56.411208+00:00"
+    },
+    {
+      "folder": "ho_f2_championpolybotssample_20081",
+      "opponents": [
+        "champion_polybots:sample"
+      ],
+      "seeds": [
+        20081,
+        20090
+      ],
+      "started": "2026-12-03T02:09:42.699274+00:00"
+    },
+    {
+      "folder": "ho_f2_championpolybotssample_20091",
+      "opponents": [
+        "champion_polybots:sample"
+      ],
+      "seeds": [
+        20091,
+        20100
+      ],
+      "started": "2026-12-03T02:11:22.452656+00:00"
+    },
+    {
+      "folder": "ho_f2_rush_20001",
+      "opponents": [
+        "rush"
+      ],
+      "seeds": [
+        20001,
+        20010
+      ],
+      "started": "2026-12-03T02:50:18.881621+00:00"
+    },
+    {
+      "folder": "ho_f2_rush_20011",
+      "opponents": [
+        "rush"
+      ],
+      "seeds": [
+        20011,
+        20020
+      ],
+      "started": "2026-12-03T02:50:31.719242+00:00"
+    },
+    {
+      "folder": "ho_f2_rush_20021",
+      "opponents": [
+        "rush"
+      ],
+      "seeds": [
+        20021,
+        20030
+      ],
+      "started": "2026-12-03T02:52:24.972845+00:00"
+    },
+    {
+      "folder": "ho_f2_rush_20031",
+      "opponents": [
+        "rush"
+      ],
+      "seeds": [
+        20031,
+        20040
+      ],
+      "started": "2026-12-03T02:55:46.221685+00:00"
+    },
+    {
+      "folder": "ho_f2_rush_20041",
+      "opponents": [
+        "rush"
+      ],
+      "seeds": [
+        20041,
+        20050
+      ],
+      "started": "2026-12-03T03:11:48.408895+00:00"
+    },
+    {
+      "folder": "ho_f2_rush_20051",
+      "opponents": [
+        "rush"
+      ],
+      "seeds": [
+        20051,
+        20060
+      ],
+      "started": "2026-12-03T03:14:22.904577+00:00"
+    },
+    {
+      "folder": "ho_f2_rush_20061",
+      "opponents": [
+        "rush"
+      ],
+      "seeds": [
+        20061,
+        20070
+      ],
+      "started": "2026-12-03T03:14:50.380983+00:00"
+    },
+    {
+      "folder": "ho_f2_rush_20071",
+      "opponents": [
+        "rush"
+      ],
+      "seeds": [
+        20071,
+        20080
+      ],
+      "started": "2026-12-03T03:18:13.742987+00:00"
+    },
+    {
+      "folder": "ho_f2_rush_20081",
+      "opponents": [
+        "rush"
+      ],
+      "seeds": [
+        20081,
+        20090
+      ],
+      "started": "2026-12-03T03:18:38.708638+00:00"
+    },
+    {
+      "folder": "ho_f2_rush_20091",
+      "opponents": [
+        "rush"
+      ],
+      "seeds": [
+        20091,
+        20100
+      ],
+      "started": "2026-12-03T03:21:50.619255+00:00"
+    },
+    {
+      "folder": "ho_f2_snapshot_20001",
+      "opponents": [
+        "snapshot:/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model"
+      ],
+      "seeds": [
+        20001,
+        20010
+      ],
+      "started": "2026-12-03T03:24:05.440855+00:00"
+    },
+    {
+      "folder": "ho_f2_snapshot_20011",
+      "opponents": [
+        "snapshot:/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model"
+      ],
+      "seeds": [
+        20011,
+        20020
+      ],
+      "started": "2026-12-03T03:24:16.767318+00:00"
+    },
+    {
+      "folder": "ho_f2_snapshot_20021",
+      "opponents": [
+        "snapshot:/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model"
+      ],
+      "seeds": [
+        20021,
+        20030
+      ],
+      "started": "2026-12-03T03:36:56.707210+00:00"
+    },
+    {
+      "folder": "ho_f2_snapshot_20031",
+      "opponents": [
+        "snapshot:/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model"
+      ],
+      "seeds": [
+        20031,
+        20040
+      ],
+      "started": "2026-12-03T03:37:42.740443+00:00"
+    },
+    {
+      "folder": "ho_f2_snapshot_20041",
+      "opponents": [
+        "snapshot:/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model"
+      ],
+      "seeds": [
+        20041,
+        20050
+      ],
+      "started": "2026-12-03T03:39:29.479257+00:00"
+    },
+    {
+      "folder": "ho_f2_snapshot_20051",
+      "opponents": [
+        "snapshot:/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model"
+      ],
+      "seeds": [
+        20051,
+        20060
+      ],
+      "started": "2026-12-03T03:40:03.420346+00:00"
+    },
+    {
+      "folder": "ho_f2_snapshot_20061",
+      "opponents": [
+        "snapshot:/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model"
+      ],
+      "seeds": [
+        20061,
+        20070
+      ],
+      "started": "2026-12-03T03:40:43.192939+00:00"
+    },
+    {
+      "folder": "ho_f2_snapshot_20071",
+      "opponents": [
+        "snapshot:/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model"
+      ],
+      "seeds": [
+        20071,
+        20080
+      ],
+      "started": "2026-12-03T03:40:56.628444+00:00"
+    },
+    {
+      "folder": "ho_f2_snapshot_20081",
+      "opponents": [
+        "snapshot:/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model"
+      ],
+      "seeds": [
+        20081,
+        20090
+      ],
+      "started": "2026-12-03T03:54:56.387007+00:00"
+    },
+    {
+      "folder": "ho_f2_snapshot_20091",
+      "opponents": [
+        "snapshot:/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model"
+      ],
+      "seeds": [
+        20091,
+        20100
+      ],
+      "started": "2026-12-03T03:55:28.128914+00:00"
+    }
+  ]
+}
