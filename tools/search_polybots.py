@@ -124,7 +124,8 @@ class TurnSearchSeat:
         # threatened unit away from it, or retreating it toward our nearest city (the argmax policy plays the rest)
         self.counter_candidates = int(counter_candidates or 0)
         # H1: up to this many duplicate candidates' slots are refilled with the argmax policy's turn re-played with
-        # attacks chosen from the engine's exact attack previews (TacticalSeat, one weighting per slot)
+        # attacks chosen from the engine's exact attack previews (TacticalSeat, one weighting per slot; slots past
+        # the six weightings re-play a sampled policy turn with them)
         self.tactical_candidates = int(tactical_candidates or 0)
         self.halving = tuple(int(x) for x in halving) if halving else None  # (two-ply survivors, deep survivors)
         # finals only: wall-clock seconds per turn; past it no deeper halving level and no further replan (the
@@ -840,7 +841,9 @@ class TurnSearchSeat:
                 f.decisions = 0
                 forks[k * n + w] = f
             home = k % n
-            seat = TacticalSeat(self.encoder.copy(), self._act(True), TACTICAL_WEIGHTINGS[j % len(TACTICAL_WEIGHTINGS)])
+            # the first len(TACTICAL_WEIGHTINGS) slots re-play the argmax policy, the next ones a sampled policy
+            seat = TacticalSeat(self.encoder.copy(), self._act(j < len(TACTICAL_WEIGHTINGS)),
+                                TACTICAL_WEIGHTINGS[j % len(TACTICAL_WEIGHTINGS)])
             descs, kinds, views = self._rollout(forks[k * n + home], seat, me)
             for key, v in seat.counts.items():
                 if key.startswith("tactical_"):
