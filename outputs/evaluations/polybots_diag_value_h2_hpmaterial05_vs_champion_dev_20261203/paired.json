@@ -1,0 +1,14 @@
+{
+  "baseline": "eval-13 f3 baseline (evaluator: 1b4651d untimed, --cap-fallback plan, health hooks; polyai-x5/x6:~/h0/h0_f3base_dev_s*, 181 of 200 games when paired)",
+  "by_opponent": {
+    "champion_polybots": {
+      "baseline_only_wins": 14,
+      "baseline_win_rate": 0.30303030303030304,
+      "candidate_only_wins": 6,
+      "candidate_win_rate": 0.2222222222222222,
+      "difference": -0.08080808080808081,
+      "games": 99,
+      "standard_error": 0.044663167505172185
+    }
+  }
+}
