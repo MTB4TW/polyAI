@@ -1,0 +1,14 @@
+{
+  "baseline": "outputs/evaluations/polybots_diag_worlds4_f3_sameVM_vs_champion_20261203",
+  "by_opponent": {
+    "champion_polybots": {
+      "baseline_only_wins": 9,
+      "baseline_win_rate": 0.26,
+      "candidate_only_wins": 25,
+      "candidate_win_rate": 0.42,
+      "difference": 0.16,
+      "games": 100,
+      "standard_error": 0.05635386034476765
+    }
+  }
+}
