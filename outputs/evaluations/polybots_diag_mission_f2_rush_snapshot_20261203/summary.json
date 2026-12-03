@@ -1,0 +1,36 @@
+{
+  "by_opponent": {
+    "rush": {
+      "games": 100,
+      "loss_rate": 0.0,
+      "mean_decisions": 136.34,
+      "mean_learner_turns": 10.41,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.0,
+      "win_rate": 1.0,
+      "win_rate_seat1": 1.0,
+      "win_rate_seat2": 1.0
+    },
+    "snapshot:/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model": {
+      "games": 100,
+      "loss_rate": 0.14,
+      "mean_decisions": 238.94,
+      "mean_learner_turns": 12.96,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.13,
+      "win_rate": 0.73,
+      "win_rate_seat1": 0.72,
+      "win_rate_seat2": 0.74
+    }
+  },
+  "games": 200,
+  "label": "polybots diagnostic (not canonical); search on 4 sampled worlds per turn: the forks are worlds built from our own view (tools/world_sampler.py), never the true state, critic of our view, replies by a generic argmax champion, terminal=critic, replay_missing=stop, replan_on=decisions; score: the champion's value of our view (mix, range (-1.0, 1.0) -> loss..win)",
+  "merged": "2026-12-03T01:36:43.358586+00:00",
+  "merged_from": [
+    "f2_rs_w4",
+    "f2_rs_w5",
+    "f2_rs_w6",
+    "f2_rs_w7"
+  ],
+  "schema_version": "polybots_eval_v1"
+}
