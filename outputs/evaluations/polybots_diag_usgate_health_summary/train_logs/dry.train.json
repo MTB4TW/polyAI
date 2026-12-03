@@ -1,0 +1,81 @@
+{
+  "args": {
+    "data": "['/home/azureuser/us_rec/shards']",
+    "out": "/home/azureuser/us_students/dry",
+    "interface": "runs/init/b0us.cleanrl_model",
+    "network_arch": "spatial_resnet_composed",
+    "init_from": "runs/init/b0us.cleanrl_model",
+    "epochs": "0.5",
+    "batch_size": "256",
+    "lr": "0.0003",
+    "weight_decay": "1e-05",
+    "value_coef": "0.5",
+    "value_mix": "0.5",
+    "value_scale": "1.0",
+    "min_expressed": "0.2",
+    "student_weight": "1.0",
+    "no_priv_critic": "True",
+    "device": "cpu",
+    "threads": "1",
+    "eval_every": "0.25",
+    "max_positions": "0",
+    "seed": "1",
+    "disagree_only": "False",
+    "anchor_frac": "0.2",
+    "macro_only": "",
+    "anchor_kl": "0.5"
+  },
+  "positions": 2531,
+  "train": 2433,
+  "held_out": 98,
+  "history": [
+    {
+      "step": 0,
+      "ce": 1.06876,
+      "kl": 1.06876,
+      "value_mse": 0.09774,
+      "top1": 0.65306,
+      "value_sign": 1.0,
+      "teacher_value_sign": 0.0,
+      "anchor_kl": 0.0,
+      "total": 1.11763
+    },
+    {
+      "step": 2,
+      "epoch": 0.21,
+      "ce": 1.06839,
+      "kl": 1.06839,
+      "value_mse": 0.09644,
+      "top1": 0.65306,
+      "value_sign": 1.0,
+      "teacher_value_sign": 0.0,
+      "anchor_kl": 1e-05,
+      "total": 1.11661
+    },
+    {
+      "step": 4,
+      "epoch": 0.421,
+      "ce": 1.06794,
+      "kl": 1.06794,
+      "value_mse": 0.09481,
+      "top1": 0.65306,
+      "value_sign": 1.0,
+      "teacher_value_sign": 0.0,
+      "anchor_kl": 2e-05,
+      "total": 1.11535
+    },
+    {
+      "step": 5,
+      "epoch": 0.526,
+      "ce": 1.06789,
+      "kl": 1.06789,
+      "value_mse": 0.09458,
+      "top1": 0.65306,
+      "value_sign": 1.0,
+      "teacher_value_sign": 0.0,
+      "anchor_kl": 2e-05,
+      "total": 1.11519
+    }
+  ],
+  "seconds": 3.9
+}

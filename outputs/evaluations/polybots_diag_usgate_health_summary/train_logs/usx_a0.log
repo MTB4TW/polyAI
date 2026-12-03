@@ -1,0 +1,15 @@
+{"event": "data", "positions": 41213, "files": 72, "seconds": 6.1, "student_positions": 0, "expressed_mean": 1.0}
+{"event": "start", "train": 38911, "held_out": 2302, "steps": 912, "params": 334690, "arch": "spatial_resnet_composed"}
+{"event": "eval", "step": 0, "ce": 1.31125, "kl": 1.31125, "value_mse": 0.40789, "top1": 0.62772, "value_sign": 0.71218, "teacher_value_sign": 0.0, "total": 1.5152}
+{"event": "eval", "step": 151, "epoch": 0.993, "ce": 1.4685, "kl": 1.4685, "value_mse": 0.07511, "top1": 0.55083, "value_sign": 0.73174, "teacher_value_sign": 0.0, "total": 1.50605}
+{"event": "train", "step": 200, "epoch": 1.316, "samples_per_s": 1181.9, "ce": 1.4297, "kl": 1.4297, "value_mse": 0.1341, "top1": 0.5616, "value_sign": 0.7019, "teacher_value_sign": 0.0, "total": 1.4968}
+{"event": "eval", "step": 302, "epoch": 1.987, "ce": 1.48195, "kl": 1.48195, "value_mse": 0.07433, "top1": 0.54127, "value_sign": 0.73311, "teacher_value_sign": 0.0, "total": 1.51911}
+{"event": "train", "step": 400, "epoch": 2.632, "samples_per_s": 1150.2, "ce": 1.4305, "kl": 1.4305, "value_mse": 0.0923, "top1": 0.5556, "value_sign": 0.779, "teacher_value_sign": 0.0, "total": 1.4766}
+{"event": "eval", "step": 453, "epoch": 2.98, "ce": 1.48666, "kl": 1.48666, "value_mse": 0.07377, "top1": 0.54692, "value_sign": 0.74418, "teacher_value_sign": 0.0, "total": 1.52354}
+{"event": "train", "step": 600, "epoch": 3.947, "samples_per_s": 1142.2, "ce": 1.2934, "kl": 1.2934, "value_mse": 0.084, "top1": 0.5966, "value_sign": 0.8075, "teacher_value_sign": 0.0, "total": 1.3353}
+{"event": "eval", "step": 604, "epoch": 3.974, "ce": 1.45188, "kl": 1.45188, "value_mse": 0.07208, "top1": 0.56212, "value_sign": 0.75396, "teacher_value_sign": 0.0, "total": 1.48792}
+{"event": "eval", "step": 755, "epoch": 4.967, "ce": 1.42653, "kl": 1.42653, "value_mse": 0.07702, "top1": 0.56082, "value_sign": 0.74122, "teacher_value_sign": 0.0, "total": 1.46503}
+{"event": "train", "step": 800, "epoch": 5.263, "samples_per_s": 1148.1, "ce": 1.1438, "kl": 1.1438, "value_mse": 0.0784, "top1": 0.6503, "value_sign": 0.8292, "teacher_value_sign": 0.0, "total": 1.183}
+{"event": "eval", "step": 906, "epoch": 5.961, "ce": 1.43011, "kl": 1.43011, "value_mse": 0.07613, "top1": 0.56038, "value_sign": 0.7214, "teacher_value_sign": 0.0, "total": 1.46818}
+{"event": "eval", "step": 912, "epoch": 6.0, "ce": 1.43011, "kl": 1.43011, "value_mse": 0.07613, "top1": 0.56038, "value_sign": 0.7214, "teacher_value_sign": 0.0, "total": 1.46818}
+wrote /home/azureuser/us_students/usx_a0.cleanrl_model

@@ -1,0 +1,145 @@
+{
+ "candidate": "/home/azureuser/us_gate/health/B0_champion_polybots",
+ "summary": {
+  "games": 400,
+  "win": {
+   "mean": 0.095,
+   "ci95": 0.028771050264690255,
+   "n": 400
+  },
+  "kill_opps": {
+   "mean": 5.6125,
+   "ci95": 0.34597612355504453,
+   "n": 400
+  },
+  "kill_opps_taken": {
+   "mean": 4.485,
+   "ci95": 0.2844675087048993,
+   "n": 400
+  },
+  "turns_kill_avail": {
+   "mean": 4.6575,
+   "ci95": 0.2545560404298005,
+   "n": 400
+  },
+  "turns_kill_missed": {
+   "mean": 0.69,
+   "ci95": 0.08290644907512089,
+   "n": 400
+  },
+  "attacks_ours": {
+   "mean": 16.6225,
+   "ci95": 0.9985162726976988,
+   "n": 400
+  },
+  "losing_trades_ours": {
+   "mean": 7.8375,
+   "ci95": 0.5325008895470702,
+   "n": 400
+  },
+  "attacker_dies_ours": {
+   "mean": 3.865,
+   "ci95": 0.3117891246429452,
+   "n": 400
+  },
+  "kills_ours": {
+   "mean": 4.485,
+   "ci95": 0.2844675087048993,
+   "n": 400
+  },
+  "kills_theirs": {
+   "mean": 17.335,
+   "ci95": 0.9570753230728956,
+   "n": 400
+  },
+  "units_lost": {
+   "mean": 17.335,
+   "ci95": 0.9570753230728956,
+   "n": 400
+  },
+  "cw_dealt_ours": {
+   "mean": 15.753958333333333,
+   "ci95": 0.9678978707628916,
+   "n": 400
+  },
+  "cw_taken_ours": {
+   "mean": 12.272874999999999,
+   "ci95": 0.9042952987826702,
+   "n": 400
+  },
+  "plan_turns_kill_avail": {
+   "mean": 0.0,
+   "ci95": 0.0,
+   "n": 400
+  },
+  "plan_chosen_kills": {
+   "mean": 0.0,
+   "ci95": 0.0,
+   "n": 400
+  },
+  "plan_score_problem": {
+   "mean": 0.0,
+   "ci95": 0.0,
+   "n": 400
+  },
+  "plan_candidate_problem": {
+   "mean": 0.0,
+   "ci95": 0.0,
+   "n": 400
+  },
+  "army_ours_t6": {
+   "mean": 7.699240506329113,
+   "ci95": 0.30313785197602894,
+   "n": 395
+  },
+  "army_theirs_t6": {
+   "mean": 10.982701265822786,
+   "ci95": 0.3331615893820453,
+   "n": 395
+  },
+  "army_diff_t6": {
+   "mean": -3.2834607594936713,
+   "ci95": 0.4801257280644064,
+   "n": 395
+  },
+  "army_ours_t8": {
+   "mean": 8.163089005235603,
+   "ci95": 0.42664932509778036,
+   "n": 382
+  },
+  "army_theirs_t8": {
+   "mean": 16.182722513089004,
+   "ci95": 0.5432094830340207,
+   "n": 382
+  },
+  "army_diff_t8": {
+   "mean": -8.019633507853403,
+   "ci95": 0.8202723702336399,
+   "n": 382
+  },
+  "army_ours_t12": {
+   "mean": 6.832033898305085,
+   "ci95": 0.780217990227251,
+   "n": 295
+  },
+  "army_theirs_t12": {
+   "mean": 31.94281694915254,
+   "ci95": 1.3003267490708095,
+   "n": 295
+  },
+  "army_diff_t12": {
+   "mean": -25.110783050847456,
+   "ci95": 1.8882847217331875,
+   "n": 295
+  },
+  "kill_opps_taken_rate": 0.799109131403118,
+  "safe_kill_opps_taken_rate": 0.799109131403118,
+  "turns_kill_missed_rate": 0.14814814814814814,
+  "losing_trade_rate_ours": 0.4714994736050534,
+  "attacker_dies_rate_ours": 0.23251616784478868,
+  "losing_trade_rate_theirs": 0.04491462509279881,
+  "kill_ratio": 0.25872512258436686,
+  "plan_score_problem_share": null,
+  "plan_candidate_problem_share": null
+ }
+}

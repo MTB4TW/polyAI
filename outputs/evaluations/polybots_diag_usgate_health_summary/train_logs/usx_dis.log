@@ -1,0 +1,13 @@
+{"event": "data", "positions": 41213, "files": 72, "seconds": 6.2, "student_positions": 0, "expressed_mean": 1.0}
+{"event": "disagree", "train_positions": 38911, "init_agreement_train": 0.5994, "init_agreement_held": 0.6277, "disagree": 15588, "anchors": 3897}
+{"event": "start", "train": 19485, "held_out": 2302, "steps": 229, "params": 334690, "arch": "spatial_resnet_composed"}
+{"event": "eval", "step": 0, "ce": 1.31125, "kl": 1.31125, "value_mse": 0.40789, "top1": 0.62772, "value_sign": 0.71218, "teacher_value_sign": 0.0, "anchor_kl": 0.0, "total": 1.5152, "disagree_top1": 0.0, "disagree_ce": 2.74607}
+{"event": "eval", "step": 38, "epoch": 0.499, "ce": 1.32509, "kl": 1.32509, "value_mse": 0.14008, "top1": 0.61425, "value_sign": 0.48009, "teacher_value_sign": 0.0, "anchor_kl": 0.0191, "total": 1.40468, "disagree_top1": 0.04551, "disagree_ce": 2.69834}
+{"event": "eval", "step": 76, "epoch": 0.999, "ce": 1.32434, "kl": 1.32434, "value_mse": 0.0875, "top1": 0.60295, "value_sign": 0.6539, "teacher_value_sign": 0.0, "anchor_kl": 0.02185, "total": 1.37902, "disagree_top1": 0.03967, "disagree_ce": 2.67507}
+{"event": "eval", "step": 114, "epoch": 1.498, "ce": 1.33066, "kl": 1.33066, "value_mse": 0.08178, "top1": 0.60252, "value_sign": 0.7307, "teacher_value_sign": 0.0, "anchor_kl": 0.03237, "total": 1.38774, "disagree_top1": 0.04901, "disagree_ce": 2.65372}
+{"event": "eval", "step": 152, "epoch": 1.997, "ce": 1.33753, "kl": 1.33753, "value_mse": 0.07322, "top1": 0.60209, "value_sign": 0.73473, "teacher_value_sign": 0.0, "anchor_kl": 0.03677, "total": 1.39253, "disagree_top1": 0.05134, "disagree_ce": 2.65679}
+{"event": "eval", "step": 190, "epoch": 2.496, "ce": 1.32884, "kl": 1.32884, "value_mse": 0.07608, "top1": 0.6073, "value_sign": 0.70902, "teacher_value_sign": 0.0, "anchor_kl": 0.03327, "total": 1.38352, "disagree_top1": 0.05718, "disagree_ce": 2.64417}
+{"event": "train", "step": 200, "epoch": 2.628, "samples_per_s": 762.4, "ce": 2.1946, "kl": 2.1946, "value_mse": 0.1587, "top1": 0.2413, "value_sign": 0.6592, "teacher_value_sign": 0.0, "anchor_kl": 0.0321, "total": 2.29}
+{"event": "eval", "step": 228, "epoch": 2.996, "ce": 1.32738, "kl": 1.32738, "value_mse": 0.07558, "top1": 0.60947, "value_sign": 0.70693, "teacher_value_sign": 0.0, "anchor_kl": 0.03196, "total": 1.38115, "disagree_top1": 0.05368, "disagree_ce": 2.64374}
+{"event": "eval", "step": 229, "epoch": 3.009, "ce": 1.32738, "kl": 1.32738, "value_mse": 0.07558, "top1": 0.60947, "value_sign": 0.70693, "teacher_value_sign": 0.0, "anchor_kl": 0.03196, "total": 1.38115, "disagree_top1": 0.05368, "disagree_ce": 2.64374}
+wrote /home/azureuser/us_students/usx_dis.cleanrl_model

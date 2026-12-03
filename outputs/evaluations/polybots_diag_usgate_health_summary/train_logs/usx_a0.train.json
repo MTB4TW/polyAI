@@ -1,0 +1,121 @@
+{
+  "args": {
+    "data": "['/home/azureuser/us_rec/shards_view']",
+    "out": "/home/azureuser/us_students/usx_a0",
+    "interface": "runs/init/b0us.cleanrl_model",
+    "network_arch": "spatial_resnet_composed",
+    "init_from": "runs/init/b0us.cleanrl_model",
+    "epochs": "6.0",
+    "batch_size": "256",
+    "lr": "0.001",
+    "weight_decay": "1e-05",
+    "value_coef": "0.5",
+    "value_mix": "0.5",
+    "value_scale": "1.0",
+    "min_expressed": "0.2",
+    "student_weight": "1.0",
+    "no_priv_critic": "True",
+    "device": "cpu",
+    "threads": "3",
+    "eval_every": "1.0",
+    "max_positions": "0",
+    "seed": "1",
+    "disagree_only": "False",
+    "anchor_frac": "0.2",
+    "macro_only": "",
+    "anchor_kl": "0.0"
+  },
+  "positions": 41213,
+  "train": 38911,
+  "held_out": 2302,
+  "history": [
+    {
+      "step": 0,
+      "ce": 1.31125,
+      "kl": 1.31125,
+      "value_mse": 0.40789,
+      "top1": 0.62772,
+      "value_sign": 0.71218,
+      "teacher_value_sign": 0.0,
+      "total": 1.5152
+    },
+    {
+      "step": 151,
+      "epoch": 0.993,
+      "ce": 1.4685,
+      "kl": 1.4685,
+      "value_mse": 0.07511,
+      "top1": 0.55083,
+      "value_sign": 0.73174,
+      "teacher_value_sign": 0.0,
+      "total": 1.50605
+    },
+    {
+      "step": 302,
+      "epoch": 1.987,
+      "ce": 1.48195,
+      "kl": 1.48195,
+      "value_mse": 0.07433,
+      "top1": 0.54127,
+      "value_sign": 0.73311,
+      "teacher_value_sign": 0.0,
+      "total": 1.51911
+    },
+    {
+      "step": 453,
+      "epoch": 2.98,
+      "ce": 1.48666,
+      "kl": 1.48666,
+      "value_mse": 0.07377,
+      "top1": 0.54692,
+      "value_sign": 0.74418,
+      "teacher_value_sign": 0.0,
+      "total": 1.52354
+    },
+    {
+      "step": 604,
+      "epoch": 3.974,
+      "ce": 1.45188,
+      "kl": 1.45188,
+      "value_mse": 0.07208,
+      "top1": 0.56212,
+      "value_sign": 0.75396,
+      "teacher_value_sign": 0.0,
+      "total": 1.48792
+    },
+    {
+      "step": 755,
+      "epoch": 4.967,
+      "ce": 1.42653,
+      "kl": 1.42653,
+      "value_mse": 0.07702,
+      "top1": 0.56082,
+      "value_sign": 0.74122,
+      "teacher_value_sign": 0.0,
+      "total": 1.46503
+    },
+    {
+      "step": 906,
+      "epoch": 5.961,
+      "ce": 1.43011,
+      "kl": 1.43011,
+      "value_mse": 0.07613,
+      "top1": 0.56038,
+      "value_sign": 0.7214,
+      "teacher_value_sign": 0.0,
+      "total": 1.46818
+    },
+    {
+      "step": 912,
+      "epoch": 6.0,
+      "ce": 1.43011,
+      "kl": 1.43011,
+      "value_mse": 0.07613,
+      "top1": 0.56038,
+      "value_sign": 0.7214,
+      "teacher_value_sign": 0.0,
+      "total": 1.46818
+    }
+  ],
+  "seconds": 204.2
+}
