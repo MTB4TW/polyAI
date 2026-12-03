@@ -1240,29 +1240,61 @@ def _planes(turn, name):
     return np.asarray(turn.tiles)[names.index(name)]
 
 
-def load_fog_critic(path: Path, obs_dim: int):
+def _critic_from_state(sd, obs_dim: int):
+    """A PrivilegedCritic for state dict `sd` fed observations of `obs_dim`. A critic saved without unit status
+    (B0's fog and privileged critics: 54 input planes) fed a unit-status observation (B0-US as the proposer: 59
+    planes) is wrapped to drop the five unit-status planes first, which leaves exactly the observation it was
+    trained on (the planes sit after every other plane, before the scalars)."""
     import torch
+    from pol_env.Tribes.py.environment_contract import observation_layout
     from py_rl.cleanrl.cleanrl.privileged_critic import PrivilegedCritic
 
-    sd = torch.load(path, map_location="cpu", weights_only=True)
-    critic = PrivilegedCritic(obs_dim, norm_obs=any(k.startswith("obs_normalizer") for k in sd), value_norm=True)
+    norm = any(k.startswith("obs_normalizer") for k in sd)
+    saved = int(sd["spatial_backbone.stem.0.weight"].shape[1])
+    now = observation_layout(11, 11)
+    if saved == now.spatial_channels or now.unit_status_end <= now.unit_status_start:
+        critic = PrivilegedCritic(obs_dim, norm_obs=norm, value_norm=True)
+        critic.load_state_dict(sd, strict=True)
+        return critic.eval()
+    width = now.unit_status_end - now.unit_status_start
+    if saved != now.spatial_channels - width // now.n_tiles or obs_dim != now.expected_obs_dim:
+        raise SystemExit(f"critic with {saved} input planes cannot read this {now.spatial_channels}-plane observation")
+    keep = np.r_[0:now.unit_status_start, now.unit_status_end:now.expected_obs_dim]
+    previous = os.environ.get("POLYVISION_UNIT_STATUS")
+    os.environ["POLYVISION_UNIT_STATUS"] = "0"  # the critic sizes itself from the active layout
+    try:
+        critic = PrivilegedCritic(len(keep), norm_obs=norm, value_norm=True)
+    finally:
+        os.environ["POLYVISION_UNIT_STATUS"] = previous if previous is not None else "0"
     critic.load_state_dict(sd, strict=True)
     critic.eval()
-    return critic
+    index = torch.as_tensor(keep, dtype=torch.long)
+
+    class WithoutUnitStatus(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.inner = critic
+
+        def forward(self, x):
+            return self.inner(x.index_select(-1, index))
+
+    return WithoutUnitStatus().eval()
+
+
+def load_fog_critic(path: Path, obs_dim: int):
+    import torch
+
+    return _critic_from_state(torch.load(path, map_location="cpu", weights_only=True), obs_dim)
 
 
 def load_critic(model_path: Path, obs_dim: int):
     import torch
-    from py_rl.cleanrl.cleanrl.privileged_critic import PrivilegedCritic, privileged_critic_path
+    from py_rl.cleanrl.cleanrl.privileged_critic import privileged_critic_path
 
     path = privileged_critic_path(str(model_path))
     if not os.path.exists(path):
         raise SystemExit(f"{path}: the search scores turns with the checkpoint's privileged critic, which is missing")
-    sd = torch.load(path, map_location="cpu", weights_only=True)
-    critic = PrivilegedCritic(obs_dim, norm_obs=any(k.startswith("obs_normalizer") for k in sd), value_norm=True)
-    critic.load_state_dict(sd, strict=True)
-    critic.eval()
-    return critic
+    return _critic_from_state(torch.load(path, map_location="cpu", weights_only=True), obs_dim)
 
 
 class OpenerSeat:
