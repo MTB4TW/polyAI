@@ -1,0 +1,14 @@
+{
+  "baseline": "polybots_diag_mission_h0_f3base_dev_1_100_20261203 (evaluator eval-13, claude/mission-eval-76a9dd 59be199)",
+  "by_opponent": {
+    "champion_polybots": {
+      "baseline_only_wins": 15,
+      "baseline_win_rate": 0.34285714285714286,
+      "candidate_only_wins": 11,
+      "candidate_win_rate": 0.2857142857142857,
+      "difference": -0.05714285714285714,
+      "games": 70,
+      "standard_error": 0.07304587255410246
+    }
+  }
+}

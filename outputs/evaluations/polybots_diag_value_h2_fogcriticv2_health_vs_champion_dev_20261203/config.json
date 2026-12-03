@@ -1,0 +1,111 @@
+{
+  "checkpoint_environment_version": "combat_v5_scaled_scalars_horizon_20+polybots_r124_v1+rules_polytopia_2_15_r2",
+  "encoder_horizon": 20,
+  "engine": "polybots",
+  "label": "polybots diagnostic (not canonical); search on 4 sampled worlds per turn: the forks are worlds built from our own view (tools/world_sampler.py), never the true state, critic of our view, replies by a generic argmax champion, terminal=critic, replay_missing=stop, replan_on=decisions; fog half from health critic v2 /home/azureuser/h2/critics/fog_critic_v2_health.pt; score: the champion's value of our view (mix, range (-1.0, 1.0) -> loss..win); two-ply scoring: after the reply our next turn is played by the argmax policy",
+  "learner_tribe": "oumaji",
+  "map": 1,
+  "max_turns": 20,
+  "model_path": "/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model",
+  "opponents": [
+    "champion_polybots"
+  ],
+  "policy": "argmax",
+  "record": null,
+  "removed_training_settings": [],
+  "schema_version": "polybots_eval_v1",
+  "search": {
+    "belief": null,
+    "cap_fallback": "plan",
+    "counter_candidates": 0,
+    "deviation_candidates": 0,
+    "extra_cycles": 0,
+    "fog_critic": "/home/azureuser/polyAI/fog_critic_oumaji_s1.pt",
+    "halving": null,
+    "k": 32,
+    "keep_argmax": "never",
+    "kind": "best_of_k_turns",
+    "lockstep": true,
+    "loss_value": -30.0,
+    "max_replans": 8,
+    "oracle": false,
+    "phase_budget": null,
+    "replan_on": "decisions",
+    "replay_missing": "stop",
+    "reply": true,
+    "reply_model": "champion",
+    "research_candidates": 0,
+    "score": "fog critic after the opponent's reply",
+    "spend_candidates": 0,
+    "temperature": 1.0,
+    "terminal": "critic",
+    "turn_deadline": null,
+    "two_ply": true,
+    "watch_moves": false,
+    "win_value": 100.0,
+    "world_agg": "mean",
+    "world_oracle": null,
+    "worlds": 4
+  },
+  "seats": [
+    1,
+    2
+  ],
+  "seed": 42,
+  "seeds": [
+    1,
+    100
+  ],
+  "started": "2026-12-03T18:38:24.483889+00:00",
+  "workers": [
+    {
+      "seeds": [
+        1,
+        15
+      ],
+      "started": "2026-12-03T18:38:24.560452+00:00"
+    },
+    {
+      "seeds": [
+        16,
+        29
+      ],
+      "started": "2026-12-03T18:38:24.483889+00:00"
+    },
+    {
+      "seeds": [
+        30,
+        43
+      ],
+      "started": "2026-12-03T18:38:24.487034+00:00"
+    },
+    {
+      "seeds": [
+        44,
+        57
+      ],
+      "started": "2026-12-03T18:38:24.489098+00:00"
+    },
+    {
+      "seeds": [
+        58,
+        71
+      ],
+      "started": "2026-12-03T18:38:24.521394+00:00"
+    },
+    {
+      "seeds": [
+        72,
+        85
+      ],
+      "started": "2026-12-03T18:38:24.488124+00:00"
+    },
+    {
+      "seeds": [
+        86,
+        100
+      ],
+      "started": "2026-12-03T18:38:24.538485+00:00"
+    }
+  ]
+}

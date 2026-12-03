@@ -1,14 +1,14 @@
 {
-  "baseline": "eval-13 f3 baseline (evaluator: 1b4651d untimed, --cap-fallback plan, health hooks; polyai-x5/x6:~/h0/h0_f3base_dev_s*, 181 of 200 games when paired)",
+  "baseline": "polybots_diag_mission_h0_f3base_dev_1_100_20261203 (evaluator eval-13, claude/mission-eval-76a9dd 59be199); this arm ran --cap-fallback argmax (default), the baseline plan",
   "by_opponent": {
     "champion_polybots": {
-      "baseline_only_wins": 12,
-      "baseline_win_rate": 0.31958762886597936,
-      "candidate_only_wins": 9,
-      "candidate_win_rate": 0.28865979381443296,
-      "difference": -0.030927835051546393,
-      "games": 97,
-      "standard_error": 0.04738344410012948
+      "baseline_only_wins": 13,
+      "baseline_win_rate": 0.3181818181818182,
+      "candidate_only_wins": 11,
+      "candidate_win_rate": 0.3,
+      "difference": -0.01818181818181818,
+      "games": 110,
+      "standard_error": 0.04470609831247822
     }
   }
 }
