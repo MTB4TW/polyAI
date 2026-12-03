@@ -495,10 +495,13 @@ class PolicySeat:
                 return i, "deferred_capture"
             self.pending = None
             return end_turn_index(turn), "policy"
-        tr = ab.translate(turn, turns_ended)
+        if hasattr(self.encoder, "translate_encode"):
+            tr, enc = self.encoder.translate_encode(turn, turns_ended)
+        else:
+            tr = ab.translate(turn, turns_ended)
+            enc = self.encoder.encode(tr.obs, tr.legal, turns_ended) if tr.legal else None
         if not tr.legal:
             return ab.heuristic_move(turn), "heuristic"
-        enc = self.encoder.encode(tr.obs, tr.legal, turns_ended)
         if not enc.valid.any():
             return ab.heuristic_move(turn), "heuristic"
         gid = int(self.act(enc.vec, enc.ids, enc.valid, enc.feats))
@@ -881,11 +884,92 @@ def legal_slot_tensors(id_to_raw: dict, action_n: int, max_legal: int):
     return padded, valid
 
 
+# --- exact-input memo of translate + encode for PolicySeat (POLYVISION_FAST_TURN_MEMO, default on) --------------
+# The turn search's candidate seats (each with its own encoder copy) are asked to move from the same position again
+# and again. PolicySeat translates and encodes that turn each time; with the memo, an encoder and its copies share
+# a small LRU of (Translation, Encoded) keyed by a BLAKE2b digest of everything translate reads from the turn (seat,
+# size, tiles, scalars, players, tech, moves, previews, names) and the turn count. encode is a function of those
+# inputs and the wrapper's fixed settings; on a hit, the wrapper fields encode writes are written the same way.
+# The memo's objects are handed out shared: PolicySeat only reads them. POLYVISION_FAST_TURN_MEMO=0: the original.
+
+TURN_MEMO_ENV_VAR = "POLYVISION_FAST_TURN_MEMO"
+TURN_MEMO_CAPACITY = 256
+TURN_MEMO_STATS = {"calls": 0, "hits": 0, "unkeyable": 0}
+_TURN_FIELDS = ("tiles", "scalars", "players", "tech", "moves", "previews")
+_NAMES_DIGEST: Dict[int, tuple] = {}
+
+
+def turn_memo_on() -> bool:
+    return str(os.environ.get(TURN_MEMO_ENV_VAR, "1")).strip().lower() not in ("0", "false", "off", "no")
+
+
+def _turn_key(turn, turns_ended: int) -> bytes:
+    import hashlib
+
+    m = hashlib.blake2b(digest_size=32)
+    m.update(f"{int(turns_ended)};{int(getattr(turn, 'seat', -1))};{int(turn.size)};".encode())
+    for name in _TURN_FIELDS:
+        v = getattr(turn, name, None)
+        if v is None:
+            m.update(f"{name}=None;".encode())
+            continue
+        a = np.ascontiguousarray(np.asarray(v))
+        if a.dtype.hasobject:
+            raise TypeError(f"turn.{name} holds Python objects")
+        m.update(f"{name}{a.dtype.str}{a.shape};".encode())
+        m.update(memoryview(a).cast("B"))
+    names = turn.names
+    entry = _NAMES_DIGEST.get(id(names))
+    if entry is None or entry[0] is not names:
+        entry = (names, hashlib.blake2b(repr(names).encode(), digest_size=16).digest())
+        if len(_NAMES_DIGEST) > 64:
+            _NAMES_DIGEST.clear()
+        _NAMES_DIGEST[id(names)] = entry
+    m.update(entry[1])
+    return m.digest()
+
+
 class WrapperEncoder:
     """Encodes translated turns with a TribesGymWrapper's own code (tools/arena_bot.PolicyEncoder.encode)."""
 
-    def __init__(self, wrapper):
+    def __init__(self, wrapper, turn_memo=None):
         self.wrapper = wrapper
+        from collections import OrderedDict
+
+        self._turn_memo = OrderedDict() if turn_memo is None else turn_memo  # shared with this encoder's copies
+
+    def translate_encode(self, turn, turns_ended: int):
+        """(ab.translate(turn, turns_ended), self.encode(...) or None when the translation has no legal action),
+        from the memo when this family of encoders has seen the same turn (see TURN_MEMO_ENV_VAR)."""
+        def compute():
+            tr = ab.translate(turn, turns_ended)
+            return tr, (self.encode(tr.obs, tr.legal, turns_ended) if tr.legal else None)
+
+        if not turn_memo_on():
+            return compute()
+        try:
+            key = _turn_key(turn, turns_ended)
+        except Exception:
+            TURN_MEMO_STATS["unkeyable"] += 1
+            return compute()
+        TURN_MEMO_STATS["calls"] += 1
+        memo = self._turn_memo
+        hit = memo.get(key)
+        if hit is not None:
+            TURN_MEMO_STATS["hits"] += 1
+            memo.move_to_end(key)
+            tr, enc = hit
+            if enc is not None:  # the wrapper fields encode writes
+                w = self.wrapper
+                w._turn_count = int(turns_ended)
+                w._controlled_tribe_id = 0
+                w._queued_village_capture_unit_ids = set(enc.queued)
+            return tr, enc
+        out = compute()
+        memo[key] = out
+        if len(memo) > TURN_MEMO_CAPACITY:
+            memo.popitem(last=False)
+        return out
 
     @property
     def observation_space(self):
@@ -955,8 +1039,8 @@ class WrapperEncoder:
         from pol_env.Tribes.py.combat_selfplay import OpponentView
 
         if fast_encoder.fast_encoder_enabled():
-            return WrapperEncoder(fast_encoder.opponent_view(self.wrapper))
-        return WrapperEncoder(OpponentView(self.wrapper).view)
+            return WrapperEncoder(fast_encoder.opponent_view(self.wrapper), turn_memo=self._turn_memo)
+        return WrapperEncoder(OpponentView(self.wrapper).view, turn_memo=self._turn_memo)
 
     def metadata(self, actor_mode: str = "legal_features", max_legal_actions: Optional[int] = None) -> dict:
         from pol_env.Tribes.py.environment_contract import environment_compatibility_metadata
