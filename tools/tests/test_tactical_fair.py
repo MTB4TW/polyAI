@@ -76,7 +76,7 @@ class TacticalFairness(unittest.TestCase):
                     base = _kill_flags(turn)
                     for (src, dst), _ in base.items():
                         x, y = dst % size, dst // size
-                        for u in state.get("units", []):
+                        for u in state["game"]["state"]["unit_graph"]["units"]:
                             if u["coordinates"] != {"x": x, "y": y} or u["health"] <= 0:
                                 continue
                             h = int(u["health"])
@@ -85,7 +85,8 @@ class TacticalFairness(unittest.TestCase):
                                 if h2 == h or h2 <= 0:
                                     continue
                                 twin = json.loads(json.dumps(state))
-                                next(v for v in twin["units"] if v["id"] == u["id"])["health"] = h2
+                                next(v for v in twin["game"]["state"]["unit_graph"]["units"]
+                                     if v["id"] == u["id"])["health"] = h2
                                 ga = _game_at(ef, json.dumps(state), game.seats, game.kills, game.turns_ended)
                                 gb = _game_at(ef, json.dumps(twin), game.seats, game.kills, game.turns_ended)
                                 ta, tb = ga.turn(), gb.turn()
