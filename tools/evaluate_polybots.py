@@ -223,7 +223,8 @@ def parse_args(argv=None):
     p.add_argument("--max-turns", type=int, default=None,
                    help="each side's turn limit (default: the checkpoint's training horizon, 20; kevinz learner: 30)")
     p.add_argument("--max-rounds", type=int, default=200, help="--engine kevinz: their engine's own round cap")
-    p.add_argument("--seeds", type=int, default=100, help="map seeds 1..N")
+    p.add_argument("--seeds", type=int, default=100, help="map seeds first-seed .. first-seed + N - 1")
+    p.add_argument("--first-seed", type=int, default=1, help="first map seed (default 1)")
     p.add_argument("--seats", type=int, nargs="+", default=[1, 2], choices=[1, 2])
     p.add_argument("--learner-tribe", choices=sorted(LEARNER_TRIBES), default="bardur",
                    help="the tribe our checkpoint plays (polybots engine only; their engine is Bardur only)")
@@ -299,7 +300,8 @@ def main(argv=None):
         p.error("--engine kevinz plays Bardur only (--learner-tribe bardur)")
     tribes = (dict(learner_tribe=4, opponent_tribes=(4,)) if kevinz  # their engine: Bardur only
               else dict(learner_tribe=LEARNER_TRIBES[args.learner_tribe]))
-    games = schedule(args.opponents, range(1, args.seeds + 1), tuple(args.seats), args.map, **tribes)
+    games = schedule(args.opponents, range(args.first_seed, args.first_seed + args.seeds), tuple(args.seats), args.map,
+                     **tribes)
     stem = model.stem if model else args.learner.replace(":", "_").replace("+", "_")
     eval_id = args.eval_id or f"{args.engine}_{stem}_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     out_dir = args.output_root / eval_id
@@ -311,7 +313,7 @@ def main(argv=None):
               "environment_version": encoder.metadata()["phase1_environment_version"] if encoder else None,
               "engine_rules_version": ef.RULES if kevinz else pe.ENGINE_RULES_VERSION,
               "adapter_version": pe.ab.ADAPTER_VERSION,
-              "opponents": args.opponents, "seeds": [1, args.seeds], "seats": args.seats, "map": args.map,
+              "opponents": args.opponents, "seeds": [args.first_seed, args.first_seed + args.seeds - 1], "seats": args.seats, "map": args.map,
               "policy": args.policy, "seed": args.seed, "max_turns": max_turns, "encoder_horizon": horizon, "ids": args.ids,
               "id_changes_from_rule_data": id_changes, "interface": pe.checkpoint_interface(meta) if meta else {}, "removed_training_settings": removed,
               "started": datetime.now(timezone.utc).isoformat()}
