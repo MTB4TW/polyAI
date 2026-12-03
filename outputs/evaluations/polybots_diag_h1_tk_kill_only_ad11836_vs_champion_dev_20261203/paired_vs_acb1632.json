@@ -1,0 +1,15 @@
+{
+  "baseline": "outputs/evaluations/polybots_diag_h1_tk_kill_only_vs_champion_dev_20261203 (acb1632, not fair)",
+  "identical_games": 198,
+  "by_opponent": {
+    "champion_polybots": {
+      "games": 200,
+      "candidate_win_rate": 0.295,
+      "baseline_win_rate": 0.295,
+      "difference": 0.0,
+      "standard_error": 0.0,
+      "candidate_only_wins": 0,
+      "baseline_only_wins": 0
+    }
+  }
+}
