@@ -119,6 +119,7 @@ class TurnSearchSeat:
         self.temperature = float(temperature)  # for the sampled candidates (k > 0): more varied turns
         self.max_replans = int(max_replans)
         self.world_recorder = None  # {"dir", "share", "rows"}: set by main() with --record-worlds
+        self.material_lambda, self.material_turns = 0.0, 10  # set by main() with --material-lambda
         self.world_agg = parse_world_agg(world_agg)
         # ORACLE ablation only: hidden components copied from the true state (`oracle_truth` is set by main)
         self.world_oracle = tuple(world_oracle or ())
@@ -518,6 +519,19 @@ class TurnSearchSeat:
                     if w != home:
                         self._replay(forks[k * n + w], descs, kinds, me)
                 scores[k] = [self._world_value(forks[k * n + w], me) for w in range(n)]
+        if self.material_lambda and int(view.turns_ended.get(me, 0)) <= self.material_turns:
+            # material prior: lambda x (enemy units we killed - our units they killed) during this candidate turn and
+            # the reply, per world. A change, so it does not depend on how many hidden enemy units a world guessed.
+            other = 3 - me
+            base = view.kills
+            for k in scores:
+                deltas = []
+                for w in range(n):
+                    f = forks[k * n + w]
+                    deltas.append((f.kills.get(me, 0) - base.get(me, 0)) - (f.kills.get(other, 0) - base.get(other, 0)))
+                scores[k] = [v + self.material_lambda * d for v, d in zip(scores[k], deltas)]
+                self.counts["material_worlds"] += n
+                self.counts["material_delta_sum"] += int(sum(deltas))
         for k, home, descs, kinds, views in plans:
             if k != first[tuple(descs)]:
                 continue
@@ -1159,6 +1173,11 @@ def main(argv=None):
     p.add_argument("--world-oracle", default="",
                    help="ORACLE ablation (never a fair agent): comma list of hidden components the sampler takes "
                         "from the true state: " + ",".join(("units", "cities", "terrain", "economy")))
+    p.add_argument("--material-lambda", type=float, default=0.0,
+                   help="with --worlds: add lambda x (enemy units killed - own units lost) during the candidate turn and "
+                        "reply to each world's score (critic units), on our turns 0..--material-turns")
+    p.add_argument("--material-turns", type=int, default=10)
+    p.add_argument("--trace", action="store_true", help="per-learner-turn trace in each episode row (diagnostic)")
     p.add_argument("--record-worlds", type=Path, default=None,
                    help="with --worlds: save a share of the scored worlds (our view there, phi + V_privileged on the "
                         "world) as fog-critic training data, one .npz per game with the real outcome")
@@ -1199,6 +1218,11 @@ def main(argv=None):
                              belief=_load_belief(args.belief) if args.belief else None)
     if args.no_lockstep:
         learner.lockstep = False
+    if args.material_lambda:
+        if not args.worlds:
+            raise SystemExit("--material-lambda needs --worlds")
+        learner.material_lambda, learner.material_turns = float(args.material_lambda), int(args.material_turns)
+        learner.counts.update({"material_worlds": 0, "material_delta_sum": 0})
     if args.record_worlds is not None:
         if not args.worlds:
             raise SystemExit("--record-worlds needs --worlds")
@@ -1219,6 +1243,8 @@ def main(argv=None):
                                                "fog_critic": str(args.fog_critic) if args.fog_critic else None,
                                                "reply": args.reply, "reply_model": args.reply_model if args.reply else None,
                                                "worlds": args.worlds, "world_agg": args.world_agg,
+                                               "material_lambda": args.material_lambda or None,
+                                               "material_turns": args.material_turns if args.material_lambda else None,
                                                "terminal": args.terminal, "win_value": args.win_value,
                                                "loss_value": args.loss_value, "replay_missing": args.replay_missing,
                                                "keep_argmax": args.keep_argmax, "replan_on": args.replan_on,
@@ -1257,7 +1283,7 @@ def main(argv=None):
             if learner.world_oracle:  # ORACLE ablation: the true state, for the named components only
                 learner.oracle_truth = lambda: json.loads(game.batch.export_state(game.slot))
             t0 = time.perf_counter()
-            row = ev.play_game(game, g, seat, opp, max_turns)  # adds learner_kevinz_<count> (the search's counts)
+            row = ev.play_game(game, g, seat, opp, max_turns, trace=args.trace)  # adds learner_kevinz_<count> (the search's counts)
             rows.append(row)
             if writer is not None:
                 writer.end_game(row["outcome"])
