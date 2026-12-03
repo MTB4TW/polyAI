@@ -143,6 +143,52 @@ class TacticalFairness(unittest.TestCase):
         self.assertEqual(moves[0], moves[1], "the tactical search played differently on hidden information")
         self.assertEqual(queues[0], queues[1], "the tactical search planned differently on hidden information")
 
+    def _tech_twins(self, ef):
+        """A state at our decision and a twin where the enemy has every tech (defence bonuses on forest, mountain,
+        water): the same view (tiles, scalars, players, legal moves) but different real-game attack previews."""
+        for seed in range(1, 60):
+            game = sp.RecordingGame(pe.make_batch(ef, 11), ef)
+            game.reset(seed, [10, 4])
+            rng = np.random.default_rng(seed)
+            while game.playing() and game.turns_ended[game.mover()] < 14:
+                turn = game.turn()
+                if game.mover() == 1 and sp.attack_options(turn):
+                    state = json.loads(game.batch.export_state(game.slot))
+                    twin = json.loads(json.dumps(state))
+                    for pl in twin["game"]["state"]["players"]:
+                        if pl["action"]["id"] != 1:
+                            pl["available_tech"] = sorted(set(pl["available_tech"]) | set(range(40)))
+                    ga, gb = _game_at(ef, json.dumps(state), game), _game_at(ef, json.dumps(twin), game)
+                    ta, tb = ga.turn(), gb.turn()
+                    same = all(np.array_equal(np.asarray(getattr(ta, f)), np.asarray(getattr(tb, f)))
+                               for f in ("tiles", "scalars", "players", "moves"))
+                    if same and not np.array_equal(np.asarray(ta.previews), np.asarray(tb.previews)):
+                        return ga, gb
+                game.play(_fighting_index(turn, rng))
+        self.skipTest("no state where a hidden enemy tech changes a preview")
+
+    def test_tactical_search_ignores_enemy_techs(self):
+        """Negative control: the real game's previews differ (the defence bonus reads the enemy's techs, which our
+        view does not show); the tactical search, which reads previews only in worlds, plans the same."""
+        ef = pe.import_engine()
+        ga, gb = self._tech_twins(ef)
+        self.assertFalse(np.array_equal(np.asarray(ga.turn().previews), np.asarray(gb.turn().previews)))
+        moves, queues = [], []
+        for g in (ga, gb):
+            orig = pe.CombatReward
+            pe.CombatReward = lambda *a, **k: None
+            try:
+                seat = _StubTacticalSearch(_Snap(), None, None, {"win": 30.0, "loss": -10.0}, 20, ef, 11, None, 4,
+                                           reply=False, max_turns=14, worlds=2, tactical_all="kill_only")
+            finally:
+                pe.CombatReward = orig
+            seat.lockstep = False
+            seat.reset(7)
+            moves.append(seat.move_game(g))
+            queues.append(list(seat.queue))
+        self.assertEqual(moves[0], moves[1], "the tactical search played differently on the enemy's techs")
+        self.assertEqual(queues[0], queues[1], "the tactical search planned differently on the enemy's techs")
+
     def test_fallback_is_the_plain_policy(self):
         seat = sp.TurnSearchSeat.__new__(sp.TurnSearchSeat)
         seat.tactical_all = {"name": "kill_only"}
