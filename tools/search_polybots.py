@@ -196,6 +196,7 @@ class TurnSearchSeat:
             self.queue_views = []  # our view in the world after each queued move (None after EndTurn)
             self.check_view = None  # what our view should be now, if the plan held
             self.replans_this_turn, self.plan_turn = 0, None
+            self._plan_cost_max = 0.0
 
     # --- the real game ---------------------------------------------------------------------------------------
 
@@ -548,7 +549,7 @@ class TurnSearchSeat:
             differs = view_differences(turn, self.check_view)
             if self.replan_on == "decisions":
                 differs = {k: v for k, v in differs.items() if k in DECISION_PLANES}
-            capped = self.replans_this_turn > self.max_replans or (self.replans_this_turn and self._over_deadline())
+            capped = self.replans_this_turn > self.max_replans or (self.replans_this_turn and self._no_time_to_replan())
             if differs and capped and self.cap_fallback == "plan":
                 self.counts["kept_plan_at_cap"] += 1  # no more replans: the plan we have plays on
             elif differs:
@@ -558,12 +559,14 @@ class TurnSearchSeat:
         index = None
         while index is None:
             if not self.queue:
-                if self.replans_this_turn > self.max_replans or (self.replans_this_turn and self._over_deadline()):
+                if self.replans_this_turn > self.max_replans or (self.replans_this_turn and self._no_time_to_replan()):
                     self.counts["unplanned_moves"] += 1
                     index = self._candidate_seat(0).move(turn, view.turns_ended[me])
                     break
                 self.counts["turns"] += int(self.replans_this_turn == 0)
+                t_plan = time.perf_counter()
                 self._plan_worlds(view)
+                self._plan_cost_max = max(getattr(self, "_plan_cost_max", 0.0), time.perf_counter() - t_plan)
                 self.replans_this_turn += 1
             desc = self.queue.pop(0)
             expect = self.queue_views.pop(0)
@@ -859,6 +862,13 @@ class TurnSearchSeat:
 
     def _over_deadline(self) -> bool:
         return self.turn_deadline is not None and time.perf_counter() - self._turn_t0 > self.turn_deadline
+
+    def _no_time_to_replan(self) -> bool:
+        """With a deadline: a replan starts only if the time left exceeds 1.2 x the slowest plan of this game."""
+        if self.turn_deadline is None:
+            return False
+        left = self.turn_deadline - (time.perf_counter() - self._turn_t0)
+        return left < 1.2 * getattr(self, "_plan_cost_max", 0.0)
 
     def _replies_lockstep(self, forks, me):
         """The reply model's whole turn in every fork, its network batched over the forks."""
