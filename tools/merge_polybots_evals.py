@@ -24,6 +24,8 @@ def main(argv=None):
     p.add_argument("out", type=Path)
     p.add_argument("workers", nargs="+", type=Path)
     p.add_argument("--baseline", nargs="*", type=Path, default=[])
+    p.add_argument("--mixed-opponents", action="store_true",
+                   help="workers may cover different opponents (same settings otherwise); config lists the union")
     args = p.parse_args(argv)
     configs = [json.loads((w / "config.json").read_text()) for w in args.workers]
     def norm(v):
@@ -38,7 +40,8 @@ def main(argv=None):
         return v
 
     for c, w in zip(configs[1:], args.workers[1:]):
-        diff = [k for k in SETTINGS if norm(c.get(k)) != norm(configs[0].get(k))]
+        diff = [k for k in SETTINGS if norm(c.get(k)) != norm(configs[0].get(k))
+                and not (args.mixed_opponents and k == "opponents")]
         if diff:
             sys.exit(f"{w}: settings differ from {args.workers[0]}: {diff}")
     rows, keys = [], set()
@@ -56,7 +59,10 @@ def main(argv=None):
     rows.sort(key=lambda r: (r["opponent"], r["seed"], r["seat"]))
     cfg = dict(configs[0])
     cfg["seeds"] = [min(c["seeds"][0] for c in configs), max(c["seeds"][1] for c in configs)]
-    cfg["workers"] = [{"folder": w.name, "seeds": c["seeds"], "started": c.get("started")}
+    if args.mixed_opponents:
+        cfg["opponents"] = sorted({o for c in configs for o in c["opponents"]})
+    cfg["workers"] = [{"folder": w.name, "seeds": c["seeds"], "opponents": c["opponents"], "started": c.get("started")}
+                      for w, c in zip(args.workers, configs)] if args.mixed_opponents else [{"folder": w.name, "seeds": c["seeds"], "started": c.get("started")}
                       for w, c in zip(args.workers, configs)]
     args.out.mkdir(parents=True, exist_ok=False)
     (args.out / "config.json").write_text(json.dumps(cfg, indent=2, sort_keys=True, default=str) + "\n")
