@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Search_Sampled_Replies-115] - (2026-12-03)
+
+### Scope (search tool only; no environment, observation, action, reward, network or training change)
+- `tools/search_polybots.py --reply-sample-worlds N` (with `--worlds`, `--reply`, `--reply-model champion`, lockstep):
+  in the last N of the worlds the reply model samples its moves from the champion's distribution instead of the
+  argmax, so a plan is scored against a spread of replies. One generator per world and plan, seeded from the game
+  seed and shared by every candidate (common random numbers). Default 0: the search plays exactly as before.
+- `ChampionPolicy.act_batch(..., rngs=None)`: an optional generator per state (sample with it; None = as before).
+- Mission rank 5; polybots diagnostic (not canonical). Fair: the replies still read only the sampled world.
+
 ## [Phase2-World_Search-113] - (2026-12-02)
 
 ### Scope (evaluation tool only; no environment, observation, action, reward, network or training change)

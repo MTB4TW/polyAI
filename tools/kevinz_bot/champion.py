@@ -667,12 +667,13 @@ class ChampionPolicy:
         self.sample = bool(sample)
         self.rng = np.random.default_rng(seed)
 
-    def _pick(self, logits, mask):
+    def _pick(self, logits, mask, rng=None):
+        """A sample (with `rng` if given, else the policy's own when it samples) or the argmax."""
         lp = log_softmax_masked(logits, mask)
-        if self.sample:
+        if rng is not None or self.sample:
             p = np.exp(lp - lp.max())
             p /= p.sum()
-            return int(self.rng.choice(len(p), p=p)), lp
+            return int((rng if rng is not None else self.rng).choice(len(p), p=p)), lp
         return int(np.argmax(lp)), lp
 
     def act(self, board, glob, cat: Catalog, size: int):
@@ -689,16 +690,20 @@ class ChampionPolicy:
         t, lpt = self._pick(self.net.target_logits(tiles, g, f, s), cat.target_mask(f, s, n))
         return (f, s, t), float(lpf[f] + lps[s] + lpt[t]), float(value[0])
 
-    def act_batch(self, boards, globs, cats: List[Catalog], size: int) -> List[Tuple[int, int, int]]:
-        """`act` for many states at once: one trunk pass over the batch, then each state's three heads."""
+    def act_batch(self, boards, globs, cats: List[Catalog], size: int, rngs=None) -> List[Tuple[int, int, int]]:
+        """`act` for many states at once: one trunk pass over the batch, then each state's three heads.
+        `rngs` (optional, one per state): a state with a generator samples from it, one with None plays as the
+        policy does (argmax unless it samples)."""
         n = size * size
+        rngs = list(rngs) if rngs is not None else [None] * len(cats)
         with np.errstate(all="ignore"):
             tiles, g, _ = self.net.encode(np.stack(boards), np.stack(globs))
             out = []
             for i, cat in enumerate(cats):
-                f, _ = self._pick(self.net.family_logits(g[i]), cat.family_mask())
-                s, _ = self._pick(self.net.source_logits(tiles[i], f), cat.source_mask(f, n))
-                t, _ = self._pick(self.net.target_logits(tiles[i], g[i], f, s), cat.target_mask(f, s, n))
+                r = rngs[i]
+                f, _ = self._pick(self.net.family_logits(g[i]), cat.family_mask(), r)
+                s, _ = self._pick(self.net.source_logits(tiles[i], f), cat.source_mask(f, n), r)
+                t, _ = self._pick(self.net.target_logits(tiles[i], g[i], f, s), cat.target_mask(f, s, n), r)
                 out.append((f, s, t))
         return out
 

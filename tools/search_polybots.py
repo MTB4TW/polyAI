@@ -73,7 +73,7 @@ class TurnSearchSeat:
                  reply=False, max_turns=None, fog_critic=None, reply_model="exact", writer=None, worlds=0,
                  max_replans=8, world_agg="mean", world_oracle=(), terminal="fixed", terminal_values=(100.0, -30.0),
                  replay_missing="skip", keep_argmax="never", replan_on="all", research_candidates=0,
-                 spend_candidates=0, temperature=1.0, belief=None):
+                 spend_candidates=0, temperature=1.0, belief=None, reply_sample_worlds=0):
         import torch
 
         self.snap, self.encoder, self.critic = snap, encoder, critic
@@ -139,6 +139,13 @@ class TurnSearchSeat:
             raise ValueError(f"reply_model {reply_model!r}")
         self.reply_model = reply_model
         self._model_policy = None
+        # Sampled replies (mission rank 5): in the last `reply_sample_worlds` of the worlds the reply model samples
+        # its moves (the champion's own distribution) instead of the argmax, so the plan meets a spread of replies.
+        # One generator per world and plan, the same for every candidate (common random numbers).
+        self.reply_sample_worlds = int(reply_sample_worlds)
+        if self.reply_sample_worlds and not (self.lockstep and 0 < self.reply_sample_worlds <= self.worlds):
+            raise SystemExit("--reply-sample-worlds N needs --worlds >= N, --reply and --reply-model champion (lockstep)")
+        self.reply_rng = np.random.default_rng(0)
         self.writer = writer  # SearchDataWriter: record each chosen move for imitation (tools/kevinz_distill/train.py)
         self._last_enc = None
         self.queue_records: list = []
@@ -167,6 +174,7 @@ class TurnSearchSeat:
 
             self.memory = ws.ViewMemory()
             self.world_rng = np.random.default_rng(int(seed) * 7919 + 17)
+            self.reply_rng = np.random.default_rng(int(seed) * 6271 + 29)
             self.queue_views = []  # our view in the world after each queued move (None after EndTurn)
             self.check_view = None  # what our view should be now, if the plan held
             self.replans_this_turn, self.plan_turn = 0, None
@@ -627,7 +635,8 @@ class TurnSearchSeat:
             ending = [(f, pe.end_turn_index(f.turn())) for f in used if f.playing() and f.mover() == me]
             if ending:
                 self._step_forks(ending)
-            replied = self._replies_lockstep([f for f in used if f.playing() and f.mover() != me], me)
+            world_of = {forks[k * n + w].slot: w for k, _, _, _, _ in plans for w in range(n)}
+            replied = self._replies_lockstep([f for f in used if f.playing() and f.mover() != me], me, world_of)
         else:
             replied = set()
         values = {}
@@ -644,7 +653,7 @@ class TurnSearchSeat:
         self.counts["replied"] += len(replied)
         return {k: [values[forks[k * n + w].slot] for w in range(n)] for k, _, _, _, _ in plans}
 
-    def _replies_lockstep(self, forks, me):
+    def _replies_lockstep(self, forks, me, world_of=None):
         """The reply model's whole turn in every fork, its network batched over the forks."""
         from tools.kevinz_bot.champion import ChampionPolicy, ChampionSeat, _output_row, progression_row
 
@@ -654,6 +663,15 @@ class TurnSearchSeat:
         policy = self._model_policy
         other = 3 - me
         seats = {f.slot: ChampionSeat(policy=policy) for f in forks}
+        rngs = {}
+        if self.reply_sample_worlds and world_of is not None:
+            base = int(self.reply_rng.integers(2**62))
+            first = self.worlds - self.reply_sample_worlds
+            for f in forks:
+                w = world_of.get(f.slot)
+                if w is not None and w >= first:
+                    rngs[f.slot] = np.random.default_rng(base + w)
+            self.counts["sampled_replies"] = self.counts.get("sampled_replies", 0) + len(rngs)
         this_turn = {f.slot: 0 for f in forks}
         for f in forks:
             f.reply_moves, f.reply_unit_moves, f.reply_hidden_unit_moves = [], 0, 0
@@ -675,7 +693,8 @@ class TurnSearchSeat:
                     batch.append((f, turn, prepared))
             if batch:
                 triples = policy.act_batch([b[2][1] for b in batch], [b[2][2] for b in batch],
-                                           [b[2][3] for b in batch], self.size)
+                                           [b[2][3] for b in batch], self.size,
+                                           rngs=[rngs.get(b[0].slot) for b in batch] if rngs else None)
                 for (f, turn, (v, _, _, cat)), triple in zip(batch, triples):
                     pairs.append((f, seats[f.slot].finish(turn, v, cat, triple)))
             for f, index in pairs:
@@ -1027,6 +1046,7 @@ def search_label(args) -> str:
                      "(tools/world_sampler.py), never the true state"
                      + (", critic of our view" if args.fog_critic else ", privileged critic on the sampled world")
                      + (", replies by a generic argmax champion" if args.reply else "")
+                     + (f" (sampled in {args.reply_sample_worlds} of the worlds)" if getattr(args, "reply_sample_worlds", 0) else "")
                      + (f", worlds aggregated by {args.world_agg}" if args.world_agg != "mean" else "")
                      + (", watched moves (where seen enemy units stop)" if getattr(args, "watch_moves", False) else "")
                      + (f", {args.research_candidates} research candidates" if getattr(args, "research_candidates", 0) else "")
@@ -1077,6 +1097,10 @@ def main(argv=None):
     p.add_argument("--worlds", type=int, default=0,
                    help="play each candidate in N worlds sampled from our own view (tools/world_sampler.py; needs "
                         "the patched engine, tools/engine_patches) and average the score; 0 = forks of the true game")
+    p.add_argument("--reply-sample-worlds", type=int, default=0,
+                   help="with --worlds, --reply and --reply-model champion: in the last N worlds the reply model "
+                        "samples its moves instead of the argmax (a spread of replies; same generator per world for "
+                        "every candidate)")
     p.add_argument("--max-replans", type=int, default=8,
                    help="with --worlds: plans per turn after the first, when the real game departs from the world")
     p.add_argument("--no-lockstep", action="store_true",
@@ -1142,8 +1166,11 @@ def main(argv=None):
                              replay_missing=args.replay_missing, keep_argmax=args.keep_argmax,
                              replan_on=args.replan_on, research_candidates=args.research_candidates,
                              spend_candidates=args.spend_candidates, temperature=args.temperature,
-                             belief=_load_belief(args.belief) if args.belief else None)
+                             belief=_load_belief(args.belief) if args.belief else None,
+                             reply_sample_worlds=args.reply_sample_worlds)
     if args.no_lockstep:
+        if args.reply_sample_worlds:
+            raise SystemExit("--reply-sample-worlds runs on the lockstep path only (drop --no-lockstep)")
         learner.lockstep = False
     seat = WorldDiagnostics(learner) if args.worlds else learner
     game = RecordingGame(pe.make_batch(ef, 11, rules=rules_path), ef)
@@ -1167,6 +1194,7 @@ def main(argv=None):
                                                "research_candidates": args.research_candidates,
                                                "spend_candidates": args.spend_candidates,
                                                "temperature": args.temperature,
+                                               "reply_sample_worlds": args.reply_sample_worlds,
                                                "belief": str(args.belief) if args.belief else None,
                                                "world_oracle": args.world_oracle or None,
                                                "max_replans": args.max_replans if args.worlds else None,
