@@ -107,7 +107,8 @@ class CapitalStrikeSeat:
 
 
 def make_class(champion_k: int, value_mode: str = "off", value_range=(-1.0, 1.0), belief=None,
-               belief_parts=("units", "capital"), macro: int = 0, macro_temperature: float = 2.0):
+               belief_parts=("units", "capital"), macro: int = 0, macro_temperature: float = 2.0, macro_sources=None):
+    sources = tuple(macro_sources) if macro_sources else MACRO_SOURCES
     base = sp.TurnSearchSeat
     lo, hi = (float(x) for x in value_range)
 
@@ -156,7 +157,7 @@ def make_class(champion_k: int, value_mode: str = "off", value_range=(-1.0, 1.0)
                 return super()._candidate_seat(k)
             m0 = self.k - self.champion_k - self.macro
             if self.macro and m0 <= k < self.k - self.champion_k:
-                return self._macro_seat(k, MACRO_SOURCES[(k - m0) % len(MACRO_SOURCES)])
+                return self._macro_seat(k, sources[(k - m0) % len(sources)])
             if not self._is_champion(k):
                 return _Recorded(super()._candidate_seat(k).move, self._plans, "policy")
             self.counts["champion_candidates"] += 1
@@ -282,6 +283,8 @@ def main(argv=None):
     # --belief-impl subclass asks for this file's BeliefSampler (capital and units only; the first H6 runs)
     macro = pop("--macro-candidates", 0, int)
     macro_temperature = pop("--macro-temperature", 2.0, float)
+    macro_sources = pop("--macro-sources", None)
+    macro_sources = tuple(macro_sources.split(",")) if macro_sources else None
     belief_impl = pop("--belief-impl", "native")
     belief = pop("--belief", None) if belief_impl == "subclass" else None
     belief_parts = tuple(pop("--belief-parts", "units,capital").split(","))
@@ -289,13 +292,14 @@ def main(argv=None):
         raise SystemExit("--champion-value off | only | mix")
     if champion_k > 0 or value_mode != "off" or belief or macro:
         sp.TurnSearchSeat = make_class(champion_k, value_mode, value_range, belief, belief_parts, macro,
-                                       macro_temperature)
+                                       macro_temperature, macro_sources)
         label = sp.search_label
         extra = ([f"{champion_k} of K candidates from the champion playing our tribe"] if champion_k else []) + (
             [f"score: the champion's value of our view ({value_mode}, range {value_range} -> loss..win)"]
             if value_mode != "off" else []) + (
             [f"sampled worlds from the learned belief {belief} ({','.join(belief_parts)})"] if belief else []) + (
-            [f"{macro} macro candidates ({', '.join(MACRO_SOURCES[:macro])}; temperature {macro_temperature})"]
+            [f"{macro} macro candidates ({', '.join((macro_sources or MACRO_SOURCES)[:macro])}; temperature "
+             f"{macro_temperature})"]
             if macro else [])
 
         def search_label(args):  # say so in every output folder's label
