@@ -15,12 +15,22 @@ All notable changes to this project are documented in this file.
   with a memo keyed on the exact input bytes (batch 1, inference mode only) that returns the network's own earlier
   output. `POLYVISION_FAST_POLICY=0` turns it off; `POLYVISION_FAST_POLICY_VERIFY=1` reruns the network on every hit
   and raises on any bit difference. The training league calls `load_snapshot(..., memo=False)`.
+- `WrapperEncoder.translate_encode` (used by `PolicySeat`): a memo of translate + encode per exact turn (BLAKE2b
+  digest of every turn field translate reads, plus the turn count), shared by an encoder and its copies, LRU of 256.
+  `POLYVISION_FAST_TURN_MEMO=0` turns it off. `PolybotsCombatEnv` (training) gives its opponent encoder no memo, so
+  training runs the original code.
+- APPROXIMATE, opt-in, default off: `pol_env/Tribes/py/polybots_trim_policy.py` (`POLYVISION_POLICY_TRIM=1`) runs a
+  composed spatial snapshot's action head on the valid slots only instead of all 512 padded slots. Not bit-exact
+  (last-bit differences in about a third of logits; no argmax change on 2,699 recorded positions), so judge it by
+  win rate. `tools/bench_search.py compare --fast-env POLYVISION_POLICY_TRIM=1` measures it against slow.
 - New tools: `tools/bench_search.py` (f3 slow vs fast: identical-games check and s/turn), `tools/check_fast_paths.py`
   and `tools/check_fast_champion.py` (equivalence on recorded positions), `tools/bench_champion_hooks.py`.
-- Tests: `tools/tests/test_fast_champion.py`, `test_fast_encoder.py`, `test_fast_policy.py`, `test_bench_search.py`.
+- Tests: `tools/tests/test_fast_champion.py`, `test_fast_encoder.py`, `test_fast_policy.py`, `test_trim_policy.py`,
+  `test_bench_search.py`.
 - The search files (`search_polybots.py`, `search_champion_candidates.py`, `world_sampler.py`) are not changed.
 - Results (diagnostics): 20/20 identical f3 games fast vs slow on data seeds 30000-30009 x 2 seats
-  (`outputs/evaluations/aws_bench_f3_seeds30000-30009`, champion and encoder paths: 1.27x s/turn). The section number
+  (`outputs/evaluations/aws_bench_f3_seeds30000-30009`, champion and encoder paths: 1.27x s/turn), and 20/20 again
+  with both memos too (`aws_bench_f3memo_seeds30000-30009`: 1.30x). The section number
   may need renumbering when merged next to other branches' entries.
 
 ## [Phase2-World_Search-113] - (2026-12-02)

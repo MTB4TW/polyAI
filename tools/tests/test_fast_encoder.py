@@ -185,6 +185,12 @@ class FastEncoderEquivalenceTest(unittest.TestCase):
         family.translate_encode(turn, te)
         self.assertEqual(pe.TURN_MEMO_STATS["calls"], calls)  # off: the original code, no memo
         os.environ.pop(pe.TURN_MEMO_ENV_VAR)
+        nomemo = self.encoder.copy()
+        nomemo._turn_memo = None  # as PolybotsCombatEnv's opponent encoder (training)
+        tr, enc = nomemo.translate_encode(turn, te)
+        self.assertEqual(pe.TURN_MEMO_STATS["calls"], calls)
+        tr0 = ab.translate(turn, te)
+        self.assertEqual((tr.legal, tr.arena_index), (tr0.legal, tr0.arena_index))
 
     def test_recorded_positions(self):
         if not any(POSITIONS.glob("game_*.pkl")):

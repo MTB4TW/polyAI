@@ -426,6 +426,12 @@ def worker_main(argv):
         turn_memo_stats = dict(pe_mod.TURN_MEMO_STATS, on=pe_mod.turn_memo_on())
     except Exception:  # a branch without the turn memo
         turn_memo_stats = None
+    try:
+        from pol_env.Tribes.py import polybots_trim_policy as tp
+
+        trim_stats = dict(tp.STATS, on=tp.trim_on())
+    except Exception:  # a branch without the trimmed head
+        trim_stats = None
     row = rec["row"] or {}
     out = {"mode": args.mode, "argv": rest, "smoke_turns": args.smoke_turns, "truncated": rec["truncated"],
            "env": {k: os.environ.get(k) for k in ("POLYVISION_FAST_CHAMPION", "POLYVISION_FAST_ENCODER", "POLYVISION_FAST_POLICY",
@@ -434,7 +440,7 @@ def worker_main(argv):
            "fast_champion_on": bool(ch._FAST[0]) if hasattr(ch, "_FAST") else None,
            # each fast-path gate's [passed, failed] calls (failed = the original code ran) and the trunk self-test
            "fast_champion_stats": ch.fast_stats() if hasattr(ch, "fast_stats") else None,
-           "fast_encoder_on": enc_on, "fast_encoder_stats": enc_stats, "fast_policy_stats": policy_stats, "fast_turn_memo_stats": turn_memo_stats,
+           "fast_encoder_on": enc_on, "fast_encoder_stats": enc_stats, "fast_policy_stats": policy_stats, "fast_turn_memo_stats": turn_memo_stats, "policy_trim_stats": trim_stats,
            "seed": rec.get("seed"), "seat": rec.get("seat"), "opponent": rec.get("opponent"), "map": rec.get("map"),
            "outcome": "truncated" if rec["truncated"] else row.get("outcome"),
            "row": row, "moves": rec["moves"], "turns": rec["turns"], "history_ok": rec.get("history_ok"),
@@ -520,6 +526,7 @@ def report(bench: Path) -> dict:
                          "fast_policy_on": sorted({str((t.get("fast_policy_stats") or {}).get("on")) for t in ts}),
                          "fast_policy_memo_hits": int(sum((t.get("fast_policy_stats") or {}).get("hits") or 0 for t in ts)),
                          "fast_policy_memo_calls": int(sum((t.get("fast_policy_stats") or {}).get("calls") or 0 for t in ts)),
+                         "policy_trim_on": sorted({str((t.get("policy_trim_stats") or {}).get("on")) for t in ts}),
                          "fast_turn_memo_hits": int(sum((t.get("fast_turn_memo_stats") or {}).get("hits") or 0 for t in ts)),
                          "fast_turn_memo_calls": int(sum((t.get("fast_turn_memo_stats") or {}).get("calls") or 0 for t in ts)),
                          "fast_encoder_handbacks": int(sum(sum(v[1] for v in (t.get("fast_encoder_stats") or {}).values())
@@ -607,8 +614,17 @@ def compare_main(argv):
     p.add_argument("--output-root", type=Path, default=REPO_ROOT / "outputs/evaluations")
     p.add_argument("--resume", action="store_true", help="keep finished games of an existing folder, run the rest")
     p.add_argument("--python", default=sys.executable)
+    p.add_argument("--fast-env", nargs="*", default=[], metavar="KEY=VALUE",
+                   help="extra environment for the fast mode only, e.g. POLYVISION_POLICY_TRIM=1 (approximate: "
+                        "games may then differ from slow; the identical-games count says how many)")
     p.add_argument("extra", nargs="*", help="after --: more flags for tools/search_champion_candidates.py")
     args = p.parse_args(argv)
+    fast_env = {}
+    for kv in args.fast_env:
+        k, sep, v = kv.partition("=")
+        if not sep or not k.startswith("POLYVISION_"):
+            raise SystemExit(f"--fast-env takes POLYVISION_*=VALUE pairs (got {kv!r})")
+        fast_env[k] = v
     if args.model_path is None or not Path(args.model_path).exists():
         raise SystemExit(f"--model-path not found ({args.model_path}); expected {B0}")
     if args.fog_critic is None or not Path(args.fog_critic).exists():
@@ -627,7 +643,8 @@ def compare_main(argv):
     meta = {"label": DIAGNOSTIC, "search": "tools/search_champion_candidates.py (f3)", "f3_flags": list(F3_FLAGS),
             "extra_flags": args.extra, "model_path": str(Path(args.model_path).resolve()),
             "fog_critic": str(Path(args.fog_critic).resolve()), "seeds": seeds, "seats": args.seats,
-            "modes": {m: MODES[m] for m in args.modes}, "processes": args.processes,
+            "modes": {m: {**MODES[m], **(fast_env if m == "fast" else {})} for m in args.modes},
+            "processes": args.processes,
             "smoke_turns": args.smoke_turns, "host": os.uname().nodename, "cpus": os.cpu_count(),
             "platform": sys.platform, "python": args.python, "omp_num_threads": "1",
             "git_head": _git("rev-parse", "HEAD"), "git_dirty_files": _git("status", "--short").splitlines(),
@@ -662,7 +679,7 @@ def compare_main(argv):
                    "--model-path", str(args.model_path), "--fog-critic", str(args.fog_critic), *F3_FLAGS,
                    "--seeds", "1", "--first-seed", str(seed), "--seats", str(seat),
                    "--output-root", str(out_root), "--eval-id", f"seed{seed}_seat{seat}", *args.extra]
-            env = {**os.environ, **MODES[mode], "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
+            env = {**os.environ, **MODES[mode], **(fast_env if mode == "fast" else {}), "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
                    "OPENBLAS_NUM_THREADS": "1", "PYTHONUNBUFFERED": "1"}
             log = open(bench / "logs" / f"{name}.log", "w")
             running.append((name, subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT,
@@ -720,7 +737,8 @@ def _source_hashes():
 
     out = {}
     for rel in ("tools/kevinz_bot/champion.py", "pol_env/Tribes/py/polybots_env.py",
-                "pol_env/Tribes/py/polybots_fast_encoder.py", "tools/search_polybots.py",
+                "pol_env/Tribes/py/polybots_fast_encoder.py", "pol_env/Tribes/py/polybots_fast_policy.py",
+                "pol_env/Tribes/py/polybots_trim_policy.py", "tools/search_polybots.py",
                 "tools/search_champion_candidates.py", "tools/world_sampler.py"):
         path = REPO_ROOT / rel
         out[rel] = hashlib.sha256(path.read_bytes()).hexdigest()[:16] if path.exists() else None

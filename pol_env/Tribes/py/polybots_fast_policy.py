@@ -71,7 +71,9 @@ class MemoDistribution:
             STATS["bypassed"] += 1
             return run()
         STATS["calls"] += 1
-        key = _digest(inputs)
+        from pol_env.Tribes.py.polybots_trim_policy import trim_on
+
+        key = (trim_on(), _digest(inputs))  # trimmed and untrimmed outputs never share an entry
         hit = self.cache.get(key)
         if hit is not None:
             STATS["hits"] += 1
@@ -91,11 +93,15 @@ class MemoDistribution:
 
 
 def install(snapshot, capacity: int = DEFAULT_CAPACITY):
-    """Wrap `snapshot.agent.get_action_distribution` with the memo (once). Returns the snapshot."""
+    """Wrap `snapshot.agent.get_action_distribution` with the memo (once), over polybots_trim_policy's
+    approximate valid-slot head, which stays off unless POLYVISION_POLICY_TRIM=1. Returns the snapshot."""
+    from pol_env.Tribes.py import polybots_trim_policy
+
     agent = snapshot.agent
     current = getattr(agent, "get_action_distribution")
     if not isinstance(current, MemoDistribution):
-        agent.get_action_distribution = MemoDistribution(current, capacity)
+        trim = polybots_trim_policy.TrimDistribution(agent, current)
+        agent.get_action_distribution = MemoDistribution(trim, capacity)
     return snapshot
 
 

@@ -888,14 +888,14 @@ def legal_slot_tensors(id_to_raw: dict, action_n: int, max_legal: int):
 # The turn search's candidate seats (each with its own encoder copy) are asked to move from the same position again
 # and again. PolicySeat translates and encodes that turn each time; with the memo, an encoder and its copies share
 # a small LRU of (Translation, Encoded) keyed by a BLAKE2b digest of everything translate reads from the turn (seat,
-# size, tiles, scalars, players, tech, moves, previews, names) and the turn count. encode is a function of those
+# size, tiles, scalars, players, tech, moves, previews, defence, max_health, names) and the turn count. encode is a function of those
 # inputs and the wrapper's fixed settings; on a hit, the wrapper fields encode writes are written the same way.
 # The memo's objects are handed out shared: PolicySeat only reads them. POLYVISION_FAST_TURN_MEMO=0: the original.
 
 TURN_MEMO_ENV_VAR = "POLYVISION_FAST_TURN_MEMO"
 TURN_MEMO_CAPACITY = 256
 TURN_MEMO_STATS = {"calls": 0, "hits": 0, "unkeyable": 0}
-_TURN_FIELDS = ("tiles", "scalars", "players", "tech", "moves", "previews")
+_TURN_FIELDS = ("tiles", "scalars", "players", "tech", "moves", "previews", "defence", "max_health")
 _NAMES_DIGEST: Dict[int, tuple] = {}
 
 
@@ -932,11 +932,12 @@ def _turn_key(turn, turns_ended: int) -> bytes:
 class WrapperEncoder:
     """Encodes translated turns with a TribesGymWrapper's own code (tools/arena_bot.PolicyEncoder.encode)."""
 
-    def __init__(self, wrapper, turn_memo=None):
+    def __init__(self, wrapper, turn_memo="new"):
         self.wrapper = wrapper
         from collections import OrderedDict
 
-        self._turn_memo = OrderedDict() if turn_memo is None else turn_memo  # shared with this encoder's copies
+        # shared with this encoder's copies; None: no memo for this family (the training env)
+        self._turn_memo = OrderedDict() if isinstance(turn_memo, str) else turn_memo
 
     def translate_encode(self, turn, turns_ended: int):
         """(ab.translate(turn, turns_ended), self.encode(...) or None when the translation has no legal action),
@@ -945,7 +946,7 @@ class WrapperEncoder:
             tr = ab.translate(turn, turns_ended)
             return tr, (self.encode(tr.obs, tr.legal, turns_ended) if tr.legal else None)
 
-        if not turn_memo_on():
+        if self._turn_memo is None or not turn_memo_on():
             return compute()
         try:
             key = _turn_key(turn, turns_ended)
@@ -1267,6 +1268,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
                 print(f"[POLYBOTS] ids from the rule data replace the adapter's: {json.dumps(changed)}")
         self.encoder = encoder or WrapperEncoder(start_tribes_wrapper(max_turns=self.config.max_turns))
         self.opponent_encoder = self.encoder.copy()
+        self.opponent_encoder._turn_memo = None  # the turn memo is for search and evaluation; training runs the original code
         width = int(self.encoder.info_metadata()["map_width"])
         if width != self.config.size:
             raise SystemExit(f"POLYVISION_POLYBOTS_SIZE={self.config.size} but the Tribes catalog is {width}x{width}: "
