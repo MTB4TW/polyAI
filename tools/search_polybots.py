@@ -74,7 +74,7 @@ class TurnSearchSeat:
                  max_replans=8, world_agg="mean", world_oracle=(), terminal="fixed", terminal_values=(100.0, -30.0),
                  replay_missing="skip", keep_argmax="never", replan_on="all", research_candidates=0,
                  spend_candidates=0, temperature=1.0, belief=None, phase_budget=None, deviation_candidates=0,
-                 two_ply=False, extra_cycles=0):
+                 two_ply=False, extra_cycles=0, halving=None, turn_deadline=None):
         import torch
 
         self.snap, self.encoder, self.critic = snap, encoder, critic
@@ -118,6 +118,11 @@ class TurnSearchSeat:
         if self.research_candidates + self.spend_candidates >= self.k:
             raise ValueError("structured candidates must leave candidate 0 (the argmax) to the policy")
         self.two_ply = bool(two_ply)
+        self.halving = tuple(int(x) for x in halving) if halving else None  # (two-ply survivors, deep survivors)
+        # finals only: wall-clock seconds per turn; past it no deeper halving level and no further replan (the
+        # best plan so far, else the argmax policy, plays on). Dev runs leave it None so games stay reproducible.
+        self.turn_deadline = float(turn_deadline) if turn_deadline else None
+        self._turn_t0 = time.perf_counter()
         self.extra_cycles = int(extra_cycles)  # (our turn, reply) cycles after the first reply, before the score  # rank 7: score after our own next turn (argmax policy), not after the reply
         self.temperature = float(temperature)  # for the sampled candidates (k > 0): more varied turns
         self.max_replans = int(max_replans)
@@ -530,6 +535,7 @@ class TurnSearchSeat:
         game_turn = int(turn.scalars[list(turn.names["scalar_fields"]).index("turn")])
         if game_turn != self.plan_turn:
             self.plan_turn, self.replans_this_turn = game_turn, 0
+            self._turn_t0 = time.perf_counter()
             self.queue, self.queue_views, self.check_view = [], [], None
         if self.check_view is not None and self.queue:
             differs = view_differences(turn, self.check_view)
@@ -542,7 +548,7 @@ class TurnSearchSeat:
         index = None
         while index is None:
             if not self.queue:
-                if self.replans_this_turn > self.max_replans:
+                if self.replans_this_turn > self.max_replans or (self.replans_this_turn and self._over_deadline()):
                     self.counts["unplanned_moves"] += 1
                     index = self._candidate_seat(0).move(turn, view.turns_ended[me])
                     break
@@ -787,9 +793,16 @@ class TurnSearchSeat:
                         self._play_our_next_turn(f, me)
         else:
             replied = set()
-        values = {}
-        to_score = []
-        for f in used:
+        values = self._values(used, me)
+        self.counts["replied"] += len(replied)
+        scores = {k: [values[forks[k * n + w].slot] for w in range(n)] for k, _, _, _, _ in plans}
+        if self.halving and self.reply:
+            scores = self._halving(forks, scores, me)
+        return scores
+
+    def _values(self, fs, me):
+        values, to_score = {}, []
+        for f in fs:
             if f.status == pe.STATUS_ENDED:
                 values[f.slot] = self.win_value if f.winner() == me else self.loss_value
             elif not f.playing():
@@ -798,8 +811,44 @@ class TurnSearchSeat:
                 to_score.append(f)
         for f, v in zip(to_score, self._score_many(to_score)):
             values[f.slot] = v
-        self.counts["replied"] += len(replied)
-        return {k: [values[forks[k * n + w].slot] for w in range(n)] for k, _, _, _, _ in plans}
+        return values
+
+    HALVING_BONUS = 1e4  # survivors of a deeper level rank above everything eliminated before it
+
+    def _halving(self, forks, scores, me):
+        """Successive halving (phase 3 #1): every candidate was scored after the reply; the best `halving[0]` play
+        our next turn (argmax policy) in every world and are scored again; the best `halving[1]` of those end that
+        turn and meet another reply, then a final score. Survivors rank by their deepest score. With a turn deadline,
+        deeper levels are skipped once the turn's budget is spent (the best so far stands)."""
+        n = self.worlds
+        h1, h2 = self.halving
+        out = dict(scores)
+        level = sorted(scores, key=lambda k: (-self.world_agg(scores[k]), k))[:h1]
+        for depth in (1, 2):
+            if depth == 2:
+                level = level[:h2]
+            if not level or self._over_deadline():
+                break
+            fs = [forks[k * n + w] for k in level for w in range(n)]
+            if depth == 1:
+                self._next_turns_lockstep([f for f in fs if f.playing() and f.mover() == me
+                                           and not (self.max_turns is not None and f.turns_ended[me] >= self.max_turns)],
+                                          me)
+            else:
+                ending = [(f, pe.end_turn_index(f.turn())) for f in fs if f.playing() and f.mover() == me]
+                if ending:
+                    self._step_forks(ending)
+                self._replies_lockstep([f for f in fs if f.playing() and f.mover() != me], me)
+            values = self._values(fs, me)
+            deep = {k: [values[forks[k * n + w].slot] for w in range(n)] for k in level}
+            for k in level:
+                out[k] = [v + depth * self.HALVING_BONUS for v in deep[k]]
+            level = sorted(level, key=lambda k: (-self.world_agg(deep[k]), k))
+            self.counts[f"halving_{depth}"] = self.counts.get(f"halving_{depth}", 0) + len(level)
+        return out
+
+    def _over_deadline(self) -> bool:
+        return self.turn_deadline is not None and time.perf_counter() - self._turn_t0 > self.turn_deadline
 
     def _replies_lockstep(self, forks, me):
         """The reply model's whole turn in every fork, its network batched over the forks."""
@@ -1332,6 +1381,11 @@ def main(argv=None):
                    help="with --reply: after the reply, the argmax policy plays our next turn and the critic scores that")
     p.add_argument("--extra-cycles", type=int, default=0,
                    help="after the reply, N more (our argmax turn, reply) cycles before the score")
+    p.add_argument("--halving", default="",
+                   help='with --worlds --reply: successive halving "H1,H2": the best H1 candidates get two-ply, the '
+                        "best H2 of those another reply (phase 3)")
+    p.add_argument("--turn-deadline", type=float, default=None,
+                   help="finals only: wall-clock seconds per turn (deeper levels and replans stop past it)")
     p.add_argument("--world-agg", default="mean",
                    help="with --worlds: mean, min, quantile:Q or meanstd:C over the worlds' scores")
     p.add_argument("--world-oracle", default="",
@@ -1377,7 +1431,9 @@ def main(argv=None):
                              belief=_load_belief(args.belief) if args.belief else None,
                              phase_budget=parse_phase_budget(args.phase_budget),
                              deviation_candidates=args.deviation_candidates, two_ply=args.two_ply,
-                             extra_cycles=args.extra_cycles)
+                             extra_cycles=args.extra_cycles,
+                             halving=[int(x) for x in args.halving.split(",")] if args.halving else None,
+                             turn_deadline=args.turn_deadline)
     if args.no_lockstep:
         learner.lockstep = False
     if args.record_worlds is not None:
@@ -1394,7 +1450,9 @@ def main(argv=None):
     out_dir.mkdir(parents=True, exist_ok=False)
     config = {"schema_version": ev.SCHEMA_VERSION,
               "label": search_label(args) + ("; two-ply scoring: after the reply our next turn is played by the argmax policy" if args.two_ply else "")
-              + (f"; {args.extra_cycles} extra (our turn, reply) cycles before the score" if args.extra_cycles else ""),
+              + (f"; {args.extra_cycles} extra (our turn, reply) cycles before the score" if args.extra_cycles else "")
+              + (f"; successive halving {args.halving}" if args.halving else "")
+              + (f"; turn deadline {args.turn_deadline} s (wall clock)" if args.turn_deadline else ""),
               "engine": "polybots", "search": {"kind": "best_of_k_turns", "k": args.k,
                                                "score": ("fog critic" if args.fog_critic else "phi + privileged critic")
                                                + (" after the opponent's reply" if args.reply else ""),
@@ -1412,6 +1470,7 @@ def main(argv=None):
                                                "phase_budget": args.phase_budget or None,
                                                "deviation_candidates": args.deviation_candidates,
                                                "two_ply": args.two_ply, "extra_cycles": args.extra_cycles,
+                                               "halving": args.halving or None, "turn_deadline": args.turn_deadline,
                                                "world_oracle": args.world_oracle or None,
                                                "max_replans": args.max_replans if args.worlds else None,
                                                "oracle": (not args.worlds) or bool(args.world_oracle)},
