@@ -1,0 +1,30 @@
+[
+  {
+    "baseline": "outputs/evaluations/polybots_diag_worlds4_f1_champvalue_mix_vs_sample_20261202",
+    "by_opponent": {
+      "champion_polybots:sample": {
+        "baseline_only_wins": 20,
+        "baseline_win_rate": 0.29,
+        "candidate_only_wins": 16,
+        "candidate_win_rate": 0.25,
+        "difference": -0.04,
+        "games": 100,
+        "standard_error": 0.0601681146472284
+      }
+    }
+  },
+  {
+    "baseline": "outputs/evaluations/polybots_diag_oumaji_s1_final_vs_sample_s1-100_20261202",
+    "by_opponent": {
+      "champion_polybots:sample": {
+        "baseline_only_wins": 13,
+        "baseline_win_rate": 0.18,
+        "candidate_only_wins": 20,
+        "candidate_win_rate": 0.25,
+        "difference": 0.07,
+        "games": 100,
+        "standard_error": 0.05730478499949532
+      }
+    }
+  }
+]
