@@ -538,6 +538,14 @@ class TurnSearchSeat:
             candidates.append((self.world_agg(scores[k]), k, descs, kinds, views, scores[k]))
         self.timing["rollout"] += time.perf_counter() - t0 - (self.timing["reply"] + self.timing["score"] - timed0)
         best = max(candidates, key=lambda c: (c[0], -c[1]))
+        finite = sorted((c[0] for c in candidates if math.isfinite(c[0])), reverse=True)
+        if len(finite) >= 2:  # spread of the candidates' scores in this plan (for scaling score terms)
+            self.counts["spread_plans"] = self.counts.get("spread_plans", 0) + 1
+            self.counts["spread_std_x100"] = self.counts.get("spread_std_x100", 0) + int(round(100 * float(np.std(finite))))
+            self.counts["spread_best_median_x100"] = (self.counts.get("spread_best_median_x100", 0)
+                                                      + int(round(100 * (finite[0] - float(np.median(finite))))))
+            self.counts["spread_best_second_x100"] = (self.counts.get("spread_best_second_x100", 0)
+                                                      + int(round(100 * (finite[0] - finite[1]))))
         if self.keep_argmax == "majority" and best[1] != 0:
             base = next(c for c in candidates if c[1] == 0)
             if sum(b > a for a, b in zip(base[5], best[5])) * 2 <= len(best[5]):
