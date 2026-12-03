@@ -2,16 +2,18 @@
 
 All numbers are polybots diagnostics, not canonical (CLAUDE.md rule 2).
 
-## Latest (2026-12-03 16:45 UTC)
+## Latest (2026-12-03 17:05 UTC)
 
 **Result first:** exact fast paths **1.30x** (20/20 identical games). With the opt-in trimmed action head on as well,
-**1.43x mean, 1.51x paired mean per turn**, and all 20 games still came out identical. That gets close to the 1.5x
+**1.43x mean, 1.51x paired mean per turn**, and all 20 games still came out identical. A second trim run on 22 more games (seeds 30010-30020) was also 22/22
+identical at 1.42x, so **42/42 trimmed games** have matched the exact path. That gets close to the 1.5x
 target, but the trim is **approximate**: it is not guaranteed to give identical games, so it stays off by default.
 
 | f3 search s/turn, 20 games x 302 learner turns | slow | fast | slow / fast | paired per turn: mean / median / p90 | identical |
 |---|---|---|---|---|---|
 | exact, commit `6e20909` (`aws_bench_f3x_seeds30000-30009`) | 15.16 | 11.67 | **1.30x** (p99 1.22x) | 1.38x / 1.44x / 1.76x | **20/20** |
 | exact + `POLYVISION_POLICY_TRIM=1` (`aws_bench_f3trim_seeds30000-30009`) | 14.51 | 10.12 | **1.43x** (p99 1.52x) | 1.51x / 1.62x / 1.95x | 20/20 (not guaranteed) |
+| exact + trim, more games (`aws_bench_f3trim_seeds30010-30020`, 22 games x 387 turns) | 19.09 | 13.41 | **1.42x** (p99 1.50x) | 1.53x / 1.60x / 1.94x | 22/22 (not guaranteed) |
 | earlier, champion + encoder only (`aws_bench_f3_seeds30000-30009`) | 15.28 | 12.04 | 1.27x | 1.37x median | 20/20 |
 
 Setup: data seeds 30000-30009 x seats 1, 2, vs `champion_polybots`, on m7i-flex.large Spot VMs. Slow and fast ran
