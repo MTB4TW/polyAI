@@ -262,6 +262,37 @@ class StructuredCandidateTests(unittest.TestCase):
             self.assertEqual(kinds[first], "Train")
 
 
+@unittest.skipUnless(HAVE_PATCHED_ENGINE, "needs engine_fast with Batch.import_state (tools/engine_patches)")
+class PhaseBudgetTests(unittest.TestCase):
+    def test_parse_and_switch(self):
+        self.assertEqual(sp.parse_phase_budget("0-7:64x8,8-12:32x4,13-:16x2"),
+                         [(0, 7, 64, 8), (8, 12, 32, 4), (13, None, 16, 2)])
+        ef = pe.import_engine()
+        seat = _StubSearch.__new__(_StubSearch)
+        orig = pe.CombatReward
+        pe.CombatReward = lambda *a, **k: None
+        try:
+            sp.TurnSearchSeat.__init__(seat, _Snap(), None, None, {"win": 30.0, "loss": -10.0}, 20, ef, 11, None, 3,
+                                       reply=True, max_turns=5, reply_model="champion", worlds=2,
+                                       phase_budget=[(0, 1, 3, 2), (2, None, 2, 1)])
+        finally:
+            pe.CombatReward = orig
+        seat.lockstep = False
+        game = sp.RecordingGame(pe.make_batch(ef, 11), ef)
+        game.reset(6, [10, 4])
+        seat.reset(6)
+        rng = np.random.default_rng(2)
+        seen = set()
+        while game.playing() and game.turns_ended[game.mover()] < 5:
+            if game.mover() == 1:
+                index = seat.move_game(game)
+                seen.add((seat.k, seat.worlds))
+            else:
+                index = random_index(game.turn(), rng)
+            game.play(index)
+        self.assertEqual(seen, {(3, 2), (2, 1)})
+
+
 class _NoOtherViews:
     """A batch whose other_views (the other seat's view: the hidden state) raises."""
 

@@ -73,7 +73,7 @@ class TurnSearchSeat:
                  reply=False, max_turns=None, fog_critic=None, reply_model="exact", writer=None, worlds=0,
                  max_replans=8, world_agg="mean", world_oracle=(), terminal="fixed", terminal_values=(100.0, -30.0),
                  replay_missing="skip", keep_argmax="never", replan_on="all", research_candidates=0,
-                 spend_candidates=0, temperature=1.0, belief=None):
+                 spend_candidates=0, temperature=1.0, belief=None, phase_budget=None, deviation_candidates=0):
         import torch
 
         self.snap, self.encoder, self.critic = snap, encoder, critic
@@ -122,12 +122,25 @@ class TurnSearchSeat:
         # ORACLE ablation only: hidden components copied from the true state (`oracle_truth` is set by main)
         self.world_oracle = tuple(world_oracle or ())
         self.oracle_truth = None
+        # phase_budget: [(first turn, last turn or None, K, worlds)], by our turns ended; each budget gets its own
+        # batch (so later turns do not read the outputs of an opening-sized batch)
+        self.phase_budget = list(phase_budget or [])
+        self._rules_path, self._sims = rules_path, {}
+        # deviation_candidates: candidates 1..N play the argmax turn except at one decision (candidate j: decision
+        # j - 1), where they take the policy's second-ranked choice
+        self.deviation_candidates = int(deviation_candidates)
+        if self.phase_budget:
+            if self.deviation_candidates >= min(b[2] for b in self.phase_budget):
+                raise ValueError("deviation candidates must leave candidate 0 in every phase")
+        elif self.deviation_candidates >= self.k:
+            raise ValueError("deviation candidates must leave candidate 0 (the argmax) to the policy")
         self.sim = pe.make_batch(ef, size, games=self.k * max(1, self.worlds), rules=rules_path)
         # with worlds: forks finish in lockstep (one engine step for all, the reply model batched); needs the
         # champion reply model and a fog critic or none (tests switch it off)
         self.lockstep = bool(self.worlds) and bool(reply) and reply_model == "champion"
         if self.worlds:
             self.sim = CachedBatch(self.sim)
+            self._sims[(self.k, self.worlds)] = self.sim
         self.check_replay = bool(check_replay)
         self.reply = bool(reply)  # score after the opponent's reply (needs `self.opponent`, a ChampionSeat)
         self.max_turns = max_turns
@@ -222,6 +235,8 @@ class TurnSearchSeat:
     def _candidate_seat(self, k):
         """The policy that plays candidate k: argmax for k == 0, sampled otherwise (the structured candidates
         open with a research or with training, then sample)."""
+        if 1 <= k <= self.deviation_candidates:
+            return pe.PolicySeat(self.encoder.copy(), self._deviate_act(k - 1))
         seat = pe.PolicySeat(self.encoder.copy(), self._act(k == 0))
         r0 = self.k - self.research_candidates
         s0 = r0 - self.spend_candidates
@@ -230,6 +245,23 @@ class TurnSearchSeat:
         if k >= s0:
             return StructuredSeat(seat, "spend", k - s0)
         return seat
+
+    def _deviate_act(self, at: int):
+        """argmax at every decision but decision `at` of the turn, where the second-ranked choice is taken."""
+        step = [0]
+
+        def act(vec, ids, valid, feats):
+            self.snap.deterministic = True
+            rank = 1 if step[0] == at and int(np.asarray(valid).sum()) > 1 else 0
+            step[0] += 1
+            self.snap.pick_rank = rank
+            try:
+                gid = self.snap.act(vec, ids, valid, feats)
+            finally:
+                self.snap.pick_rank = 0
+            self._last_enc = (np.array(vec, dtype=np.float32), np.array(ids), np.array(valid), np.array(feats), int(gid))
+            return gid
+        return act
 
     def _act(self, deterministic):
         def act(vec, ids, valid, feats):
@@ -464,8 +496,20 @@ class TurnSearchSeat:
         self.timing["replay"] += time.perf_counter() - t0
         return forks
 
+    def _use_budget(self, turns_ended: int):
+        """Set K and the number of worlds for this turn (--phase-budget), with that budget's own batch."""
+        for first, last, k, n in self.phase_budget:
+            if turns_ended >= first and (last is None or turns_ended <= last):
+                if (k, n) not in self._sims:
+                    self._sims[(k, n)] = CachedBatch(pe.make_batch(self.ef, self.size, games=k * n,
+                                                                   rules=self._rules_path))
+                self.k, self.worlds, self.sim = k, n, self._sims[(k, n)]
+                return
+
     def _plan_worlds(self, view):
         me = view.mover()
+        if self.phase_budget:
+            self._use_budget(int(view.turns_ended[me]))
         n = self.worlds
         truth = self.oracle_truth() if self.world_oracle else None
         worlds = [self.sampler.sample(view, self.memory, self.world_rng, truth, self.world_oracle) for _ in range(n)]
@@ -815,6 +859,17 @@ DECISION_PLANES = frozenset({"unit_kind", "unit_owner", "unit_health", "unit_mov
                              "improvement", "improvement_level", "owner", "capital_of", "city_population", "scalars"})
 
 
+def parse_phase_budget(spec: str):
+    """ "0-7:64x8,8-12:32x4,13-:16x2" -> [(0, 7, 64, 8), (8, 12, 32, 4), (13, None, 16, 2)]."""
+    out = []
+    for part in [p for p in str(spec).split(",") if p.strip()]:
+        turns, _, budget = part.strip().partition(":")
+        a, _, b = turns.partition("-")
+        k, _, n = budget.partition("x")
+        out.append((int(a), int(b) if b else None, int(k), int(n)))
+    return out
+
+
 def _load_belief(path):
     from tools.belief_model import load_belief  # the imitation researcher's model (H6)
 
@@ -1033,6 +1088,8 @@ def search_label(args) -> str:
                      + (f", {args.spend_candidates} spend candidates" if getattr(args, "spend_candidates", 0) else "")
                      + (f", temperature {args.temperature}" if getattr(args, "temperature", 1.0) != 1.0 else "")
                      + (f", learned belief {args.belief}" if getattr(args, "belief", None) else "")
+                     + (f", phase budget {args.phase_budget}" if getattr(args, "phase_budget", "") else "")
+                     + (f", {args.deviation_candidates} deviation candidates" if getattr(args, "deviation_candidates", 0) else "")
                      + "".join(f", {k}={getattr(args, k)}" for k, d in (("terminal", "fixed"), ("replay_missing", "skip"),
                                                                        ("keep_argmax", "never"), ("replan_on", "all"))
                                if getattr(args, k, d) != d))
@@ -1104,6 +1161,11 @@ def main(argv=None):
     p.add_argument("--belief", type=Path, default=None,
                    help="with --worlds: a learned belief model (tools/belief_model.load_belief) for the sampler's "
                         "hidden units, cities and capital")
+    p.add_argument("--phase-budget", default="",
+                   help='with --worlds: K and worlds by our turn, e.g. "0-7:64x8,8-12:32x4,13-:16x2" (overrides --k, '
+                        "--worlds on the turns it covers)")
+    p.add_argument("--deviation-candidates", type=int, default=0,
+                   help="candidates 1..N: the argmax turn with the second-ranked choice at decision N-1")
     p.add_argument("--world-agg", default="mean",
                    help="with --worlds: mean, min, quantile:Q or meanstd:C over the worlds' scores")
     p.add_argument("--world-oracle", default="",
@@ -1142,7 +1204,9 @@ def main(argv=None):
                              replay_missing=args.replay_missing, keep_argmax=args.keep_argmax,
                              replan_on=args.replan_on, research_candidates=args.research_candidates,
                              spend_candidates=args.spend_candidates, temperature=args.temperature,
-                             belief=_load_belief(args.belief) if args.belief else None)
+                             belief=_load_belief(args.belief) if args.belief else None,
+                             phase_budget=parse_phase_budget(args.phase_budget),
+                             deviation_candidates=args.deviation_candidates)
     if args.no_lockstep:
         learner.lockstep = False
     seat = WorldDiagnostics(learner) if args.worlds else learner
@@ -1168,6 +1232,8 @@ def main(argv=None):
                                                "spend_candidates": args.spend_candidates,
                                                "temperature": args.temperature,
                                                "belief": str(args.belief) if args.belief else None,
+                                               "phase_budget": args.phase_budget or None,
+                                               "deviation_candidates": args.deviation_candidates,
                                                "world_oracle": args.world_oracle or None,
                                                "max_replans": args.max_replans if args.worlds else None,
                                                "oracle": (not args.worlds) or bool(args.world_oracle)},

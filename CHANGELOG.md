@@ -30,7 +30,10 @@ All notable changes to this project are documented in this file.
   `--replay-missing stop`, `--keep-argmax majority`, `--replan-on decisions`, `--world-agg`, `--watch-moves`,
   structured candidates (`--research-candidates`, `--spend-candidates`), `--temperature`, and the ORACLE ablation
   `--world-oracle` (labelled ORACLE).
-- `pol_env/Tribes/py/combat_selfplay.py`: `SnapshotOpponent.temperature` (default 1.0, so no change). Only the
+- `--phase-budget` (K and worlds by turn, one batch per budget) and `--deviation-candidates` (the argmax turn with
+  the second-ranked choice at one decision).
+- `pol_env/Tribes/py/combat_selfplay.py`: `SnapshotOpponent.temperature` (default 1.0) and `.pick_rank`
+  (default 0), so no change. Only the
   search's sampled candidates set it. No observation, action or reward change, so no contract bump.
 
 ## [Phase2-Kevinz_Champion_On_Polybots-112] - (2026-12-01)

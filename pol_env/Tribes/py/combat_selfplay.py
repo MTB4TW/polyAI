@@ -226,6 +226,7 @@ class SnapshotOpponent:
         self.generator = torch.Generator().manual_seed(0)
         self.deterministic = False  # True: highest-logit slot (head-to-head evaluation only; the league samples)
         self.temperature = 1.0  # sampling temperature (only tools/search_polybots.py --temperature changes it)
+        self.pick_rank = 0  # with deterministic: 0 = the highest logit, 1 = the second (search deviation candidates)
 
     def reseed(self, seed: int):
         self.generator.manual_seed(int(seed) % (2**31 - 1))
@@ -247,7 +248,10 @@ class SnapshotOpponent:
                 legal_action_valid_mask=torch.as_tensor(valid, dtype=torch.bool).reshape(1, -1),
                 legal_action_features=torch.as_tensor(feats, dtype=torch.float32).unsqueeze(0),
             )
-            if self.deterministic:
+            if self.deterministic and self.pick_rank:
+                order = torch.argsort(dist.logits[0], descending=True)
+                slot = int(order[min(int(self.pick_rank), int(np.asarray(valid).sum()) - 1)].item())
+            elif self.deterministic:
                 slot = int(torch.argmax(dist.logits[0]).item())
             elif self.temperature != 1.0:
                 probs = torch.softmax(dist.logits[0] / float(self.temperature), dim=-1)
