@@ -79,16 +79,15 @@ class TacticalFairness(unittest.TestCase):
                         for u in state["game"]["state"]["unit_graph"]["units"]:
                             if u["coordinates"] != {"x": x, "y": y} or u["health"] <= 0:
                                 continue
-                            h = int(u["health"])
-                            top = 10 * ((h + 9) // 10)
-                            for h2 in range(top - 9, top + 1):
-                                if h2 == h or h2 <= 0:
-                                    continue
-                                twin = json.loads(json.dumps(state))
-                                next(v for v in twin["game"]["state"]["unit_graph"]["units"]
-                                     if v["id"] == u["id"])["health"] = h2
-                                ga = _game_at(ef, json.dumps(state), game.seats, game.kills, game.turns_ended)
-                                gb = _game_at(ef, json.dumps(twin), game.seats, game.kills, game.turns_ended)
+                            # twins at the top and the bottom of one displayed ten (10c and 10c - 9): the same view
+                            for c in range(1, 16):
+                                twins = []
+                                for h2 in (10 * c, 10 * c - 9):
+                                    tw = json.loads(json.dumps(state))
+                                    next(v for v in tw["game"]["state"]["unit_graph"]["units"]
+                                         if v["id"] == u["id"])["health"] = h2
+                                    twins.append(_game_at(ef, json.dumps(tw), game.seats, game.kills, game.turns_ended))
+                                ga, gb = twins
                                 ta, tb = ga.turn(), gb.turn()
                                 if not np.array_equal(np.asarray(ta.tiles), np.asarray(tb.tiles)):
                                     continue  # the view must be the same (it is, within one displayed ten)
