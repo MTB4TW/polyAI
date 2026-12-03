@@ -212,8 +212,11 @@ class TurnSearchSeat:
             # per game (play_game zeroes the counts after each game): our turns' wall time, total and slowest
             ms = (time.perf_counter() - t0) * 1000.0
             if game_turn != getattr(self, "_timed_turn", None):
-                self._timed_turn, self._turn_ms = game_turn, 0.0
+                self._timed_turn, self._turn_ms, self._turn_late = game_turn, 0.0, False
             self._turn_ms += ms
+            if self.turn_deadline is not None and not self._turn_late and self._turn_ms > 1000 * self.turn_deadline:
+                self._turn_late = True  # a turn whose search time went past the deadline (counted once)
+                self.counts["deadline_turns"] = self.counts.get("deadline_turns", 0) + 1
             self.counts["turn_ms_total"] = self.counts.get("turn_ms_total", 0) + int(ms)
             self.counts["turn_ms_max"] = max(self.counts.get("turn_ms_max", 0), int(self._turn_ms))
             return index
@@ -791,7 +794,7 @@ class TurnSearchSeat:
                 if ending:
                     self._step_forks(ending)
                 self._replies_lockstep([f for f in used if f.playing() and f.mover() != me], me)
-            if self.two_ply:  # rank 7: our next turn by the argmax policy in each world, then the score
+            if self.two_ply and not self._over_deadline():  # rank 7: our next turn (argmax policy) in each world
                 nxt = [f for f in used if f.playing() and f.mover() == me]
                 if hasattr(self.snap, "act_batch") and not os.environ.get("POLYAI_TWOPLY_SEQUENTIAL"):
                     self._next_turns_lockstep(nxt, me)
