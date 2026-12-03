@@ -138,8 +138,11 @@ with the evaluator's f3 baseline at 1b4651d (`polybots_diag_mission_h0_f3base_de
 | TA kill_soften (masking in every candidate) | 944c6ce | 73 | 15.1% | -8.2 ± 5.4 | masking losing/suicidal attacks makes B0 passive: attacks 21 -> 7 per game, our kills halved; killed | `outputs/evaluations/polybots_diag_h1_ta_kill_soften_vs_champion_dev_20261203` |
 | TA filter (mask only) | 944c6ce | 70 | 12.9% | -10.0 ± 5.4 | losing-trade rate 0.39 -> 0.05 but army at t8 -6; killed | `outputs/evaluations/polybots_diag_h1_ta_filter_vs_champion_dev_20261203` |
 
-Fairness: previews are read only in the sampled worlds (health = the view's tens, which are exact: engine health is
-always whole points); with `--tactical-all` the real game's unplanned moves use the plain policy (82c7068);
+Fairness: at acb1632 (the TK rows) the real game's unplanned moves (past the replan cap; in about a third of the
+games) ran the kill rule on the real game's previews, whose defence bonus depends on the enemy's techs and poison
+status, which our view does not show: **the TK rows are not strictly view-only**. From 82c7068 (ad11836) those moves
+use the plain policy, so previews are read only in the sampled worlds (health = the view's tens, exact: engine health
+is always whole points; techs and effects as the sampler guesses them);
 `tools/tests/test_tactical_fair.py`. T6/T12/TA shards were stopped at the kill rule: finished games kept
 (`stopped_shards` in config.json).
 
