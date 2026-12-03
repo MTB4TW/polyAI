@@ -142,6 +142,10 @@ with the evaluator's f3 baseline at 1b4651d (`polybots_diag_mission_h0_f3base_de
 | TA kill_soften (masking in every candidate) | 944c6ce | 73 | 15.1% | -8.2 ± 5.4 | **not fair:** unplanned real-game moves used previews that can reveal enemy techs or poison (182 moves in 64 of 200 games); masking losing/suicidal attacks makes B0 passive: attacks 21 -> 7 per game, our kills halved; killed | `outputs/evaluations/polybots_diag_h1_ta_kill_soften_vs_champion_dev_20261203` |
 | TA filter (mask only) | 944c6ce | 70 | 12.9% | -10.0 ± 5.4 | **not fair:** unplanned real-game moves used previews that can reveal enemy techs or poison (182 moves in 64 of 200 games); losing-trade rate 0.39 -> 0.05 but army at t8 -6; killed | `outputs/evaluations/polybots_diag_h1_ta_filter_vs_champion_dev_20261203` |
 
+**DEV-2 outcome (evaluator, seeds 5001-5200 both seats vs the argmax champion, kill_only at ad11836, paired with
+f3): -5.2 ± 2.5 over 400 games (by block of 100: -7, +1, -8, -7).** The DEV gain did not replicate; TK was not
+adopted, there were no phase-4 finals, and f3 (`mission-safe-f3`) stays the deliverable.
+
 Fairness: at acb1632 (the TK rows) the real game's unplanned moves (past the replan cap; in about a third of the
 games) ran the kill rule on the real game's previews, whose defence bonus depends on the enemy's techs and poison
 status, which our view does not show: **the TK rows are not strictly view-only**. From 82c7068 (ad11836) those moves
