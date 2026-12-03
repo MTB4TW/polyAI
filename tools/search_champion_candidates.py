@@ -121,6 +121,9 @@ def forced_class(base, start: int):
         def _candidate_seat(self, k):
             return ForcedCompositionSeat(super()._candidate_seat(k), start)
 
+        def _fallback_seat(self):  # the real game's unplanned moves (base classes that have it, e.g. H1's)
+            return ForcedCompositionSeat(super()._fallback_seat(), start)
+
         def _next_turns_lockstep(self, forks, me):
             self._force_me = me
             try:
