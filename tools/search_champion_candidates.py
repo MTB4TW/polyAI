@@ -170,6 +170,9 @@ def make_class(champion_k: int, value_mode: str = "off", value_range=(-1.0, 1.0)
         def _argmax_seat(self):
             return sp.pe.PolicySeat(self.encoder.copy(), self._act(True))
 
+        def _hot_seat(self):
+            return sp.pe.PolicySeat(self.encoder.copy(), self._temperature_act(macro_temperature))
+
         def _temperature_act(self, temperature):
             def act(vec, ids, valid, feats):
                 self.snap.deterministic, self.snap.temperature = False, float(temperature)
@@ -193,7 +196,7 @@ def make_class(champion_k: int, value_mode: str = "off", value_range=(-1.0, 1.0)
             elif name == "strike":
                 seat = CapitalStrikeSeat(self._argmax_seat(), fork, self._me)
             elif name == "temperature":
-                seat = sp.pe.PolicySeat(self.encoder.copy(), self._temperature_act(macro_temperature))
+                seat = self._hot_seat()
             else:  # champion, champion_sample
                 cs = ch.ChampionSeat(self.ch_argmax if name == "champion" else self.ch_sample)
                 cs.memory = copy.deepcopy(self.ch_memory)

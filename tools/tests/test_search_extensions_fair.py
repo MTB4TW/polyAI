@@ -70,13 +70,21 @@ class _StubPolicyBase(sp.TurnSearchSeat if HAVE_PATCHED_ENGINE else object):
 @unittest.skipUnless(HAVE_PATCHED_ENGINE and HAVE_WEIGHTS,
                      "needs engine_fast with Batch.import_state and kevinz917's champion weights")
 class ChampionCandidateSearchFairness(unittest.TestCase):
-    def _search(self, ef):
+    def _search(self, ef, macro=0):
         orig_base, orig_reward = sp.TurnSearchSeat, pe.CombatReward
         sp.TurnSearchSeat = _StubPolicyBase  # make_class subclasses whatever TurnSearchSeat is now
         pe.CombatReward = lambda *a, **k: None  # the stub scores do not use the reward host
         try:
-            cls = scc.make_class(champion_k=0, value_mode="mix")
-            seat = cls(_Snap(), None, None, {"win": 30.0, "loss": -10.0}, 20, ef, 11, None, 4, reply=True,
+            made = scc.make_class(champion_k=0, value_mode="mix", macro=macro)
+
+            class cls(made):  # our policy's macro seats as random seats too (the stub has no encoder)
+                def _argmax_seat(self):
+                    return _RandomSeat(self.world_rng)
+
+                def _hot_seat(self):
+                    return _RandomSeat(self.world_rng)
+
+            seat = cls(_Snap(), None, None, {"win": 30.0, "loss": -10.0}, 20, ef, 11, None, 4 + macro, reply=True,
                        max_turns=5, fog_critic=object(), reply_model="champion", worlds=2, terminal="critic",
                        terminal_values=(100.0, -30.0), replay_missing="stop", replan_on="decisions")
         finally:
@@ -84,8 +92,16 @@ class ChampionCandidateSearchFairness(unittest.TestCase):
         return seat
 
     def test_f2_search_never_reads_the_true_game(self):
+        self._check(macro=0)
+
+    def test_macro_candidates_never_read_the_true_game(self):
+        # research/spend openings, capital strikes, champion turns and a hotter policy (here random), as phase 3 #2
+        seat = self._check(macro=6)
+        self.assertGreater(seat.counts["macro_candidates"], 0)
+
+    def _check(self, macro):
         ef = pe.import_engine()
-        seat = self._search(ef)
+        seat = self._search(ef, macro)
         self.assertTrue(seat.lockstep, "f2 finishes the forks in lockstep with the batched champion reply")
         reads = _Reads()
         seat._fork = reads.refuse("a fork of the true state")
@@ -114,6 +130,7 @@ class ChampionCandidateSearchFairness(unittest.TestCase):
         self.assertTrue(champion_scores, "the champion's value scored worlds")
         self.assertTrue(all(-30.0 <= v <= 100.0 for v in champion_scores), "mapped onto [loss, win]")
         self.assertTrue(math.isfinite(sum(c.values())))
+        return seat
 
 
 if __name__ == "__main__":
