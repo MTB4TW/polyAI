@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Macro_Finetune-116] - (2026-12-03)
+
+### Scope (offline fine-tuning tool only, opt-in; no environment, observation, action, reward or checkpoint format change)
+- `tools/kevinz_distill/train.py --macro-only FAMILIES --anchor-kl BETA` (mission phase 3 #3, targeted learning):
+  the teacher's cross-entropy counts only at positions where the teacher's move or the `--init-from` network's
+  argmax is in one of FAMILIES (e.g. `TRAIN,RESEARCH_TECH`), and BETA x KL(init || student) over the legal slots
+  of every position holds all other decisions at the initial policy (a frozen copy of `--init-from`). Batches take
+  every macro position plus as many others. Unset, training is as before.
+
 ## [Phase2-World_Search-113] - (2026-12-02)
 
 ### Scope (evaluation tool only; no environment, observation, action, reward, network or training change)

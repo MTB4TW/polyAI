@@ -64,6 +64,13 @@ def parse_args(argv=None):
                    help="expert iteration: train only on positions where the teacher's move differs from the "
                         "--init-from network's argmax, plus --anchor-frac agreeing positions")
     p.add_argument("--anchor-frac", type=float, default=0.2, help="with --disagree-only: share of agreeing anchors")
+    p.add_argument("--macro-only", default="",
+                   help="targeted learning (mission phase 3 #3): comma list of action families (TRAIN, RESEARCH_TECH, "
+                        "...): the teacher's cross-entropy counts only at positions where the teacher's move or the "
+                        "--init-from network's argmax is in one of them; --anchor-kl keeps every other decision")
+    p.add_argument("--anchor-kl", type=float, default=0.0,
+                   help="weight of KL(init || student) over the legal slots of every position (a frozen copy of "
+                        "--init-from): the student stays the initial policy where the teacher's loss does not reach")
     return p.parse_args(argv)
 
 
@@ -201,20 +208,44 @@ def losses(agent, critic, b, args, torch):
     ce = -(q * torch.where(b.valid, logp, torch.zeros_like(logp))).sum(-1)
     ent_q = -(q * torch.log(q.clamp_min(1e-12))).sum(-1)
     w = b.expressed * torch.where(b.role == 1, args.student_weight, 1.0)
+    if getattr(b, "macro", None) is not None:
+        w = w * b.macro
     target = args.value_scale * (args.value_mix * b.value + (1 - args.value_mix) * b.outcome)
     v = agent.critic(combined).view(-1)
-    out = {"ce": (w * ce).sum() / w.sum(), "kl": (w * (ce - ent_q)).sum() / w.sum(),
+    ws = w.sum().clamp_min(1e-8)
+    out = {"ce": (w * ce).sum() / ws, "kl": (w * (ce - ent_q)).sum() / ws,
            "value_mse": F.mse_loss(v, target),
-           "top1": ((dist.logits.argmax(-1) == q.argmax(-1)).float() * w).sum() / w.sum(),
+           "top1": ((dist.logits.argmax(-1) == q.argmax(-1)).float() * w).sum() / ws,
            "value_sign": ((v * b.outcome > 0).float()[b.outcome != 0]).mean() if bool((b.outcome != 0).any()) else v.new_zeros(()),
            "teacher_value_sign": ((b.value * b.outcome > 0).float()[b.outcome != 0]).mean() if bool((b.outcome != 0).any()) else v.new_zeros(())}
-    total = out["ce"] + args.value_coef * out["value_mse"]
+    total = (out["ce"] if float(w.sum()) > 0 else out["ce"] * 0) + args.value_coef * out["value_mse"]
+    if getattr(b, "anchor_logp", None) is not None:
+        pa = b.anchor_logp.exp()
+        kl_a = (pa * (b.anchor_logp - torch.where(b.valid, logp, torch.zeros_like(logp)))).where(b.valid, torch.zeros_like(logp)).sum(-1)
+        out["anchor_kl"] = kl_a.mean()
+        total = total + args.anchor_kl * out["anchor_kl"]
+    if getattr(b, "macro", None) is not None:
+        out["macro_share"] = b.macro.mean()
     if critic is not None and b.priv is not None:
         pv = critic(b.priv).view(-1)
         out["priv_value_mse"] = F.mse_loss(pv, target)
         total = total + args.value_coef * out["priv_value_mse"]
     out["total"] = total
     return out
+
+
+def augment(b, rows, data, anchor, torch):
+    """Targeted learning: the per-row macro weight and the frozen initial policy's log-probabilities."""
+    if getattr(data, "macro_row", None) is not None:
+        b.macro = torch.as_tensor(data.macro_row[rows], dtype=torch.float32).to(b.obs.device)
+    if anchor is not None:
+        with torch.no_grad():
+            h, _, grid = anchor.encode_state(b.obs, return_grid=True)
+            b.anchor_logp = torch.log_softmax(anchor._distribution(h, grid, b.ids, b.valid, b.feats).logits, -1).clamp_min(-1e4)
+    return b
+
+
+ANCHOR = {"net": None}
 
 
 def evaluate(agent, critic, data, rows, args, torch, device):
@@ -225,7 +256,7 @@ def evaluate(agent, critic, data, rows, args, torch, device):
     with torch.no_grad():
         for i in range(0, len(rows), 1024):
             r = rows[i:i + 1024]
-            out = losses(agent, critic, data.batch(r, torch, device), args, torch)
+            out = losses(agent, critic, augment(data.batch(r, torch, device), r, data, ANCHOR["net"], torch), args, torch)
             for k, v in out.items():
                 sums[k] = sums.get(k, 0.0) + float(v) * len(r)
             n += len(r)
@@ -245,6 +276,46 @@ def init_argmax_agrees(agent, data, rows, torch, device):
             h, _, grid = agent.encode_state(b.obs, return_grid=True)
             logits = agent._distribution(h, grid, b.ids, b.valid, b.feats).logits
             out[i:i + 1024] = (logits.argmax(-1) == b.teacher.argmax(-1)).cpu().numpy()
+    agent.train()
+    return out
+
+
+def family_ranges(meta, families):
+    """[(first, end)) global-id ranges of the named action families in the checkpoint's catalog."""
+    from py_rl.cleanrl.cleanrl.action_types import action_type_table_for_action_space
+    from py_rl.cleanrl.cleanrl.init_from import rules_of_version
+
+    n = int(meta["action_space_n"])
+    table = action_type_table_for_action_space(n, int(meta.get("map_width", 11)), int(meta.get("map_height", 11)),
+                                               rules_of_version(str(meta["phase1_environment_version"])))
+    out = []
+    for i, (name, start, _) in enumerate(table):
+        end = table[i + 1][1] if i + 1 < len(table) else n
+        if name.split("/")[0] in families:
+            out.append((int(start), int(end)))
+    if not out:
+        raise SystemExit(f"--macro-only {sorted(families)}: no such family in the catalog")
+    return out
+
+
+def in_ranges(gids, ranges):
+    gids = np.asarray(gids)
+    hit = np.zeros(gids.shape, bool)
+    for a, b in ranges:
+        hit |= (gids >= a) & (gids < b)
+    return hit
+
+
+def init_argmax_gids(agent, data, rows, torch, device):
+    """The (initial) network's highest-logit legal action, as a global id, per row."""
+    agent.eval()
+    out = np.zeros(len(rows), np.int64)
+    with torch.no_grad():
+        for i in range(0, len(rows), 1024):
+            b = data.batch(rows[i:i + 1024], torch, device)
+            h, _, grid = agent.encode_state(b.obs, return_grid=True)
+            slot = agent._distribution(h, grid, b.ids, b.valid, b.feats).logits.argmax(-1)
+            out[i:i + 1024] = b.ids.gather(1, slot[:, None])[:, 0].cpu().numpy()
     agent.train()
     return out
 
@@ -326,6 +397,32 @@ def main(argv=None):
                           "disagree": len(dis), "anchors": len(anchors)}), flush=True)
         train_rows = np.concatenate([dis, anchors])
         held_disagree = held_rows[~agree_held]
+    if args.macro_only or args.anchor_kl:
+        if args.init_from is None:
+            raise SystemExit("--macro-only / --anchor-kl need --init-from")
+        import copy
+        if args.anchor_kl:
+            ANCHOR["net"] = copy.deepcopy(agent).eval()
+            for q in ANCHOR["net"].parameters():
+                q.requires_grad_(False)
+        if args.macro_only:
+            fams = {f.strip().upper() for f in args.macro_only.split(",") if f.strip()}
+            ranges = family_ranges(meta_src, fams)
+            everything = np.arange(data.n)
+            teacher_gid = data.ids[data.start + data.chosen.astype(np.int64)]
+            init_gid = init_argmax_gids(agent, data, everything, torch, device)
+            t_macro, i_macro = in_ranges(teacher_gid, ranges), in_ranges(init_gid, ranges)
+            data.macro_row = (t_macro | i_macro).astype(np.float32)
+            print(json.dumps({"event": "macro", "families": sorted(fams), "positions": int(data.n),
+                              "teacher_macro": int(t_macro.sum()), "init_macro": int(i_macro.sum()),
+                              "either": int(data.macro_row.sum()),
+                              "disagree_on_macro": int(((t_macro | i_macro) & (teacher_gid != init_gid)).sum())}),
+                  flush=True)
+            # batches: every macro position, plus as many others (they carry only the anchor KL)
+            m = data.macro_row[train_rows] > 0
+            rest = train_rows[~m]
+            rest = rng.choice(rest, size=min(len(rest), int(m.sum())), replace=False) if len(rest) else rest
+            train_rows = np.concatenate([train_rows[m], rest])
     opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay)
     steps = int(math.ceil(args.epochs * len(train_rows) / args.batch_size))
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / 200) * 0.5 * (1 + math.cos(math.pi * min(1.0, s / steps))))
@@ -349,7 +446,7 @@ def main(argv=None):
             order, at = rng.permutation(train_rows), 0
         rows = order[at:at + args.batch_size]
         at += args.batch_size
-        out = losses(agent, critic, data.batch(rows, torch, device), args, torch)
+        out = losses(agent, critic, augment(data.batch(rows, torch, device), rows, data, ANCHOR["net"], torch), args, torch)
         opt.zero_grad(set_to_none=True)
         out["total"].backward()
         torch.nn.utils.clip_grad_norm_(params, 1.0)
