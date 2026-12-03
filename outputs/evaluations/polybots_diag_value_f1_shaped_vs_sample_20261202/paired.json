@@ -1,0 +1,44 @@
+[
+  {
+    "baseline": "outputs/evaluations/polybots_diag_worlds4_f1_vs_sample_20261202",
+    "by_opponent": {
+      "champion_polybots:sample": {
+        "baseline_only_wins": 12,
+        "baseline_win_rate": 0.24,
+        "candidate_only_wins": 9,
+        "candidate_win_rate": 0.21,
+        "difference": -0.03,
+        "games": 100,
+        "standard_error": 0.0459578199235039
+      }
+    }
+  },
+  {
+    "baseline": "outputs/evaluations/polybots_diag_plain_k1_vs_sample_20261202",
+    "by_opponent": {
+      "champion_polybots:sample": {
+        "baseline_only_wins": 9,
+        "baseline_win_rate": 0.18,
+        "candidate_only_wins": 12,
+        "candidate_win_rate": 0.21,
+        "difference": 0.03,
+        "games": 100,
+        "standard_error": 0.04595781992350391
+      }
+    }
+  },
+  {
+    "baseline": "outputs/evaluations/polybots_diag_value_f1_mix_vs_sample_20261202",
+    "by_opponent": {
+      "champion_polybots:sample": {
+        "baseline_only_wins": 14,
+        "baseline_win_rate": 0.19,
+        "candidate_only_wins": 16,
+        "candidate_win_rate": 0.21,
+        "difference": 0.02,
+        "games": 100,
+        "standard_error": 0.05501147722305434
+      }
+    }
+  }
+]

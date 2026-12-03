@@ -118,6 +118,7 @@ class TurnSearchSeat:
             raise ValueError("structured candidates must leave candidate 0 (the argmax) to the policy")
         self.temperature = float(temperature)  # for the sampled candidates (k > 0): more varied turns
         self.max_replans = int(max_replans)
+        self.world_recorder = None  # {"dir", "share", "rows"}: set by main() with --record-worlds
         self.world_agg = parse_world_agg(world_agg)
         # ORACLE ablation only: hidden components copied from the true state (`oracle_truth` is set by main)
         self.world_oracle = tuple(world_oracle or ())
@@ -689,7 +690,42 @@ class TurnSearchSeat:
         self.timing["reply"] += time.perf_counter() - t0
         return set(seats)
 
+    def _record_world(self, fork):
+        """--record-worlds: keep (our view in this sampled world, phi + V_privileged on the whole world) for a
+        share of the scored worlds. The world is ours (our view + the sampler), so the label reads no hidden state
+        of the real game; it is the value the fog critic should give this view when the hidden part is this world."""
+        if self.world_recorder is None or self.world_recorder["rng"].random() >= self.world_recorder["share"]:
+            return
+        torch = self._torch
+        me = fork.mover()
+        te = int(fork.turns_ended[me])
+        lt, ot = fork.turn(), fork.other_turn()
+        state = pe.combat_state_from_views(lt, ot, fork.kills, unit_id=fork.unit_id)
+        h = self.reward.host
+        h._turn_count = te
+        phi = float(sum(h._combat_phi_terms(state).values()))
+        full = self.encoder.array(ab.translate(pe.merge_views(lt, ot), te, with_moves=False).obs, te)
+        fog = self.encoder.array(ab.translate(lt, te, with_moves=False).obs, te)
+        with torch.inference_mode():
+            v = float(self.critic(torch.as_tensor(full, dtype=torch.float32).reshape(1, -1))[0, 0])
+        self.world_recorder["rows"].append((np.asarray(fog, dtype=np.float16), phi + v, te, phi))
+
+    def end_game_worlds(self, name: str, outcome: str):
+        """Write the recorded worlds of the game that ended (tools/fog_critic.py fit reads these files)."""
+        rec = self.world_recorder
+        if rec is None or not rec["rows"]:
+            return
+        rows, rec["rows"] = rec["rows"], []
+        rec["dir"].mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(rec["dir"] / f"{name}.npz", obs=np.stack([r[0] for r in rows]),
+                            target=np.asarray([r[1] for r in rows], dtype=np.float32),
+                            turns=np.asarray([r[2] for r in rows], dtype=np.int16),
+                            phi=np.asarray([r[3] for r in rows], dtype=np.float32), outcome=np.asarray(outcome))
+
     def _score_many(self, forks):
+        if self.world_recorder is not None:
+            for f in forks:
+                self._record_world(f)
         if self.fog_critic is None or not forks:
             return [self._score(f) for f in forks]
         t0 = time.perf_counter()
@@ -853,9 +889,23 @@ def _planes(turn, name):
 
 
 def load_fog_critic(path: Path, obs_dim: int):
+    """A fog critic (tools/fog_critic.py), or the mean of several given as comma-separated paths (an ensemble)."""
     import torch
     from py_rl.cleanrl.cleanrl.privileged_critic import PrivilegedCritic
 
+    paths = [x for x in str(path).split(",") if x]
+    if len(paths) > 1:
+        members = torch.nn.ModuleList([load_fog_critic(Path(x), obs_dim) for x in paths])
+
+        class FogCriticMean(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.members = members
+
+            def forward(self, x):
+                return torch.stack([m(x) for m in self.members]).mean(0)
+
+        return FogCriticMean().eval()
     sd = torch.load(path, map_location="cpu", weights_only=True)
     critic = PrivilegedCritic(obs_dim, norm_obs=any(k.startswith("obs_normalizer") for k in sd), value_norm=True)
     critic.load_state_dict(sd, strict=True)
@@ -1067,7 +1117,7 @@ def main(argv=None):
     p.add_argument("--first-seed", type=int, default=1, help="engine seeds first-seed .. first-seed + seeds - 1")
     p.add_argument("--fog-critic", type=Path, default=None,
                    help="score with this critic of our own view (tools/fog_critic.py) instead of phi + the privileged "
-                        "critic")
+                        "critic; several comma-separated paths score with their mean")
     p.add_argument("--reply-model", choices=["exact", "champion"], default="exact",
                    help="with --reply: exact = a copy of the real opponent (champion_polybots argmax, with its game "
                         "memory; ORACLE); champion = a generic argmax champion with fresh memory, against any opponent")
@@ -1109,6 +1159,10 @@ def main(argv=None):
     p.add_argument("--world-oracle", default="",
                    help="ORACLE ablation (never a fair agent): comma list of hidden components the sampler takes "
                         "from the true state: " + ",".join(("units", "cities", "terrain", "economy")))
+    p.add_argument("--record-worlds", type=Path, default=None,
+                   help="with --worlds: save a share of the scored worlds (our view there, phi + V_privileged on the "
+                        "world) as fog-critic training data, one .npz per game with the real outcome")
+    p.add_argument("--record-share", type=float, default=0.05, help="with --record-worlds: share of scored worlds")
     p.add_argument("--eval-id", default=None)
     p.add_argument("--output-root", type=Path, default=REPO_ROOT / "outputs/evaluations")
     p.add_argument("--baseline", type=Path, default=None)
@@ -1145,6 +1199,11 @@ def main(argv=None):
                              belief=_load_belief(args.belief) if args.belief else None)
     if args.no_lockstep:
         learner.lockstep = False
+    if args.record_worlds is not None:
+        if not args.worlds:
+            raise SystemExit("--record-worlds needs --worlds")
+        learner.world_recorder = {"dir": args.record_worlds, "share": float(args.record_share), "rows": [],
+                                  "rng": np.random.default_rng(args.seed * 7_777 + args.first_seed)}  # own stream
     seat = WorldDiagnostics(learner) if args.worlds else learner
     game = RecordingGame(pe.make_batch(ef, 11, rules=rules_path), ef)
     games = ev.schedule(args.opponents, range(args.first_seed, args.first_seed + args.seeds), tuple(args.seats), args.map,
@@ -1202,6 +1261,7 @@ def main(argv=None):
             rows.append(row)
             if writer is not None:
                 writer.end_game(row["outcome"])
+            learner.end_game_worlds(f"{g.opponent.replace(':', '-')}_s{g.seed}_seat{g.seat}", row["outcome"])
             fh.write(json.dumps(row, sort_keys=True) + "\n")
             fh.flush()
             print(f"[{len(rows)}/{len(games)}] {g.opponent} seed {g.seed} seat {g.seat}: {row['outcome']} "

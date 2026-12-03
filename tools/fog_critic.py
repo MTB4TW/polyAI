@@ -71,7 +71,7 @@ class RecordingSeat:
         self.reward = pe.CombatReward(pe.load_combat_reward_weights(), horizon)
         self.every, self.rng, self._torch = int(every), rng, torch
         self.seat = None
-        self.rows = []  # (obs float16, target, turns_ended)
+        self.rows = []  # (obs float16, target, turns_ended, phi)
         self.counts = {"recorded": 0}
         self._last_turns = None
 
@@ -102,8 +102,24 @@ class RecordingSeat:
         fog = self.encoder.array(ab.translate(turn, te, with_moves=False).obs, te)
         with torch.inference_mode():
             v = float(self.critic(torch.as_tensor(full, dtype=torch.float32).reshape(1, -1))[0, 0])
-        self.rows.append((np.asarray(fog, dtype=np.float16), phi + v, te))
+        self.rows.append((np.asarray(fog, dtype=np.float16), phi + v, te, phi))
         self.counts["recorded"] += 1
+
+
+MC_WIN, MC_OTHER = 90.0, -25.0  # the critic's own scale: last turn of won games ~80, of lost or timed-out ones ~-23
+
+
+def targets(d, kind: str, mix: float) -> np.ndarray:
+    """Training target of one game file. shaped: phi + V_privileged (the original). mc: the game's outcome on the
+    critic's scale (win MC_WIN, loss or timeout MC_OTHER: the benchmark counts a timeout as not a win). mix: mix * mc
+    + (1 - mix) * shaped. Pairs with search_polybots --terminal critic."""
+    shaped = d["target"].astype(np.float32)
+    if kind == "shaped":
+        return shaped
+    mc = np.full_like(shaped, MC_WIN if str(d["outcome"]) == "win" else MC_OTHER)
+    if kind == "mc":
+        return mc
+    return mix * mc + (1.0 - mix) * shaped
 
 
 def parse_seeds(text: str):
@@ -127,6 +143,13 @@ def collect(args):
             if g.opponent not in opponents:
                 opponents[g.opponent] = pe.make_kevinz_seat(g.opponent, ef, 11)
             opp = opponents[g.opponent]
+        elif g.opponent.startswith("snapshot:"):  # a checkpoint (e.g. our own): argmax in even seeds, sampled in odd
+            if g.opponent not in opponents:
+                osnap = ev.make_opponent(g.opponent, encoder, g.seed)
+                opponents[g.opponent] = (osnap, pe.PolicySeat(encoder.copy(), osnap.act))
+            osnap, opp = opponents[g.opponent]
+            osnap.reseed(args.seed * 100_003 + i)
+            osnap.deterministic = g.seed % 2 == 0
         else:
             opp = ev.make_opponent(g.opponent, encoder, g.seed)
         seat.rows = []
@@ -135,8 +158,10 @@ def collect(args):
             obs = np.stack([r[0] for r in seat.rows])
             target = np.asarray([r[1] for r in seat.rows], dtype=np.float32)
             turns = np.asarray([r[2] for r in seat.rows], dtype=np.int16)
-            name = f"{g.opponent.replace(':', '-')}_s{g.seed}_seat{g.seat}"
-            np.savez_compressed(args.out / f"{name}.npz", obs=obs, target=target, turns=turns,
+            phi = np.asarray([r[3] for r in seat.rows], dtype=np.float32)
+            label = "snapshot-" + Path(g.opponent[9:]).stem if g.opponent.startswith("snapshot:") else g.opponent
+            name = f"{label.replace(':', '-')}_s{g.seed}_seat{g.seat}"
+            np.savez_compressed(args.out / f"{name}.npz", obs=obs, target=target, turns=turns, phi=phi,
                                 outcome=np.asarray(row["outcome"]))
         print(f"[{i + 1}/{len(games)}] {g.opponent} seed {g.seed} seat {g.seat}: {row['outcome']}, "
               f"{len(seat.rows)} positions ({time.perf_counter() - t0:.0f}s)", flush=True)
@@ -146,7 +171,7 @@ def fit(args):
     import torch
 
     model = args.model_path.resolve()
-    files = sorted(glob.glob(str(args.data / "*.npz")))
+    files = sorted(f for f in glob.glob(str(args.data / "*.npz")) if args.data_filter in f)
     if not files:
         raise SystemExit(f"no .npz files in {args.data}")
     rng = np.random.default_rng(args.seed)
@@ -154,16 +179,20 @@ def fit(args):
     n_val = max(1, int(round(len(files) * args.val_share)))
     val_files = {files[i] for i in order[:n_val]}
 
-    def load(names):
-        obs, target = [], []
+    def load(names, with_wins=False):
+        obs, target, wins = [], [], []
         for f in names:
             with np.load(f) as d:
                 obs.append(d["obs"])
-                target.append(d["target"])
+                target.append(targets(d, args.target, args.mix))
+                wins.append(np.full(len(d["target"]), str(d["outcome"]) == "win"))
+        if with_wins:
+            return np.concatenate(obs), np.concatenate(target), np.concatenate(wins)
         return np.concatenate(obs), np.concatenate(target)
 
+
     x_tr, y_tr = load([f for f in files if f not in val_files])
-    x_va, y_va = load(sorted(val_files))
+    x_va, y_va, w_va = load(sorted(val_files), with_wins=True)
     print(f"{len(files)} games: train {len(y_tr)} positions, held out {len(y_va)} ({n_val} games)", flush=True)
 
     from py_rl.cleanrl.cleanrl.privileged_critic import privileged_critic_path
@@ -190,9 +219,18 @@ def fit(args):
         critic.train()
         pred = torch.cat(out).numpy()
         mse = float(((pred - y) ** 2).mean())
-        return {"mse": round(mse, 3), "r2": round(1.0 - mse / float(y.var()), 4)}
+        row = {"mse": round(mse, 3), "r2": round(1.0 - mse / float(y.var()), 4)}
+        if len(y) == len(w_va) and 0 < w_va.sum() < len(w_va):  # held out: does the value rank won games' positions first?
+            rank = pred.argsort().argsort().astype(np.float64)
+            pos = w_va.astype(bool)
+            row["win_auc"] = round(float((rank[pos].mean() - (pos.sum() - 1) / 2) / (~pos).sum()), 4)
+        return row
 
+    if args.target != "shaped" and not args.fresh:  # new target scale: refit the output statistics to it
+        critic.return_mean.fill_(float(y_tr.mean()))
+        critic.return_sq_mean.fill_(float((y_tr.astype(np.float64) ** 2).mean()))
     log = {"privileged_critic": privileged_critic_path(str(model)), "train_positions": int(len(y_tr)),
+           "target": args.target, "mix": args.mix, "data": str(args.data),
            "held_out_positions": int(len(y_va)), "held_out_games": int(n_val), "target_std": float(y_tr.std()),
            "epochs": []}
     print("start: held out", evaluate(x_va, y_va), flush=True)
@@ -241,6 +279,9 @@ def main(argv=None):
     f.add_argument("--val-share", type=float, default=0.1)
     f.add_argument("--fresh", action="store_true", help="start from random weights, not the privileged critic's")
     f.add_argument("--device", default="cpu")
+    f.add_argument("--target", choices=["shaped", "mc", "mix"], default="shaped")
+    f.add_argument("--mix", type=float, default=0.5, help="with --target mix: weight of the Monte-Carlo target")
+    f.add_argument("--data-filter", default="", help="only files whose path contains this text")
     f.add_argument("--seed", type=int, default=0)
     args = p.parse_args(argv)
     {"collect": collect, "fit": fit}[args.cmd](args)
