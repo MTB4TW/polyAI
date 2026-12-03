@@ -1,0 +1,14 @@
+{
+  "baseline": "/Users/devin/repos/polyAI/.claude/worktrees/mission-eval-76a9dd/outputs/evaluations/polybots_diag_mission_h0_f3base_dev_1_100_20261203",
+  "by_opponent": {
+    "champion_polybots": {
+      "games": 100,
+      "candidate_win_rate": 0.32,
+      "baseline_win_rate": 0.25,
+      "difference": 0.07,
+      "standard_error": 0.0536637492148841,
+      "candidate_only_wins": 18,
+      "baseline_only_wins": 11
+    }
+  }
+}

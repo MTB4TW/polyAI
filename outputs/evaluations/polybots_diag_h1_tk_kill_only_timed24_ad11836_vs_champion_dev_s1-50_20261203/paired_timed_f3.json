@@ -1,0 +1,7 @@
+{
+  "baseline": "outputs/evaluations/polybots_diag_worlds4_f3_dl24budget_fastpaths_vs_champion_20261203 (claude/world-search-467a10 40783e1; f3 timed, same flags without --tactical-all)",
+  "by_opponent": {"champion_polybots": {"games": 100, "candidate_win_rate": 0.32, "baseline_win_rate": 0.30, "difference": 0.02, "standard_error": 0.047}},
+  "timing": {"candidate": {"turns": 1465, "mean_s_per_turn": 7.18, "slowest_turn_s": 24.4, "turns_over_30s": 0, "deadline_turns": 1, "unplanned_moves": 400, "kept_plan_at_cap": 713},
+             "baseline": {"mean_s_per_turn": 8.09, "slowest_turn_s": 21.9, "turns_over_30s": 0, "unplanned_moves": 254}},
+  "note": "diagnostic; timed runs are not move-for-move reproducible across VMs"
+}
