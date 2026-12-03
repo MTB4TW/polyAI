@@ -1,9 +1,13 @@
-"""H1 tactical candidates (--tactical-all, TacticalSeat) never read hidden information: two true states that differ
-only in an enemy unit's exact health within the same displayed ten (the view shows health in tens, rounded up) give
-the same search plan and the same move.
+"""H1 tactical candidates (--tactical-all, TacticalSeat) read only what our view shows.
 
-Negative control: the real game's own attack previews are computed on the true state, so for the pair chosen here
-their kill flag differs (a tactical rule run on the real turn would play differently); the worlds' previews must not.
+1. Health: the engine keeps unit health in tenths but every value is a multiple of 10 (damage and healing move in
+   whole points), so the view's tens (`unit_health`, rounded up) are the exact health; the attack previews the rule
+   reads (kill, attacker dies, damage) need both units visible, as the game's own hover readout.
+2. Hidden units: two true states that differ only in a unit we cannot see (its health) give the same view, and the
+   tactical search (worlds from our view, TacticalSeat's rule in every candidate) the same plan and move. Negative
+   control: the two true states do differ (their exports are not equal).
+Also: with --tactical-all the real game's unplanned moves use the plain argmax policy (`_fallback_seat`), so the rule
+never runs on the real game's previews at all.
 
 Needs engine_fast with the PolyAI patch (Batch.export_state / import_state); skipped without.
 """
@@ -18,6 +22,7 @@ from tools.tests.test_world_search import HAVE_PATCHED_ENGINE, _Snap, random_ind
 if HAVE_PATCHED_ENGINE:
     from pol_env.Tribes.py import polybots_env as pe
     from tools import search_polybots as sp
+
 
 class _TacticalRandom:
     """TacticalSeat's rule (tactical_choice on attack_options of the turn it is given) over a random policy."""
@@ -41,10 +46,14 @@ class _StubTacticalSearch(sp.TurnSearchSeat if HAVE_PATCHED_ENGINE else object):
         return _TacticalRandom(self.world_rng, self.tactical_all)
 
     def _fallback_seat(self):
-        return _TacticalRandom(self.world_rng, self.tactical_all)  # stricter than the real one: still in the test
+        return _TacticalRandom(self.world_rng, self.tactical_all)  # stricter than the real one: in the test too
 
     def _score(self, fork):
         return float(self.world_rng.normal())
+
+
+def _units(state):
+    return state["game"]["state"]["unit_graph"]["units"]
 
 
 def _game_at(ef, state, seats, kills, turns_ended):
@@ -55,15 +64,38 @@ def _game_at(ef, state, seats, kills, turns_ended):
     return g
 
 
-def _kill_flags(turn):
-    return {(a["src"], a["dst"]): a["kills"] for a in sp.attack_options(turn)}
+def _fighting_index(turn, rng):
+    kinds = pe.move_kinds(turn)
+    attacks = [i for i, k in enumerate(kinds) if k == "Attack"]
+    return attacks[0] if attacks and rng.random() < 0.7 else random_index(turn, rng)
 
 
 @unittest.skipUnless(HAVE_PATCHED_ENGINE, "needs engine_fast with Batch.import_state (tools/engine_patches)")
 class TacticalFairness(unittest.TestCase):
-    def _pair(self, ef):
-        """A real game state at our decision and a twin where one attackable enemy unit's exact health differs
-        within its displayed ten, chosen so the true previews' kill flag differs (the negative control)."""
+    def test_health_is_whole_points(self):
+        ef = pe.import_engine()
+        seen = 0
+        for seed in range(1, 9):
+            game = sp.RecordingGame(pe.make_batch(ef, 11), ef)
+            game.reset(seed, [10, 4])
+            rng = np.random.default_rng(seed)
+            while game.playing() and game.turns_ended[game.mover()] < 16:
+                turn = game.turn()
+                state = json.loads(game.batch.export_state(game.slot))
+                hp, kind, owner = (sp._planes(turn, n) for n in ("unit_health", "unit_kind", "unit_owner"))
+                size = int(turn.size)
+                for u in _units(state):
+                    if u["health"] <= 0:
+                        continue
+                    self.assertEqual(u["health"] % 10, 0, "health in tenths: the view's tens would hide it")
+                    t = u["coordinates"]["y"] * size + u["coordinates"]["x"]
+                    if int(kind[t]) > 0 and int(owner[t]) == u["owner"]:
+                        self.assertEqual(int(hp[t]), u["health"] // 10)
+                        seen += 1
+                game.play(_fighting_index(turn, rng))
+        self.assertGreater(seen, 100)
+
+    def _hidden_twins(self, ef):
         for seed in range(1, 40):
             game = sp.RecordingGame(pe.make_batch(ef, 11), ef)
             game.reset(seed, [10, 4])
@@ -73,35 +105,26 @@ class TacticalFairness(unittest.TestCase):
                 if game.mover() == 1 and sp.attack_options(turn):
                     state = json.loads(game.batch.export_state(game.slot))
                     size = int(turn.size)
-                    base = _kill_flags(turn)
-                    for (src, dst), _ in base.items():
-                        x, y = dst % size, dst // size
-                        for u in state["game"]["state"]["unit_graph"]["units"]:
-                            if u["coordinates"] != {"x": x, "y": y} or u["health"] <= 0:
-                                continue
-                            # twins at the top and the bottom of one displayed ten (10c and 10c - 9): the same view
-                            for c in range(1, 16):
-                                twins = []
-                                for h2 in (10 * c, 10 * c - 9):
-                                    tw = json.loads(json.dumps(state))
-                                    next(v for v in tw["game"]["state"]["unit_graph"]["units"]
-                                         if v["id"] == u["id"])["health"] = h2
-                                    twins.append(_game_at(ef, json.dumps(tw), game.seats, game.kills, game.turns_ended))
-                                ga, gb = twins
-                                ta, tb = ga.turn(), gb.turn()
-                                if not np.array_equal(np.asarray(ta.tiles), np.asarray(tb.tiles)):
-                                    continue  # the view must be the same (it is, within one displayed ten)
-                                if _kill_flags(ta) != _kill_flags(tb):
-                                    return ga, gb
-                game.play(random_index(turn, rng))
-        self.skipTest("no state found where hidden health flips a true preview's kill flag")
+                    kind = sp._planes(turn, "unit_kind")
+                    for u in _units(state):
+                        t = u["coordinates"]["y"] * size + u["coordinates"]["x"]
+                        if u["owner"] == 1 or u["health"] <= 10 or int(kind[t]) > 0:
+                            continue  # a living enemy unit we cannot see
+                        twin = json.loads(json.dumps(state))
+                        next(v for v in _units(twin) if v["id"] == u["id"])["health"] = 10
+                        ga = _game_at(ef, json.dumps(state), game.seats, game.kills, game.turns_ended)
+                        gb = _game_at(ef, json.dumps(twin), game.seats, game.kills, game.turns_ended)
+                        ta, tb = ga.turn(), gb.turn()
+                        if all(np.array_equal(np.asarray(getattr(ta, f)), np.asarray(getattr(tb, f)))
+                               for f in ("tiles", "scalars", "moves", "previews")):
+                            return ga, gb, state, twin
+                game.play(_fighting_index(turn, rng))
+        self.skipTest("no state with an attack on offer and a hidden enemy unit")
 
-    def test_tactical_search_ignores_hidden_health(self):
+    def test_tactical_search_ignores_hidden_units(self):
         ef = pe.import_engine()
-        ga, gb = self._pair(ef)
-        # negative control: the real game's previews do see the hidden difference
-        self.assertNotEqual(_kill_flags(ga.turn()), _kill_flags(gb.turn()))
-        w = {x["name"]: x for x in sp.TACTICAL_NOMASK}["kill_only"]
+        ga, gb, state, twin = self._hidden_twins(ef)
+        self.assertNotEqual(state, twin, "negative control: the true states differ")
         moves, queues = [], []
         for g in (ga, gb):
             orig = pe.CombatReward
@@ -111,13 +134,19 @@ class TacticalFairness(unittest.TestCase):
                                            reply=False, max_turns=14, worlds=2, tactical_all="kill_only")
             finally:
                 pe.CombatReward = orig
-            self.assertEqual(seat.tactical_all, w)
             seat.lockstep = False
             seat.reset(7)
             moves.append(seat.move_game(g))
             queues.append(list(seat.queue))
-        self.assertEqual(moves[0], moves[1], "the tactical search played differently on hidden health")
-        self.assertEqual(queues[0], queues[1], "the tactical search planned differently on hidden health")
+        self.assertEqual(moves[0], moves[1], "the tactical search played differently on hidden information")
+        self.assertEqual(queues[0], queues[1], "the tactical search planned differently on hidden information")
+
+    def test_fallback_is_the_plain_policy(self):
+        seat = sp.TurnSearchSeat.__new__(sp.TurnSearchSeat)
+        seat.tactical_all = {"name": "kill_only"}
+        seat.encoder = type("E", (), {"copy": lambda self: self})()
+        seat.snap, seat.temperature = _Snap(), 1.0
+        self.assertIs(type(seat._fallback_seat()), pe.PolicySeat)
 
 
 if __name__ == "__main__":
