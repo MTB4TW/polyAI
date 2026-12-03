@@ -291,6 +291,14 @@ class TurnSearchSeat:
             return StructuredSeat(seat, "spend", k - s0)
         return seat
 
+    def _fallback_seat(self):
+        """The real game's unplanned moves (past the replan cap): the argmax candidate's seat, except that tactical
+        rules never run on the real game's turn (its attack previews are computed on the true state, exact enemy
+        health; in the worlds health is the view's tens), so with --tactical-all the plain argmax policy plays."""
+        if self.tactical_all is not None:
+            return pe.PolicySeat(self.encoder.copy(), self._act(True))
+        return self._candidate_seat(0)
+
     def _deviate_act(self, at: int):
         """argmax at every decision but decision `at` of the turn, where the second-ranked choice is taken."""
         step = [0]
@@ -577,7 +585,7 @@ class TurnSearchSeat:
             if not self.queue:
                 if self.replans_this_turn > self.max_replans or (self.replans_this_turn and self._no_time_to_replan()):
                     self.counts["unplanned_moves"] += 1
-                    index = self._candidate_seat(0).move(turn, view.turns_ended[me])
+                    index = self._fallback_seat().move(turn, view.turns_ended[me])
                     break
                 self.counts["turns"] += int(self.replans_this_turn == 0)
                 t_plan = time.perf_counter()
