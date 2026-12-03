@@ -38,6 +38,12 @@ class TacticalChoiceTests(unittest.TestCase):
         _, blocked = sp.tactical_choice(attacks, W["filter"])
         self.assertEqual(blocked, {0})
 
+    def test_nomask_kills_but_never_masks(self):
+        w = {x["name"]: x for x in sp.TACTICAL_NOMASK}["kill_only"]
+        attacks = [att(0, 1, 9, 2, 10, dies=True), att(1, 2, 8, 4, 0, kills=True, dhp=4)]
+        self.assertEqual(sp.tactical_choice(attacks, w), (1, set()))
+        self.assertEqual(sp.tactical_choice(attacks[:1], w), (None, set()))
+
     def test_no_attacks(self):
         self.assertEqual(sp.tactical_choice([], W["kill"]), (None, set()))
 

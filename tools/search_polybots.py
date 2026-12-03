@@ -128,9 +128,9 @@ class TurnSearchSeat:
         # the six weightings re-play a sampled policy turn with them)
         self.tactical_candidates = int(tactical_candidates or 0)
         # H1 arm TA: every policy candidate (argmax and sampled) plays through TacticalSeat with this weighting
-        self.tactical_all = next((w for w in TACTICAL_WEIGHTINGS if w["name"] == tactical_all), None) if tactical_all else None
+        self.tactical_all = next((w for w in TACTICAL_WEIGHTINGS + TACTICAL_NOMASK if w["name"] == tactical_all), None) if tactical_all else None
         if tactical_all and self.tactical_all is None:
-            raise ValueError(f"--tactical-all {tactical_all!r}: one of {[w['name'] for w in TACTICAL_WEIGHTINGS]}")
+            raise ValueError(f"--tactical-all {tactical_all!r}: one of {[w['name'] for w in TACTICAL_WEIGHTINGS + TACTICAL_NOMASK]}")
         self.halving = tuple(int(x) for x in halving) if halving else None  # (two-ply survivors, deep survivors)
         # finals only: wall-clock seconds per turn; past it no deeper halving level and no further replan (the
         # best plan so far, else the argmax policy, plays on). Dev runs leave it None so games stay reproducible.
@@ -1343,6 +1343,12 @@ TACTICAL_WEIGHTINGS = (
     {"name": "careful", "kill": True, "soften": True, "trade": None, "ratio": 0.6, "damaged": 0.7},
     {"name": "kill_value", "kill": True, "soften": False, "trade": 1.0, "ratio": 1.0, "damaged": 0.5},
 )
+# --tactical-all only: no masking at all (TA with masking cut our kills in half); take a kill the attacker
+# survives (+ soften), the policy plays everything else unchanged
+TACTICAL_NOMASK = (
+    {"name": "kill_only", "kill": True, "soften": False, "trade": None, "ratio": 1.0, "damaged": 0.0, "mask": False},
+    {"name": "kill_soften_only", "kill": True, "soften": True, "trade": None, "ratio": 1.0, "damaged": 0.0, "mask": False},
+)
 
 
 def _trade_values(a):
@@ -1367,6 +1373,8 @@ def tactical_choice(attacks, w):
                                                          and b["ahp"] >= w["damaged"] * b["amax"] for b in safe):
             blocked.add(a["index"])
     safe = [a for a in safe if a["index"] not in blocked]
+    if not w.get("mask", True):
+        blocked = set()  # the forced choices below still use only the safe attacks
     if w["kill"]:
         kills = [a for a in safe if a["kills"]]
         if kills:  # the most valuable target, by the cheapest attacker that survives with the least damage
