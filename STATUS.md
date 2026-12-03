@@ -2,7 +2,41 @@
 
 All numbers are polybots diagnostics, not canonical (CLAUDE.md rule 2).
 
-## Latest (2026-12-03 12:00 UTC)
+## Latest (2026-12-03 16:45 UTC)
+
+**Result first:** exact fast paths **1.30x** (20/20 identical games). With the opt-in trimmed action head on as well,
+**1.43x mean, 1.51x paired mean per turn**, and all 20 games still came out identical. That gets close to the 1.5x
+target, but the trim is **approximate**: it is not guaranteed to give identical games, so it stays off by default.
+
+| f3 search s/turn, 20 games x 302 learner turns | slow | fast | slow / fast | paired per turn: mean / median / p90 | identical |
+|---|---|---|---|---|---|
+| exact, commit `6e20909` (`aws_bench_f3x_seeds30000-30009`) | 15.16 | 11.67 | **1.30x** (p99 1.22x) | 1.38x / 1.44x / 1.76x | **20/20** |
+| exact + `POLYVISION_POLICY_TRIM=1` (`aws_bench_f3trim_seeds30000-30009`) | 14.51 | 10.12 | **1.43x** (p99 1.52x) | 1.51x / 1.62x / 1.95x | 20/20 (not guaranteed) |
+| earlier, champion + encoder only (`aws_bench_f3_seeds30000-30009`) | 15.28 | 12.04 | 1.27x | 1.37x median | 20/20 |
+
+Setup: data seeds 30000-30009 x seats 1, 2, vs `champion_polybots`, on m7i-flex.large Spot VMs. Slow and fast ran
+side by side on each 2-vCPU VM with `OMP_NUM_THREADS=1`. Outcomes were 14 L / 3 W / 3 T in every mode. In the trim
+run the trimmed head served every policy call (fallback 0).
+
+**What's new since 12:00** (all on `kevin/overnight-speed`):
+- **Policy memo**, `POLYVISION_FAST_POLICY`, default on, bit-exact. It covers single-state B0 forwards that are
+  byte-identical to an earlier one, and returns that call's own output. 45% of single-state calls hit (56,723 of
+  126,527). `POLYVISION_FAST_POLICY_VERIFY=1` reruns every hit and raises on any differing bit. Batches are never
+  cached.
+- **Turn memo**, `POLYVISION_FAST_TURN_MEMO`, default on, bit-exact. Translate + encode is skipped for turns
+  already seen; 43% hit. It is off in league training: the opponent encoder there has no memo.
+- **Trimmed action head**, `POLYVISION_POLICY_TRIM=1`, opt-in, approximate. B0's head scores only the legal slots
+  (about 25 per decision) instead of all 512 padded ones. Logits match to about 1e-6 but not bit for bit, so a
+  near-tie can change a move. Judge it by win rate before relying on it.
+- The memo review (17 adversarial reviewers) found no way for either memo to change an f3 game. Its 4 minor fixes
+  are in `6e20909`. CHANGELOG entry 116 covers everything; the number may need renumbering at merge.
+
+**The exact path tops out near 1.3x in the files I own.** Most of the remaining policy time is in batched
+`act_batch` calls. Their rows are not independent of the batch size bit for bit, so they can't be deduplicated or
+trimmed exactly. The two hooks above (translate once per turn; lockstep batching of the candidates' first
+decisions) are what's left, and they are the search team's call.
+
+## Previous (2026-12-03 12:00 UTC)
 
 **Result first:** deliverables 1 and 2 are done; the speedup is **1.27x, below the 1.5x target**.
 - **Identical games: 20/20.** f3 with the fast paths on vs off, seeds 30000-30009 x seats 1, 2 (data seeds; the
@@ -51,7 +85,7 @@ toggle; otherwise write the policy hook up for the search team (below).
 mid-benchmark and their 3 games were re-run. Every VM self-terminates at 20:14 UTC or at its own cost cap.
 Spend so far: under $5 (estimate; Cost Explorer still shows $0).
 
-## Previous (2026-12-03 07:40 UTC)
+## Earlier (2026-12-03 07:40 UTC)
 
 **Result first:** running without `rules.json` passes Devin's check: all **400/400** B0 games vs `champion_polybots` and
 `champion_polybots:sample` (seeds 1-100 x 2 seats) match `polybots_diag_mission_B0_dev100_20261202` game by game
