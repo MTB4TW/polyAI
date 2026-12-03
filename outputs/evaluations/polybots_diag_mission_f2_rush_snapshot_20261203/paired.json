@@ -1,0 +1,39 @@
+[
+  {
+    "baseline": "outputs/evaluations/polybots_diag_mission_B0_dev100_20261202",
+    "by_opponent": {
+      "rush": {
+        "baseline_only_wins": 0,
+        "baseline_win_rate": 0.97,
+        "candidate_only_wins": 3,
+        "candidate_win_rate": 1.0,
+        "difference": 0.03,
+        "games": 100,
+        "standard_error": 0.01714466079977653
+      }
+    }
+  },
+  {
+    "baseline": "outputs/evaluations/polybots_diag_mission_B1_grid_20261202",
+    "by_opponent": {
+      "rush": {
+        "baseline_only_wins": 0,
+        "baseline_win_rate": 0.98,
+        "candidate_only_wins": 2,
+        "candidate_win_rate": 1.0,
+        "difference": 0.02,
+        "games": 100,
+        "standard_error": 0.014070529413628968
+      },
+      "snapshot:/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model": {
+        "baseline_only_wins": 12,
+        "baseline_win_rate": 0.64,
+        "candidate_only_wins": 21,
+        "candidate_win_rate": 0.73,
+        "difference": 0.09,
+        "games": 100,
+        "standard_error": 0.057022058464379834
+      }
+    }
+  }
+]
