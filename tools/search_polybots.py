@@ -1348,6 +1348,10 @@ TACTICAL_WEIGHTINGS = (
 TACTICAL_NOMASK = (
     {"name": "kill_only", "kill": True, "soften": False, "trade": None, "ratio": 1.0, "damaged": 0.0, "mask": False},
     {"name": "kill_soften_only", "kill": True, "soften": True, "trade": None, "ratio": 1.0, "damaged": 0.0, "mask": False},
+    # narrow mask only (TA's losing-trade mask made B0 passive): drop an attack where our attacker dies and the
+    # defender survives, unless another unit's current preview could then finish the defender; nothing forced
+    {"name": "suicide_only", "kill": False, "soften": False, "trade": None, "ratio": 1.0, "damaged": 0.0,
+     "mask": "suicide"},
 )
 
 
@@ -1362,6 +1366,10 @@ def tactical_choice(attacks, w):
     """H1: (forced attack index or None, set of attack indices to mask from the policy) under weighting `w`."""
     if not attacks:
         return None, set()
+    if w.get("mask") == "suicide":
+        return None, {a["index"] for a in attacks if a["dies"] and not a["kills"] and not any(
+            b["dst"] == a["dst"] and b["src"] != a["src"] and not b["dies"] and b["dealt"] >= a["dhp"] - a["dealt"]
+            for b in attacks)}
     blocked = set()
     for a in attacks:
         dealt, taken = _trade_values(a)

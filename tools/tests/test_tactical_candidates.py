@@ -44,6 +44,13 @@ class TacticalChoiceTests(unittest.TestCase):
         self.assertEqual(sp.tactical_choice(attacks, w), (1, set()))
         self.assertEqual(sp.tactical_choice(attacks[:1], w), (None, set()))
 
+    def test_suicide_only_mask(self):
+        w = {x["name"]: x for x in sp.TACTICAL_NOMASK}["suicide_only"]
+        # 0 dies and no one can finish (masked); 1 is a losing trade but survives (kept); 3 dies but 4 finishes it after
+        attacks = [att(0, 1, 9, 2, 10, dies=True), att(1, 2, 9, 1, 8), att(3, 3, 7, 6, 10, dies=True),
+                   att(4, 4, 7, 5, 1)]
+        self.assertEqual(sp.tactical_choice(attacks, w), (None, {0}))
+
     def test_no_attacks(self):
         self.assertEqual(sp.tactical_choice([], W["kill"]), (None, set()))
 
