@@ -40,9 +40,15 @@ class _Recorded:
 
     def __init__(self, move, plans: list, label: str):
         self._move, self.descs = move, []
-        plans.append((label, self.descs))
+        self.explored0 = self.explored = None  # our explored tiles in this candidate's world: first and last decision
+        plans.append((label, self.descs, self))
 
     def move(self, turn, turns_ended):
+        from tools import world_sampler as ws
+
+        n = int((ws.planes(turn)["explored"] == 1).sum())
+        self.explored0 = n if self.explored0 is None else self.explored0
+        self.explored = n
         index = self._move(turn, turns_ended)
         self.descs.append(tuple(int(x) for x in np.asarray(turn.moves)[index][:5]))
         return index
@@ -107,7 +113,8 @@ class CapitalStrikeSeat:
 
 
 def make_class(champion_k: int, value_mode: str = "off", value_range=(-1.0, 1.0), belief=None,
-               belief_parts=("units", "capital"), macro: int = 0, macro_temperature: float = 2.0, macro_sources=None):
+               belief_parts=("units", "capital"), macro: int = 0, macro_temperature: float = 2.0, macro_sources=None,
+               scout: float = 0.0, scout_turns: int = 8):
     sources = tuple(macro_sources) if macro_sources else MACRO_SOURCES
     base = sp.TurnSearchSeat
     lo, hi = (float(x) for x in value_range)
@@ -134,6 +141,10 @@ def make_class(champion_k: int, value_mode: str = "off", value_range=(-1.0, 1.0)
             for src in set(MACRO_SOURCES):
                 self.counts[f"macro_chose_{src.split(':')[0]}"] = 0
             self._plans = []
+            self.scout, self.scout_turns = float(scout), int(scout_turns)
+            if self.scout and getattr(self, "halving", None):
+                raise SystemExit("--scout does not combine with --halving")
+            self.counts.update({"scout_plans": 0, "scout_mismatch": 0, "scout_revealed": 0, "scout_chosen_revealed": 0})
             self.value_mode = value_mode
             self.ch_net = self.ch_argmax.net
             self._me = None
@@ -240,10 +251,38 @@ def make_class(champion_k: int, value_mode: str = "off", value_range=(-1.0, 1.0)
         def _plan_worlds(self, view):
             self._me = view.mover()
             self._plans = []
-            super()._plan_worlds(view)
+            scouting = self.scout > 0 and int(view.turns_ended[self._me]) <= self.scout_turns
+            if scouting:  # the base scores each distinct candidate (first of its moves) once, in candidate order
+                bonuses, agg = [], self.world_agg
+
+                def world_agg(scores):
+                    if not bonuses:
+                        seen = set()
+                        for _, d, rec in self._plans:
+                            key = tuple(d)
+                            if key not in seen:
+                                seen.add(key)
+                                r = 0 if rec.explored is None else rec.explored - rec.explored0
+                                bonuses.append(self.scout * r)
+                                self.counts["scout_revealed"] += r
+                        bonuses.reverse()
+                    return agg(scores) + (bonuses.pop() if bonuses else 0.0)
+
+                self.world_agg = world_agg
+            try:
+                super()._plan_worlds(view)
+            finally:
+                if scouting:
+                    self.world_agg = agg
+                    self.counts["scout_plans"] += 1
+                    self.counts["scout_mismatch"] += int(len(bonuses) > 0)
             self._forks = None
             chosen = tuple(self.queue)
-            labels = {c for c, d in self._plans if tuple(d) == chosen}
+            if scouting:
+                rec = next((r for _, d, r in self._plans if tuple(d) == chosen), None)
+                if rec is not None and rec.explored is not None:
+                    self.counts["scout_chosen_revealed"] += rec.explored - rec.explored0
+            labels = {c for c, d, _ in self._plans if tuple(d) == chosen}
             ours = "policy" in labels
             theirs = bool(labels & {"champion", "champion_sample"})
             self.counts["chose_champion"] += int(theirs)
@@ -285,14 +324,16 @@ def main(argv=None):
     macro_temperature = pop("--macro-temperature", 2.0, float)
     macro_sources = pop("--macro-sources", None)
     macro_sources = tuple(macro_sources.split(",")) if macro_sources else None
+    scout = pop("--scout", 0.0, float)  # lambda per newly explored tile in the candidate's turn (our view)
+    scout_turns = pop("--scout-turns", 8, int)
     belief_impl = pop("--belief-impl", "native")
     belief = pop("--belief", None) if belief_impl == "subclass" else None
     belief_parts = tuple(pop("--belief-parts", "units,capital").split(","))
     if value_mode not in ("off", "only", "mix"):
         raise SystemExit("--champion-value off | only | mix")
-    if champion_k > 0 or value_mode != "off" or belief or macro:
+    if champion_k > 0 or value_mode != "off" or belief or macro or scout:
         sp.TurnSearchSeat = make_class(champion_k, value_mode, value_range, belief, belief_parts, macro,
-                                       macro_temperature, macro_sources)
+                                       macro_temperature, macro_sources, scout, scout_turns)
         label = sp.search_label
         extra = ([f"{champion_k} of K candidates from the champion playing our tribe"] if champion_k else []) + (
             [f"score: the champion's value of our view ({value_mode}, range {value_range} -> loss..win)"]
@@ -300,7 +341,8 @@ def main(argv=None):
             [f"sampled worlds from the learned belief {belief} ({','.join(belief_parts)})"] if belief else []) + (
             [f"{macro} macro candidates ({', '.join((macro_sources or MACRO_SOURCES)[:macro])}; temperature "
              f"{macro_temperature})"]
-            if macro else [])
+            if macro else []) + (
+            [f"scouting bonus {scout} per newly explored tile on our turns <= {scout_turns}"] if scout else [])
 
         def search_label(args):  # say so in every output folder's label
             return "; ".join([label(args)] + extra)
