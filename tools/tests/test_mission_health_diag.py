@@ -26,7 +26,7 @@ def _game(seed, seat, outcome, take_kill):
     if take_kill:
         ev.append({"e": "dec", "side": "us", "t": 6, "kind": "Attack", "src": 16, "dst": 17,
                    "att": W, "def": dict(W, hp=2), "pv": [4, 0, hd.PREVIEW_KILLS]})
-    ev += [{"e": "dec", "side": "us", "t": 6, "kind": "EndTurn"},
+    ev += [{"e": "heur", "t": 6}, {"e": "dec", "side": "us", "t": 6, "kind": "EndTurn"},
            {"e": "dec", "side": "them", "t": 6, "kind": "Attack", "src": 30, "dst": 31,
             "att": K, "def": W, "pv": [10, 0, hd.PREVIEW_KILLS]},
            {"e": "end", "seed": seed, "seat": seat, "outcome": outcome}]
@@ -37,7 +37,7 @@ def test_game_metrics_and_paired(tmp_path):
     m = hd.game_metrics(_game(1, 1, "win", True))
     assert m["kill_opps"] == 2 and m["kill_opps_taken"] == 1 and m["safe_kill_opps_taken"] == 1
     assert m["turns_kill_missed"] == 0 and m["kills_ours"] == 1 and m["units_lost"] == 1
-    assert m["plan_chosen_kills"] == 1 and m["army_diff_t6"] == 1.0
+    assert m["plan_chosen_kills"] == 1 and m["army_diff_t6"] == 1.0 and m["real_heuristic_moves"] == 1
     m = hd.game_metrics(_game(1, 1, "loss", False))
     assert m["turns_kill_missed"] == 1 and m["plan_score_problem"] == 1 and m["win"] == 0
     for name, take in (("a", True), ("b", False)):

@@ -20,6 +20,7 @@ Trace events (one JSON object per line):
         and defender's type, hp, max hp and cost, the engine preview (dealt, taken, kills, attacker dies); on our
         decisions `kt` = the enemy tiles a legal attack would kill (per the engine preview) and `skt` = those where
         our attacker survives.
+  heur  the arena bot's heuristic move (it reads the real turn's previews) used on our real turn.
   army  at the first decision of each of our turns: both sides' units (count, cost, cost x hp / max hp).
   plan  each candidate set the search scored: our turn, the replan number, the chosen fork and for every unique
         candidate (fork, score, attacks, kills in its own rollout of our turn in its home world).
@@ -91,6 +92,9 @@ def game_metrics(events: list) -> dict:
     for e in events:
         if e["e"] == "plan":
             pending_plan = e
+            continue
+        if e["e"] == "heur":
+            m["real_heuristic_moves"] += 1
             continue
         if e["e"] == "army":
             army[e["t"]] = e
@@ -178,7 +182,7 @@ RATES = {  # name: (numerator, denominator), pooled over games
 MEANS = ("win", "kill_opps", "kill_opps_taken", "turns_kill_avail", "turns_kill_missed", "attacks_ours",
          "losing_trades_ours", "attacker_dies_ours", "kills_ours", "kills_theirs", "units_lost",
          "cw_dealt_ours", "cw_taken_ours", "plan_turns_kill_avail", "plan_chosen_kills", "plan_score_problem",
-         "plan_candidate_problem") + tuple(f"army_{s}_t{t}" for t in ARMY_TURNS for s in ("ours", "theirs", "diff"))
+         "plan_candidate_problem", "real_heuristic_moves") + tuple(f"army_{s}_t{t}" for t in ARMY_TURNS for s in ("ours", "theirs", "diff"))
 
 
 def _mean_ci(xs):
@@ -262,7 +266,7 @@ def install_hooks(ev, sp, pe, out_dir: Path):
     import builtins
     ab = pe.ab
     out_dir.mkdir(parents=True, exist_ok=True)
-    cur = {"log": None, "seat": None}
+    cur = {"log": None, "seat": None, "game": None}
     cand = {"on": False, "sim": None, "n": 1, "me": None, "att": {}, "kill": {}, "ended": set(), "t": None, "r": 0}
 
     def write(obj):
@@ -282,7 +286,7 @@ def install_hooks(ev, sp, pe, out_dir: Path):
 
     def play_game(game, g, *a, **kw):
         log = open(out_dir / f"health_s{g.seed}_seat{g.seat}.jsonl", "w")
-        cur["log"], cur["seat"] = log, g.seat
+        cur["log"], cur["seat"], cur["game"] = log, g.seat, game
         real = game.play
         state = {"last_turn_logged": None}
 
@@ -338,10 +342,21 @@ def install_hooks(ev, sp, pe, out_dir: Path):
         finally:
             del game.play
             log.close()
-            cur["log"] = None
+            cur["log"], cur["game"] = None, None
 
     _orig_play_game = ev.play_game
     ev.play_game = play_game
+
+    _orig_heuristic = ab.heuristic_move
+
+    def heuristic_move(turn, *a, **kw):
+        # the arena bot's fallback reads the turn's previews: log each use on the real game's own turn of ours
+        game = cur["game"]
+        if game is not None and turn is getattr(game, "_turn", None) and game.mover() == cur["seat"]:
+            write({"e": "heur", "t": int(game.turns_ended.get(cur["seat"], 0))})
+        return _orig_heuristic(turn, *a, **kw)
+
+    ab.heuristic_move = heuristic_move
 
     _orig_engine_play = pe.EngineGame.play
 
