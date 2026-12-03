@@ -1,0 +1,99 @@
+## /Users/devin/repos/polyAI/.claude/worktrees/mission-imitation-154c17/outputs/evaluations/polybots_diag_h4_tk_archers_force3_dev_1_100_20261203/health: 117 games
+  win                          0.05 +- 0.04 (n=117)
+  kill_opps                    5.68 +- 0.76 (n=117)
+  kill_opps_taken              5.55 +- 0.73 (n=117)
+  turns_kill_avail             4.63 +- 0.53 (n=117)
+  turns_kill_missed            0.01 +- 0.02 (n=117)
+  attacks_ours                 15.12 +- 1.98 (n=117)
+  losing_trades_ours           4.33 +- 0.59 (n=117)
+  attacker_dies_ours           2.26 +- 0.37 (n=117)
+  kills_ours                   5.55 +- 0.73 (n=117)
+  kills_theirs                 12.74 +- 1.45 (n=117)
+  units_lost                   12.74 +- 1.45 (n=117)
+  cw_dealt_ours                15.93 +- 2.24 (n=117)
+  cw_taken_ours                7.52 +- 0.95 (n=117)
+  plan_turns_kill_avail        1.70 +- 0.25 (n=117)
+  plan_chosen_kills            1.69 +- 0.24 (n=117)
+  plan_score_problem           0.00 +- 0.00 (n=117)
+  plan_candidate_problem       0.01 +- 0.02 (n=117)
+  army_ours_t6                 5.93 +- 0.53 (n=115)
+  army_theirs_t6               11.55 +- 0.65 (n=115)
+  army_diff_t6                 -5.62 +- 0.89 (n=115)
+  army_ours_t8                 6.24 +- 0.71 (n=108)
+  army_theirs_t8               16.95 +- 0.94 (n=108)
+  army_diff_t8                 -10.71 +- 1.34 (n=108)
+  army_ours_t12                6.05 +- 1.25 (n=74)
+  army_theirs_t12              31.33 +- 2.59 (n=74)
+  army_diff_t12                -25.27 +- 3.40 (n=74)
+  kill_opps_taken_rate         0.977
+  safe_kill_opps_taken_rate    0.977
+  turns_kill_missed_rate       0.002
+  losing_trade_rate_ours       0.287
+  attacker_dies_rate_ours      0.150
+  losing_trade_rate_theirs     0.044
+  kill_ratio                   0.435
+  plan_score_problem_share     0.000
+  plan_candidate_problem_share 0.005
+## /Users/devin/repos/polyAI/.claude/worktrees/world-search-467a10/outputs/evaluations/polybots_diag_h1_tk_kill_only_ad11836_vs_champion_dev_20261203/health: 200 games
+  win                          0.29 +- 0.06 (n=200)
+  kill_opps                    7.36 +- 0.59 (n=200)
+  kill_opps_taken              7.28 +- 0.58 (n=200)
+  turns_kill_avail             5.88 +- 0.44 (n=200)
+  turns_kill_missed            0.01 +- 0.01 (n=200)
+  attacks_ours                 21.18 +- 1.78 (n=200)
+  losing_trades_ours           7.91 +- 0.75 (n=200)
+  attacker_dies_ours           3.69 +- 0.43 (n=200)
+  kills_ours                   7.28 +- 0.58 (n=200)
+  kills_theirs                 16.80 +- 1.55 (n=200)
+  units_lost                   16.80 +- 1.55 (n=200)
+  cw_dealt_ours                21.43 +- 1.90 (n=200)
+  cw_taken_ours                13.67 +- 1.32 (n=200)
+  plan_turns_kill_avail        1.86 +- 0.19 (n=200)
+  plan_chosen_kills            1.86 +- 0.19 (n=200)
+  plan_score_problem           0.00 +- 0.00 (n=200)
+  plan_candidate_problem       0.00 +- 0.00 (n=200)
+  army_ours_t6                 9.18 +- 0.42 (n=198)
+  army_theirs_t6               10.37 +- 0.47 (n=198)
+  army_diff_t6                 -1.19 +- 0.68 (n=198)
+  army_ours_t8                 10.40 +- 0.65 (n=182)
+  army_theirs_t8               14.54 +- 0.78 (n=182)
+  army_diff_t8                 -4.14 +- 1.26 (n=182)
+  army_ours_t12                11.11 +- 1.32 (n=134)
+  army_theirs_t12              26.95 +- 1.90 (n=134)
+  army_diff_t12                -15.84 +- 2.98 (n=134)
+  kill_opps_taken_rate         0.989
+  safe_kill_opps_taken_rate    0.989
+  turns_kill_missed_rate       0.001
+  losing_trade_rate_ours       0.373
+  attacker_dies_rate_ours      0.174
+  losing_trade_rate_theirs     0.037
+  kill_ratio                   0.433
+  plan_score_problem_share     0.000
+  plan_candidate_problem_share 0.000
+## paired (candidate - baseline), 117 games, +- 1 SE
+  win                          -0.26 +- 0.04 (n=117)
+  kill_opps                    -1.76 +- 0.48 (n=117)
+  kill_opps_taken              -1.80 +- 0.47 (n=117)
+  turns_kill_avail             -1.32 +- 0.34 (n=117)
+  turns_kill_missed            0.00 +- 0.01 (n=117)
+  attacks_ours                 -6.11 +- 1.35 (n=117)
+  losing_trades_ours           -3.41 +- 0.53 (n=117)
+  attacker_dies_ours           -1.36 +- 0.29 (n=117)
+  kills_ours                   -1.80 +- 0.47 (n=117)
+  kills_theirs                 -4.26 +- 1.13 (n=117)
+  units_lost                   -4.26 +- 1.13 (n=117)
+  cw_dealt_ours                -5.75 +- 1.48 (n=117)
+  cw_taken_ours                -5.82 +- 0.86 (n=117)
+  plan_turns_kill_avail        -0.15 +- 0.17 (n=117)
+  plan_chosen_kills            -0.15 +- 0.17 (n=117)
+  plan_score_problem           0.00 +- 0.00 (n=117)
+  plan_candidate_problem       0.01 +- 0.01 (n=117)
+  army_ours_t6                 -3.40 +- 0.33 (n=114)
+  army_theirs_t6               1.14 +- 0.30 (n=114)
+  army_diff_t6                 -4.54 +- 0.48 (n=114)
+  army_ours_t8                 -3.88 +- 0.49 (n=100)
+  army_theirs_t8               2.16 +- 0.57 (n=100)
+  army_diff_t8                 -6.04 +- 0.80 (n=100)
+  army_ours_t12                -5.34 +- 1.03 (n=55)
+  army_theirs_t12              4.48 +- 1.75 (n=55)
+  army_diff_t12                -9.82 +- 2.47 (n=55)

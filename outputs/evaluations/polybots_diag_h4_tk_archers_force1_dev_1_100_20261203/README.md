@@ -22,3 +22,6 @@ fallback, ~24 of 10,680 moves): `paired_vs_tk_acb1632.txt` (mission_health_diag 
 Archer attacks: 10% losing trades and 6% attacker dies (riders 52% / 18%), but 33% take retaliation (B0 fires from
 adjacent tiles; the champion's archers: 1.3% losing). Kill ratio unchanged (0.43); the early research costs the
 early army and expansion, and we lose sooner. `archer_metrics.txt` (archer_metrics.py) has the per-type breakdown.
+
+Exact pairing (added 19:40Z): with search's TK kill_only rerun at ad11836 (200 games, world-search 6dea1f5,
+polybots_diag_h1_tk_kill_only_ad11836_vs_champion_dev_20261203): `paired_vs_tk_ad11836.txt`, same result (win -32 +- 4).
