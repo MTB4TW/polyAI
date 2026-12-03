@@ -1,0 +1,67 @@
+[
+  {
+    "baseline": [
+      "outputs/evaluations/polybots_diag_worlds4_f2_twoply_vs_champion_20261203",
+      "outputs/evaluations/polybots_diag_worlds4_f2_twoply_vs_champion_s51-100_20261203"
+    ],
+    "by_opponent": {
+      "champion_polybots": {
+        "baseline_only_wins": 31,
+        "baseline_win_rate": 0.29,
+        "candidate_only_wins": 29,
+        "candidate_win_rate": 0.28,
+        "difference": -0.01,
+        "games": 200,
+        "standard_error": 0.038820550947653965
+      }
+    }
+  },
+  {
+    "baseline": [
+      "outputs/evaluations/polybots_diag_worlds4_f3_halving83_deadline30_vs_champion_20261203",
+      "outputs/evaluations/polybots_diag_worlds4_f3_halving83_deadline30_vs_champion_s51-100_20261203"
+    ],
+    "by_opponent": {
+      "champion_polybots": {
+        "baseline_only_wins": 10,
+        "baseline_win_rate": 0.26,
+        "candidate_only_wins": 14,
+        "candidate_win_rate": 0.28,
+        "difference": 0.02,
+        "games": 200,
+        "standard_error": 0.024515403833623217
+      }
+    }
+  },
+  {
+    "baseline": [
+      "outputs/evaluations/polybots_diag_worlds4_f3_deadline30_vs_champion_20261203",
+      "outputs/evaluations/polybots_diag_worlds4_f3_deadline30_vs_champion_s51-100_20261203"
+    ],
+    "by_opponent": {
+      "champion_polybots": {
+        "baseline_only_wins": 28,
+        "baseline_win_rate": 0.25,
+        "candidate_only_wins": 34,
+        "candidate_win_rate": 0.28,
+        "difference": 0.03,
+        "games": 200,
+        "standard_error": 0.039411499992493194
+      }
+    }
+  },
+  {
+    "baseline": "outputs/evaluations/polybots_diag_worlds4_f3_dl24budget_vs_champion_20261203",
+    "by_opponent": {
+      "champion_polybots": {
+        "baseline_only_wins": 26,
+        "baseline_win_rate": 0.275,
+        "candidate_only_wins": 27,
+        "candidate_win_rate": 0.28,
+        "difference": 0.005,
+        "games": 200,
+        "standard_error": 0.036490172146984766
+      }
+    }
+  }
+]
