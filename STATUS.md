@@ -2,7 +2,56 @@
 
 All numbers are polybots diagnostics, not canonical (CLAUDE.md rule 2).
 
-## Latest (2026-12-03 07:40 UTC)
+## Latest (2026-12-03 12:00 UTC)
+
+**Result first:** deliverables 1 and 2 are done; the speedup is **1.27x, below the 1.5x target**.
+- **Identical games: 20/20.** f3 with the fast paths on vs off, seeds 30000-30009 x seats 1, 2 (data seeds; the
+  benchmark refuses seeds < 30000 so Devin's dev seeds stay untouched): same moves, same outcomes in every game
+  (14 L / 3 W / 3 T for both).
+- **Speed** (`outputs/evaluations/aws_bench_f3_seeds30000-30009`, m7i-flex.large, fast and slow side by side on
+  the same 2-vCPU VM, `OMP_NUM_THREADS=1`):
+
+  | f3 search s/turn | slow | fast | slow / fast |
+  |---|---|---|---|
+  | mean (302 learner turns) | 15.28 | 12.04 | **1.27x** |
+  | median | 11.68 | 9.21 | 1.27x |
+  | p99 | 68.04 | 55.81 | 1.22x |
+  | paired per turn, median | | | 1.37x (p90 1.54x) |
+
+- **Equivalence on positions** (commit `eedb1bd`): encoder 0 mismatches on 13,757 recorded positions (data seeds
+  30000-30105 plus f3 search inputs), another 39k from seeds 30600-30620 and about 13k adversarial mutations;
+  champion 0 mismatches on 36k+ states (act, act_batch, value head; map sizes 8, 11 and 16). On every VM the
+  champion's runtime self-test passed (`11x11=True`) and the encoder never handed back to the slow path.
+- To use it: merge or rebase `kevin/overnight-speed` (it is `fd155b9` + 5 commits; the search files are not
+  touched). Both fast paths default on. `POLYVISION_FAST_CHAMPION=0` or `POLYVISION_FAST_ENCODER=0` brings back the
+  original code.
+
+**Where f3's time goes now** (fast paths on, seed 30002 seat 1, 8 turns, `tools/bench_search.py profile`):
+the B0 policy forward is **39%** (2,917 calls at about 6 ms: conv 6.7 s, action-scorer linear/cat/gather about 5 s),
+the champion 17% (was 20%), the encoder 14% (was 18%, plus `copy`, which went from 10% to under 1%), the engine
+(`import_state` and step) 12%, and `arena_bot.translate` 10%. The policy forward is the only big piece left.
+
+**Tried and dropped:** running B0's action head only on the legal slots instead of all 512 padded ones (B0 pads
+every decision to 512, while a turn usually has 30-100 legal actions). It is 1.3-1.9x faster on the policy, but
+**not bit-exact**: the matrix kernels round differently when the row count changes, so about 1 in 3 single-state
+calls differs by 1 ulp (no argmax flips seen, but sampled candidates could diverge). I'm not shipping it.
+
+**Next:** measure how often the search re-evaluates an input it has already seen (policy, champion, encoder,
+translate). Caching on the exact input would be bit-exact. If the repeat rate is high, add the cache behind a
+toggle; otherwise write the policy hook up for the search team (below).
+
+**Hooks proposed for the search team** (I don't edit the search files):
+1. `ab.translate(turn, te, with_moves=...)` is now about 10% of search time and is called about 1.4x per encode.
+   Translating each turn once, and reusing that result for both the encoder and the critic, saves most of it.
+2. Policy forward: `act_batch` already batches the two-ply follow-up turns. Batching the K candidates' first
+   decisions in each world the same way (lockstep, as `_next_turns_lockstep` does) would cut calls; batch-size
+   changes give the same argmax but not bitwise logits, so that is a search-team decision.
+
+**AWS:** 16 m7i-flex.large Spot VMs (Free plan: 2 vCPU types only) at about $0.035/h each. Spot reclaimed two
+mid-benchmark and their 3 games were re-run. Every VM self-terminates at 20:14 UTC or at its own cost cap.
+Spend so far: under $5 (estimate; Cost Explorer still shows $0).
+
+## Previous (2026-12-03 07:40 UTC)
 
 **Result first:** running without `rules.json` passes Devin's check: all **400/400** B0 games vs `champion_polybots` and
 `champion_polybots:sample` (seeds 1-100 x 2 seats) match `polybots_diag_mission_B0_dev100_20261202` game by game

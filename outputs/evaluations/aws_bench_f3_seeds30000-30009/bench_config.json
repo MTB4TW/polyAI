@@ -1,0 +1,266 @@
+{
+ "cpus": 2,
+ "extra_flags": [],
+ "f3_flags": [
+  "--learner-tribe",
+  "oumaji",
+  "--map",
+  "1",
+  "--k",
+  "32",
+  "--worlds",
+  "4",
+  "--reply",
+  "--reply-model",
+  "champion",
+  "--terminal",
+  "critic",
+  "--replay-missing",
+  "stop",
+  "--replan-on",
+  "decisions",
+  "--champion-value",
+  "mix",
+  "--two-ply",
+  "--opponents",
+  "champion_polybots"
+ ],
+ "fog_critic": "/home/ubuntu/polyAI/runs/init/b0/fog_critic_oumaji_s1.pt",
+ "git_dirty_files": [],
+ "git_head": "097785a8781a7e50aab36169107e8595708e6f26",
+ "host": "ip-172-31-34-38",
+ "label": "DIAGNOSTIC (not canonical, CLAUDE.md rule 2): f3 search speed, POLYVISION_FAST_CHAMPION / POLYVISION_FAST_ENCODER off vs on, on data seeds; not a win-rate result",
+ "merged_from": [
+  {
+   "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect/aws_bench_f3_s30000_seat2",
+   "host": "ip-172-31-46-115",
+   "seats": [
+    2
+   ],
+   "seeds": [
+    30000
+   ]
+  },
+  {
+   "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect/aws_bench_f3_s30001_seat1",
+   "host": "ip-172-31-37-140",
+   "seats": [
+    1
+   ],
+   "seeds": [
+    30001
+   ]
+  },
+  {
+   "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect/aws_bench_f3_s30001_seat2",
+   "host": "ip-172-31-34-38",
+   "seats": [
+    2
+   ],
+   "seeds": [
+    30001
+   ]
+  },
+  {
+   "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect/aws_bench_f3_s30002_seat1",
+   "host": "ip-172-31-45-132",
+   "seats": [
+    1
+   ],
+   "seeds": [
+    30002
+   ]
+  },
+  {
+   "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect/aws_bench_f3_s30002_seat2",
+   "host": "ip-172-31-32-70",
+   "seats": [
+    2
+   ],
+   "seeds": [
+    30002
+   ]
+  },
+  {
+   "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect/aws_bench_f3_s30003_seat1",
+   "host": "ip-172-31-38-88",
+   "seats": [
+    1
+   ],
+   "seeds": [
+    30003
+   ]
+  },
+  {
+   "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect/aws_bench_f3_s30003_seat2",
+   "host": "ip-172-31-47-169",
+   "seats": [
+    2
+   ],
+   "seeds": [
+    30003
+   ]
+  },
+  {
+   "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect/aws_bench_f3_s30004_seat1",
+   "host": "ip-172-31-43-183",
+   "seats": [
+    1
+   ],
+   "seeds": [
+    30004
+   ]
+  },
+  {
+   "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect/aws_bench_f3_s30004_seat2",
+   "host": "ip-172-31-46-237",
+   "seats": [
+    2
+   ],
+   "seeds": [
+    30004
+   ]
+  },
+  {
+   "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect/aws_bench_f3_s30005_seat1",
+   "host": "ip-172-31-37-180",
+   "seats": [
+    1
+   ],
+   "seeds": [
+    30005
+   ]
+  },
+  {
+   "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect/aws_bench_f3_s30005_seat2",
+   "host": "ip-172-31-44-157",
+   "seats": [
+    2
+   ],
+   "seeds": [
+    30005
+   ]
+  },
+  {
+   "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect/aws_bench_f3_s30006_seat1",
+   "host": "ip-172-31-46-76",
+   "seats": [
+    1
+   ],
+   "seeds": [
+    30006
+   ]
+  },
+  {
+   "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect/aws_bench_f3_s30006_seat2",
+   "host": "ip-172-31-37-140",
+   "seats": [
+    2
+   ],
+   "seeds": [
+    30006
+   ]
+  },
+  {
+   "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect/aws_bench_f3_s30007_seat1",
+   "host": "ip-172-31-35-33",
+   "seats": [
+    1
+   ],
+   "seeds": [
+    30007
+   ]
+  },
+  {
+   "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect/aws_bench_f3_s30007_seat2",
+   "host": "ip-172-31-45-134",
+   "seats": [
+    2
+   ],
+   "seeds": [
+    30007
+   ]
+  },
+  {
+   "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect/aws_bench_f3_s30008_seat1",
+   "host": "ip-172-31-34-38",
+   "seats": [
+    1
+   ],
+   "seeds": [
+    30008
+   ]
+  },
+  {
+   "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect/aws_bench_f3_s30008_seat2",
+   "host": "ip-172-31-46-115",
+   "seats": [
+    2
+   ],
+   "seeds": [
+    30008
+   ]
+  },
+  {
+   "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect/aws_bench_f3_s30009_seat1",
+   "host": "ip-172-31-37-140",
+   "seats": [
+    1
+   ],
+   "seeds": [
+    30009
+   ]
+  },
+  {
+   "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect/aws_bench_f3_s30009_seat2",
+   "host": "ip-172-31-46-115",
+   "seats": [
+    2
+   ],
+   "seeds": [
+    30009
+   ]
+  }
+ ],
+ "model_path": "/home/ubuntu/polyAI/runs/init/b0/model_checkpoint_6832896.cleanrl_model",
+ "modes": {
+  "fast": {
+   "POLYVISION_FAST_CHAMPION": "1",
+   "POLYVISION_FAST_ENCODER": "1"
+  },
+  "slow": {
+   "POLYVISION_FAST_CHAMPION": "0",
+   "POLYVISION_FAST_ENCODER": "0"
+  }
+ },
+ "omp_num_threads": "1",
+ "platform": "linux",
+ "processes": 2,
+ "python": "/home/ubuntu/polyAI/.venv/bin/python",
+ "search": "tools/search_champion_candidates.py (f3)",
+ "seats": [
+  1
+ ],
+ "seeds": [
+  30000,
+  30001,
+  30002,
+  30003,
+  30004,
+  30005,
+  30006,
+  30007,
+  30008,
+  30009
+ ],
+ "smoke_turns": 0,
+ "source_sha256": {
+  "pol_env/Tribes/py/polybots_env.py": "031561c1d8acb692",
+  "pol_env/Tribes/py/polybots_fast_encoder.py": "b0f705dd24f3c971",
+  "tools/kevinz_bot/champion.py": "53bfd0988818cd7a",
+  "tools/search_champion_candidates.py": "8672ff94e8bb331e",
+  "tools/search_polybots.py": "8676026d03a15018",
+  "tools/world_sampler.py": "b8488bb60979fee2"
+ },
+ "started": "2026-12-03T10:02:06.608844+00:00"
+}
