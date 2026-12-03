@@ -1,0 +1,168 @@
+{
+  "checkpoint_environment_version": "combat_v5_scaled_scalars_horizon_20+polybots_r124_v1+rules_polytopia_2_15_r2",
+  "encoder_horizon": 20,
+  "engine": "polybots",
+  "label": "polybots diagnostic (not canonical); search on 4 sampled worlds per turn: the forks are worlds built from our own view (tools/world_sampler.py), never the true state, critic of our view, replies by a generic argmax champion, every candidate tactical (kill_only), terminal=critic, replay_missing=stop, replan_on=decisions; score: the champion's value of our view (mix, range (-1.0, 1.0) -> loss..win); two-ply scoring: after the reply our next turn is played by the argmax policy; turn deadline 24.0 s (wall clock)",
+  "learner_tribe": "oumaji",
+  "map": 1,
+  "max_turns": 20,
+  "model_path": "/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model",
+  "opponents": [
+    "champion_polybots"
+  ],
+  "policy": "argmax",
+  "record": null,
+  "removed_training_settings": [],
+  "schema_version": "polybots_eval_v1",
+  "search": {
+    "belief": null,
+    "cap_fallback": "plan",
+    "counter_candidates": 0,
+    "deviation_candidates": 0,
+    "extra_cycles": 0,
+    "fog_critic": "/home/azureuser/polyAI/fog_critic_oumaji_s1.pt",
+    "halving": null,
+    "k": 32,
+    "keep_argmax": "never",
+    "kind": "best_of_k_turns",
+    "lockstep": true,
+    "loss_value": -30.0,
+    "max_replans": 8,
+    "oracle": false,
+    "phase_budget": null,
+    "replan_on": "decisions",
+    "replay_missing": "stop",
+    "reply": true,
+    "reply_model": "champion",
+    "research_candidates": 0,
+    "score": "fog critic after the opponent's reply",
+    "spend_candidates": 0,
+    "tactical_all": "kill_only",
+    "tactical_candidates": 0,
+    "temperature": 1.0,
+    "terminal": "critic",
+    "turn_deadline": 24.0,
+    "two_ply": true,
+    "watch_moves": false,
+    "win_value": 100.0,
+    "world_agg": "mean",
+    "world_oracle": null,
+    "worlds": 4
+  },
+  "seats": [
+    1,
+    2
+  ],
+  "seed": 42,
+  "seeds": [
+    5001,
+    5025
+  ],
+  "started": "2026-12-03T19:43:18.203540+00:00",
+  "workers": [
+    {
+      "folder": "h0_tktimed_s5001",
+      "seeds": [
+        5001,
+        5002
+      ],
+      "started": "2026-12-03T19:43:18.203540+00:00"
+    },
+    {
+      "folder": "h0_tktimed_s5003",
+      "seeds": [
+        5003,
+        5004
+      ],
+      "started": "2026-12-03T20:03:59.583574+00:00"
+    },
+    {
+      "folder": "h0_tktimed_s5005",
+      "seeds": [
+        5005,
+        5006
+      ],
+      "started": "2026-12-03T20:04:21.374374+00:00"
+    },
+    {
+      "folder": "h0_tktimed_s5007",
+      "seeds": [
+        5007,
+        5008
+      ],
+      "started": "2026-12-03T19:43:17.765231+00:00"
+    },
+    {
+      "folder": "h0_tktimed_s5009",
+      "seeds": [
+        5009,
+        5010
+      ],
+      "started": "2026-12-03T20:03:59.588000+00:00"
+    },
+    {
+      "folder": "h0_tktimed_s5011",
+      "seeds": [
+        5011,
+        5012
+      ],
+      "started": "2026-12-03T20:04:21.319175+00:00"
+    },
+    {
+      "folder": "h0_tktimed_s5013",
+      "seeds": [
+        5013,
+        5014
+      ],
+      "started": "2026-12-03T19:43:18.270885+00:00"
+    },
+    {
+      "folder": "h0_tktimed_s5015",
+      "seeds": [
+        5015,
+        5016
+      ],
+      "started": "2026-12-03T20:03:59.588037+00:00"
+    },
+    {
+      "folder": "h0_tktimed_s5017",
+      "seeds": [
+        5017,
+        5018
+      ],
+      "started": "2026-12-03T20:04:20.885944+00:00"
+    },
+    {
+      "folder": "h0_tktimed_s5019",
+      "seeds": [
+        5019,
+        5020
+      ],
+      "started": "2026-12-03T19:43:18.286044+00:00"
+    },
+    {
+      "folder": "h0_tktimed_s5021",
+      "seeds": [
+        5021,
+        5022
+      ],
+      "started": "2026-12-03T20:03:59.583588+00:00"
+    },
+    {
+      "folder": "h0_tktimed_s5023",
+      "seeds": [
+        5023,
+        5024
+      ],
+      "started": "2026-12-03T20:08:54.004570+00:00"
+    },
+    {
+      "folder": "h0_tktimed_s5025",
+      "seeds": [
+        5025,
+        5025
+      ],
+      "started": "2026-12-03T19:48:11.536902+00:00"
+    }
+  ]
+}

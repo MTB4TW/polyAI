@@ -1,0 +1,144 @@
+{
+  "checkpoint_environment_version": "combat_v5_scaled_scalars_horizon_20+polybots_r124_v1+rules_polytopia_2_15_r2",
+  "encoder_horizon": 20,
+  "engine": "polybots",
+  "label": "polybots diagnostic (not canonical); search on 4 sampled worlds per turn: the forks are worlds built from our own view (tools/world_sampler.py), never the true state, critic of our view, replies by a generic argmax champion, every candidate tactical (kill_only), terminal=critic, replay_missing=stop, replan_on=decisions; score: the champion's value of our view (mix, range (-1.0, 1.0) -> loss..win); two-ply scoring: after the reply our next turn is played by the argmax policy",
+  "learner_tribe": "oumaji",
+  "map": 1,
+  "max_turns": 20,
+  "model_path": "/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model",
+  "opponents": [
+    "rush"
+  ],
+  "policy": "argmax",
+  "record": null,
+  "removed_training_settings": [],
+  "schema_version": "polybots_eval_v1",
+  "search": {
+    "belief": null,
+    "cap_fallback": "plan",
+    "counter_candidates": 0,
+    "deviation_candidates": 0,
+    "extra_cycles": 0,
+    "fog_critic": "/home/azureuser/polyAI/fog_critic_oumaji_s1.pt",
+    "halving": null,
+    "k": 32,
+    "keep_argmax": "never",
+    "kind": "best_of_k_turns",
+    "lockstep": true,
+    "loss_value": -30.0,
+    "max_replans": 8,
+    "oracle": false,
+    "phase_budget": null,
+    "replan_on": "decisions",
+    "replay_missing": "stop",
+    "reply": true,
+    "reply_model": "champion",
+    "research_candidates": 0,
+    "score": "fog critic after the opponent's reply",
+    "spend_candidates": 0,
+    "tactical_all": "kill_only",
+    "tactical_candidates": 0,
+    "temperature": 1.0,
+    "terminal": "critic",
+    "turn_deadline": null,
+    "two_ply": true,
+    "watch_moves": false,
+    "win_value": 100.0,
+    "world_agg": "mean",
+    "world_oracle": null,
+    "worlds": 4
+  },
+  "seats": [
+    1,
+    2
+  ],
+  "seed": 42,
+  "seeds": [
+    5001,
+    5050
+  ],
+  "started": "2026-12-03T19:19:06.484736+00:00",
+  "workers": [
+    {
+      "folder": "h0_tkdev2_rush_s5001",
+      "seeds": [
+        5001,
+        5005
+      ],
+      "started": "2026-12-03T19:19:06.484736+00:00"
+    },
+    {
+      "folder": "h0_tkdev2_rush_s5006",
+      "seeds": [
+        5006,
+        5010
+      ],
+      "started": "2026-12-03T19:37:24.033155+00:00"
+    },
+    {
+      "folder": "h0_tkdev2_rush_s5011",
+      "seeds": [
+        5011,
+        5015
+      ],
+      "started": "2026-12-03T19:52:47.542907+00:00"
+    },
+    {
+      "folder": "h0_tkdev2_rush_s5016",
+      "seeds": [
+        5016,
+        5020
+      ],
+      "started": "2026-12-03T19:30:09.277403+00:00"
+    },
+    {
+      "folder": "h0_tkdev2_rush_s5021",
+      "seeds": [
+        5021,
+        5025
+      ],
+      "started": "2026-12-03T19:19:30.249273+00:00"
+    },
+    {
+      "folder": "h0_tkdev2_rush_s5026",
+      "seeds": [
+        5026,
+        5030
+      ],
+      "started": "2026-12-03T19:47:21.385340+00:00"
+    },
+    {
+      "folder": "h0_tkdev2_rush_s5031",
+      "seeds": [
+        5031,
+        5035
+      ],
+      "started": "2026-12-03T19:33:40.623464+00:00"
+    },
+    {
+      "folder": "h0_tkdev2_rush_s5036",
+      "seeds": [
+        5036,
+        5040
+      ],
+      "started": "2026-12-03T19:45:46.654441+00:00"
+    },
+    {
+      "folder": "h0_tkdev2_rush_s5041",
+      "seeds": [
+        5041,
+        5045
+      ],
+      "started": "2026-12-03T19:29:30.489184+00:00"
+    },
+    {
+      "folder": "h0_tkdev2_rush_s5046",
+      "seeds": [
+        5046,
+        5050
+      ],
+      "started": "2026-12-03T20:02:58.582788+00:00"
+    }
+  ]
+}
