@@ -1024,8 +1024,11 @@ def start_tribes_wrapper(rules: Optional[str] = None, max_turns: Optional[int] =
     return wrapper
 
 
-def load_snapshot(path: str, encoder: WrapperEncoder):
-    """A SnapshotOpponent for a checkpoint trained here or on Tribes (same interface; see checkpoint_origin)."""
+def load_snapshot(path: str, encoder: WrapperEncoder, memo: bool = True):
+    """A SnapshotOpponent for a checkpoint trained here or on Tribes (same interface; see checkpoint_origin).
+
+    memo=True (evaluation and search) adds the bit-exact exact-input memo of polybots_fast_policy to its policy
+    forward (POLYVISION_FAST_POLICY, default on, checked on every call); the training league passes memo=False."""
     from pol_env.Tribes.py.combat_selfplay import SnapshotOpponent
     from pol_env.Tribes.py.environment_contract import read_checkpoint_metadata
 
@@ -1034,7 +1037,12 @@ def load_snapshot(path: str, encoder: WrapperEncoder):
                                              max_legal_actions=meta["max_legal_actions"]))
     view = copy.copy(encoder.wrapper)  # metadata only: SnapshotOpponent validates against the checkpoint's version
     view.PHASE1_ENVIRONMENT_VERSION = str(meta["phase1_environment_version"])
-    return SnapshotOpponent(path, view)
+    snapshot = SnapshotOpponent(path, view)
+    if memo:
+        from pol_env.Tribes.py import polybots_fast_policy
+
+        polybots_fast_policy.install(snapshot)
+    return snapshot
 
 
 # --- configuration ----------------------------------------------------------------------------------------------
@@ -1192,7 +1200,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         if league is None and engine is None and str(os.environ.get("POLYVISION_COMBAT_LEAGUE", "0")).strip() in ("1", "true"):
             from pol_env.Tribes.py.combat_selfplay import CombatLeague
 
-            league = CombatLeague(environ=league_environ(), loader=lambda path, _w: load_snapshot(path, self.encoder))
+            league = CombatLeague(environ=league_environ(), loader=lambda path, _w: load_snapshot(path, self.encoder, memo=False))
         if league is not None and getattr(league, "scripted", None) is not None:
             # POLYVISION_COMBAT_LEAGUE_SCRIPTED names a Tribes Java opponent (PythonEnv.setOpponentAgent).
             raise ValueError("POLYVISION_COMBAT_LEAGUE_SCRIPTED is a Tribes-engine opponent; "

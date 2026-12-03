@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Search speed benchmarks for f3 (tools/search_champion_candidates.py). Diagnostic only (not canonical).
 
-compare: f3 with the fast paths off (POLYVISION_FAST_CHAMPION=0 POLYVISION_FAST_ENCODER=0) and on (=1 =1) on the
+compare: f3 with the fast paths off (POLYVISION_FAST_CHAMPION=0 POLYVISION_FAST_ENCODER=0 POLYVISION_FAST_POLICY=0) and on (=1) on the
 same games, one game per process (OMP_NUM_THREADS=1), slow and fast of a game queued next to each other. Reports the
 search seconds per learner turn (mean, median, p99) per mode and slow/fast, and checks that each game is IDENTICAL in
 both modes (every move of both seats, in order, and the outcome; the first divergence is printed).
@@ -254,6 +254,7 @@ def profile_main(argv=None):
     search = sum(turns["t"])
     total = {k: round(v, 3) for k, v in sorted(b.total.items(), key=lambda kv: -kv[1])}
     report = {"fast_encoder": os.environ.get("POLYVISION_FAST_ENCODER", "(default)"),
+              "fast_policy": os.environ.get("POLYVISION_FAST_POLICY", "(default)"),
               "fast_champion": os.environ.get("POLYVISION_FAST_CHAMPION", "(default)"),
               "learner_turns": turns["n"], "learner_decisions": len(turns["t"]),
               "learner_moves": turns.get("moves", []), "wall_seconds": round(wall, 2),
@@ -274,13 +275,13 @@ def profile_main(argv=None):
 F3_FLAGS = ("--learner-tribe", "oumaji", "--map", "1", "--k", "32", "--worlds", "4", "--reply", "--reply-model",
             "champion", "--terminal", "critic", "--replay-missing", "stop", "--replan-on", "decisions",
             "--champion-value", "mix", "--two-ply", "--opponents", "champion_polybots")
-MODES = {"slow": {"POLYVISION_FAST_CHAMPION": "0", "POLYVISION_FAST_ENCODER": "0"},
-         "fast": {"POLYVISION_FAST_CHAMPION": "1", "POLYVISION_FAST_ENCODER": "1"}}
+MODES = {"slow": {"POLYVISION_FAST_CHAMPION": "0", "POLYVISION_FAST_ENCODER": "0", "POLYVISION_FAST_POLICY": "0"},
+         "fast": {"POLYVISION_FAST_CHAMPION": "1", "POLYVISION_FAST_ENCODER": "1", "POLYVISION_FAST_POLICY": "1"}}
 B0 = "runs/init/b0/model_checkpoint_6832896.cleanrl_model"
 FOG_STANDIN = "runs/fog_standin/fog_critic_standin.pt"
 FIRST_DATA_SEED = 30000  # equivalence data seeds only (never the evaluation / training seed ranges)
 DIAGNOSTIC = ("DIAGNOSTIC (not canonical, CLAUDE.md rule 2): f3 search speed, POLYVISION_FAST_CHAMPION / "
-              "POLYVISION_FAST_ENCODER off vs on, on data seeds; not a win-rate result")
+              "POLYVISION_FAST_ENCODER / POLYVISION_FAST_POLICY off vs on, on data seeds; not a win-rate result")
 # row fields that measure time, not play (left out of the identical-games check)
 TIMING_KEY = ("duration", "seconds", "_ms_", "turn_ms")
 
@@ -411,14 +412,20 @@ def worker_main(argv):
         enc_on, enc_stats = bool(fe.fast_encoder_enabled()), {k: list(v) for k, v in fe.STATS.items()}
     except Exception:  # an engine without the fast encoder
         enc_on, enc_stats = None, None
+    try:
+        from pol_env.Tribes.py import polybots_fast_policy as fp
+
+        policy_stats = fp.stats()
+    except Exception:  # a branch without the policy memo
+        policy_stats = None
     row = rec["row"] or {}
     out = {"mode": args.mode, "argv": rest, "smoke_turns": args.smoke_turns, "truncated": rec["truncated"],
-           "env": {k: os.environ.get(k) for k in ("POLYVISION_FAST_CHAMPION", "POLYVISION_FAST_ENCODER",
+           "env": {k: os.environ.get(k) for k in ("POLYVISION_FAST_CHAMPION", "POLYVISION_FAST_ENCODER", "POLYVISION_FAST_POLICY",
                                                   "OMP_NUM_THREADS", "PYTHONPATH")},
            "fast_champion_on": bool(ch._FAST[0]) if hasattr(ch, "_FAST") else None,
            # each fast-path gate's [passed, failed] calls (failed = the original code ran) and the trunk self-test
            "fast_champion_stats": ch.fast_stats() if hasattr(ch, "fast_stats") else None,
-           "fast_encoder_on": enc_on, "fast_encoder_stats": enc_stats,
+           "fast_encoder_on": enc_on, "fast_encoder_stats": enc_stats, "fast_policy_stats": policy_stats,
            "seed": rec.get("seed"), "seat": rec.get("seat"), "opponent": rec.get("opponent"), "map": rec.get("map"),
            "outcome": "truncated" if rec["truncated"] else row.get("outcome"),
            "row": row, "moves": rec["moves"], "turns": rec["turns"], "history_ok": rec.get("history_ok"),
@@ -501,6 +508,9 @@ def report(bench: Path) -> dict:
                          "startup_seconds": _stats([t["startup_seconds"] for t in ts]),
                          "fast_champion_on": sorted({str(t.get("fast_champion_on")) for t in ts}),
                          "fast_encoder_on": sorted({str(t.get("fast_encoder_on")) for t in ts}),
+                         "fast_policy_on": sorted({str((t.get("fast_policy_stats") or {}).get("on")) for t in ts}),
+                         "fast_policy_memo_hits": int(sum((t.get("fast_policy_stats") or {}).get("hits") or 0 for t in ts)),
+                         "fast_policy_memo_calls": int(sum((t.get("fast_policy_stats") or {}).get("calls") or 0 for t in ts)),
                          "fast_encoder_handbacks": int(sum(sum(v[1] for v in (t.get("fast_encoder_stats") or {}).values())
                                                            for t in ts)),
                          "fast_champion_gate_failures": int(sum(
@@ -549,7 +559,8 @@ def _print_summary(s):
         if x.get("n"):
             print(f"  {mode}: {m['games']} games, {x['n']} learner turns, search s/turn mean {x['mean']:.2f} "
                   f"median {x['median']:.2f} p99 {x['p99']:.2f} (fast champion {m['fast_champion_on']}, "
-                  f"fast encoder {m['fast_encoder_on']}, outcomes {m['outcomes']})")
+                  f"fast encoder {m['fast_encoder_on']}, fast policy {m.get('fast_policy_on')} memo hits "
+                  f"{m.get('fast_policy_memo_hits')}/{m.get('fast_policy_memo_calls')}, outcomes {m['outcomes']})")
     if s["speedup_slow_over_fast_search_seconds_per_turn"]:
         print(f"  slow / fast: {s['speedup_slow_over_fast_search_seconds_per_turn']}; paired per turn: "
               f"{s['paired_turn_speedup']}")
@@ -569,7 +580,7 @@ def _default_processes() -> int:
 
 def compare_main(argv):
     p = argparse.ArgumentParser(prog="bench_search.py compare",
-                                description="f3 slow (POLYVISION_FAST_CHAMPION=0 POLYVISION_FAST_ENCODER=0) vs fast "
+                                description="f3 slow (POLYVISION_FAST_CHAMPION=0 POLYVISION_FAST_ENCODER=0 POLYVISION_FAST_POLICY=0) vs fast "
                                             "(=1 =1) on the same games, one game per process.")
     p.add_argument("--id", required=True, help="writes outputs/evaluations/aws_bench_<id>/ (or under --output-root)")
     p.add_argument("--seeds", default="30000-30009", help="e.g. 30000-30009 (data seeds >= 30000 only)")
