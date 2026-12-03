@@ -1,0 +1,14 @@
+{
+  "baseline": "outputs/evaluations/macro_B0_champion_polybots_sample",
+  "by_opponent": {
+    "champion_polybots:sample": {
+      "baseline_only_wins": 15,
+      "baseline_win_rate": 0.155,
+      "candidate_only_wins": 22,
+      "candidate_win_rate": 0.19,
+      "difference": 0.035,
+      "games": 200,
+      "standard_error": 0.030389018778360675
+    }
+  }
+}

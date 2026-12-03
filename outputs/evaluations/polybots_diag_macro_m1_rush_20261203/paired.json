@@ -1,0 +1,14 @@
+{
+  "baseline": "outputs/evaluations/macro_B0_rush",
+  "by_opponent": {
+    "rush": {
+      "baseline_only_wins": 3,
+      "baseline_win_rate": 0.97,
+      "candidate_only_wins": 2,
+      "candidate_win_rate": 0.96,
+      "difference": -0.01,
+      "games": 100,
+      "standard_error": 0.022450844172110858
+    }
+  }
+}

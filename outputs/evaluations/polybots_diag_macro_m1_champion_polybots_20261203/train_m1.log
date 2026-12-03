@@ -1,0 +1,12 @@
+{"event": "data", "positions": 162465, "files": 49, "seconds": 36.3, "student_positions": 0, "expressed_mean": 1.0}
+{"event": "macro", "families": ["RESEARCH_TECH", "TRAIN"], "positions": 162465, "teacher_macro": 29450, "init_macro": 30522, "either": 36692, "disagree_on_macro": 18868}
+{"event": "start", "train": 69648, "held_out": 8063, "steps": 545, "params": 331682, "arch": "spatial_resnet_composed"}
+{"event": "eval", "step": 0, "ce": 1.495, "kl": 1.495, "value_mse": 0.74893, "top1": 0.48008, "value_sign": 0.32379, "teacher_value_sign": 0.0, "anchor_kl": 0.0, "macro_share": 0.23168, "total": 1.495}
+{"event": "eval", "step": 136, "epoch": 0.5, "ce": 1.44738, "kl": 1.44738, "value_mse": 0.70312, "top1": 0.51737, "value_sign": 0.32252, "teacher_value_sign": 0.0, "anchor_kl": 0.03489, "macro_share": 0.23168, "total": 1.48227}
+{"event": "train", "step": 200, "epoch": 0.735, "samples_per_s": 1590.6, "ce": 1.4458, "kl": 1.4458, "value_mse": 0.6868, "top1": 0.5129, "value_sign": 0.3947, "teacher_value_sign": 0.0, "anchor_kl": 0.029, "macro_share": 0.501, "total": 1.4748}
+{"event": "eval", "step": 272, "epoch": 1.0, "ce": 1.43155, "kl": 1.43155, "value_mse": 0.71439, "top1": 0.52556, "value_sign": 0.32107, "teacher_value_sign": 0.0, "anchor_kl": 0.05128, "macro_share": 0.23168, "total": 1.48284}
+{"event": "train", "step": 400, "epoch": 1.47, "samples_per_s": 1604.9, "ce": 1.4098, "kl": 1.4098, "value_mse": 0.6896, "top1": 0.5277, "value_sign": 0.39, "teacher_value_sign": 0.0, "anchor_kl": 0.0483, "macro_share": 0.4986, "total": 1.4581}
+{"event": "eval", "step": 408, "epoch": 1.5, "ce": 1.42152, "kl": 1.42152, "value_mse": 0.73858, "top1": 0.52181, "value_sign": 0.32171, "teacher_value_sign": 0.0, "anchor_kl": 0.03756, "macro_share": 0.23168, "total": 1.45908}
+{"event": "eval", "step": 544, "epoch": 2.0, "ce": 1.41938, "kl": 1.41938, "value_mse": 0.73774, "top1": 0.51987, "value_sign": 0.32216, "teacher_value_sign": 0.0, "anchor_kl": 0.03184, "macro_share": 0.23168, "total": 1.45122}
+{"event": "eval", "step": 545, "epoch": 2.003, "ce": 1.41938, "kl": 1.41938, "value_mse": 0.73774, "top1": 0.51987, "value_sign": 0.32216, "teacher_value_sign": 0.0, "anchor_kl": 0.03184, "macro_share": 0.23168, "total": 1.45122}
+wrote students/m1.cleanrl_model

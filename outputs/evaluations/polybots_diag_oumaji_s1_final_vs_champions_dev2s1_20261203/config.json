@@ -1,0 +1,41 @@
+{
+  "adapter_version": "arena_adapter_v4",
+  "checkpoint_environment_version": "combat_v5_scaled_scalars_horizon_20+polybots_r124_v1+rules_polytopia_2_15_r2",
+  "checkpoint_origin": "polybots",
+  "encoder_horizon": 20,
+  "engine": "polybots",
+  "engine_rules_version": 124,
+  "environment_version": "combat_v5_scaled_scalars_horizon_20+polybots_r124_v1+rules_polytopia_2_15_r2",
+  "id_changes_from_rule_data": {},
+  "ids": "rules",
+  "interface": {
+    "POLYVISION_COMBAT_EXTRA_ACTIONS": "",
+    "POLYVISION_COMBAT_RULES_OFF": "",
+    "POLYVISION_UNIT_STATUS": "0"
+  },
+  "label": "polybots diagnostic (not canonical)",
+  "learner": null,
+  "learner_tribe": "oumaji",
+  "map": 1,
+  "max_rounds": null,
+  "max_turns": 20,
+  "model_path": "/private/tmp/claude-501/-Users-devin-repos-polyAI--claude-worktrees-world-search-467a10/2de93629-b2e7-483c-bc11-137b12bc7786/scratchpad/ckpt/model_checkpoint_6832896.cleanrl_model",
+  "opponents": [
+    "champion_polybots:sample",
+    "champion_polybots"
+  ],
+  "policy": "argmax",
+  "removed_training_settings": [],
+  "schema_version": "polybots_eval_v1",
+  "seats": [
+    1,
+    2
+  ],
+  "seed": 42,
+  "seeds": [
+    5001,
+    5100
+  ],
+  "size": 11,
+  "started": "2026-12-03T03:43:34.546891+00:00"
+}
