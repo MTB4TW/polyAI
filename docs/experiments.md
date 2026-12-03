@@ -120,6 +120,36 @@ polybots evaluation yet. Paired by game (same seed, seat and opponent); ± is on
 | 2026-11-15 | combat_v2b_s1_pcritic_warm_2m | 2M | 1, 2 (3 pending) | Devin (Claude agent) | `outputs/evaluations/20261115_combat_v2b_s1_pcritic_warm_2m_seed{1,2}_combat_eval_validation_canonical` | 84.3% (80.0 [74.7, 85.0], 88.5 [84.0, 92.5]) | 3.5% | 12.3% | 84.3% (81.0, 87.7) | Warm start from v2b seed 1 with `--privileged-critic --critic-warmup-steps 150000 --learning-rate 1e-4 --target-kl 0.015 --ent-coef 0.005`. Paired vs v2b seed 1: win −4.5 [−10.5, +1.3] and +4.0 [−1.3, +9.3] points, so no measurable change; the warm start keeps the policy near its source. Seed 3 trained (job 1986036) but its evaluation (job 1987832) had not run when this was recorded. Commit `11bcd1c`, W&B `ewyc9la3`, `ywdiu3qi` (seed 3 `4cll3jee`). |
 | 2026-11-14 | combat_cap_all_v2b_2m | 2M | 1, 2, 3 | Devin | `outputs/evaluations/20261114_combat_cap_all_v2b_2m_seed{1,2,3}_combat_eval_validation_canonical` | **76.1%** (84.5 [79.5, 89.3], 73.5 [67.7, 79.2], 70.2 [64.3, 75.7]) | 5.3% | 18.7% | 48.7% (65.3, 40.0, 40.8) | 2.15 rules, `spatial_resnet_composed`, `cluster/combat_cap_all_v2.env` (win 60, loss −15, timeout −10, early win 60, rider potential). First canonical combat result; no earlier checkpoint exists to pair against (Kevin's cap_all checkpoints are not shared; the 2.15 cap_all runs saved none). Paired vs `random_legal` (0.3%): +84.2, +73.2, +69.8 points, no map worse. Training-game diagnostic (last 500 games, final 250k steps): 60.2 / 37.0 / 37.2% win. W&B `eeocxup2`, `97zognmo`, `5m7758zh`. |
 
+### 2026-12-03: value function for the sampled-world search (mission H4, diagnostic; closed, nothing adopted)
+
+Run by Devin (Claude agent, the mission's value researcher) on polyai-value, polyai-train, polyai-imit and the Mac,
+on the `oumaji_s1` final checkpoint (B0). **Polybots diagnostic, not canonical**; fair (our own view only); ± is one
+standard error of the paired difference; all runs both seats. Branch `claude/mission-value-ceda0a`.
+
+Question: is the fair search (f1 = sampled worlds K=32 W=4 + `--terminal critic`; f2 = f1 + champion-value mix) limited
+by its fog critic? Answer: no change to the critic beat the original `fog_critic_oumaji_s1.pt` on clean seeds.
+
+| Change | Base | Opponent, seeds | Result | Paired vs base | Evaluation |
+|---|---|---|---:|---:|---|
+| Ended worlds scored on the critic's scale (`--terminal critic`, win 100 / loss −30 instead of 30 / −10) | B1 | champion, 1–50 | 13% | 0.0 (no outcome changed) | `polybots_diag_value_termcritic_w4_k32_vs_champion_20261202` |
+| Critic target = outcome only (win 90, else −25), 7,000 games | f1 | sample, 1–50 | 10% | **−14 ± 4.7** | `polybots_diag_value_f1_mc_vs_sample_20261202` |
+| Target = ½ outcome + ½ (phi + V_priv) | f1 | sample, 1–50 | 19% | −5 ± 5.6 | `polybots_diag_value_f1_mix_vs_sample_20261202` |
+| Original target, 2.3× the data (7,000 games incl. champion, sample, rush, B0 self-play) | f1 | sample, 1–50 | 21% | −3 ± 4.6 | `polybots_diag_value_f1_shaped_vs_sample_20261202` |
+| v3: + post-reply sampled-world positions from f1 games (data seeds 30000+) | f2 | sample, 1–50 | 31% | +2 ± 5.1 | `polybots_diag_value_f2_v3_vs_sample_20261203` |
+| Mean of original + shaped-7000 critics (`--fog-critic A,B`) | f2 | sample, 1–50 / 51–100 | 35% / 28% | +6 ± 5.5 / +3 ± 4.4 | `polybots_diag_value_f2_ens_vs_sample{,_51_100}_20261203` |
+| same | f2 | **DEV-2 5001–5100 (decisive)** | 22.5% | **−1 ± 3.3** (200 games) | `polybots_diag_value_dev2_f2{,_ens}_vs_sample_20261203` |
+| same | f2 | champion, 1–100; rush; snapshot:B0 | 18% / 24%; 100%; 66% | 0.0 / 0.0; 0; −7 ± 4.8 | `polybots_diag_value_f2_ens_vs_{champion_51_100,rush,b0}_20261203` |
+| Mean of 4 critics (original + 3 shaped) | f2 | sample, 1–50 | 28% | −1 ± 4.8 | `polybots_diag_value_f2_bag4_vs_sample_20261203` |
+| Material prior λ × Δ(kills − losses) over turn + reply, turns 0–10, λ 1 / 4 | f2 | sample, 1–50 | 23% / 24% | −6 ± 3.4 / −5 ± 4.4 | `polybots_diag_value_f2_material{1,4}_vs_sample_20261203` |
+
+Notes. The ensemble looked like a gain on seeds 1–100 (+4.5 over 200 games), but the bag erased it and the clean DEV-2
+gate gave −1, so it was most likely luck. Seeds 101–600 are contaminated for these critics (their data used them).
+Measured candidate-score spread inside a plan: std ~2 critic units (best − second ~1). Traced f2 vs sample (seeds 1–50):
+our kills / their kills per game 7.6 / 17.5, unit gap at turn 6 −0.9; the material prior barely moved either. Tools
+added: `--terminal critic`, `--fog-critic A,B` (mean), `--material-lambda`, `--record-worlds`, `--trace` passthrough,
+per-plan spread counters (`tools/search_polybots.py`); `--target shaped|mc|mix`, snapshot opponents and a held-out win
+AUC (`tools/fog_critic.py`). Critic weights stay on the VMs (polyai-value:~/value/critics/), not in git.
+
 ### 2026-12-02: turn search on sampled worlds, with no hidden information (diagnostic)
 
 Run by Devin (Claude agent) on Devin's Mac (CPU, 6 processes), on the `oumaji_s1` final checkpoint
