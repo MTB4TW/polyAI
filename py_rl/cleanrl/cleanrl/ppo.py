@@ -529,14 +529,23 @@ def _gym_make_id(env_id):
 
 def _polybots_interface_from_init(args):
     """POLYVISION_ENGINE=polybots with --init-from: the env takes the init checkpoint's interface (unit status, the
-    wrapper rules it trained without, its extra actions), set before any worker starts its wrapper. On Tribes these
-    stay whatever the environment says, as before."""
-    if not args.init_from or str(os.environ.get("POLYVISION_ENGINE", "") or "").strip().lower() != "polybots":
+    wrapper rules it trained without, its extra actions), set before any worker starts its wrapper. With --resume:
+    the resumed checkpoint's own interface, so a restart with a clean environment (launch.sh resume after a Spot
+    eviction) encodes what the run trained on, unit status it added included (CHANGELOG 115). On Tribes these stay
+    whatever the environment says, as before."""
+    if str(os.environ.get("POLYVISION_ENGINE", "") or "").strip().lower() != "polybots":
         return None
-    from pol_env.Tribes.py.environment_contract import read_checkpoint_metadata
+    from pol_env.Tribes.py.environment_contract import UNIT_STATUS_ENV_VAR, read_checkpoint_metadata
     from pol_env.Tribes.py.polybots_env import use_checkpoint_interface
 
-    return use_checkpoint_interface(read_checkpoint_metadata(args.init_from), source="--init-from checkpoint")
+    if getattr(args, "resume", None) and not args.init_from:  # both: refused below (exclusive)
+        checkpoint = resume_lib.find_resume_checkpoint(args.resume)
+        return use_checkpoint_interface(read_checkpoint_metadata(checkpoint), source="resumed checkpoint")
+    if not args.init_from:
+        return None
+    # POLYVISION_UNIT_STATUS=1 may be added to a checkpoint without it (CHANGELOG 115: zero-weight inputs).
+    return use_checkpoint_interface(read_checkpoint_metadata(args.init_from), source="--init-from checkpoint",
+                                    growable=(UNIT_STATUS_ENV_VAR,))
 
 
 def _configure_polybots_engine(args):

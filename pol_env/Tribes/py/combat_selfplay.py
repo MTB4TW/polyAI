@@ -453,6 +453,8 @@ class CombatLeague:
             except Exception as exc:  # incompatible or unreadable snapshot: never offer it again
                 self.rejected[path] = f"{type(exc).__name__}: {exc}"
                 self.pool.remove(path)
+                # Once per path (it is never offered again), so a fixed LEAGUE_GLOB opponent cannot vanish quietly.
+                print(f"[LEAGUE] snapshot rejected, not offered again: {path}: {self.rejected[path]}", flush=True)
         return None
 
     def choose_seat(self) -> int:

@@ -184,15 +184,22 @@ def checkpoint_interface(meta: Optional[dict]) -> dict:
             COMBAT_EXTRA_ACTIONS_ENV_VAR: ",".join(extra_actions_of_version(version))}
 
 
-def use_checkpoint_interface(meta: Optional[dict], environ=None, source: str = "checkpoint") -> dict:
+def use_checkpoint_interface(meta: Optional[dict], environ=None, source: str = "checkpoint", growable=()) -> dict:
     """Set the checkpoint's interface (`checkpoint_interface`) in `environ` (default os.environ), so the wrapper
     every worker starts encodes exactly what the checkpoint saw. A setting given explicitly with another value is
-    refused: the checkpoint's own interface is the only one it can be loaded into."""
+    refused: the checkpoint's own interface is the only one it can be loaded into. `growable` (a warm start only,
+    ppo.py --init-from): settings that may be given as "1" over a checkpoint without them, because init_from gives
+    the new inputs zero weight; evaluators and league snapshots pass none."""
     environ = os.environ if environ is None else environ
     wanted = checkpoint_interface(meta)
     for key, value in wanted.items():
         given = str(environ.get(key, "") or "").strip()
         same = given == value or (given in ("", "0", "none") and value in ("", "0"))
+        if key in growable and given == "1" and value in ("", "0"):
+            # A warm start may add these inputs (init_from gives them zero weight); it never removes them.
+            wanted[key] = given
+            print(f"[POLYBOTS] {key}=1 added to the {source}'s interface (its new inputs start at zero weight)")
+            continue
         if given and not same:
             raise SystemExit(f"{key}={given!r} differs from the {source}'s interface ({value!r}); unset it")
         environ[key] = value
@@ -984,13 +991,16 @@ def start_tribes_wrapper(rules: Optional[str] = None, max_turns: Optional[int] =
 
 
 def load_snapshot(path: str, encoder: WrapperEncoder):
-    """A SnapshotOpponent for a checkpoint trained here or on Tribes (same interface; see checkpoint_origin)."""
-    from pol_env.Tribes.py.combat_selfplay import SnapshotOpponent
+    """A SnapshotOpponent for a checkpoint trained here or on Tribes (same interface; see checkpoint_origin). In a
+    unit-status run a snapshot without unit status (B0 as a league opponent, CHANGELOG 115) is checked against the
+    interface it expects and plays with those inputs dropped (combat_selfplay.without_unit_status), as on Tribes."""
+    from pol_env.Tribes.py.combat_selfplay import SnapshotOpponent, without_unit_status
     from pol_env.Tribes.py.environment_contract import read_checkpoint_metadata
 
     meta = read_checkpoint_metadata(path)
-    checkpoint_origin(meta, encoder.metadata(actor_mode=meta["actor_mode"],
-                                             max_legal_actions=meta["max_legal_actions"]))
+    env_meta = encoder.metadata(actor_mode=meta["actor_mode"], max_legal_actions=meta["max_legal_actions"])
+    older = without_unit_status(encoder.wrapper, meta, env_meta)
+    checkpoint_origin(meta, older[0] if older is not None else env_meta)
     view = copy.copy(encoder.wrapper)  # metadata only: SnapshotOpponent validates against the checkpoint's version
     view.PHASE1_ENVIRONMENT_VERSION = str(meta["phase1_environment_version"])
     return SnapshotOpponent(path, view)

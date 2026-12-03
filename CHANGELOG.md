@@ -2,6 +2,115 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Unit_Status_Growth-115] - (2026-12-02)
+
+### Scope (combat on polybots-engine only, opt-in; Phase 1, the Tribes default and every existing run are untouched)
+- Fine-tuning a polybots checkpoint trained without unit status (B0, Devin's Oumaji policy) with
+  `POLYVISION_UNIT_STATUS=1` (CHANGELOG 087), with the new inputs at zero weight so step 0 is B0, and anchoring it to
+  B0 with `--teacher checkpoint:PATH`. Before this `ppo.py --init-from` refused the flag on polybots, and the anchor
+  check refused B0 in a unit-status run.
+- No contract bump: the widened interface is the existing unit-status contract (`+unit_status_v1`,
+  `+attack_outcome_v1`, 7,300 observation dims, 51 features), and the widened network computes what the source
+  computes (numbers below).
+
+### Changes
+- `polybots_env.use_checkpoint_interface(..., growable=())` (the mechanism and name of PR #53, which uses it for
+  tribe inputs): a setting in `growable` may be given as "1" over a checkpoint without it (logged); anything else
+  that differs is still refused. Only `ppo.py --init-from` passes `growable=(POLYVISION_UNIT_STATUS,)`;
+  evaluators (`start_tribes_wrapper`), `load_snapshot` (league snapshots) and the benchmarks pass none and keep
+  refusing.
+- `polybots_env.load_snapshot`: in a unit-status run, a snapshot without unit status is checked against the
+  interface it expects (`combat_selfplay.without_unit_status`, applied before `checkpoint_origin`), and it plays with
+  those inputs dropped, as `SnapshotOpponent` already did on Tribes. This covers raw B0 in the league (`cluster/cloud/
+  train.sh` defaults `LEAGUE_GLOB` to `INIT_FROM`) and `finish.sh`'s head-to-head against `snapshot:$INIT_FROM`.
+  Before, the check refused it, and `CombatLeague.choose` dropped it into `rejected` without a word, so B0 never
+  played and snapshot games fell back to the default opponent. Any other mismatch is still refused.
+- `CombatLeague.choose` prints each rejected snapshot once, with its path and the reason (`[LEAGUE] snapshot
+  rejected`).
+- `ppo.py --resume` on polybots re-applies the resumed checkpoint's own interface (`use_checkpoint_interface` on its
+  sidecar, nothing growable) before the unit-status feature-dim adjustment. `cluster/cloud/launch.sh` also saves
+  `POLYVISION_UNIT_STATUS` with the run's settings. Before, a resume with a clean environment (a Spot eviction, then
+  `launch.sh resume` at boot) built 47 features against the run's 51 and `check_resume_args` exited on every boot.
+  An explicit setting that differs from the run's interface is refused.
+- `init_from.py`: `--init-from-reset auto` no longer resets the critic when the only version difference is
+  `+unit_status_v1` (inputs only, same reward). The report names grown legal-action features as such. The tensors
+  unit status widens on `spatial_resnet_composed` were already grown correctly: `spatial_backbone.stem.0.weight`
+  54 → 59 channels (by layout block) and `action_feature_encoder.0.weight` 47 → 51; the scalar branch (161) and the
+  action-type table are unchanged.
+- `privileged_critic.load_privileged_critic_for_init`: with the checkpoint's sidecar, input layers (stem, scalar
+  layer, normaliser statistics) are now remapped by observation layout with init_from's code. Before, new stem
+  channels were assumed to come last (true for unit status, wrong for a rules change). Without a sidecar it falls
+  back to that behaviour.
+- New `tools/widen_checkpoint.py SOURCE --unit-status --output OUT`: writes the unit-status copy of a checkpoint
+  with the same growth code as `--init-from` (policy, and the privileged critic when one is beside the source).
+  - The sidecar gets the observation dim, feature dim, feature version and environment version a fresh unit-status
+    run records (same types), plus `widened_from` (source path, SHA-256, critic SHA-256, source interface).
+  - It refuses any growth that leaves a tensor fresh or a source tensor unused, and checks that the new inputs hold
+    exactly zero weight and every other tensor is unchanged.
+  - The copy loads as `--teacher checkpoint:OUT` in a unit-status run, as a league snapshot (`load_snapshot`) and in
+    `evaluate_polybots.py`.
+- New `tools/check_widened_logits.py`: two `PolybotsCombatEnv`s in lockstep from the same seeds. One has unit
+  status off and plays the source; the other has it on and plays the widened copy, or the network
+  `--init-from` builds in-process.
+  - At every decision it asserts the same legal actions, the same observation outside the unit-status planes and
+    the same base features.
+  - It compares logits, argmax, the policy's value and the privileged critic's value, then steps both envs with
+    the same action.
+  - It exits 1 if max |Δ logit| > 1e-4 or any argmax differs. It refuses held-out (20000-29999) and training seeds.
+- `tools/evaluate_polybots.py`: `--seed-start` (default 1), so `--seed-start 5001 --seeds 200` plays 5001-5200.
+  Seeds 20000-29999 are held out and refused (by `schedule` and the CLI), as are training seeds. Pairing
+  (`--baseline`) stays keyed by seed. The docstring no longer says to export `ENGINE_FAST_RULES` (engine_fast 0.2.0
+  carries rules 124). `--engine kevinz` with another learner tribe now fails in argument parsing; before it raised a
+  NameError.
+- `tools/pair_polybots_evals.py` from PR #50, unchanged (self-contained: it imports only `evaluate_polybots.paired`).
+
+### Validation (polybots diagnostics on development seeds, not canonical)
+- B0 (`polybots_az_cpu_oumaji_s1_final:v0`, step 6,832,896, sha256 842b3493…) widened, then
+  `check_widened_logits.py`: Oumaji learner, rush opponent, Drylands, 20 turns, argmax. The champion's weights were
+  not on this machine.
+  - Seeds 5001-5002, 200 decisions: max |Δ logit| 0, 0 argmax differences, Δ value 0, Δ privileged critic 0.
+  - Seeds 5001-5006, 1,000 decisions:
+    - widened file: max |Δ logit| 7.6e-6, 0 argmax differences, Δ value 2.1e-7, Δ critic 1.5e-5;
+    - in-process `--init-from` network: the same numbers;
+    - `--policy sampled`: 7.6e-6, 0 differences.
+  - Seeds 1-6, 1,000 decisions: max |Δ logit| 8.6e-6, 0 differences.
+  - Every decision had non-zero unit-status planes; 42-46% had attack-outcome features. A copy with 0.5 added to the
+    new feature weights fails (Δ logit 1.33).
+- The widened sidecar equals, field by field, the sidecar a fresh `POLYVISION_UNIT_STATUS=1` polybots run writes
+  (all `CHECKPOINT_REQUIRED_FIELDS`, network arch, privileged critic).
+- After the fixes above: `check_widened_logits.py` on B0 and the widened copy, seeds 5001-5002 (3 games), 200
+  decisions: max |Δ logit| 0, 0 argmax differences, Δ value 0, Δ critic 0. `evaluate_polybots.py` with the widened
+  copy against `snapshot:<raw B0>` (seeds 5001-5003, both seats, scratch output): 6 games completed, seat-1 win
+  rate 2/3 and seat-2 1/3, as expected for two copies of one policy.
+- Smoke training runs (scratch, deleted):
+  - `ppo.py` with `POLYVISION_ENGINE=polybots POLYVISION_UNIT_STATUS=1 POLYVISION_POLYBOTS_LEARNER_TRIBES=10`,
+    `--init-from` B0, `--teacher checkpoint:<widened B0>` and `--privileged-critic`, 2 envs.
+  - It ran with observation 6,695 → 7,300 remapped and features 47 → 51 grown. The critic loaded grown
+    (`privileged_critic_init: loaded`), nothing was left fresh or unused, and no source tensor was dropped.
+  - With 1 epoch and 1 minibatch (the KL is taken before any optimizer step), `losses/anchor_kl` = 0.0.
+  - With `--async-update --trim-legal-padding --shm-privileged-obs`, 2 iterations × 2 epochs × 2 minibatches: it
+    completed and saved.
+  - `--resume` smoke with the planned run's shape: league on, `LEAGUE_GLOB` = raw B0, `SIMPLE_PROB` 0,
+    `--teacher checkpoint:<widened B0>`, LR 1e-4, the three speed options, 2 envs.
+    - Run 1: `--init-from` B0 with `POLYVISION_UNIT_STATUS=1`, 1,024 steps, saved. Every finished game was against
+      a snapshot (pool size 1, B0), and nothing was rejected. Before the `load_snapshot` fix, the same setup logged B0
+      as rejected.
+    - Run 2: `--resume RUN_DIR` with `POLYVISION_UNIT_STATUS` unset, to 2,048 steps. It took unit status from the
+      resumed sidecar (51 features) and completed with league games (pool size 3: B0 and its own snapshots).
+- `tools/tests/test_unit_status_growth.py` (new, 14 tests; the live league-snapshot test needs
+  `POLYVISION_RUN_JAVA_TESTS=1`):
+  - growable refusal and acceptance, and `ppo._polybots_interface_from_init`, for `--init-from` and for `--resume`
+    from a clean environment (and a refusal of an explicit `POLYVISION_UNIT_STATUS=0`);
+  - `launch.sh` saves `POLYVISION_UNIT_STATUS`;
+  - the auto reset;
+  - version insertion;
+  - the widen round trip: shapes, sidecar, provenance, zero new weights, equal logits, value and critic on random
+    unit-status inputs;
+  - anchor and snapshot acceptance of the copy. The anchor still refuses the source, but `load_snapshot` takes it
+    (offline with a stub wrapper, and live: both play a move in a unit-status env).
+- `tools/tests/test_combat_selfplay.py`: a rejected snapshot is logged once.
+- `tools/tests/test_evaluate_polybots.py`: `--seed-start`, held-out refusal, pairing by seed across ranges.
+
 ## [Phase2-Kevinz_Champion_On_Polybots-112] - (2026-12-01)
 
 ### Scope (combat only, opt-in; Phase 1, the Tribes default and every existing opponent are untouched)

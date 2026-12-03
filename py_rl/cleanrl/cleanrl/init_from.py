@@ -15,7 +15,8 @@ What is copied (target keys are matched to source keys by name):
 
 Reset: `reset="auto"` re-initialises the critic when the environment version differs between the
 checkpoint and this run (for example Phase 1 -> combat), because the value of a state is measured in
-different rewards there. A comma list of key prefixes resets exactly those; "none" resets nothing.
+different rewards there. Adding unit status (`+unit_status_v1`, inputs only) does not count as a difference.
+A comma list of key prefixes resets exactly those; "none" resets nothing.
 
 Rules change (POLYVISION_RULES, e.g. tribes_2020 -> polytopia_2_15): the 2.15 observation appends Diplomacy
 channels and scalars. Input layers that read the observation (the ResNet's first convolution and scalar
@@ -187,12 +188,19 @@ def _strip_wrapper(key: str) -> str:
     return key[len(WRAPPER_PREFIX):] if key.startswith(WRAPPER_PREFIX) else key
 
 
+def _reward_version(environment_version) -> str:
+    """The environment version without the unit-status suffix: unit status adds inputs only (planes and features
+    that start at zero weight), not a reward, so the value of a state is the same and "auto" keeps the critic."""
+    from pol_env.Tribes.py.environment_contract import UNIT_STATUS_VERSION_SUFFIX
+    return str(environment_version).replace(UNIT_STATUS_VERSION_SUFFIX, "")
+
+
 def _resolve_reset(reset: str, source_version, target_version) -> List[str]:
     value = str(reset or "auto").strip()
     if value.lower() == "none":
         return []
     if value.lower() == "auto":
-        return ["critic."] if str(source_version) != str(target_version) else []
+        return ["critic."] if _reward_version(source_version) != _reward_version(target_version) else []
     return [p.strip() for p in value.split(",") if p.strip()]
 
 
@@ -442,9 +450,13 @@ def format_report(report: dict) -> Iterable[str]:
     yield (f"[INIT_FROM] copied={report['copied']} extended={len(report['extended'])} "
            f"reset={len(report['reset'])} kept_fresh={len(report['kept_fresh'])} "
            f"unused_source={len(report['unused_source_keys'])}")
-    if report["extended"]:
+    features = [k for k in report["extended"] if k.endswith("action_feature_encoder.0.weight")]
+    ids = [k for k in report["extended"] if k not in features]
+    if ids:
         yield (f"[INIT_FROM] action ids {report['source_action_space_n']} -> {report['target_action_space_n']}: "
-               f"first rows copied for {report['extended']}")
+               f"first rows copied for {ids}")
+    if features:
+        yield f"[INIT_FROM] legal-action features grown (new ones start at zero weight): {features}"
     if report.get("remapped"):
         yield (f"[INIT_FROM] observation {report['source_observation_dim']} -> {report['target_observation_dim']}: "
                f"input layers remapped (new inputs start at zero weight): {report['remapped']}")

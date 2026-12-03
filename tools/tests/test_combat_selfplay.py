@@ -1,5 +1,7 @@
 """Tests for the combat self-play league (pol_env/Tribes/py/combat_selfplay.py). Pure parts; no Java."""
 
+import contextlib
+import io
 import os
 import tempfile
 import unittest
@@ -67,10 +69,16 @@ class LeagueTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.make_snapshots(tmp, 1)
             league = S.CombatLeague({"POLYVISION_COMBAT_LEAGUE_SELF_DIR": tmp, "POLYVISION_COMBAT_LEAGUE_SIMPLE_PROB": "0"})
-            self.assertIsNone(league.choose(wrapper=None))  # the empty file cannot load
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertIsNone(league.choose(wrapper=None))  # the empty file cannot load
+                league.refresh()
+                league.choose(wrapper=None)
             self.assertEqual(len(league.rejected), 1)
-            league.refresh()
             self.assertEqual(league.pool, [])
+            path = next(iter(league.rejected))
+            self.assertEqual(out.getvalue().count("[LEAGUE] snapshot rejected"), 1)  # logged once, with the path
+            self.assertIn(path, out.getvalue())
 
 
 class DeferredVillageCaptureTests(unittest.TestCase):
