@@ -56,11 +56,13 @@ def _units(state):
     return state["game"]["state"]["unit_graph"]["units"]
 
 
-def _game_at(ef, state, seats, kills, turns_ended):
+def _game_at(ef, state, game):
+    """A game at `state` with `game`'s public bookkeeping (seats, kills, turns ended, reset settings)."""
     batch = pe.make_batch(ef, 11)
     batch.import_state(0, state)
     g = pe.EngineGame(batch, ef, 0)
-    g.seats, g.kills, g.turns_ended, g.decisions = list(seats), dict(kills), dict(turns_ended), 0
+    g.seats, g.kills, g.turns_ended, g.decisions = list(game.seats), dict(game.kills), dict(game.turns_ended), 0
+    g.reset_args = game.reset_args
     return g
 
 
@@ -112,8 +114,8 @@ class TacticalFairness(unittest.TestCase):
                             continue  # a living enemy unit we cannot see
                         twin = json.loads(json.dumps(state))
                         next(v for v in _units(twin) if v["id"] == u["id"])["health"] = 10
-                        ga = _game_at(ef, json.dumps(state), game.seats, game.kills, game.turns_ended)
-                        gb = _game_at(ef, json.dumps(twin), game.seats, game.kills, game.turns_ended)
+                        ga = _game_at(ef, json.dumps(state), game)
+                        gb = _game_at(ef, json.dumps(twin), game)
                         ta, tb = ga.turn(), gb.turn()
                         if all(np.array_equal(np.asarray(getattr(ta, f)), np.asarray(getattr(tb, f)))
                                for f in ("tiles", "scalars", "moves", "previews")):
