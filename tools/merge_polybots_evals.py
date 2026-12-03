@@ -26,8 +26,19 @@ def main(argv=None):
     p.add_argument("--baseline", nargs="*", type=Path, default=[])
     args = p.parse_args(argv)
     configs = [json.loads((w / "config.json").read_text()) for w in args.workers]
+    def norm(v):
+        """Settings with file paths reduced to file names (the same checkpoint on the Mac and on a VM)."""
+        if isinstance(v, dict):
+            return {k: norm(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [norm(x) for x in v]
+        if isinstance(v, str) and "/" in v:
+            head, _, tail = v.rpartition(":") if v.startswith("snapshot:") else ("", "", v)
+            return (head + ":" if head else "") + Path(tail).name
+        return v
+
     for c, w in zip(configs[1:], args.workers[1:]):
-        diff = [k for k in SETTINGS if c.get(k) != configs[0].get(k)]
+        diff = [k for k in SETTINGS if norm(c.get(k)) != norm(configs[0].get(k))]
         if diff:
             sys.exit(f"{w}: settings differ from {args.workers[0]}: {diff}")
     rows, keys = [], set()
