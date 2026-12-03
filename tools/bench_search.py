@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Search speed benchmarks for f3 (tools/search_champion_candidates.py). Diagnostic only (not canonical).
 
-compare: f3 with the fast paths off (POLYVISION_FAST_CHAMPION=0 POLYVISION_FAST_ENCODER=0) and on (=1 =1) on the
+compare: f3 with the fast paths off (POLYVISION_FAST_CHAMPION=0 POLYVISION_FAST_ENCODER=0 POLYVISION_FAST_POLICY=0 POLYVISION_FAST_TURN_MEMO=0) and on (=1) on the
 same games, one game per process (OMP_NUM_THREADS=1), slow and fast of a game queued next to each other. Reports the
 search seconds per learner turn (mean, median, p99) per mode and slow/fast, and checks that each game is IDENTICAL in
 both modes (every move of both seats, in order, and the outcome; the first divergence is printed).
@@ -254,6 +254,7 @@ def profile_main(argv=None):
     search = sum(turns["t"])
     total = {k: round(v, 3) for k, v in sorted(b.total.items(), key=lambda kv: -kv[1])}
     report = {"fast_encoder": os.environ.get("POLYVISION_FAST_ENCODER", "(default)"),
+              "fast_policy": os.environ.get("POLYVISION_FAST_POLICY", "(default)"),
               "fast_champion": os.environ.get("POLYVISION_FAST_CHAMPION", "(default)"),
               "learner_turns": turns["n"], "learner_decisions": len(turns["t"]),
               "learner_moves": turns.get("moves", []), "wall_seconds": round(wall, 2),
@@ -274,13 +275,15 @@ def profile_main(argv=None):
 F3_FLAGS = ("--learner-tribe", "oumaji", "--map", "1", "--k", "32", "--worlds", "4", "--reply", "--reply-model",
             "champion", "--terminal", "critic", "--replay-missing", "stop", "--replan-on", "decisions",
             "--champion-value", "mix", "--two-ply", "--opponents", "champion_polybots")
-MODES = {"slow": {"POLYVISION_FAST_CHAMPION": "0", "POLYVISION_FAST_ENCODER": "0"},
-         "fast": {"POLYVISION_FAST_CHAMPION": "1", "POLYVISION_FAST_ENCODER": "1"}}
+MODES = {"slow": {"POLYVISION_FAST_CHAMPION": "0", "POLYVISION_FAST_ENCODER": "0", "POLYVISION_FAST_POLICY": "0",
+                  "POLYVISION_FAST_TURN_MEMO": "0", "POLYVISION_POLICY_TRIM": "0"},
+         "fast": {"POLYVISION_FAST_CHAMPION": "1", "POLYVISION_FAST_ENCODER": "1", "POLYVISION_FAST_POLICY": "1",
+                  "POLYVISION_FAST_TURN_MEMO": "1", "POLYVISION_POLICY_TRIM": "0"}}  # trim only via --fast-env
 B0 = "runs/init/b0/model_checkpoint_6832896.cleanrl_model"
 FOG_STANDIN = "runs/fog_standin/fog_critic_standin.pt"
 FIRST_DATA_SEED = 30000  # equivalence data seeds only (never the evaluation / training seed ranges)
 DIAGNOSTIC = ("DIAGNOSTIC (not canonical, CLAUDE.md rule 2): f3 search speed, POLYVISION_FAST_CHAMPION / "
-              "POLYVISION_FAST_ENCODER off vs on, on data seeds; not a win-rate result")
+              "POLYVISION_FAST_ENCODER / POLYVISION_FAST_POLICY / POLYVISION_FAST_TURN_MEMO off vs on, on data seeds; not a win-rate result")
 # row fields that measure time, not play (left out of the identical-games check)
 TIMING_KEY = ("duration", "seconds", "_ms_", "turn_ms")
 
@@ -411,14 +414,33 @@ def worker_main(argv):
         enc_on, enc_stats = bool(fe.fast_encoder_enabled()), {k: list(v) for k, v in fe.STATS.items()}
     except Exception:  # an engine without the fast encoder
         enc_on, enc_stats = None, None
+    try:
+        from pol_env.Tribes.py import polybots_fast_policy as fp
+
+        policy_stats = fp.stats()
+    except Exception:  # a branch without the policy memo
+        policy_stats = None
+    try:
+        from pol_env.Tribes.py import polybots_env as pe_mod
+
+        turn_memo_stats = dict(pe_mod.TURN_MEMO_STATS, on=pe_mod.turn_memo_on())
+    except Exception:  # a branch without the turn memo
+        turn_memo_stats = None
+    try:
+        from pol_env.Tribes.py import polybots_trim_policy as tp
+
+        trim_stats = dict(tp.STATS, on=tp.trim_on())
+    except Exception:  # a branch without the trimmed head
+        trim_stats = None
     row = rec["row"] or {}
     out = {"mode": args.mode, "argv": rest, "smoke_turns": args.smoke_turns, "truncated": rec["truncated"],
-           "env": {k: os.environ.get(k) for k in ("POLYVISION_FAST_CHAMPION", "POLYVISION_FAST_ENCODER",
-                                                  "OMP_NUM_THREADS", "PYTHONPATH")},
+           "env": {k: os.environ.get(k) for k in ("POLYVISION_FAST_CHAMPION", "POLYVISION_FAST_ENCODER", "POLYVISION_FAST_POLICY",
+                                                  "POLYVISION_FAST_TURN_MEMO", "POLYVISION_POLICY_TRIM",
+                                                  "POLYVISION_FAST_POLICY_VERIFY", "OMP_NUM_THREADS", "PYTHONPATH")},
            "fast_champion_on": bool(ch._FAST[0]) if hasattr(ch, "_FAST") else None,
            # each fast-path gate's [passed, failed] calls (failed = the original code ran) and the trunk self-test
            "fast_champion_stats": ch.fast_stats() if hasattr(ch, "fast_stats") else None,
-           "fast_encoder_on": enc_on, "fast_encoder_stats": enc_stats,
+           "fast_encoder_on": enc_on, "fast_encoder_stats": enc_stats, "fast_policy_stats": policy_stats, "fast_turn_memo_stats": turn_memo_stats, "policy_trim_stats": trim_stats,
            "seed": rec.get("seed"), "seat": rec.get("seat"), "opponent": rec.get("opponent"), "map": rec.get("map"),
            "outcome": "truncated" if rec["truncated"] else row.get("outcome"),
            "row": row, "moves": rec["moves"], "turns": rec["turns"], "history_ok": rec.get("history_ok"),
@@ -501,6 +523,12 @@ def report(bench: Path) -> dict:
                          "startup_seconds": _stats([t["startup_seconds"] for t in ts]),
                          "fast_champion_on": sorted({str(t.get("fast_champion_on")) for t in ts}),
                          "fast_encoder_on": sorted({str(t.get("fast_encoder_on")) for t in ts}),
+                         "fast_policy_on": sorted({str((t.get("fast_policy_stats") or {}).get("on")) for t in ts}),
+                         "fast_policy_memo_hits": int(sum((t.get("fast_policy_stats") or {}).get("hits") or 0 for t in ts)),
+                         "fast_policy_memo_calls": int(sum((t.get("fast_policy_stats") or {}).get("calls") or 0 for t in ts)),
+                         "policy_trim_on": sorted({str((t.get("policy_trim_stats") or {}).get("on")) for t in ts}),
+                         "fast_turn_memo_hits": int(sum((t.get("fast_turn_memo_stats") or {}).get("hits") or 0 for t in ts)),
+                         "fast_turn_memo_calls": int(sum((t.get("fast_turn_memo_stats") or {}).get("calls") or 0 for t in ts)),
                          "fast_encoder_handbacks": int(sum(sum(v[1] for v in (t.get("fast_encoder_stats") or {}).values())
                                                            for t in ts)),
                          "fast_champion_gate_failures": int(sum(
@@ -549,7 +577,9 @@ def _print_summary(s):
         if x.get("n"):
             print(f"  {mode}: {m['games']} games, {x['n']} learner turns, search s/turn mean {x['mean']:.2f} "
                   f"median {x['median']:.2f} p99 {x['p99']:.2f} (fast champion {m['fast_champion_on']}, "
-                  f"fast encoder {m['fast_encoder_on']}, outcomes {m['outcomes']})")
+                  f"fast encoder {m['fast_encoder_on']}, fast policy {m.get('fast_policy_on')} memo hits "
+                  f"{m.get('fast_policy_memo_hits')}/{m.get('fast_policy_memo_calls')}, turn memo hits "
+                  f"{m.get('fast_turn_memo_hits')}/{m.get('fast_turn_memo_calls')}, outcomes {m['outcomes']})")
     if s["speedup_slow_over_fast_search_seconds_per_turn"]:
         print(f"  slow / fast: {s['speedup_slow_over_fast_search_seconds_per_turn']}; paired per turn: "
               f"{s['paired_turn_speedup']}")
@@ -569,7 +599,7 @@ def _default_processes() -> int:
 
 def compare_main(argv):
     p = argparse.ArgumentParser(prog="bench_search.py compare",
-                                description="f3 slow (POLYVISION_FAST_CHAMPION=0 POLYVISION_FAST_ENCODER=0) vs fast "
+                                description="f3 slow (POLYVISION_FAST_CHAMPION=0 POLYVISION_FAST_ENCODER=0 POLYVISION_FAST_POLICY=0 POLYVISION_FAST_TURN_MEMO=0) vs fast "
                                             "(=1 =1) on the same games, one game per process.")
     p.add_argument("--id", required=True, help="writes outputs/evaluations/aws_bench_<id>/ (or under --output-root)")
     p.add_argument("--seeds", default="30000-30009", help="e.g. 30000-30009 (data seeds >= 30000 only)")
@@ -584,13 +614,24 @@ def compare_main(argv):
     p.add_argument("--output-root", type=Path, default=REPO_ROOT / "outputs/evaluations")
     p.add_argument("--resume", action="store_true", help="keep finished games of an existing folder, run the rest")
     p.add_argument("--python", default=sys.executable)
+    p.add_argument("--fast-env", nargs="*", default=[], metavar="KEY=VALUE",
+                   help="extra environment for the fast mode only, e.g. POLYVISION_POLICY_TRIM=1 (approximate: "
+                        "games may then differ from slow; the identical-games count says how many)")
     p.add_argument("extra", nargs="*", help="after --: more flags for tools/search_champion_candidates.py")
     args = p.parse_args(argv)
+    fast_env = {}
+    for kv in args.fast_env:
+        k, sep, v = kv.partition("=")
+        if not sep or not k.startswith("POLYVISION_"):
+            raise SystemExit(f"--fast-env takes POLYVISION_*=VALUE pairs (got {kv!r})")
+        fast_env[k] = v
     if args.model_path is None or not Path(args.model_path).exists():
         raise SystemExit(f"--model-path not found ({args.model_path}); expected {B0}")
     if args.fog_critic is None or not Path(args.fog_critic).exists():
         raise SystemExit(f"--fog-critic not found ({args.fog_critic}); expected {FOG_STANDIN}")
     seeds = parse_seeds(args.seeds)
+    if any(a.split("=")[0] in ("--seeds", "--first-seed", "--first", "--seed") for a in args.extra):
+        raise SystemExit("give the seeds with --seeds, not after -- (they would bypass the data-seed check)")
     if not seeds or min(seeds) < FIRST_DATA_SEED:
         raise SystemExit(f"data seeds >= {FIRST_DATA_SEED} only (got {args.seeds})")
     for k in ("KEVINZ_BOT_SRC", "PYTHONPATH"):
@@ -604,7 +645,8 @@ def compare_main(argv):
     meta = {"label": DIAGNOSTIC, "search": "tools/search_champion_candidates.py (f3)", "f3_flags": list(F3_FLAGS),
             "extra_flags": args.extra, "model_path": str(Path(args.model_path).resolve()),
             "fog_critic": str(Path(args.fog_critic).resolve()), "seeds": seeds, "seats": args.seats,
-            "modes": {m: MODES[m] for m in args.modes}, "processes": args.processes,
+            "modes": {m: {**MODES[m], **(fast_env if m == "fast" else {})} for m in args.modes},
+            "processes": args.processes,
             "smoke_turns": args.smoke_turns, "host": os.uname().nodename, "cpus": os.cpu_count(),
             "platform": sys.platform, "python": args.python, "omp_num_threads": "1",
             "git_head": _git("rev-parse", "HEAD"), "git_dirty_files": _git("status", "--short").splitlines(),
@@ -639,7 +681,7 @@ def compare_main(argv):
                    "--model-path", str(args.model_path), "--fog-critic", str(args.fog_critic), *F3_FLAGS,
                    "--seeds", "1", "--first-seed", str(seed), "--seats", str(seat),
                    "--output-root", str(out_root), "--eval-id", f"seed{seed}_seat{seat}", *args.extra]
-            env = {**os.environ, **MODES[mode], "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
+            env = {**os.environ, **MODES[mode], **(fast_env if mode == "fast" else {}), "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
                    "OPENBLAS_NUM_THREADS": "1", "PYTHONUNBUFFERED": "1"}
             log = open(bench / "logs" / f"{name}.log", "w")
             running.append((name, subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT,
@@ -682,9 +724,13 @@ def report_main(argv):
                         raise SystemExit(f"{args.bench / sub / f.name} exists already (the same game in both?)")
                     shutil.copy2(f, args.bench / sub / f.name)
             o = json.loads((other / "bench_config.json").read_text())
+            if o.get("source_sha256") != meta.get("source_sha256") or o.get("modes") != meta.get("modes"):
+                raise SystemExit(f"{other} ran other code or other modes than {args.bench}; not merging")
             meta["seeds"] = sorted(set(meta["seeds"]) | set(o["seeds"]))
-            meta.setdefault("merged_from", []).append({"folder": str(other), "host": o.get("host"),
-                                                       "seeds": o.get("seeds"), "seats": o.get("seats")})
+            meta["seats"] = sorted(set(meta.get("seats") or []) | set(o.get("seats") or []))
+            meta.setdefault("merged_from", []).append({"folder": other.name, "host": o.get("host"),
+                                                       "git_head": o.get("git_head"), "seeds": o.get("seeds"),
+                                                       "seats": o.get("seats")})
         _write_json(args.bench / "bench_config.json", meta)
     s = report(args.bench)
     _print_summary(s)
@@ -697,7 +743,8 @@ def _source_hashes():
 
     out = {}
     for rel in ("tools/kevinz_bot/champion.py", "pol_env/Tribes/py/polybots_env.py",
-                "pol_env/Tribes/py/polybots_fast_encoder.py", "tools/search_polybots.py",
+                "pol_env/Tribes/py/polybots_fast_encoder.py", "pol_env/Tribes/py/polybots_fast_policy.py",
+                "pol_env/Tribes/py/polybots_trim_policy.py", "tools/search_polybots.py",
                 "tools/search_champion_candidates.py", "tools/world_sampler.py"):
         path = REPO_ROOT / rel
         out[rel] = hashlib.sha256(path.read_bytes()).hexdigest()[:16] if path.exists() else None

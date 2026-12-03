@@ -8,7 +8,7 @@ the slow path's arrays.
   observations (the fast path must hand them to the slow path, errors included) and encoder copies (the fast copy
   shares memo caches). Positions recorded by tools/check_fast_paths.py record-encoder are replayed too when they
   exist (encoder built with the interface of POLYVISION_FAST_ENCODER_MODEL, default B0, when present;
-  POLYVISION_FAST_ENCODER_POSITIONS, default /Users/kevinlai/repos/polyAI/runs/positions/encoder, at most
+  POLYVISION_FAST_ENCODER_POSITIONS, default runs/positions/encoder in this checkout, at most
   POLYVISION_FAST_ENCODER_TEST_LIMIT of them, default 600).
 
     POLYVISION_RUN_JAVA_TESTS=1 .venv/bin/python -m unittest -v tools.tests.test_fast_encoder
@@ -26,10 +26,10 @@ from pol_env.Tribes.py import polybots_env as pe
 from pol_env.Tribes.py import polybots_fast_encoder as fe
 
 RUN_JAVA = os.environ.get("POLYVISION_RUN_JAVA_TESTS") == "1"
-POSITIONS = Path(os.environ.get("POLYVISION_FAST_ENCODER_POSITIONS",
-                                "/Users/kevinlai/repos/polyAI/runs/positions/encoder"))
+REPO_ROOT = Path(__file__).resolve().parents[2]
+POSITIONS = Path(os.environ.get("POLYVISION_FAST_ENCODER_POSITIONS", REPO_ROOT / "runs/positions/encoder"))
 MODEL = Path(os.environ.get("POLYVISION_FAST_ENCODER_MODEL",
-                            "/Users/kevinlai/repos/polyAI/runs/init/b0/model_checkpoint_6832896.cleanrl_model"))
+                            REPO_ROOT / "runs/init/b0/model_checkpoint_6832896.cleanrl_model"))
 LIMIT = int(os.environ.get("POLYVISION_FAST_ENCODER_TEST_LIMIT", "600"))
 
 
@@ -155,6 +155,42 @@ class FastEncoderEquivalenceTest(unittest.TestCase):
         back = {k: v[1] - s[1] for (k, v), s in zip(fe.STATS.items(), start)}
         self.assertEqual(back, {k: 0 for k in back}, "the fast path handed translated positions to the slow path")
         self.assertGreater(ran["features"], 100)
+
+    def test_turn_memo_gives_the_fresh_translation_and_encoding(self):
+        from tools import arena_bot as ab
+        from tools.check_fast_paths import compare_encoded
+
+        os.environ[pe.TURN_MEMO_ENV_VAR] = "1"
+        family = self.encoder.copy()
+        sibling = family.copy()  # shares family's memo
+        start = dict(pe.TURN_MEMO_STATS)
+        n = 0
+        for turn, _other, te in self._games(range(30510, 30512)):
+            tr0 = ab.translate(turn, te)
+            enc0 = self.fast.encode(tr0.obs, tr0.legal, te) if tr0.legal else None
+            for enc_ in (family, sibling):  # the first call fills the memo, the sibling's is a hit
+                tr, enc = enc_.translate_encode(turn, te)
+                self.assertEqual((tr.legal, tr.arena_index), (tr0.legal, tr0.arena_index))
+                self.assertEqual(enc is None, enc0 is None)
+                if enc is not None:
+                    self.assertEqual(compare_encoded(enc, enc0), [])
+                    self.assertEqual(enc_.wrapper._queued_village_capture_unit_ids, set(enc0.queued))
+                    self.assertEqual(enc_.wrapper._turn_count, te)
+            n += 1
+        self.assertGreater(n, 100)
+        self.assertGreaterEqual(pe.TURN_MEMO_STATS["hits"] - start["hits"], n)
+        os.environ[pe.TURN_MEMO_ENV_VAR] = "0"
+        calls = pe.TURN_MEMO_STATS["calls"]
+        turn, _other, te = next(self._games([30512]))
+        family.translate_encode(turn, te)
+        self.assertEqual(pe.TURN_MEMO_STATS["calls"], calls)  # off: the original code, no memo
+        os.environ.pop(pe.TURN_MEMO_ENV_VAR)
+        nomemo = self.encoder.copy()
+        nomemo._turn_memo = None  # as PolybotsCombatEnv's opponent encoder (training)
+        tr, enc = nomemo.translate_encode(turn, te)
+        self.assertEqual(pe.TURN_MEMO_STATS["calls"], calls)
+        tr0 = ab.translate(turn, te)
+        self.assertEqual((tr.legal, tr.arena_index), (tr0.legal, tr0.arena_index))
 
     def test_recorded_positions(self):
         if not any(POSITIONS.glob("game_*.pkl")):
