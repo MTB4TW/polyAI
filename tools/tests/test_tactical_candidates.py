@@ -51,6 +51,11 @@ class TacticalChoiceTests(unittest.TestCase):
                    att(4, 4, 7, 5, 1)]
         self.assertEqual(sp.tactical_choice(attacks, w), (None, {0}))
 
+    def test_kill_suicide(self):
+        w = {x["name"]: x for x in sp.TACTICAL_NOMASK}["kill_suicide"]
+        attacks = [att(0, 1, 9, 2, 10, dies=True), att(1, 2, 8, 4, 0, kills=True, dhp=4)]
+        self.assertEqual(sp.tactical_choice(attacks, w), (1, {0}))
+
     def test_no_attacks(self):
         self.assertEqual(sp.tactical_choice([], W["kill"]), (None, set()))
 

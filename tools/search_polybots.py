@@ -1352,6 +1352,8 @@ TACTICAL_NOMASK = (
     # defender survives, unless another unit's current preview could then finish the defender; nothing forced
     {"name": "suicide_only", "kill": False, "soften": False, "trade": None, "ratio": 1.0, "damaged": 0.0,
      "mask": "suicide"},
+    {"name": "kill_suicide", "kill": True, "soften": False, "trade": None, "ratio": 1.0, "damaged": 0.0,
+     "mask": "suicide"},
 )
 
 
@@ -1367,9 +1369,14 @@ def tactical_choice(attacks, w):
     if not attacks:
         return None, set()
     if w.get("mask") == "suicide":
-        return None, {a["index"] for a in attacks if a["dies"] and not a["kills"] and not any(
+        blocked = {a["index"] for a in attacks if a["dies"] and not a["kills"] and not any(
             b["dst"] == a["dst"] and b["src"] != a["src"] and not b["dies"] and b["dealt"] >= a["dhp"] - a["dealt"]
             for b in attacks)}
+        kills = [a for a in attacks if w["kill"] and a["kills"] and not a["dies"]]
+        if kills:  # as below: the most valuable target, by the attacker that survives with the least damage
+            best = max(kills, key=lambda a: (a["dcost"], -_trade_values(a)[1], -a["acost"], -a["index"]))
+            return best["index"], blocked
+        return None, blocked
     blocked = set()
     for a in attacks:
         dealt, taken = _trade_values(a)
