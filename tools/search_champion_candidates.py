@@ -48,6 +48,140 @@ class _Recorded:
         return index
 
 
+# --- H4 composition: a forced archer plan in every candidate (--force-archers START) ----------------------------
+# Arena ids (tools/arena_bot.py TECH_TO_OURS / UNIT_TO_OURS): Hunting 15, Archery 18; warrior 2, rider 3, archer 9.
+HUNTING, ARCHERY = 15, 18
+WARRIOR, RIDER, ARCHER = 2, 3, 9
+
+
+def forced_composition_index(turn, turns_ended: int, start: int, chosen=None):
+    """The forced plan's move. chosen=None (before the policy moves): the Research move for Hunting, else Archery,
+    when it is legal and affordable and our turn (turns_ended + 1) is >= start; None when there is none.
+    chosen=i (the policy's move): a Train of an archer in the same city instead, when i trains a warrior or a rider
+    and an archer is affordable there; else i."""
+    moves = np.asarray(turn.moves)
+    if not len(moves):
+        return chosen
+    names = list(turn.names["move_fields"])
+    kinds = turn.names["kinds"]
+    stars = int(turn.scalars[list(turn.names["scalar_fields"]).index("stars")])
+    price, option = moves[:, names.index("price")], moves[:, names.index("option")]
+    affordable = (price >= 0) & (price <= stars)
+    if chosen is None:
+        if int(turns_ended) + 1 < int(start):
+            return None
+        for tech in (HUNTING, ARCHERY):
+            rows = np.flatnonzero((moves[:, 0] == int(kinds["Research"])) & (option == tech) & affordable)
+            if len(rows):
+                return int(rows[0])
+        return None
+    i = int(chosen)
+    if int(moves[i, 0]) == int(kinds["Train"]) and int(option[i]) in (WARRIOR, RIDER):
+        src, dst = moves[:, names.index("source")], moves[:, names.index("target")]
+        rows = np.flatnonzero((moves[:, 0] == int(kinds["Train"])) & (option == ARCHER) & affordable
+                              & (src == src[i]) & (dst == dst[i]))
+        if len(rows):
+            return int(rows[0])
+    return i
+
+
+class ForcedCompositionSeat:
+    """A candidate's seat with the forced plan: research first when the plan says so, then the policy's move with
+    an archer trained in place of a warrior or rider (forced_composition_index)."""
+
+    def __init__(self, seat, start: int):
+        self.seat, self.start = seat, int(start)
+
+    def move(self, turn, turns_ended):
+        if getattr(self.seat, "pending", None) is None:  # not inside the policy's deferred village captures
+            index = forced_composition_index(turn, turns_ended, self.start)
+            if index is not None:
+                return index
+        return forced_composition_index(turn, turns_ended, self.start, self.seat.move(turn, turns_ended))
+
+    def __getattr__(self, name):
+        return getattr(self.seat, name)
+
+
+def forced_class(base, start: int):
+    """`base` (a TurnSearchSeat class) with the forced plan in every candidate, in the two-ply follow-up turn and
+    on the real game's moves (a safety net: the plan is already in the chosen candidate; counted when it acts)."""
+
+    class ForcedCompositionSearch(base):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self._force_me = None
+            for k in ("force_real_override", "real_research_hunting", "real_research_archery", "real_train_archer",
+                      "real_train_warrior_rider", "archery_turn"):
+                self.counts.setdefault(k, 0)
+
+        def _bump(self, key):
+            self.counts[key] = self.counts.get(key, 0) + 1
+
+        def _candidate_seat(self, k):
+            return ForcedCompositionSeat(super()._candidate_seat(k), start)
+
+        def _next_turns_lockstep(self, forks, me):
+            self._force_me = me
+            try:
+                return super()._next_turns_lockstep(forks, me)
+            finally:
+                self._force_me = None
+
+        def _step_forks(self, pairs):
+            if self._force_me is not None:  # the two-ply follow-up turn (our moves only, by construction)
+                out = []
+                for f, i in pairs:
+                    t, te = f.turn(), f.turns_ended[self._force_me]
+                    j = forced_composition_index(t, te, start)
+                    out.append((f, forced_composition_index(t, te, start, i) if j is None else j))
+                pairs = out
+            return super()._step_forks(pairs)
+
+        def _play_our_next_turn(self, fork, me):
+            if not (fork.playing() and fork.mover() == me):
+                return
+            if self.max_turns is not None and fork.turns_ended[me] >= self.max_turns:
+                return
+            t0 = time.perf_counter()
+            seat = ForcedCompositionSeat(sp.pe.PolicySeat(self.encoder.copy(), self._act(True)), start)
+            for _ in range(sp.ab.MAX_DECISIONS_PER_TURN):
+                if not fork.playing() or fork.mover() != me:
+                    break
+                index = seat.move(fork.turn(), fork.turns_ended[me])
+                if fork.kind(index) == "EndTurn":
+                    break
+                fork.play(index)
+            self.counts["two_ply"] = self.counts.get("two_ply", 0) + 1
+            self.timing["two_ply"] = self.timing.get("two_ply", 0.0) + time.perf_counter() - t0
+
+        def move_game(self, game):
+            index = super().move_game(game)
+            me = game.mover()
+            turn, te = game.turn(), int(game.turns_ended[me])
+            forced = forced_composition_index(turn, te, start)
+            forced = forced_composition_index(turn, te, start, index) if forced is None else forced
+            if forced != index:
+                self._bump("force_real_override")
+                index = forced
+            moves = np.asarray(turn.moves)
+            names = list(turn.names["move_fields"])
+            kind, option = int(moves[index, 0]), int(moves[index, names.index("option")])
+            kinds = turn.names["kinds"]
+            if kind == int(kinds["Research"]) and option in (HUNTING, ARCHERY):
+                self._bump("real_research_hunting" if option == HUNTING else "real_research_archery")
+                if option == ARCHERY:
+                    self.counts["archery_turn"] = te + 1
+            elif kind == int(kinds["Train"]):
+                if option == ARCHER:
+                    self._bump("real_train_archer")
+                elif option in (WARRIOR, RIDER):
+                    self._bump("real_train_warrior_rider")
+            return index
+
+    return ForcedCompositionSearch
+
+
 def make_class(champion_k: int, value_mode: str = "off", value_range=(-1.0, 1.0), belief=None,
                belief_parts=("units", "capital")):
     base = sp.TurnSearchSeat
@@ -175,8 +309,18 @@ def main(argv=None):
     belief_impl = pop("--belief-impl", "native")
     belief = pop("--belief", None) if belief_impl == "subclass" else None
     belief_parts = tuple(pop("--belief-parts", "units,capital").split(","))
+    force_archers = pop("--force-archers", None, int)  # H4: forced archer plan from this turn (1 = the first)
     if value_mode not in ("off", "only", "mix"):
         raise SystemExit("--champion-value off | only | mix")
+    if force_archers is not None:
+        sp.TurnSearchSeat = forced_class(sp.TurnSearchSeat, force_archers)
+        label0 = sp.search_label
+
+        def forced_label(args):
+            return (f"{label0(args)}; FORCED composition plan in every candidate: research Hunting then Archery "
+                    f"when affordable from turn {force_archers}, archers trained instead of warriors/riders")
+
+        sp.search_label = forced_label
     if champion_k > 0 or value_mode != "off" or belief:
         sp.TurnSearchSeat = make_class(champion_k, value_mode, value_range, belief, belief_parts)
         label = sp.search_label
