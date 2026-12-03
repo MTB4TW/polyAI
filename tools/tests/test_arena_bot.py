@@ -321,6 +321,26 @@ class ExtraMoves(unittest.TestCase):
 class AttackOutcome(unittest.TestCase):
     """Real previews from recorded arena games (warrior 2, defender 5, mind bender 10, rider 3)."""
 
+    def setUp(self):
+        patcher = unittest.mock.patch.dict(os.environ, {ab.ATTACK_PREVIEW_FEATURES_ENV_VAR: "1"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_previews_stay_out_of_the_legal_dicts_by_default(self):
+        # true-state previews (the defence bonus reads the defender's real techs): not view-only
+        with unittest.mock.patch.dict(os.environ, {ab.ATTACK_PREVIEW_FEATURES_ENV_VAR: "0"}):
+            turn = scenario()
+            b = Board()
+            b.unit(2, 3, 2, ME, health=10)
+            b.unit(3, 4, 5, THEM, health=15)
+            turn.tiles = b.tiles()
+            turn.moves = np.array([move("Attack", tile(2, 3), tile(3, 4))], dtype=np.int32)
+            turn.previews = np.array([(1, 4, 8, 4)], dtype=np.int16)
+            set_tile_output(turn, "defence", 3, 4, 10)
+            a = ab.translate(turn).legal[0]
+        self.assertEqual(a["type"], "ATTACK")
+        self.assertFalse(set(ATTACK_OUTCOME_KEYS) & set(a))
+
     def attack(self, attacker, a_hp, defender, d_hp, bonus, preview, a_max=None, d_max=None):
         turn = scenario()
         b = Board()
