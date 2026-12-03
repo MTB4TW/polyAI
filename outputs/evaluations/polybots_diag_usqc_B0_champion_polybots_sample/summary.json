@@ -1,0 +1,19 @@
+{
+  "by_opponent": {
+    "champion_polybots:sample": {
+      "games": 100,
+      "loss_rate": 0.3,
+      "mean_decisions": 369.8,
+      "mean_learner_turns": 16.62,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.52,
+      "win_rate": 0.18,
+      "win_rate_seat1": 0.2,
+      "win_rate_seat2": 0.16
+    }
+  },
+  "finished": "2026-12-03T18:19:46.854136+00:00",
+  "games": 100,
+  "label": "polybots diagnostic (not canonical)",
+  "schema_version": "polybots_eval_v1"
+}

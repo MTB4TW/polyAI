@@ -24,3 +24,16 @@ Reading: no student beats B0; all differences are within about 1 SE. Fine-tuning
 agreement with f3's move falls as training proceeds (0.628 -> 0.56-0.61), so f3's per-move choices (made by search
 over sampled worlds and replans) are not a learnable target at this data size, with or without health inputs. H3 (a)
 closes: not >= B0 by a margin that would justify a proposer test.
+
+## H3 (b): view-only PPO from B0-US (us_ppo_kl2)
+
+PPO from B0-US, KL anchor to B0-US (coef 1.0 constant), only the action head and the stem's unit-status channels
+trainable (`--policy-trainable unit_status_heads`), `champion_polybots.env` recipe, 4 update epochs, 5 envs, ~165 SPS.
+Checkpoint 500k: quick check DEV 1-50 both seats (`polybots_diag_usqc_ppo2_500000_*`, eval ids were
+`polybots_diag_usqc_ppo_500000_*` on the VM): champion +1 +- 3.0, sample +4 +- 4.2 (100 games each). DEV-2 gate
+(`polybots_diag_usgate_ppo2_500k_*`): champion primary +0.5 +- 2.3, 5001-5200 +0.0 +- 1.5; sample primary -3.5 +- 3.0,
+5001-5200 -1.5 +- 2.0. Health vs champion: losing trades 47.9% (B0 47.1%), attacker dies 23.6% (B0 23.3%), kills taken
+78% (B0 80%). Equal to B0. Stopped at 21:40 for the finals.
+
+The first PPO run (us_ppo_kl, 18:12-19:45) is INVALID: its legal-action features carried the true-state attack
+previews (audit-tk.md); its checkpoints and quick checks were set aside and are not reported.
