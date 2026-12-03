@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Launch ONE EC2 instance for the overnight speed work (HANDOFF-kevin-overnight.md), with its money guards
+# Launch ONE EC2 instance for the overnight f3 speed work (bit-identical games, 1.5x s/turn target), with its money guards
 # installed by user-data before anything else runs:
 #   - InstanceInitiatedShutdownBehavior=terminate, so every guard's `shutdown -h` deletes the instance and its disk;
 #   - a hard deadline: `shutdown -h` at DEADLINE (UTC), scheduled at first boot;

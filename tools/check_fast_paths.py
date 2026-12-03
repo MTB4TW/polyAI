@@ -33,8 +33,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-DEFAULT_MODEL = Path("/Users/kevinlai/repos/polyAI/runs/init/b0/model_checkpoint_6832896.cleanrl_model")
-POSITIONS_ROOT = Path("/Users/kevinlai/repos/polyAI/runs/positions")
+DEFAULT_MODEL = REPO_ROOT / "runs/init/b0/model_checkpoint_6832896.cleanrl_model"
+POSITIONS_ROOT = REPO_ROOT / "runs/positions"
 DATA_SEED_MIN = 30000
 TURN_FIELDS = ("seat", "size", "tiles", "scalars", "players", "tech", "moves", "previews")
 

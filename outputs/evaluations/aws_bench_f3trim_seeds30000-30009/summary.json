@@ -188,194 +188,232 @@
   "label": "DIAGNOSTIC (not canonical, CLAUDE.md rule 2): f3 search speed, POLYVISION_FAST_CHAMPION / POLYVISION_FAST_ENCODER / POLYVISION_FAST_POLICY / POLYVISION_FAST_TURN_MEMO off vs on, on data seeds; not a win-rate result",
   "merged_from": [
    {
-    "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect3/aws_bench_f3trim_s30000_seat2",
+    "folder": "aws_bench_f3trim_s30000_seat2",
+    "git_head": "6e2090994ff45fc8361d3e19dd1577c04b4e7f56",
     "host": "ip-172-31-34-38",
     "seats": [
      2
     ],
     "seeds": [
      30000
-    ]
+    ],
+    "source_sha256_matches_base": true
    },
    {
-    "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect3/aws_bench_f3trim_s30001_seat1",
+    "folder": "aws_bench_f3trim_s30001_seat1",
+    "git_head": "6e2090994ff45fc8361d3e19dd1577c04b4e7f56",
     "host": "ip-172-31-46-115",
     "seats": [
      1
     ],
     "seeds": [
      30001
-    ]
+    ],
+    "source_sha256_matches_base": true
    },
    {
-    "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect3/aws_bench_f3trim_s30001_seat2",
+    "folder": "aws_bench_f3trim_s30001_seat2",
+    "git_head": "6e2090994ff45fc8361d3e19dd1577c04b4e7f56",
     "host": "ip-172-31-37-140",
     "seats": [
      2
     ],
     "seeds": [
      30001
-    ]
+    ],
+    "source_sha256_matches_base": true
    },
    {
-    "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect3/aws_bench_f3trim_s30002_seat1",
+    "folder": "aws_bench_f3trim_s30002_seat1",
+    "git_head": "6e2090994ff45fc8361d3e19dd1577c04b4e7f56",
     "host": "ip-172-31-45-132",
     "seats": [
      1
     ],
     "seeds": [
      30002
-    ]
+    ],
+    "source_sha256_matches_base": true
    },
    {
-    "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect3/aws_bench_f3trim_s30002_seat2",
+    "folder": "aws_bench_f3trim_s30002_seat2",
+    "git_head": "6e2090994ff45fc8361d3e19dd1577c04b4e7f56",
     "host": "ip-172-31-32-70",
     "seats": [
      2
     ],
     "seeds": [
      30002
-    ]
+    ],
+    "source_sha256_matches_base": true
    },
    {
-    "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect3/aws_bench_f3trim_s30003_seat1",
+    "folder": "aws_bench_f3trim_s30003_seat1",
+    "git_head": "6e2090994ff45fc8361d3e19dd1577c04b4e7f56",
     "host": "ip-172-31-38-88",
     "seats": [
      1
     ],
     "seeds": [
      30003
-    ]
+    ],
+    "source_sha256_matches_base": true
    },
    {
-    "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect3/aws_bench_f3trim_s30003_seat2",
+    "folder": "aws_bench_f3trim_s30003_seat2",
+    "git_head": "6e2090994ff45fc8361d3e19dd1577c04b4e7f56",
     "host": "ip-172-31-43-183",
     "seats": [
      2
     ],
     "seeds": [
      30003
-    ]
+    ],
+    "source_sha256_matches_base": true
    },
    {
-    "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect3/aws_bench_f3trim_s30004_seat1",
+    "folder": "aws_bench_f3trim_s30004_seat1",
+    "git_head": "6e2090994ff45fc8361d3e19dd1577c04b4e7f56",
     "host": "ip-172-31-43-183",
     "seats": [
      1
     ],
     "seeds": [
      30004
-    ]
+    ],
+    "source_sha256_matches_base": true
    },
    {
-    "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect3/aws_bench_f3trim_s30004_seat2",
+    "folder": "aws_bench_f3trim_s30004_seat2",
+    "git_head": "6e2090994ff45fc8361d3e19dd1577c04b4e7f56",
     "host": "ip-172-31-46-237",
     "seats": [
      2
     ],
     "seeds": [
      30004
-    ]
+    ],
+    "source_sha256_matches_base": true
    },
    {
-    "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect3/aws_bench_f3trim_s30005_seat1",
+    "folder": "aws_bench_f3trim_s30005_seat1",
+    "git_head": "6e2090994ff45fc8361d3e19dd1577c04b4e7f56",
     "host": "ip-172-31-46-76",
     "seats": [
      1
     ],
     "seeds": [
      30005
-    ]
+    ],
+    "source_sha256_matches_base": true
    },
    {
-    "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect3/aws_bench_f3trim_s30005_seat2",
+    "folder": "aws_bench_f3trim_s30005_seat2",
+    "git_head": "6e2090994ff45fc8361d3e19dd1577c04b4e7f56",
     "host": "ip-172-31-35-33",
     "seats": [
      2
     ],
     "seeds": [
      30005
-    ]
+    ],
+    "source_sha256_matches_base": true
    },
    {
-    "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect3/aws_bench_f3trim_s30006_seat1",
+    "folder": "aws_bench_f3trim_s30006_seat1",
+    "git_head": "6e2090994ff45fc8361d3e19dd1577c04b4e7f56",
     "host": "ip-172-31-46-76",
     "seats": [
      1
     ],
     "seeds": [
      30006
-    ]
+    ],
+    "source_sha256_matches_base": true
    },
    {
-    "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect3/aws_bench_f3trim_s30006_seat2",
+    "folder": "aws_bench_f3trim_s30006_seat2",
+    "git_head": "6e2090994ff45fc8361d3e19dd1577c04b4e7f56",
     "host": "ip-172-31-35-33",
     "seats": [
      2
     ],
     "seeds": [
      30006
-    ]
+    ],
+    "source_sha256_matches_base": true
    },
    {
-    "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect3/aws_bench_f3trim_s30007_seat1",
+    "folder": "aws_bench_f3trim_s30007_seat1",
+    "git_head": "6e2090994ff45fc8361d3e19dd1577c04b4e7f56",
     "host": "ip-172-31-45-134",
     "seats": [
      1
     ],
     "seeds": [
      30007
-    ]
+    ],
+    "source_sha256_matches_base": true
    },
    {
-    "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect3/aws_bench_f3trim_s30007_seat2",
+    "folder": "aws_bench_f3trim_s30007_seat2",
+    "git_head": "6e2090994ff45fc8361d3e19dd1577c04b4e7f56",
     "host": "ip-172-31-34-38",
     "seats": [
      2
     ],
     "seeds": [
      30007
-    ]
+    ],
+    "source_sha256_matches_base": true
    },
    {
-    "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect3/aws_bench_f3trim_s30008_seat1",
+    "folder": "aws_bench_f3trim_s30008_seat1",
+    "git_head": "6e2090994ff45fc8361d3e19dd1577c04b4e7f56",
     "host": "ip-172-31-46-115",
     "seats": [
      1
     ],
     "seeds": [
      30008
-    ]
+    ],
+    "source_sha256_matches_base": true
    },
    {
-    "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect3/aws_bench_f3trim_s30008_seat2",
+    "folder": "aws_bench_f3trim_s30008_seat2",
+    "git_head": "6e2090994ff45fc8361d3e19dd1577c04b4e7f56",
     "host": "ip-172-31-37-140",
     "seats": [
      2
     ],
     "seeds": [
      30008
-    ]
+    ],
+    "source_sha256_matches_base": true
    },
    {
-    "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect3/aws_bench_f3trim_s30009_seat1",
+    "folder": "aws_bench_f3trim_s30009_seat1",
+    "git_head": "6e2090994ff45fc8361d3e19dd1577c04b4e7f56",
     "host": "ip-172-31-45-132",
     "seats": [
      1
     ],
     "seeds": [
      30009
-    ]
+    ],
+    "source_sha256_matches_base": true
    },
    {
-    "folder": "/private/tmp/claude-501/-Users-kevinlai--claude-spares-spare-YD87Ke/c2205efc-8a5a-404d-9de3-b24b6998a04d/scratchpad/bench_collect3/aws_bench_f3trim_s30009_seat2",
+    "folder": "aws_bench_f3trim_s30009_seat2",
+    "git_head": "6e2090994ff45fc8361d3e19dd1577c04b4e7f56",
     "host": "ip-172-31-32-70",
     "seats": [
      2
     ],
     "seeds": [
      30009
-    ]
+    ],
+    "source_sha256_matches_base": true
    }
   ],
   "model_path": "/home/ubuntu/polyAI/runs/init/b0/model_checkpoint_6832896.cleanrl_model",
@@ -400,7 +438,8 @@
   "python": "/home/ubuntu/polyAI/.venv/bin/python",
   "search": "tools/search_champion_candidates.py (f3)",
   "seats": [
-   1
+   1,
+   2
   ],
   "seeds": [
    30000,
@@ -593,5 +632,5 @@
   "p99": 1.5172,
   "total": 1.4336
  },
- "written": "2026-12-03T16:36:57.466056+00:00"
+ "written": "2026-12-03T17:41:33.263225+00:00"
 }

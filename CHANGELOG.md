@@ -17,12 +17,16 @@ All notable changes to this project are documented in this file.
   and raises on any bit difference. The training league calls `load_snapshot(..., memo=False)`.
 - `WrapperEncoder.translate_encode` (used by `PolicySeat`): a memo of translate + encode per exact turn (BLAKE2b
   digest of every turn field translate reads, plus the turn count), shared by an encoder and its copies, LRU of 256.
-  `POLYVISION_FAST_TURN_MEMO=0` turns it off. `PolybotsCombatEnv` (training) gives its opponent encoder no memo, so
-  training runs the original code.
+  `POLYVISION_FAST_TURN_MEMO=0` turns it off. `PolybotsCombatEnv` (training) gives its opponent encoder no memo and
+  the league loads snapshots with `memo=False`, so training uses neither memo (it still uses the bit-exact fast
+  encoder and fast champion unless those are turned off).
 - APPROXIMATE, opt-in, default off: `pol_env/Tribes/py/polybots_trim_policy.py` (`POLYVISION_POLICY_TRIM=1`) runs a
   composed spatial snapshot's action head on the valid slots only instead of all 512 padded slots. Not bit-exact
   (last-bit differences in about a third of logits; no argmax change on 2,699 recorded positions), so judge it by
   win rate. `tools/bench_search.py compare --fast-env POLYVISION_POLICY_TRIM=1` measures it against slow.
+- `POLYVISION_FAST_CHAMPION` is read once, at import; the other toggles are read on every call. The four toggles at 0
+  do not turn the trim off: `POLYVISION_POLICY_TRIM=1` trims on its own (`bench_search.py` sets it to 0 in both modes
+  unless `--fast-env` asks for it).
 - New tools: `tools/bench_search.py` (f3 slow vs fast: identical-games check and s/turn), `tools/check_fast_paths.py`
   and `tools/check_fast_champion.py` (equivalence on recorded positions), `tools/bench_champion_hooks.py`.
 - Tests: `tools/tests/test_fast_champion.py`, `test_fast_encoder.py`, `test_fast_policy.py`, `test_trim_policy.py`,
@@ -30,7 +34,10 @@ All notable changes to this project are documented in this file.
 - The search files (`search_polybots.py`, `search_champion_candidates.py`, `world_sampler.py`) are not changed.
 - Results (diagnostics): 20/20 identical f3 games fast vs slow on data seeds 30000-30009 x 2 seats
   (`outputs/evaluations/aws_bench_f3_seeds30000-30009`, champion and encoder paths: 1.27x s/turn), and 20/20 again
-  with both memos too (`aws_bench_f3memo_seeds30000-30009`: 1.30x). The section number
+  with both memos too (`aws_bench_f3memo_seeds30000-30009`: 1.30x), and 20/20 at the final code
+  (`aws_bench_f3x_seeds30000-30009`: 1.30x). With the opt-in trim: 1.43x on the same seeds
+  (`aws_bench_f3trim_seeds30000-30009`) and 1.42x on seeds 30010-30020 (`aws_bench_f3trim_seeds30010-30020`), every
+  game identical (42/42), which the trim does not guarantee. The section number
   may need renumbering when merged next to other branches' entries.
 
 ## [Phase2-World_Search-113] - (2026-12-02)

@@ -276,9 +276,9 @@ F3_FLAGS = ("--learner-tribe", "oumaji", "--map", "1", "--k", "32", "--worlds", 
             "champion", "--terminal", "critic", "--replay-missing", "stop", "--replan-on", "decisions",
             "--champion-value", "mix", "--two-ply", "--opponents", "champion_polybots")
 MODES = {"slow": {"POLYVISION_FAST_CHAMPION": "0", "POLYVISION_FAST_ENCODER": "0", "POLYVISION_FAST_POLICY": "0",
-                  "POLYVISION_FAST_TURN_MEMO": "0"},
+                  "POLYVISION_FAST_TURN_MEMO": "0", "POLYVISION_POLICY_TRIM": "0"},
          "fast": {"POLYVISION_FAST_CHAMPION": "1", "POLYVISION_FAST_ENCODER": "1", "POLYVISION_FAST_POLICY": "1",
-                  "POLYVISION_FAST_TURN_MEMO": "1"}}
+                  "POLYVISION_FAST_TURN_MEMO": "1", "POLYVISION_POLICY_TRIM": "0"}}  # trim only via --fast-env
 B0 = "runs/init/b0/model_checkpoint_6832896.cleanrl_model"
 FOG_STANDIN = "runs/fog_standin/fog_critic_standin.pt"
 FIRST_DATA_SEED = 30000  # equivalence data seeds only (never the evaluation / training seed ranges)
@@ -435,8 +435,8 @@ def worker_main(argv):
     row = rec["row"] or {}
     out = {"mode": args.mode, "argv": rest, "smoke_turns": args.smoke_turns, "truncated": rec["truncated"],
            "env": {k: os.environ.get(k) for k in ("POLYVISION_FAST_CHAMPION", "POLYVISION_FAST_ENCODER", "POLYVISION_FAST_POLICY",
-                                                  "POLYVISION_FAST_TURN_MEMO",
-                                                  "OMP_NUM_THREADS", "PYTHONPATH")},
+                                                  "POLYVISION_FAST_TURN_MEMO", "POLYVISION_POLICY_TRIM",
+                                                  "POLYVISION_FAST_POLICY_VERIFY", "OMP_NUM_THREADS", "PYTHONPATH")},
            "fast_champion_on": bool(ch._FAST[0]) if hasattr(ch, "_FAST") else None,
            # each fast-path gate's [passed, failed] calls (failed = the original code ran) and the trunk self-test
            "fast_champion_stats": ch.fast_stats() if hasattr(ch, "fast_stats") else None,
@@ -630,6 +630,8 @@ def compare_main(argv):
     if args.fog_critic is None or not Path(args.fog_critic).exists():
         raise SystemExit(f"--fog-critic not found ({args.fog_critic}); expected {FOG_STANDIN}")
     seeds = parse_seeds(args.seeds)
+    if any(a.split("=")[0] in ("--seeds", "--first-seed", "--first", "--seed") for a in args.extra):
+        raise SystemExit("give the seeds with --seeds, not after -- (they would bypass the data-seed check)")
     if not seeds or min(seeds) < FIRST_DATA_SEED:
         raise SystemExit(f"data seeds >= {FIRST_DATA_SEED} only (got {args.seeds})")
     for k in ("KEVINZ_BOT_SRC", "PYTHONPATH"):
@@ -722,9 +724,13 @@ def report_main(argv):
                         raise SystemExit(f"{args.bench / sub / f.name} exists already (the same game in both?)")
                     shutil.copy2(f, args.bench / sub / f.name)
             o = json.loads((other / "bench_config.json").read_text())
+            if o.get("source_sha256") != meta.get("source_sha256") or o.get("modes") != meta.get("modes"):
+                raise SystemExit(f"{other} ran other code or other modes than {args.bench}; not merging")
             meta["seeds"] = sorted(set(meta["seeds"]) | set(o["seeds"]))
-            meta.setdefault("merged_from", []).append({"folder": str(other), "host": o.get("host"),
-                                                       "seeds": o.get("seeds"), "seats": o.get("seats")})
+            meta["seats"] = sorted(set(meta.get("seats") or []) | set(o.get("seats") or []))
+            meta.setdefault("merged_from", []).append({"folder": other.name, "host": o.get("host"),
+                                                       "git_head": o.get("git_head"), "seeds": o.get("seeds"),
+                                                       "seats": o.get("seats")})
         _write_json(args.bench / "bench_config.json", meta)
     s = report(args.bench)
     _print_summary(s)

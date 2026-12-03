@@ -8,7 +8,7 @@ the slow path's arrays.
   observations (the fast path must hand them to the slow path, errors included) and encoder copies (the fast copy
   shares memo caches). Positions recorded by tools/check_fast_paths.py record-encoder are replayed too when they
   exist (encoder built with the interface of POLYVISION_FAST_ENCODER_MODEL, default B0, when present;
-  POLYVISION_FAST_ENCODER_POSITIONS, default /Users/kevinlai/repos/polyAI/runs/positions/encoder, at most
+  POLYVISION_FAST_ENCODER_POSITIONS, default runs/positions/encoder in this checkout, at most
   POLYVISION_FAST_ENCODER_TEST_LIMIT of them, default 600).
 
     POLYVISION_RUN_JAVA_TESTS=1 .venv/bin/python -m unittest -v tools.tests.test_fast_encoder
@@ -26,10 +26,10 @@ from pol_env.Tribes.py import polybots_env as pe
 from pol_env.Tribes.py import polybots_fast_encoder as fe
 
 RUN_JAVA = os.environ.get("POLYVISION_RUN_JAVA_TESTS") == "1"
-POSITIONS = Path(os.environ.get("POLYVISION_FAST_ENCODER_POSITIONS",
-                                "/Users/kevinlai/repos/polyAI/runs/positions/encoder"))
+REPO_ROOT = Path(__file__).resolve().parents[2]
+POSITIONS = Path(os.environ.get("POLYVISION_FAST_ENCODER_POSITIONS", REPO_ROOT / "runs/positions/encoder"))
 MODEL = Path(os.environ.get("POLYVISION_FAST_ENCODER_MODEL",
-                            "/Users/kevinlai/repos/polyAI/runs/init/b0/model_checkpoint_6832896.cleanrl_model"))
+                            REPO_ROOT / "runs/init/b0/model_checkpoint_6832896.cleanrl_model"))
 LIMIT = int(os.environ.get("POLYVISION_FAST_ENCODER_TEST_LIMIT", "600"))
 
 
