@@ -53,6 +53,7 @@ def make_env(meta: dict, unit_status: bool, max_turns: int, privileged: bool):
 
     rules, horizon, max_legal = environment_settings(meta, "polytopia_2_15", 20)
     os.environ.pop("POLYVISION_UNIT_STATUS", None)  # start_tribes_wrapper sets it from the checkpoint
+    os.environ.pop("POLYVISION_POLYBOTS_EXTRA", None)
     encoder = pe.WrapperEncoder(pe.start_tribes_wrapper(rules=rules, max_turns=horizon, max_legal_actions=max_legal,
                                                         meta=meta))
     if bool(getattr(encoder.wrapper, "UNIT_STATUS", False)) != bool(unit_status):
@@ -67,6 +68,24 @@ def unit_status_slice(meta_on: dict):
 
     layout = observation_layout_for(meta_on)
     return layout.unit_status_start, layout.unit_status_end
+
+
+def new_ranges(meta_on: dict):
+    """The (start, end) ranges of the widened observation the source does not read (unit status, polybots extra)."""
+    from py_rl.cleanrl.cleanrl.init_from import observation_layout_for
+
+    lay = observation_layout_for(meta_on)
+    return [r for r in ((lay.unit_status_start, lay.unit_status_end), (lay.polybots_extra_start, lay.polybots_extra_end),
+                        (lay.polybots_extra_scalar_start, lay.polybots_extra_scalar_end)) if r[1] > r[0]]
+
+
+def drop_ranges(vec, ranges):
+    keep, at = [], 0
+    for a, b in ranges:
+        keep.append(vec[at:a])
+        at = b
+    keep.append(vec[at:])
+    return np.concatenate(keep)
 
 
 def decide(agent, obs, info, torch):
@@ -108,6 +127,7 @@ def parse_args(argv=None):
     p.add_argument("--seed", type=int, default=0, help="--policy sampled: the sampling seed")
     p.add_argument("--tol", type=float, default=1e-4, help="largest allowed |delta logit|")
     p.add_argument("--json-out", type=Path, default=None, help="also write the report here")
+    p.add_argument("--extra", action="store_true", help="also the extra polybots inputs (POLYVISION_POLYBOTS_EXTRA=1)")
     args = p.parse_args(argv)
     if args.seed_end < args.seed_start:
         p.error("--seed-end must be >= --seed-start")
@@ -143,7 +163,7 @@ def main(argv=None) -> int:
     if args.widened is not None:
         widened = str(args.widened.resolve())
         meta_on = read_checkpoint_metadata(widened)
-        expected = wc.widened_meta(meta_off)
+        expected = wc.widened_meta(meta_off, extra=args.extra)
         for k in ("phase1_environment_version", "observation_dim", "legal_action_feature_dim",
                   "legal_action_feature_version", "action_catalog_fingerprint", "action_space_n"):
             if str(meta_on.get(k)) != str(expected.get(k)):
@@ -156,7 +176,7 @@ def main(argv=None) -> int:
             critic_on.load_state_dict(saved)
         grown_by = widened
     else:
-        meta_on = wc.widened_meta(meta_off)
+        meta_on = wc.widened_meta(meta_off, extra=args.extra)
         agent_on, _ = wc.grow_policy(source, meta_on)
         critic_on = wc.grow_privileged_critic(source, meta_on)
         grown_by = "init_from in process"
@@ -168,6 +188,7 @@ def main(argv=None) -> int:
     pe.checkpoint_origin(meta_on, env_on.encoder.metadata(actor_mode=meta_on["actor_mode"],
                                                           max_legal_actions=int(meta_on["max_legal_actions"])))
     us0, us1 = unit_status_slice(meta_on)
+    ranges = new_ranges(meta_on)
     base_features = int(meta_off["legal_action_feature_dim"])
     rng = np.random.default_rng(args.seed)
     seeds = list(range(args.seed_start, args.seed_end + 1))
@@ -202,7 +223,7 @@ def main(argv=None) -> int:
             if not (np.array_equal(valid_off, valid_on) and np.array_equal(ids_off[valid_off], ids_on[valid_on])):
                 raise SystemExit(f"seed {seed} seat {seat} decision {n}: the legal actions differ")
             o_on = np.asarray(obs_on, dtype=np.float32)
-            if not np.array_equal(np.concatenate([o_on[:us0], o_on[us1:]]), np.asarray(obs_off, dtype=np.float32)):
+            if not np.array_equal(drop_ranges(o_on, ranges), np.asarray(obs_off, dtype=np.float32)):
                 raise SystemExit(f"seed {seed} seat {seat} decision {n}: the observations differ outside unit status")
             f_off = np.asarray(info_off["legal_action_features_padded"], np.float32)
             f_on = np.asarray(info_on["legal_action_features_padded"], np.float32).reshape(f_off.shape[0], -1)
@@ -211,7 +232,7 @@ def main(argv=None) -> int:
             extra = np.abs(f_on[valid_on, base_features:])
             max_status_feature = max(max_status_feature, float(extra.max()) if extra.size else 0.0)
             attack_decisions += int(extra.size > 0 and extra.max() > 0)
-            status_plane_nonzero += int(np.abs(o_on[us0:us1]).max() > 0)
+            status_plane_nonzero += int(max(np.abs(o_on[a:b]).max() for a, b in ranges) > 0)
             l_off, slot_ids, v_off = decide(agent_off, obs_off, info_off, torch)
             l_on, _, v_on = decide(agent_on, obs_on, info_on, torch)
             max_logit = max(max_logit, float(np.abs(l_off - l_on).max()))

@@ -2,6 +2,61 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Polybots_Extra_Inputs-117] - (2026-12-03)
+
+### Scope (combat on polybots-engine only, opt-in; Phase 1, Tribes and every existing checkpoint are untouched)
+- `POLYVISION_POLYBOTS_EXTRA=1`: the inputs B0 cannot see (audit: Kevin's `b0-missing-features-handoff.md`), computed
+  from the mover's own view by the new package `pol_env/Tribes/py/polybots_extra` (8 groups: units, cities,
+  territory, terrain, threat, memory, opponent, actions). Each group lists its planes, scalars and legal-action
+  features. The order of the groups and of the names is the layout, so new names may only be appended.
+- **Contract:** the environment version gains `+polybots_extra_v1` (after `+unit_status_v1`). The legal-action
+  feature version gains `+polybots_extra_features_v1`. Old checkpoints are refused by an extras env, and the reverse
+  holds too. Turning it on requires `POLYVISION_ENGINE=polybots`.
+- **Layout:** extra planes come after the unit-status planes, and extra scalars at the very end
+  (`ObservationLayout.polybots_extra*`, init_from's `_LAYOUT_BLOCKS`). Extra legal-action features come after the
+  unit-status ones.
+- **Warm start:** `ppo.py --init-from` B0 may add, in one step, `POLYVISION_UNIT_STATUS=1`, `POLYVISION_POLYBOTS_EXTRA=1`,
+  `POLYVISION_COMBAT_RULES_OFF=<list>` and `POLYVISION_COMBAT_EXTRA_ACTIONS=<list>` (growable). New inputs start at
+  zero weight, and the critic is kept, because these suffixes do not change the reward.
+
+### Changes
+- `environment_contract`: `POLYBOTS_EXTRA_*` constants, `resolve_polybots_extra`, `polybots_extra_of_version`,
+  `polybots_extra_sizes`, and `observation_layout(..., polybots_extra=)`.
+- `register_env.TribesGymWrapper`:
+  - `POLYBOTS_EXTRA`, the version suffix, and the feature names `pbx.<group>.<name>`;
+  - `_dict_to_array` copies the planes and scalars `polybots_env` put in `obs["_polybots_extra"]` (zeros when absent,
+    e.g. the wrapper's own Tribes reset that sizes the observation space);
+  - `_append_polybots_extra_features` fills the extra feature columns.
+- `polybots_env`:
+  - `attach_extra` computes the extras for the learner (one memory per game), for every `PolicySeat` (league
+    snapshots, evaluations; one memory per seat per game) and for the privileged critic's merged view (no memory:
+    memory features are zero);
+  - `checkpoint_interface` and `use_checkpoint_interface` know the new setting, and list settings may grow over a
+    checkpoint that had none;
+  - `load_snapshot` lets an older snapshot (B0) play in such a run: inputs it never had are dropped, the run's extra
+    action families are masked, and wrapper rules off don't matter.
+- `combat_selfplay.without_unit_status`: drops unit status and/or the extra inputs (a list of observation ranges).
+- `init_from._reward_version`: unit status, extra inputs, rules off and extra actions keep the critic.
+- `ppo.py`: legal-action feature dim includes the extras, and the growable settings are listed.
+- `tools/widen_checkpoint.py --extra` and `tools/check_widened_logits.py --extra`: the widened B0 is checked against
+  B0 on real games (logits, argmax, value, privileged critic).
+- `tools/diag_step0_extra_actions.py`: the policy mass per action type at step 0 of such a run (diagnostic).
+
+### Numbers (diagnostics, data seeds 30200+)
+- Sizes: 123 planes, 240 scalars and 110 legal-action features. With unit status, the observation grows from
+  6,695 to 22,423 and the features from 47 to 161. With the 7 extra action families, the catalog grows from 93,454
+  to 108,821.
+- Step 0: B0 grown by `--init-from` vs B0, 300 decisions against the argmax champion on seeds 30200+
+  (`check_widened_logits --extra`, inputs only): max |delta logit| 1.1e-5, 0 argmax differences, value 4.8e-7,
+  privileged critic 1.5e-5.
+- None of the seven extra action types was legal in 400 step-0 decisions against rush. Each needs a tech or 3 kills
+  first.
+- Cost: 1.8 ms per decision for all 8 groups (measured over 500 decisions). The learner's env step goes from about
+  18 ms to about 26 ms. League snapshots that do not read the extras (B0) skip computing them, and the privileged
+  critic's extras stay zero.
+- Tests: `tools/tests/test_polybots_extra_*.py` (8 groups, written and adversarially reviewed one by one) and
+  `test_polybots_extra_integration.py`.
+
 ## [Phase2-Unit_Status_Growth-115] - (2026-12-02)
 
 ### Scope (combat on polybots-engine only, opt-in; Phase 1, the Tribes default and every existing run are untouched)

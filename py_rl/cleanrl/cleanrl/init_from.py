@@ -60,8 +60,8 @@ _COMBAT_ONLY_FAMILIES = ("ATTACK", "RECOVER")
 # scorer shapes, and replaces only its per-id action embedding.
 ALLOWED_ARCH_CHANGES = {("spatial_resnet_local", "spatial_resnet_composed")}
 _LAYOUT_BLOCKS = ("terrain", "unit_types", "city_territory", "unit_home_city", "road", "buildings", "resource",
-                  "diplomacy_units", "fog_memory", "unit_status", "legacy_scalar", "economy_scalar", "tech_vector", "city_block",
-                  "diplomacy_scalar", "fog_scalar")
+                  "diplomacy_units", "fog_memory", "unit_status", "polybots_extra", "legacy_scalar", "economy_scalar",
+                  "tech_vector", "city_block", "diplomacy_scalar", "fog_scalar", "polybots_extra_scalar")
 _RULES_SUFFIX_RE = re.compile(r"\+rules_([a-z0-9_]+?)(?:_r\d+)?$")
 
 
@@ -77,11 +77,13 @@ def observation_layout_for(meta: dict):
 
     width = _int_or_none(meta.get("map_width")) or 11
     height = _int_or_none(meta.get("map_height")) or 11
-    from pol_env.Tribes.py.environment_contract import fog_memory_of_version, unit_status_of_version
+    from pol_env.Tribes.py.environment_contract import (
+        fog_memory_of_version, polybots_extra_of_version, unit_status_of_version,
+    )
 
     version = meta.get("phase1_environment_version")
     layout = observation_layout(width, height, rules_of_version(version), fog_memory_of_version(version),
-                                unit_status_of_version(version))
+                                unit_status_of_version(version), polybots_extra_of_version(version))
     dim = _int_or_none(meta.get("observation_dim"))
     if dim is not None and dim != layout.expected_obs_dim:
         raise InitFromError(f"--init-from: observation_dim={dim} does not match the "
@@ -191,8 +193,17 @@ def _strip_wrapper(key: str) -> str:
 def _reward_version(environment_version) -> str:
     """The environment version without the unit-status suffix: unit status adds inputs only (planes and features
     that start at zero weight), not a reward, so the value of a state is the same and "auto" keeps the critic."""
-    from pol_env.Tribes.py.environment_contract import UNIT_STATUS_VERSION_SUFFIX
-    return str(environment_version).replace(UNIT_STATUS_VERSION_SUFFIX, "")
+    import re
+
+    from pol_env.Tribes.py.environment_contract import (
+        COMBAT_EXTRA_ACTIONS_PREFIX, COMBAT_RULES_OFF_PREFIX, POLYBOTS_EXTRA_VERSION_SUFFIX, UNIT_STATUS_VERSION_SUFFIX,
+    )
+    # The extra polybots inputs (inputs only), the wrapper rules switched off and the extra action families (what is
+    # legal, not the reward) keep the critic too (CHANGELOG 117).
+    out = str(environment_version).replace(UNIT_STATUS_VERSION_SUFFIX, "").replace(POLYBOTS_EXTRA_VERSION_SUFFIX, "")
+    for prefix in (COMBAT_RULES_OFF_PREFIX, COMBAT_EXTRA_ACTIONS_PREFIX):
+        out = re.sub(re.escape(prefix) + r"[a-z0-9_\-]+", "", out)
+    return out
 
 
 def _resolve_reset(reset: str, source_version, target_version) -> List[str]:

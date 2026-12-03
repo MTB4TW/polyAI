@@ -203,8 +203,12 @@ class SnapshotOpponent:
         previous_extra = os.environ.get(COMBAT_EXTRA_ACTIONS_ENV_VAR)
         # The composed network builds its action-type table from the snapshot's own extra families.
         os.environ[COMBAT_EXTRA_ACTIONS_ENV_VAR] = ",".join(extra_actions_of_version(meta.get("phase1_environment_version"))) or "none"
-        if self.strip is not None:
-            os.environ["POLYVISION_UNIT_STATUS"] = "0"  # the network sizes itself from the snapshot's layout
+        previous_pbx = os.environ.get("POLYVISION_POLYBOTS_EXTRA")
+        if self.strip is not None:  # the network sizes itself from the snapshot's layout
+            from pol_env.Tribes.py.environment_contract import polybots_extra_of_version, unit_status_of_version
+            snap_version = meta.get("phase1_environment_version")
+            os.environ["POLYVISION_UNIT_STATUS"] = "1" if unit_status_of_version(snap_version) else "0"
+            os.environ["POLYVISION_POLYBOTS_EXTRA"] = "1" if polybots_extra_of_version(snap_version) else "0"
         try:
             self.agent = make_agent(adapter, network_arch=meta.get("network_arch", "mlp"), actor_mode=meta["actor_mode"],
                                     max_legal_actions=meta["max_legal_actions"],
@@ -216,10 +220,11 @@ class SnapshotOpponent:
             else:
                 os.environ[COMBAT_EXTRA_ACTIONS_ENV_VAR] = previous_extra
             if self.strip is not None:
-                if previous is None:
-                    os.environ.pop("POLYVISION_UNIT_STATUS", None)
-                else:
-                    os.environ["POLYVISION_UNIT_STATUS"] = previous
+                for key, old in (("POLYVISION_UNIT_STATUS", previous), ("POLYVISION_POLYBOTS_EXTRA", previous_pbx)):
+                    if old is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = old
         self.agent.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
         self.agent.eval()
         self._torch = torch
@@ -231,9 +236,15 @@ class SnapshotOpponent:
 
     def act(self, vec, ids, valid, feats) -> int:
         torch = self._torch
-        if self.strip is not None:  # an older snapshot: drop the unit-status planes and attack-outcome features
-            (start, end), base = self.strip
-            vec = np.concatenate([np.asarray(vec).reshape(-1)[:start], np.asarray(vec).reshape(-1)[end:]])
+        if self.strip is not None:  # an older snapshot: drop the inputs it never had (unit status, polybots extra)
+            ranges, base = self.strip
+            flat = np.asarray(vec).reshape(-1)
+            keep, at = [], 0
+            for start, end in ranges:
+                keep.append(flat[at:start])
+                at = end
+            keep.append(flat[at:])
+            vec = np.concatenate(keep)
             feats = np.asarray(feats)[:, :base]
         run_ids = np.asarray(ids)
         if self.id_map is not None:  # translate to this snapshot's catalog; families it never had are not offered
@@ -294,27 +305,48 @@ def fewer_extra_actions(wrapper, meta, env_meta):
 
 
 def without_unit_status(wrapper, meta, env_meta):
-    """For a snapshot trained without unit status in a run that has it: (env metadata as that snapshot expects it,
-    its observation space, ((start, end) of the unit-status block, base feature count)). None otherwise."""
+    """For a snapshot trained without unit status and/or without the extra polybots inputs (CHANGELOG 115, 117) in
+    a run that has them: (env metadata as that snapshot expects it, its observation space, (the (start, end) ranges
+    of the run's observation the snapshot does not read, the snapshot's legal-action feature count)). The run's
+    features are the snapshot's followed by the newer ones, so the snapshot reads the first columns. None if the
+    snapshot reads everything the run encodes."""
     from pol_env.Tribes.py.environment_contract import (
-        UNIT_STATUS_FEATURE_VERSION_SUFFIX, UNIT_STATUS_VERSION_SUFFIX, observation_layout, unit_status_of_version,
+        POLYBOTS_EXTRA_FEATURE_VERSION_SUFFIX, POLYBOTS_EXTRA_VERSION_SUFFIX, UNIT_STATUS_FEATURE_VERSION_SUFFIX,
+        UNIT_STATUS_VERSION_SUFFIX, observation_layout, polybots_extra_of_version, unit_status_of_version,
     )
-    if not getattr(wrapper, "UNIT_STATUS", False) or unit_status_of_version(meta.get("phase1_environment_version")):
+    version = meta.get("phase1_environment_version")
+    drop_status = bool(getattr(wrapper, "UNIT_STATUS", False)) and not unit_status_of_version(version)
+    drop_extra = bool(getattr(wrapper, "POLYBOTS_EXTRA", False)) and not polybots_extra_of_version(version)
+    if not drop_status and not drop_extra:
         return None
     import gymnasium as gym
 
     layout = observation_layout(int(meta.get("map_width", 11)), int(meta.get("map_height", 11)),
-                                getattr(wrapper, "RULES_VERSION", None), getattr(wrapper, "FOG_MEMORY", None), True)
-    width = layout.unit_status_end - layout.unit_status_start
-    base = len(type(wrapper).LEGAL_ACTION_FEATURE_NAMES)
+                                getattr(wrapper, "RULES_VERSION", None), getattr(wrapper, "FOG_MEMORY", None),
+                                bool(getattr(wrapper, "UNIT_STATUS", False)), bool(getattr(wrapper, "POLYBOTS_EXTRA", False)))
+    ranges = []
+    if drop_status:
+        ranges.append((layout.unit_status_start, layout.unit_status_end))
+    if drop_extra:
+        ranges += [(layout.polybots_extra_start, layout.polybots_extra_end),
+                   (layout.polybots_extra_scalar_start, layout.polybots_extra_scalar_end)]
+    ranges = [r for r in ranges if r[1] > r[0]]
+    base = int(meta.get("legal_action_feature_dim"))
     env_meta = dict(env_meta)
-    env_meta["phase1_environment_version"] = str(env_meta["phase1_environment_version"]).replace(UNIT_STATUS_VERSION_SUFFIX, "")
-    env_meta["observation_dim"] = int(env_meta["observation_dim"]) - width
+    version_out = str(env_meta["phase1_environment_version"])
+    feature_version = str(env_meta["legal_action_feature_version"])
+    if drop_status:
+        version_out = version_out.replace(UNIT_STATUS_VERSION_SUFFIX, "")
+        feature_version = feature_version.replace(UNIT_STATUS_FEATURE_VERSION_SUFFIX, "")
+    if drop_extra:
+        version_out = version_out.replace(POLYBOTS_EXTRA_VERSION_SUFFIX, "")
+        feature_version = feature_version.replace(POLYBOTS_EXTRA_FEATURE_VERSION_SUFFIX, "")
+    env_meta["phase1_environment_version"] = version_out
+    env_meta["observation_dim"] = int(env_meta["observation_dim"]) - sum(b - a for a, b in ranges)
     env_meta["legal_action_feature_dim"] = base
-    env_meta["legal_action_feature_version"] = str(env_meta["legal_action_feature_version"]).replace(
-        UNIT_STATUS_FEATURE_VERSION_SUFFIX, "")
+    env_meta["legal_action_feature_version"] = feature_version
     space = gym.spaces.Box(low=-np.inf, high=np.inf, shape=(int(env_meta["observation_dim"]),), dtype=np.float32)
-    return env_meta, space, ((layout.unit_status_start, layout.unit_status_end), base)
+    return env_meta, space, (tuple(ranges), base)
 
 
 def play_external_turn(wrapper, opponent: SnapshotOpponent, view: OpponentView, max_actions: int = 2000):

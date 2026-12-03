@@ -535,7 +535,10 @@ def _polybots_interface_from_init(args):
     whatever the environment says, as before."""
     if str(os.environ.get("POLYVISION_ENGINE", "") or "").strip().lower() != "polybots":
         return None
-    from pol_env.Tribes.py.environment_contract import UNIT_STATUS_ENV_VAR, read_checkpoint_metadata
+    from pol_env.Tribes.py.environment_contract import (
+        COMBAT_EXTRA_ACTIONS_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR, POLYBOTS_EXTRA_ENV_VAR, UNIT_STATUS_ENV_VAR,
+        read_checkpoint_metadata,
+    )
     from pol_env.Tribes.py.polybots_env import use_checkpoint_interface
 
     if getattr(args, "resume", None) and not args.init_from:  # both: refused below (exclusive)
@@ -545,7 +548,8 @@ def _polybots_interface_from_init(args):
         return None
     # POLYVISION_UNIT_STATUS=1 may be added to a checkpoint without it (CHANGELOG 115: zero-weight inputs).
     return use_checkpoint_interface(read_checkpoint_metadata(args.init_from), source="--init-from checkpoint",
-                                    growable=(UNIT_STATUS_ENV_VAR,))
+                                    growable=(UNIT_STATUS_ENV_VAR, POLYBOTS_EXTRA_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR,
+                                              COMBAT_EXTRA_ACTIONS_ENV_VAR))
 
 
 def _configure_polybots_engine(args):
@@ -1767,6 +1771,12 @@ if __name__ == "__main__":
         # POLYVISION_UNIT_STATUS=1 appends the attack-outcome features (environment_contract.UNIT_STATUS_ACTION_FEATURES).
         args.legal_action_feature_dim = int(TribesGymWrapper.ACTION_FEATURE_DIM) + len(UNIT_STATUS_ACTION_FEATURES)
         print(f"[UNIT_STATUS] legal-action features: {args.legal_action_feature_dim}")
+    from pol_env.Tribes.py.environment_contract import resolve_polybots_extra
+    if resolve_polybots_extra() and int(args.legal_action_feature_dim) <= int(TribesGymWrapper.ACTION_FEATURE_DIM) + 4:
+        # POLYVISION_POLYBOTS_EXTRA=1 appends its legal-action features after those (CHANGELOG 117).
+        from pol_env.Tribes.py import polybots_extra
+        args.legal_action_feature_dim = int(args.legal_action_feature_dim) + len(polybots_extra.legal_names())
+        print(f"[POLYBOTS_EXTRA] legal-action features: {args.legal_action_feature_dim}")
     if int(args.step_diagnostics_log_every) <= 0:
         raise RuntimeError("--step-diagnostics-log-every must be > 0.")
     os.environ.setdefault("POLYVISION_SOLO_NO_OPPONENT_MODE", "1")

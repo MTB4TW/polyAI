@@ -65,8 +65,9 @@ def _like(source_value, value):
     return str(value) if isinstance(source_value, str) else value
 
 
-def widened_meta(meta: dict) -> dict:
-    """The sidecar of the unit-status copy of a checkpoint with sidecar `meta` (without the provenance)."""
+def widened_meta(meta: dict, extra: bool = False) -> dict:
+    """The sidecar of the unit-status copy of a checkpoint with sidecar `meta` (without the provenance); with
+    `extra`, also the extra polybots inputs (POLYVISION_POLYBOTS_EXTRA=1, CHANGELOG 117)."""
     from pol_env.Tribes.py.environment_contract import (
         UNIT_STATUS_ACTION_FEATURES, UNIT_STATUS_FEATURE_VERSION_SUFFIX, unit_status_of_version,
     )
@@ -86,6 +87,19 @@ def widened_meta(meta: dict) -> dict:
     out["legal_action_feature_dim"] = _like(meta.get("legal_action_feature_dim"),
                                             int(meta["legal_action_feature_dim"]) + len(UNIT_STATUS_ACTION_FEATURES))
     out["legal_action_feature_version"] = str(meta["legal_action_feature_version"]) + UNIT_STATUS_FEATURE_VERSION_SUFFIX
+    if extra:
+        from pol_env.Tribes.py.environment_contract import (
+            POLYBOTS_EXTRA_FEATURE_VERSION_SUFFIX, POLYBOTS_EXTRA_VERSION_SUFFIX, UNIT_STATUS_VERSION_SUFFIX,
+            polybots_extra_sizes,
+        )
+        v = out["phase1_environment_version"]
+        out["phase1_environment_version"] = v.replace(UNIT_STATUS_VERSION_SUFFIX,
+                                                      UNIT_STATUS_VERSION_SUFFIX + POLYBOTS_EXTRA_VERSION_SUFFIX, 1)
+        layout = observation_layout_for({k: v for k, v in out.items() if k != "observation_dim"})
+        out["observation_dim"] = _like(meta.get("observation_dim"), layout.expected_obs_dim)
+        out["legal_action_feature_dim"] = _like(meta.get("legal_action_feature_dim"),
+                                                int(out["legal_action_feature_dim"]) + polybots_extra_sizes()[2])
+        out["legal_action_feature_version"] += POLYBOTS_EXTRA_FEATURE_VERSION_SUFFIX
     observation_layout_for(out)  # now consistent
     return out
 
@@ -222,7 +236,7 @@ def check_zero_growth(source_state: dict, grown_state: dict, source_meta: dict, 
     return {"same": same, "grown": grown}
 
 
-def widen(source: str, output: str, overwrite: bool = False) -> dict:
+def widen(source: str, output: str, overwrite: bool = False, extra: bool = False) -> dict:
     """Write the unit-status copy of checkpoint `source` to `output` (+ sidecar, + privileged critic); returns its
     sidecar."""
     import torch
@@ -238,7 +252,7 @@ def widen(source: str, output: str, overwrite: bool = False) -> dict:
     if not overwrite and any(os.path.exists(p) for p in targets):
         raise SystemExit(f"{output} (or its sidecar / critic) exists; pass --overwrite")
     source_state, source_meta = load_checkpoint(source)
-    meta = widened_meta(source_meta)
+    meta = widened_meta(source_meta, extra=extra)
     agent, report = grow_policy(source, meta)
     state = agent.state_dict()
     counts = check_zero_growth(source_state, state, source_meta, meta)
@@ -247,7 +261,7 @@ def widen(source: str, output: str, overwrite: bool = False) -> dict:
     if critic is not None:
         check_zero_growth(torch.load(critic_src, map_location="cpu"), critic.state_dict(), source_meta, meta)
     meta["widened_from"] = {
-        "tool": "tools/widen_checkpoint.py", "version": WIDEN_VERSION, "added": "unit_status",
+        "tool": "tools/widen_checkpoint.py", "version": WIDEN_VERSION, "added": "unit_status+polybots_extra" if extra else "unit_status",
         "path": source, "sha256": sha256_of(source),
         "privileged_critic_sha256": sha256_of(critic_src) if critic is not None else None,
         **{f"source_{k}": source_meta.get(k) for k in ("phase1_environment_version", "observation_dim",
@@ -269,6 +283,7 @@ def parse_args(argv=None):
     p.add_argument("source", help="X.cleanrl_model (its .action_interface.json beside it)")
     p.add_argument("--unit-status", action="store_true", required=True,
                    help="add POLYVISION_UNIT_STATUS=1's planes and attack-outcome features (the only target today)")
+    p.add_argument("--extra", action="store_true", help="also the extra polybots inputs (POLYVISION_POLYBOTS_EXTRA=1)")
     p.add_argument("--output", required=True, help="the widened X.cleanrl_model to write")
     p.add_argument("--overwrite", action="store_true")
     return p.parse_args(argv)
@@ -276,7 +291,7 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
-    meta = widen(args.source, args.output, overwrite=args.overwrite)
+    meta = widen(args.source, args.output, overwrite=args.overwrite, extra=args.extra)
     w = meta["widened_from"]
     print(f"[WIDEN] {w['path']} (sha256 {w['sha256'][:12]}...) -> {Path(args.output).resolve()}")
     print(f"[WIDEN] {w['source_phase1_environment_version']} -> {meta['phase1_environment_version']}")
