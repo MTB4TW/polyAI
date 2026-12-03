@@ -358,6 +358,49 @@ class TurnSearchSeat:
                 return math.inf if fork.winner() == me else -math.inf
         return self._score(fork)
 
+    def _next_turns_lockstep(self, forks, me):
+        """`_play_our_next_turn` for many forks at once: each step the policy runs once on every fork still in its
+        turn (SnapshotOpponent.act_batch), and the moves are played in one engine step. Same moves as one by one
+        (argmax), up to float rounding in the batched network."""
+        t0 = time.perf_counter()
+        live = [f for f in forks if not (self.max_turns is not None and f.turns_ended[me] >= self.max_turns)]
+        pending = {f.slot: None for f in live}  # the env's held-back village captures, as PolicySeat keeps them
+        for _ in range(ab.MAX_DECISIONS_PER_TURN):
+            pairs, need = [], []
+            for f in live:
+                turn = f.turn()
+                te = f.turns_ended[me]
+                if pending[f.slot] is not None:
+                    i = pe.deferred_capture_index(turn, te, pending[f.slot])
+                    if i is not None:
+                        pairs.append((f, i))
+                    continue  # (no capture left: the turn ends here)
+                tr = ab.translate(turn, te)
+                if not tr.legal:
+                    continue
+                enc = self.encoder.encode(tr.obs, tr.legal, te)
+                if not enc.valid.any():
+                    continue
+                need.append((f, turn, te, tr, enc))
+            if need:
+                gids = self.snap.act_batch([(e.vec, e.ids, e.valid, e.feats) for _, _, _, _, e in need])
+                for (f, turn, te, tr, enc), gid in zip(need, gids):
+                    index = int(tr.arena_index[int(enc.id_to_raw[int(gid)])])
+                    if pe.move_kind(turn, index) == "EndTurn":
+                        if enc.queued:
+                            pending[f.slot] = set(enc.queued)
+                            i = pe.deferred_capture_index(turn, te, pending[f.slot])
+                            if i is not None:
+                                pairs.append((f, i))
+                        continue
+                    pairs.append((f, index))
+            if not pairs:
+                break
+            self._step_forks(pairs)
+            live = [f for f, _ in pairs if f.playing() and f.mover() == me]
+        self.counts["two_ply"] = self.counts.get("two_ply", 0) + len(forks)
+        self.timing["two_ply"] = self.timing.get("two_ply", 0.0) + time.perf_counter() - t0
+
     def _play_our_next_turn(self, fork, me):
         """Two-ply scoring (rank 7): after the reply, the argmax policy plays our next turn up to its EndTurn (which
         is not played), so the critic scores where our follow-up leaves us rather than the position after the
@@ -715,8 +758,11 @@ class TurnSearchSeat:
                 self._step_forks(ending)
             replied = self._replies_lockstep([f for f in used if f.playing() and f.mover() != me], me)
             if self.two_ply:  # rank 7: our next turn by the argmax policy in each world, then the score
-                for f in used:
-                    if f.playing() and f.mover() == me:
+                nxt = [f for f in used if f.playing() and f.mover() == me]
+                if hasattr(self.snap, "act_batch") and not os.environ.get("POLYAI_TWOPLY_SEQUENTIAL"):
+                    self._next_turns_lockstep(nxt, me)
+                else:
+                    for f in nxt:
                         self._play_our_next_turn(f, me)
         else:
             replied = set()

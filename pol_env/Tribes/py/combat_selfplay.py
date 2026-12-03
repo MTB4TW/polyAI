@@ -231,6 +231,35 @@ class SnapshotOpponent:
     def reseed(self, seed: int):
         self.generator.manual_seed(int(seed) % (2**31 - 1))
 
+    def act_batch(self, items) -> list:
+        """Argmax `act` for many states at once (items: (vec, ids, valid, feats)); one network call. Used by the
+        turn search's two-ply follow-up turns."""
+        torch = self._torch
+        vecs, idss, valids, featss, runs = [], [], [], [], []
+        for vec, ids, valid, feats in items:
+            if self.strip is not None:
+                (start, end), base = self.strip
+                vec = np.concatenate([np.asarray(vec).reshape(-1)[:start], np.asarray(vec).reshape(-1)[end:]])
+                feats = np.asarray(feats)[:, :base]
+            run_ids = np.asarray(ids)
+            if self.id_map is not None:
+                ids, keep = self.id_map(run_ids)
+                valid = np.asarray(valid, dtype=bool) & keep
+            vecs.append(np.asarray(vec, dtype=np.float32).reshape(-1))
+            idss.append(np.asarray(ids))
+            valids.append(np.asarray(valid, dtype=bool))
+            featss.append(np.asarray(feats, dtype=np.float32))
+            runs.append(run_ids)
+        with torch.inference_mode():
+            dist = self.agent.get_action_distribution(
+                torch.as_tensor(np.stack(vecs)),
+                legal_global_ids=torch.as_tensor(np.stack(idss), dtype=torch.long),
+                legal_action_valid_mask=torch.as_tensor(np.stack(valids)),
+                legal_action_features=torch.as_tensor(np.stack(featss)),
+            )
+            slots = torch.argmax(dist.logits, dim=-1).tolist()
+        return [int(run[int(sl)]) for run, sl in zip(runs, slots)]
+
     def act(self, vec, ids, valid, feats) -> int:
         torch = self._torch
         if self.strip is not None:  # an older snapshot: drop the unit-status planes and attack-outcome features
