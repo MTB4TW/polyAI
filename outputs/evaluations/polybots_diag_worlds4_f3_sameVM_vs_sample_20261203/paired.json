@@ -1,0 +1,14 @@
+{
+  "baseline": "outputs/evaluations/polybots_diag_worlds4_f2_twoply_vs_sample_20261203",
+  "by_opponent": {
+    "champion_polybots:sample": {
+      "baseline_only_wins": 8,
+      "baseline_win_rate": 0.38,
+      "candidate_only_wins": 0,
+      "candidate_win_rate": 0.3,
+      "difference": -0.08,
+      "games": 100,
+      "standard_error": 0.027265992434429072
+    }
+  }
+}
