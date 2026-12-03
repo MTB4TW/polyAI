@@ -73,7 +73,8 @@ class TurnSearchSeat:
                  reply=False, max_turns=None, fog_critic=None, reply_model="exact", writer=None, worlds=0,
                  max_replans=8, world_agg="mean", world_oracle=(), terminal="fixed", terminal_values=(100.0, -30.0),
                  replay_missing="skip", keep_argmax="never", replan_on="all", research_candidates=0,
-                 spend_candidates=0, temperature=1.0, belief=None, phase_budget=None, deviation_candidates=0):
+                 spend_candidates=0, temperature=1.0, belief=None, phase_budget=None, deviation_candidates=0,
+                 two_ply=False):
         import torch
 
         self.snap, self.encoder, self.critic = snap, encoder, critic
@@ -116,6 +117,7 @@ class TurnSearchSeat:
         self.research_candidates, self.spend_candidates = int(research_candidates), int(spend_candidates)
         if self.research_candidates + self.spend_candidates >= self.k:
             raise ValueError("structured candidates must leave candidate 0 (the argmax) to the policy")
+        self.two_ply = bool(two_ply)  # rank 7: score after our own next turn (argmax policy), not after the reply
         self.temperature = float(temperature)  # for the sampled candidates (k > 0): more varied turns
         self.max_replans = int(max_replans)
         self.world_agg = parse_world_agg(world_agg)
@@ -350,7 +352,32 @@ class TurnSearchSeat:
         self.counts["replied"] += 1
         if fork.status == pe.STATUS_ENDED:
             return math.inf if fork.winner() == me else -math.inf
+        if self.two_ply:
+            self._play_our_next_turn(fork, me)
+            if fork.status == pe.STATUS_ENDED:
+                return math.inf if fork.winner() == me else -math.inf
         return self._score(fork)
+
+    def _play_our_next_turn(self, fork, me):
+        """Two-ply scoring (rank 7): after the reply, the argmax policy plays our next turn up to its EndTurn (which
+        is not played), so the critic scores where our follow-up leaves us rather than the position after the
+        reply."""
+        if not (fork.playing() and fork.mover() == me):
+            return
+        if self.max_turns is not None and fork.turns_ended[me] >= self.max_turns:
+            return
+        t0 = time.perf_counter()
+        seat = pe.PolicySeat(self.encoder.copy(), self._act(True))
+        for _ in range(ab.MAX_DECISIONS_PER_TURN):
+            if not fork.playing() or fork.mover() != me:
+                break
+            turn = fork.turn()
+            index = seat.move(turn, fork.turns_ended[me])
+            if fork.kind(index) == "EndTurn":
+                break
+            fork.play(index)
+        self.counts["two_ply"] = self.counts.get("two_ply", 0) + 1
+        self.timing["two_ply"] = self.timing.get("two_ply", 0.0) + time.perf_counter() - t0
 
     UNIT_KINDS = frozenset({"Move", "Attack", "Capture", "Recover", "HealOthers", "Disband", "Promote", "Upgrade",
                             "Explode", "Boost", "Disembark", "Swarm", "ExamineRuins", "FreezeArea", "BreakIce",
@@ -1181,6 +1208,8 @@ def main(argv=None):
                         "--worlds on the turns it covers)")
     p.add_argument("--deviation-candidates", type=int, default=0,
                    help="candidates 1..N: the argmax turn with the second-ranked choice at decision N-1")
+    p.add_argument("--two-ply", action="store_true",
+                   help="with --reply: after the reply, the argmax policy plays our next turn and the critic scores that")
     p.add_argument("--world-agg", default="mean",
                    help="with --worlds: mean, min, quantile:Q or meanstd:C over the worlds' scores")
     p.add_argument("--world-oracle", default="",
@@ -1221,7 +1250,7 @@ def main(argv=None):
                              spend_candidates=args.spend_candidates, temperature=args.temperature,
                              belief=_load_belief(args.belief) if args.belief else None,
                              phase_budget=parse_phase_budget(args.phase_budget),
-                             deviation_candidates=args.deviation_candidates)
+                             deviation_candidates=args.deviation_candidates, two_ply=args.two_ply)
     if args.no_lockstep:
         learner.lockstep = False
     seat = WorldDiagnostics(learner) if args.worlds else learner
@@ -1232,7 +1261,7 @@ def main(argv=None):
     out_dir = args.output_root / eval_id
     out_dir.mkdir(parents=True, exist_ok=False)
     config = {"schema_version": ev.SCHEMA_VERSION,
-              "label": search_label(args),
+              "label": search_label(args) + ("; two-ply scoring: after the reply our next turn is played by the argmax policy" if args.two_ply else ""),
               "engine": "polybots", "search": {"kind": "best_of_k_turns", "k": args.k,
                                                "score": ("fog critic" if args.fog_critic else "phi + privileged critic")
                                                + (" after the opponent's reply" if args.reply else ""),
@@ -1249,6 +1278,7 @@ def main(argv=None):
                                                "belief": str(args.belief) if args.belief else None,
                                                "phase_budget": args.phase_budget or None,
                                                "deviation_candidates": args.deviation_candidates,
+                                               "two_ply": args.two_ply,
                                                "world_oracle": args.world_oracle or None,
                                                "max_replans": args.max_replans if args.worlds else None,
                                                "oracle": (not args.worlds) or bool(args.world_oracle)},
