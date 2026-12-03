@@ -1,0 +1,14 @@
+{
+  "baseline": "outputs/evaluations/macro_B0_vs_B0",
+  "by_opponent": {
+    "snapshot:/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model": {
+      "baseline_only_wins": 12,
+      "baseline_win_rate": 0.63,
+      "candidate_only_wins": 12,
+      "candidate_win_rate": 0.63,
+      "difference": 0.0,
+      "games": 100,
+      "standard_error": 0.0492365963917331
+    }
+  }
+}
