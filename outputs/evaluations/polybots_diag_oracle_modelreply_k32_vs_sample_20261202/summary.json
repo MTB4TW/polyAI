@@ -1,0 +1,25 @@
+{
+  "by_opponent": {
+    "champion_polybots:sample": {
+      "games": 100,
+      "loss_rate": 0.16,
+      "mean_decisions": 353.56,
+      "mean_learner_turns": 15.85,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.51,
+      "win_rate": 0.33,
+      "win_rate_seat1": 0.34,
+      "win_rate_seat2": 0.32
+    }
+  },
+  "finished": "2026-12-02T11:48:04.507324+00:00",
+  "games": 100,
+  "label": "polybots diagnostic (not canonical); ORACLE search: forks the true state, critic sees all; replies by a generic argmax champion",
+  "schema_version": "polybots_eval_v1",
+  "timing_seconds": {
+    "replay": 216.4,
+    "reply": 1141.1,
+    "rollout": 2357.8,
+    "score": 146.4
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "by_opponent": {
+    "rush": {
+      "games": 100,
+      "loss_rate": 0.07,
+      "mean_decisions": 197.25,
+      "mean_learner_turns": 14.87,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.08,
+      "win_rate": 0.85,
+      "win_rate_seat1": 0.92,
+      "win_rate_seat2": 0.78
+    },
+    "snapshot:/private/tmp/claude-501/-Users-devin-repos-polyAI/6d63d41b-cb1f-42e3-b802-08315d1e116a/scratchpad/evalckpt/model_checkpoint_6832896.cleanrl_model": {
+      "games": 100,
+      "loss_rate": 0.3,
+      "mean_decisions": 255.53,
+      "mean_learner_turns": 14.97,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.28,
+      "win_rate": 0.42,
+      "win_rate_seat1": 0.44,
+      "win_rate_seat2": 0.4
+    }
+  },
+  "finished": "2026-12-02T20:39:23.833703+00:00",
+  "games": 200,
+  "label": "polybots diagnostic (not canonical)",
+  "schema_version": "polybots_eval_v1"
+}

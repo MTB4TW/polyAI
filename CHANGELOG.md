@@ -2,6 +2,80 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Fast_Paths-116] - (2026-12-03)
+
+### Scope (speed only; every output is bit-identical, so no contract version changes)
+- `tools/kevinz_bot/champion.py`: a fast inference path for the champion (views, encoding, trunk, heads), on by
+  default. `POLYVISION_FAST_CHAMPION=0` runs the original code. A per-shape runtime self-test keeps the original
+  trunk on a machine whose BLAS is not bit-identical; `champion.fast_stats()` reports the gates and that test.
+- `pol_env/Tribes/py/polybots_fast_encoder.py` (new), used by `WrapperEncoder.encode`, `array` and `copy`: a
+  vectorised encoder, on by default. `POLYVISION_FAST_ENCODER=0` runs the original code. Settings it does not
+  reproduce (debug info mode, strict coordinate asserts, equivalence checks) hand back to the original path.
+- `pol_env/Tribes/py/polybots_fast_policy.py` (new): `load_snapshot` wraps a snapshot's `get_action_distribution`
+  with a memo keyed on the exact input bytes (batch 1, inference mode only) that returns the network's own earlier
+  output. `POLYVISION_FAST_POLICY=0` turns it off; `POLYVISION_FAST_POLICY_VERIFY=1` reruns the network on every hit
+  and raises on any bit difference. The training league calls `load_snapshot(..., memo=False)`.
+- `WrapperEncoder.translate_encode` (used by `PolicySeat`): a memo of translate + encode per exact turn (BLAKE2b
+  digest of every turn field translate reads, plus the turn count), shared by an encoder and its copies, LRU of 256.
+  `POLYVISION_FAST_TURN_MEMO=0` turns it off. `PolybotsCombatEnv` (training) gives its opponent encoder no memo and
+  the league loads snapshots with `memo=False`, so training uses neither memo (it still uses the bit-exact fast
+  encoder and fast champion unless those are turned off).
+- APPROXIMATE, opt-in, default off: `pol_env/Tribes/py/polybots_trim_policy.py` (`POLYVISION_POLICY_TRIM=1`) runs a
+  composed spatial snapshot's action head on the valid slots only instead of all 512 padded slots. Not bit-exact
+  (last-bit differences in about a third of logits; no argmax change on 2,699 recorded positions), so judge it by
+  win rate. `tools/bench_search.py compare --fast-env POLYVISION_POLICY_TRIM=1` measures it against slow.
+- `POLYVISION_FAST_CHAMPION` is read once, at import; the other toggles are read on every call. The four toggles at 0
+  do not turn the trim off: `POLYVISION_POLICY_TRIM=1` trims on its own (`bench_search.py` sets it to 0 in both modes
+  unless `--fast-env` asks for it).
+- New tools: `tools/bench_search.py` (f3 slow vs fast: identical-games check and s/turn), `tools/check_fast_paths.py`
+  and `tools/check_fast_champion.py` (equivalence on recorded positions), `tools/bench_champion_hooks.py`.
+- Tests: `tools/tests/test_fast_champion.py`, `test_fast_encoder.py`, `test_fast_policy.py`, `test_trim_policy.py`,
+  `test_bench_search.py`.
+- The search files (`search_polybots.py`, `search_champion_candidates.py`, `world_sampler.py`) are not changed.
+- Results (diagnostics): 20/20 identical f3 games fast vs slow on data seeds 30000-30009 x 2 seats
+  (`outputs/evaluations/aws_bench_f3_seeds30000-30009`, champion and encoder paths: 1.27x s/turn), and 20/20 again
+  with both memos too (`aws_bench_f3memo_seeds30000-30009`: 1.30x), and 20/20 at the final code
+  (`aws_bench_f3x_seeds30000-30009`: 1.30x). With the opt-in trim: 1.43x on the same seeds
+  (`aws_bench_f3trim_seeds30000-30009`) and 1.42x on seeds 30010-30020 (`aws_bench_f3trim_seeds30010-30020`), every
+  game identical (42/42), which the trim does not guarantee. The section number
+  may need renumbering when merged next to other branches' entries.
+
+## [Phase2-World_Search-113] - (2026-12-02)
+
+### Scope (evaluation tool only; no environment, observation, action, reward, network or training change)
+- `tools/search_polybots.py --worlds N`: the turn search plays each candidate turn, and the reply model's turn, in N
+  worlds sampled from our own view instead of in forks of the true game, and averages the score over the worlds (a
+  game that ends in a world scores the outcome reward, 30 for a win and -10 for a loss). The search reaches the real
+  game only through `world_sampler.OwnView`, which raises on anything but our view, our legal moves, the public
+  settings, the turn counts and our own city incomes and progression row. A plan is played on the real game by move
+  descriptor. It is dropped and the turn planned again when our real view departs from the world's, or when the next
+  move is not legal (`--max-replans`, 8 per turn). Needs `--reply-model champion`; `--record` is refused.
+- New `tools/world_sampler.py`: the sampler (priors in its docstring) and `ViewMemory` (enemy units seen walking
+  into the clouds, our city rewards, our stars at the end of each turn).
+- New `tools/engine_patches/`: a patch for polybots-engine 0.2.0 that adds `Batch.export_state` and
+  `Batch.import_state` (the engine's own JSON checkpoint; a loaded `Batch.load` state plays only one seat). It is
+  built into a separate directory; the stock engine in `.venv` is unchanged, and everything else runs without it.
+- `WorldDiagnostics` (search_polybots.py) checks the worlds against the true state, for the record only. Its `diag_*`
+  counters land in `episodes.jsonl`.
+- Tests: `tools/tests/test_world_search.py`, skipped without the patched engine. They check that:
+  - OwnView refuses the hidden state;
+  - each world shows exactly our view and keeps playing;
+  - two true states with the same view give the same world;
+  - a world-mode game runs with the real game's other-seat view and true-state forks made to raise.
+
+### Later the same day (search mission; diagnostics)
+- `search_polybots.py --worlds`: lockstep forks with a batched champion reply, `--terminal critic`,
+  `--replay-missing stop`, `--keep-argmax majority`, `--replan-on decisions`, `--world-agg`, `--watch-moves`,
+  structured candidates (`--research-candidates`, `--spend-candidates`), `--temperature`, and the ORACLE ablation
+  `--world-oracle` (labelled ORACLE).
+- `--phase-budget` (K and worlds by turn, one batch per budget) and `--deviation-candidates` (the argmax turn with
+  the second-ranked choice at one decision).
+- `--two-ply` (rank 7): after the reply, the argmax policy plays our next turn in every fork or world, then the
+  critic scores. In world mode the follow-up turns run in lockstep with one batched policy call per step.
+- `pol_env/Tribes/py/combat_selfplay.py`: `SnapshotOpponent.temperature` (default 1.0), `.pick_rank` (default 0)
+  and `act_batch` (argmax only, used by `--two-ply`), so no change to existing play. Only the
+  search's sampled candidates set it. No observation, action or reward change, so no contract bump.
+
 ## [Phase2-Kevinz_Champion_On_Polybots-112] - (2026-12-01)
 
 ### Scope (combat only, opt-in; Phase 1, the Tribes default and every existing opponent are untouched)

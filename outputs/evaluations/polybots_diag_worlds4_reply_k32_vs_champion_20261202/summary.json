@@ -1,0 +1,62 @@
+{
+  "by_opponent": {
+    "champion_polybots": {
+      "games": 100,
+      "loss_rate": 0.74,
+      "mean_decisions": 306.28,
+      "mean_learner_turns": 14.56,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.13,
+      "win_rate": 0.13,
+      "win_rate_seat1": 0.16,
+      "win_rate_seat2": 0.1
+    }
+  },
+  "finished": "2026-12-02T20:03:32.120778+00:00",
+  "games": 100,
+  "label": "polybots diagnostic (not canonical); search on 4 sampled worlds per turn: the forks are worlds built from our own view (tools/world_sampler.py), never the true state, critic of our view, replies by a generic argmax champion",
+  "mean_seconds_per_game": 178.9,
+  "run_by": "Devin (Claude agent), Mac, 2026-12-02",
+  "schema_version": "polybots_eval_v1",
+  "search_counts": {
+    "chose_sampled": 2336,
+    "diag_capital_exact": 3609,
+    "diag_capital_guesses": 5560,
+    "diag_capital_near": 3609,
+    "diag_guess": 11572,
+    "diag_guess_near": 4772,
+    "diag_hidden_near": 4944,
+    "diag_hidden_true": 13508,
+    "diag_plans": 3063,
+    "diag_star_error": 41272,
+    "diag_star_worlds": 12252,
+    "lost_in_reply": 323,
+    "plan_reveals": 0,
+    "plans": 3210,
+    "replans_missing": 167,
+    "replans_view": 1592,
+    "replay_steps": 0,
+    "replied": 402464,
+    "reply_checked": 0,
+    "reply_hidden_unit_moves": 2585,
+    "reply_matched": 0,
+    "reply_unit_moves": 19972,
+    "revealed_tiles": 0,
+    "searched_moves": 20857,
+    "turns": 1469,
+    "unplanned_moves": 77,
+    "won_in_search": 462,
+    "world_hidden_units": 12732,
+    "world_move_mismatch": 870,
+    "world_refused": 0,
+    "world_replay_skipped": 31950,
+    "world_view_mismatch": 0
+  },
+  "timing_note": "6 processes in parallel on Devin's Mac (10 cores), so mean_seconds_per_game is under contention; one process alone took ~57 s per game on seed 1 (81 s and 33 s). In this run 'rollout' also includes the 'reply' and 'score' time (fixed after the run).",
+  "timing_seconds": {
+    "replay": 702.8,
+    "reply": 12568.3,
+    "rollout": 16993.3,
+    "score": 844.3
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "by_opponent": {
+    "champion_polybots": {
+      "games": 100,
+      "loss_rate": 0.63,
+      "mean_decisions": 293.24,
+      "mean_learner_turns": 14.32,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.14,
+      "win_rate": 0.23,
+      "win_rate_seat1": 0.24,
+      "win_rate_seat2": 0.22
+    },
+    "rush": {
+      "games": 100,
+      "loss_rate": 0.01,
+      "mean_decisions": 116.55,
+      "mean_learner_turns": 9.66,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.0,
+      "win_rate": 0.99,
+      "win_rate_seat1": 0.98,
+      "win_rate_seat2": 1.0
+    }
+  },
+  "finished": "2026-12-02T03:18:40.717422+00:00",
+  "games": 200,
+  "label": "polybots diagnostic (not canonical); ORACLE search: forks the true state, critic sees all",
+  "schema_version": "polybots_eval_v1",
+  "timing_seconds": {
+    "replay": 154.2,
+    "rollout": 856.1,
+    "score": 61.1
+  }
+}

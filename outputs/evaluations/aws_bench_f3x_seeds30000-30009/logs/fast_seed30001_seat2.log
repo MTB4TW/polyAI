@@ -1,0 +1,30 @@
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] interface from the checkpoint: POLYVISION_UNIT_STATUS=0, POLYVISION_COMBAT_RULES_OFF=(none), POLYVISION_COMBAT_EXTRA_ACTIONS=(none)
+[1/1] champion_polybots seed 30001 seat 2: loss (182.9s) {"champion_polybots": {"games": 1, "win_rate": 0.0, "loss_rate": 1.0, "timeout_rate": 0.0, "stopped_rate": 0.0, "mean_decisions": 346.0, "mean_learner_turns": 17.0, "win_rate_seat2": 0.0}}
+{
+  "schema_version": "polybots_eval_v1",
+  "label": "polybots diagnostic (not canonical); search on 4 sampled worlds per turn: the forks are worlds built from our own view (tools/world_sampler.py), never the true state, critic of our view, replies by a generic argmax champion, terminal=critic, replay_missing=stop, replan_on=decisions; score: the champion's value of our view (mix, range (-1.0, 1.0) -> loss..win); two-ply scoring: after the reply our next turn is played by the argmax policy",
+  "by_opponent": {
+    "champion_polybots": {
+      "games": 1,
+      "win_rate": 0.0,
+      "loss_rate": 1.0,
+      "timeout_rate": 0.0,
+      "stopped_rate": 0.0,
+      "mean_decisions": 346.0,
+      "mean_learner_turns": 17.0,
+      "win_rate_seat2": 0.0
+    }
+  },
+  "games": 1,
+  "timing_seconds": {
+    "replay": 15.8,
+    "rollout": 89.7,
+    "score": 8.8,
+    "reply": 64.6,
+    "two_ply": 66.1
+  },
+  "finished": "2026-12-03T12:38:13.797156+00:00"
+}
+wrote /home/ubuntu/polyAI/outputs/evaluations/aws_bench_f3x_s30001_seat2/raw/fast/seed30001_seat2
+worker fast seed 30001 seat 2: loss, 346 moves, 17 learner turns, 181.6 s searching

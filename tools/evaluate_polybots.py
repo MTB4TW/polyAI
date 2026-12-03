@@ -83,7 +83,7 @@ def schedule(opponents, seeds, seats=(1, 2), map_preset=1, learner_tribe=pe.TRIB
 
 
 def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, mode: int = pe.MODE_MIGHT,
-              action_limit: int = 3000, max_decisions_per_turn: int = 200) -> dict:
+              action_limit: int = 3000, max_decisions_per_turn: int = 200, trace: bool = False) -> dict:
     """Play one scheduled game. `learner` is a PolicySeat; `opponent` a PolicySeat or a function (turn) -> index.
     Each side plays at most `max_turns` turns (as in training); the game stops when the mover has played them."""
     started = time.perf_counter()
@@ -96,6 +96,8 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
             seat_policy.reset()
     this_turn = 0
     last_state = None
+    turn_trace, traced_turn = [], -1
+    spend, turn_counts, start_stars = [], {}, None
     while game.playing():
         mover = game.mover()
         if game.turns_ended[mover] >= max_turns:
@@ -103,6 +105,9 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
         turn = game.turn()
         if mover == g.seat:
             last_state = pe.combat_state_from_views(turn, game.other_turn(), game.kills)
+            if trace and game.turns_ended[mover] != traced_turn:  # start of each learner turn (diagnostic only)
+                traced_turn = game.turns_ended[mover]
+                turn_trace.append(_trace_entry(traced_turn, turn, last_state, g.seat))
         if this_turn >= max_decisions_per_turn:
             index = pe.end_turn_index(turn)
         elif hasattr(learner if mover == g.seat else opponent, "move_game"):  # their bot (tools/kevinz_bot)
@@ -114,6 +119,14 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
         else:
             index = opponent(turn)
         kind = game.play(index)
+        if trace and mover == g.seat:  # what we did with our stars this turn (diagnostic only)
+            if start_stars is None:
+                start_stars = _stars(turn)
+            turn_counts[kind] = turn_counts.get(kind, 0) + 1
+            if kind == "EndTurn":
+                spend.append([int(game.turns_ended[mover]) - 1, start_stars, _stars(turn)] +
+                             [turn_counts.get(k, 0) for k in SPEND_KINDS])
+                turn_counts, start_stars = {}, None
         this_turn = 0 if kind == "EndTurn" else this_turn + 1
     status = game.status
     if status == pe.STATUS_ENDED:
@@ -132,6 +145,9 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
            "enemy_cities": int(last_state["tribes"]["1"]["cities"]) if last_state else None,
            "stop_reason": game.reason()[:200] if outcome == "stopped" else "",
            "duration_seconds": round(time.perf_counter() - started, 3)}
+    if trace:
+        row["trace"] = turn_trace
+        row["spend"] = spend
     b = game.batch
     if hasattr(b, "capitals_held"):  # their engine: the true end state (not just the learner's view)
         held = b.capitals_held()
@@ -151,6 +167,31 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
         for k in learner.counts:
             learner.counts[k] = 0
     return row
+
+
+TRACE_FIELDS = ["turn", "own_cities", "enemy_cities", "kills_ours", "kills_theirs", "explored", "own_units",
+                "enemy_units", "own_score", "enemy_score"]
+
+
+SPEND_FIELDS = ["turn", "stars_start", "stars_unspent", "train", "research", "build", "capture", "city_reward",
+                "upgrade", "move", "attack"]
+SPEND_KINDS = ["Train", "Research", "Build", "Capture", "CityReward", "Upgrade", "Move", "Attack"]
+
+
+def _stars(turn) -> int:
+    return int(turn.scalars[list(turn.names["scalar_fields"]).index("stars")])
+
+
+def _trace_entry(turn_index, turn, state, seat) -> list:
+    """One `--trace` entry at the start of a learner turn: true counts for both sides (from both views) and the
+    learner's explored tiles. Read only for loss analysis; never shown to either policy."""
+    names = list(turn.names["tile_planes"])
+    explored = int((np.asarray(turn.tiles)[names.index("explored")] == 1).sum())
+    units = state["units"]
+    own_units = sum(1 for u in units if int(u.get("tribe", u.get("owner", -1))) == 0)
+    t = state["tribes"]
+    return [int(turn_index), t["0"]["cities"], t["1"]["cities"], t["0"]["kills"], t["1"]["kills"], explored,
+            own_units, len(units) - own_units, int(t["0"]["score"]), int(t["1"]["score"])]
 
 
 def summarize(rows) -> dict:
@@ -210,7 +251,9 @@ def make_opponent(spec: str, encoder, game_seed: int, sampled: bool = False):
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--model-path", type=Path, default=None, help="X.cleanrl_model (its sidecar beside it)")
-    p.add_argument("--learner", default=None, help="instead of --model-path, with --engine kevinz: kevinz:BOT[+search]")
+    p.add_argument("--learner", default=None,
+                   help="instead of --model-path: kevinz:BOT[+search] (--engine kevinz) or champion_polybots[:sample] "
+                        "(the ported champion as the learner, any --learner-tribe, polybots engine)")
     p.add_argument("--opponents", nargs="+", default=["rush", "heuristic"],
                    help="rush | heuristic | random | snapshot:PATH | champion_polybots[:sample] | "
                         "kevinz:BOT[+search] (--engine kevinz) "
@@ -221,7 +264,11 @@ def parse_args(argv=None):
     p.add_argument("--max-turns", type=int, default=None,
                    help="each side's turn limit (default: the checkpoint's training horizon, 20; kevinz learner: 30)")
     p.add_argument("--max-rounds", type=int, default=200, help="--engine kevinz: their engine's own round cap")
-    p.add_argument("--seeds", type=int, default=100, help="map seeds 1..N")
+    p.add_argument("--seeds", type=int, default=100, help="number of map seeds (first-seed .. first-seed + N - 1)")
+    p.add_argument("--first-seed", type=int, default=1, help="first map seed (held-out final set: 20000-29999, "
+                   "evaluator only)")
+    p.add_argument("--trace", action="store_true", help="add a per-learner-turn trace to each episode row "
+                   "(cities, kills, explored tiles, units, score; diagnostic)")
     p.add_argument("--seats", type=int, nargs="+", default=[1, 2], choices=[1, 2])
     p.add_argument("--learner-tribe", choices=sorted(LEARNER_TRIBES), default="bardur",
                    help="the tribe our checkpoint plays (polybots engine only; their engine is Bardur only)")
@@ -238,8 +285,11 @@ def parse_args(argv=None):
     args = p.parse_args(argv)
     if (args.model_path is None) == (args.learner is None):
         p.error("give exactly one of --model-path and --learner")
-    if args.learner is not None and (args.engine != "kevinz" or not args.learner.startswith("kevinz:")):
-        p.error("--learner takes kevinz:BOT and needs --engine kevinz")
+    if args.learner is not None and pe.is_champion_spec(args.learner):
+        if args.engine != "polybots":
+            p.error("--learner champion_polybots plays on --engine polybots")
+    elif args.learner is not None and (args.engine != "kevinz" or not args.learner.startswith("kevinz:")):
+        p.error("--learner takes kevinz:BOT (with --engine kevinz) or champion_polybots[:sample]")
     if any(o.startswith("kevinz:") for o in args.opponents) and args.engine != "kevinz":
         p.error("kevinz:BOT opponents need --engine kevinz")
     if any(pe.is_champion_spec(o) for o in args.opponents) and args.engine != "polybots":
@@ -262,6 +312,9 @@ def main(argv=None):
     rules_path = None if kevinz else (os.environ.get(pe.RULES_ENV_VAR) or None)  # None: engine_fast's own rules
     model = args.model_path.resolve() if args.model_path else None
     meta = read_checkpoint_metadata(str(model)) if model else None
+    snapshots = [o.split(":", 1)[1] for o in args.opponents if o.startswith("snapshot:")]
+    if meta is None and snapshots:  # a champion learner: the snapshot opponents' encoder follows their checkpoint
+        meta = read_checkpoint_metadata(str(Path(snapshots[0]).resolve()))
     rules, max_turns, max_legal = environment_settings(meta, "polytopia_2_15", 20) if meta else (None, 30, None)
     horizon = max_turns  # the encoder's turn horizon is part of the checkpoint's contract; the game limit is not
     if args.max_turns is not None:
@@ -270,7 +323,7 @@ def main(argv=None):
     os.environ.update({"POLYVISION_PHASE": "2", "POLYVISION_COMBAT_MODE": "1", "POLYVISION_FOG_MEMORY": "0"})
     ef = pe.import_engine()
     id_changes = pe.use_rule_ids(rules_path) if args.ids == "rules" and not kevinz else {}
-    needs_encoder = model is not None or any(o.startswith("snapshot:") for o in args.opponents)
+    needs_encoder = model is not None or bool(snapshots)
     encoder = (pe.WrapperEncoder(pe.start_tribes_wrapper(rules=rules, max_turns=horizon, max_legal_actions=max_legal,
                                                            meta=meta))
                if needs_encoder else None)
@@ -280,6 +333,9 @@ def main(argv=None):
         learner = pe.PolicySeat(encoder.copy(), learner_snap.act)
         origin = pe.checkpoint_origin(meta, encoder.metadata(actor_mode=meta["actor_mode"],
                                                             max_legal_actions=meta["max_legal_actions"]))
+    elif pe.is_champion_spec(args.learner):  # the ported champion plays our seat, as --learner-tribe
+        learner_snap, origin = None, "kevinz_champion_polybots"
+        learner = pe.make_kevinz_seat(args.learner, ef, args.size)
     else:
         learner_snap, origin = None, "kevinz"
         learner = make_kevinz_seat(args.learner, args.size, args.max_rounds)
@@ -288,7 +344,8 @@ def main(argv=None):
         p.error("--engine kevinz plays Bardur only (--learner-tribe bardur)")
     tribes = (dict(learner_tribe=4, opponent_tribes=(4,)) if kevinz  # their engine: Bardur only
               else dict(learner_tribe=LEARNER_TRIBES[args.learner_tribe]))
-    games = schedule(args.opponents, range(1, args.seeds + 1), tuple(args.seats), args.map, **tribes)
+    games = schedule(args.opponents, range(args.first_seed, args.first_seed + args.seeds), tuple(args.seats), args.map,
+                     **tribes)
     stem = model.stem if model else args.learner.replace(":", "_").replace("+", "_")
     eval_id = args.eval_id or f"{args.engine}_{stem}_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     out_dir = args.output_root / eval_id
@@ -300,7 +357,7 @@ def main(argv=None):
               "environment_version": encoder.metadata()["phase1_environment_version"] if encoder else None,
               "engine_rules_version": ef.RULES if kevinz else pe.ENGINE_RULES_VERSION,
               "adapter_version": pe.ab.ADAPTER_VERSION,
-              "opponents": args.opponents, "seeds": [1, args.seeds], "seats": args.seats, "map": args.map,
+              "opponents": args.opponents, "seeds": [args.first_seed, args.first_seed + args.seeds - 1], "trace": args.trace, "seats": args.seats, "map": args.map,
               "policy": args.policy, "seed": args.seed, "max_turns": max_turns, "encoder_horizon": horizon, "ids": args.ids,
               "id_changes_from_rule_data": id_changes, "interface": pe.checkpoint_interface(meta) if meta else {}, "removed_training_settings": removed,
               "started": datetime.now(timezone.utc).isoformat()}
@@ -323,7 +380,7 @@ def main(argv=None):
                 opp = make_opponent(g.opponent, encoder, g.seed)
             if learner_snap is not None:
                 learner_snap.reseed(args.seed * 1_000_003 + g.index)
-            row = play_game(game, g, learner, opp, max_turns)
+            row = play_game(game, g, learner, opp, max_turns, trace=args.trace)
             rows.append(row)
             fh.write(json.dumps(row, sort_keys=True) + "\n")
             fh.flush()

@@ -1,0 +1,406 @@
+{
+ "all_identical": true,
+ "by_mode": {
+  "fast": {
+   "fast_champion_gate_failures": 0,
+   "fast_champion_on": [
+    "True"
+   ],
+   "fast_champion_trunk_selftest": [
+    "11x11=True"
+   ],
+   "fast_encoder_handbacks": 0,
+   "fast_encoder_on": [
+    "True"
+   ],
+   "fast_policy_memo_calls": 150216,
+   "fast_policy_memo_hits": 62103,
+   "fast_policy_on": [
+    "True"
+   ],
+   "fast_turn_memo_calls": 150904,
+   "fast_turn_memo_hits": 60067,
+   "games": 20,
+   "outcomes": {
+    "loss": 15,
+    "timeout": 2,
+    "win": 3
+   },
+   "policy_trim_on": [
+    "False"
+   ],
+   "process_seconds_per_game": {
+    "max": 819.695,
+    "mean": 146.7004,
+    "median": 91.2895,
+    "n": 20,
+    "p90": 271.5104,
+    "p99": 742.6441,
+    "total": 2934.008
+   },
+   "search_seconds_per_turn": {
+    "max": 138.9634,
+    "mean": 9.6456,
+    "median": 6.1052,
+    "n": 298,
+    "p90": 17.5664,
+    "p99": 112.19,
+    "total": 2874.375
+   },
+   "search_seconds_per_turn_excluding_first": {
+    "max": 138.9634,
+    "mean": 10.2531,
+    "median": 6.3814,
+    "n": 278,
+    "p90": 18.1858,
+    "p99": 113.3949,
+    "total": 2850.364
+   },
+   "startup_seconds": {
+    "max": 1.682,
+    "mean": 0.2563,
+    "median": 0.1055,
+    "n": 20,
+    "p90": 0.2753,
+    "p99": 1.6803,
+    "total": 5.127
+   },
+   "wall_seconds_per_turn": {
+    "max": 138.9761,
+    "mean": 9.6488,
+    "median": 6.108,
+    "n": 298,
+    "p90": 17.5725,
+    "p99": 112.202,
+    "total": 2875.331
+   }
+  },
+  "slow": {
+   "fast_champion_gate_failures": 0,
+   "fast_champion_on": [
+    "False"
+   ],
+   "fast_champion_trunk_selftest": [],
+   "fast_encoder_handbacks": 0,
+   "fast_encoder_on": [
+    "False"
+   ],
+   "fast_policy_memo_calls": 0,
+   "fast_policy_memo_hits": 0,
+   "fast_policy_on": [
+    "False"
+   ],
+   "fast_turn_memo_calls": 0,
+   "fast_turn_memo_hits": 0,
+   "games": 20,
+   "outcomes": {
+    "loss": 15,
+    "timeout": 2,
+    "win": 3
+   },
+   "policy_trim_on": [
+    "False"
+   ],
+   "process_seconds_per_game": {
+    "max": 1101.625,
+    "mean": 209.569,
+    "median": 156.7475,
+    "n": 20,
+    "p90": 332.3605,
+    "p99": 991.562,
+    "total": 4191.379
+   },
+   "search_seconds_per_turn": {
+    "max": 191.1869,
+    "mean": 13.8712,
+    "median": 9.2554,
+    "n": 298,
+    "p90": 24.3499,
+    "p99": 164.3585,
+    "total": 4133.626
+   },
+   "search_seconds_per_turn_excluding_first": {
+    "max": 191.1869,
+    "mean": 14.7533,
+    "median": 9.8972,
+    "n": 278,
+    "p90": 25.939,
+    "p99": 165.8262,
+    "total": 4101.421
+   },
+   "startup_seconds": {
+    "max": 1.688,
+    "mean": 0.2559,
+    "median": 0.108,
+    "n": 20,
+    "p90": 0.2796,
+    "p99": 1.6865,
+    "total": 5.119
+   },
+   "wall_seconds_per_turn": {
+    "max": 191.1997,
+    "mean": 13.8742,
+    "median": 9.2572,
+    "n": 298,
+    "p90": 24.3542,
+    "p99": 164.3729,
+    "total": 4134.506
+   }
+  }
+ },
+ "config": {
+  "cpus": 8,
+  "extra_flags": [],
+  "f3_flags": [
+   "--learner-tribe",
+   "oumaji",
+   "--map",
+   "1",
+   "--k",
+   "32",
+   "--worlds",
+   "4",
+   "--reply",
+   "--reply-model",
+   "champion",
+   "--terminal",
+   "critic",
+   "--replay-missing",
+   "stop",
+   "--replan-on",
+   "decisions",
+   "--champion-value",
+   "mix",
+   "--two-ply",
+   "--opponents",
+   "champion_polybots"
+  ],
+  "fog_critic": "/home/azureuser/polyAI/fog_critic_oumaji_s1.pt",
+  "git_dirty_files": [
+   "?? fog_critic_oumaji_s1.pt",
+   "?? fog_critic_oumaji_s1.pt.json",
+   "?? pol_env/Tribes/out"
+  ],
+  "git_head": "cb645fbc69c5b07207b61b0d767f1ec58921dd04",
+  "host": "polyai-imit",
+  "label": "DIAGNOSTIC (not canonical, CLAUDE.md rule 2): f3 search speed, POLYVISION_FAST_CHAMPION / POLYVISION_FAST_ENCODER / POLYVISION_FAST_POLICY / POLYVISION_FAST_TURN_MEMO off vs on, on data seeds; not a win-rate result",
+  "model_path": "/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model",
+  "modes": {
+   "fast": {
+    "POLYVISION_FAST_CHAMPION": "1",
+    "POLYVISION_FAST_ENCODER": "1",
+    "POLYVISION_FAST_POLICY": "1",
+    "POLYVISION_FAST_TURN_MEMO": "1",
+    "POLYVISION_POLICY_TRIM": "0"
+   },
+   "slow": {
+    "POLYVISION_FAST_CHAMPION": "0",
+    "POLYVISION_FAST_ENCODER": "0",
+    "POLYVISION_FAST_POLICY": "0",
+    "POLYVISION_FAST_TURN_MEMO": "0",
+    "POLYVISION_POLICY_TRIM": "0"
+   }
+  },
+  "omp_num_threads": "1",
+  "platform": "linux",
+  "processes": 4,
+  "python": "/home/azureuser/imit-fast2/.venv/bin/python",
+  "search": "tools/search_champion_candidates.py (f3)",
+  "seats": [
+   1,
+   2
+  ],
+  "seeds": [
+   30021,
+   30022,
+   30023,
+   30024,
+   30025,
+   30026,
+   30027,
+   30028,
+   30029,
+   30030
+  ],
+  "smoke_turns": 0,
+  "source_sha256": {
+   "pol_env/Tribes/py/polybots_env.py": "3af986c2408b448f",
+   "pol_env/Tribes/py/polybots_fast_encoder.py": "b0f705dd24f3c971",
+   "pol_env/Tribes/py/polybots_fast_policy.py": "2092fa5456f62b1f",
+   "pol_env/Tribes/py/polybots_trim_policy.py": "3e97ff3a87ad4956",
+   "tools/kevinz_bot/champion.py": "53bfd0988818cd7a",
+   "tools/search_champion_candidates.py": "8672ff94e8bb331e",
+   "tools/search_polybots.py": "825ef3697a13b929",
+   "tools/world_sampler.py": "b8488bb60979fee2"
+  },
+  "started": "2026-12-03T18:00:53.187934+00:00"
+ },
+ "failed_jobs": [],
+ "games": [
+  {
+   "identical": true,
+   "moves": 409,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30021
+  },
+  {
+   "identical": true,
+   "moves": 559,
+   "outcome": "timeout",
+   "seat": 2,
+   "seed": 30021
+  },
+  {
+   "identical": true,
+   "moves": 163,
+   "outcome": "win",
+   "seat": 1,
+   "seed": 30022
+  },
+  {
+   "identical": true,
+   "moves": 245,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30022
+  },
+  {
+   "identical": true,
+   "moves": 200,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30023
+  },
+  {
+   "identical": true,
+   "moves": 357,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30023
+  },
+  {
+   "identical": true,
+   "moves": 453,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30024
+  },
+  {
+   "identical": true,
+   "moves": 114,
+   "outcome": "win",
+   "seat": 2,
+   "seed": 30024
+  },
+  {
+   "identical": true,
+   "moves": 461,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30025
+  },
+  {
+   "identical": true,
+   "moves": 189,
+   "outcome": "win",
+   "seat": 2,
+   "seed": 30025
+  },
+  {
+   "identical": true,
+   "moves": 217,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30026
+  },
+  {
+   "identical": true,
+   "moves": 534,
+   "outcome": "timeout",
+   "seat": 2,
+   "seed": 30026
+  },
+  {
+   "identical": true,
+   "moves": 337,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30027
+  },
+  {
+   "identical": true,
+   "moves": 534,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30027
+  },
+  {
+   "identical": true,
+   "moves": 257,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30028
+  },
+  {
+   "identical": true,
+   "moves": 280,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30028
+  },
+  {
+   "identical": true,
+   "moves": 228,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30029
+  },
+  {
+   "identical": true,
+   "moves": 254,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30029
+  },
+  {
+   "identical": true,
+   "moves": 340,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30030
+  },
+  {
+   "identical": true,
+   "moves": 375,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30030
+  }
+ ],
+ "identical_games": {
+  "compared": 20,
+  "divergent": [],
+  "identical": 20,
+  "missing": [],
+  "with_row_differences": []
+ },
+ "label": "DIAGNOSTIC (not canonical, CLAUDE.md rule 2): f3 search speed, POLYVISION_FAST_CHAMPION / POLYVISION_FAST_ENCODER / POLYVISION_FAST_POLICY / POLYVISION_FAST_TURN_MEMO off vs on, on data seeds; not a win-rate result",
+ "paired_turn_speedup": {
+  "max": 6.7389,
+  "mean": 1.6747,
+  "median": 1.5021,
+  "n": 298,
+  "p90": 2.3373,
+  "p99": 3.8092,
+  "total": 499.053
+ },
+ "speedup_slow_over_fast_search_seconds_per_turn": {
+  "mean": 1.4381,
+  "median": 1.516,
+  "p90": 1.3862,
+  "p99": 1.465,
+  "total": 1.4381
+ },
+ "written": "2026-12-03T18:31:47.450041+00:00"
+}
