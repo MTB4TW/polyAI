@@ -2,6 +2,24 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-B0_Unit_Status-118] - (2026-12-03)
+
+### Scope (a new checkpoint interface for an existing network; no environment, reward or trainer code change)
+- `tools/mission_rl/widen_unit_status.py`: widens a combat checkpoint without unit status (B0) into one with
+  `POLYVISION_UNIT_STATUS=1` (B0-US). Its version gains the existing `+unit_status_v1` suffix at the place the wrapper
+  puts it (before the engine marker and rules suffix), the feature version gains `+attack_outcome_v1`, the observation
+  grows from 6695 to 7300 (five planes) and the legal-action features from 47 to 51. Weights are copied with
+  `init_from.apply_init_from(reset="none")`: the ResNet stem's new input channels and the feature encoder's new
+  columns start at zero, so B0-US computes B0's logits (self-check on random inputs: max difference 0). Needed
+  because `ppo.py --init-from` pins a polybots run to the init checkpoint's interface.
+- Checked on the polybots path (polybots diagnostic, not canonical): `tools/arena_bot.translate` already supplies
+  currentHP, maxHP, veteran, moved/attacked and the attack outcome, and the fast encoder covers unit status.
+  `tools/mission_rl/unit_status_probe.py` on the real engine (3000 steps): planes equal the translated units in
+  26,378 unit cells; 568 attacks taken, predicted kills 568/568, damage 308/308, retaliation 257/257 and
+  attacker-dies 308/308 equal what the engine did. B0-US and B0 played identical games (traces included) on data
+  seeds 30001-30010, both seats, vs `champion_polybots` (20/20).
+- Old checkpoints are unaffected; B0-US is refused by environments without unit status (version suffix).
+
 ## [Phase2-Fast_Paths-116] - (2026-12-03)
 
 ### Scope (speed only; every output is bit-identical, so no contract version changes)
