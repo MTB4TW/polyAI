@@ -2,6 +2,27 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Fast_Paths-116] - (2026-12-03)
+
+### Scope (speed only; every output is bit-identical, so no contract version changes)
+- `tools/kevinz_bot/champion.py`: a fast inference path for the champion (views, encoding, trunk, heads), on by
+  default. `POLYVISION_FAST_CHAMPION=0` runs the original code. A per-shape runtime self-test keeps the original
+  trunk on a machine whose BLAS is not bit-identical; `champion.fast_stats()` reports the gates and that test.
+- `pol_env/Tribes/py/polybots_fast_encoder.py` (new), used by `WrapperEncoder.encode`, `array` and `copy`: a
+  vectorised encoder, on by default. `POLYVISION_FAST_ENCODER=0` runs the original code. Settings it does not
+  reproduce (debug info mode, strict coordinate asserts, equivalence checks) hand back to the original path.
+- `pol_env/Tribes/py/polybots_fast_policy.py` (new): `load_snapshot` wraps a snapshot's `get_action_distribution`
+  with a memo keyed on the exact input bytes (batch 1, inference mode only) that returns the network's own earlier
+  output. `POLYVISION_FAST_POLICY=0` turns it off; `POLYVISION_FAST_POLICY_VERIFY=1` reruns the network on every hit
+  and raises on any bit difference. The training league calls `load_snapshot(..., memo=False)`.
+- New tools: `tools/bench_search.py` (f3 slow vs fast: identical-games check and s/turn), `tools/check_fast_paths.py`
+  and `tools/check_fast_champion.py` (equivalence on recorded positions), `tools/bench_champion_hooks.py`.
+- Tests: `tools/tests/test_fast_champion.py`, `test_fast_encoder.py`, `test_fast_policy.py`, `test_bench_search.py`.
+- The search files (`search_polybots.py`, `search_champion_candidates.py`, `world_sampler.py`) are not changed.
+- Results (diagnostics): 20/20 identical f3 games fast vs slow on data seeds 30000-30009 x 2 seats
+  (`outputs/evaluations/aws_bench_f3_seeds30000-30009`, champion and encoder paths: 1.27x s/turn). The section number
+  may need renumbering when merged next to other branches' entries.
+
 ## [Phase2-World_Search-113] - (2026-12-02)
 
 ### Scope (evaluation tool only; no environment, observation, action, reward, network or training change)
