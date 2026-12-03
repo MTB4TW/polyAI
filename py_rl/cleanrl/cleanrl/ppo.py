@@ -173,6 +173,9 @@ class Args:
     """Phase 1 kickstarting teacher (training only): 'lookahead_visible' = fog-respecting one-step lookahead"""
     teacher_coef: float = 1.0
     """initial weight of the teacher cross-entropy term (used only with --teacher)"""
+    policy_trainable: Optional[str] = None
+    """'unit_status_heads': train only the policy's action head (action_feature_encoder, action_scorer) and the
+    ResNet stem's unit-status input channels; every other policy weight gets zero gradient (critics train as usual)"""
     teacher_decay_frac: float = 0.5
     """linearly decay --teacher-coef to 0 over this fraction of training (0 = constant)"""
     teacher_disable_after_decay: bool = True
@@ -525,6 +528,36 @@ POLYBOTS_ENV_ID = "PolybotsCombat-v0"
 
 def _gym_make_id(env_id):
     return f"pol_env.Tribes.py.polybots_env:{POLYBOTS_ENV_ID}" if env_id == POLYBOTS_ENV_ID else env_id
+
+
+def _mask_policy_gradients(agent, spec: str):
+    """--policy-trainable: gradient hooks zero the gradient of every policy weight outside the trainable set (Adam
+    then never moves them: zero gradient from the start keeps both moments at zero). Hooks, not requires_grad, so
+    the critic warm-up's freeze/unfreeze cannot undo it."""
+    if spec != "unit_status_heads":
+        raise SystemExit(f"--policy-trainable {spec!r}: expected 'unit_status_heads'")
+    from pol_env.Tribes.py.environment_contract import observation_layout
+
+    layout = observation_layout(11, 11)
+    if layout.unit_status_end <= layout.unit_status_start:
+        raise SystemExit("--policy-trainable unit_status_heads needs POLYVISION_UNIT_STATUS=1")
+    n_tiles = layout.n_tiles
+    first, last = layout.unit_status_start // n_tiles, layout.unit_status_end // n_tiles
+    trainable_prefixes = ("action_feature_encoder.", "action_scorer.")
+    kept, frozen = [], 0
+    for name, param in agent.named_parameters():
+        key = name[len("policy."):] if name.startswith("policy.") else name
+        if key.startswith(trainable_prefixes):
+            kept.append(key)
+        elif key == "spatial_backbone.stem.0.weight":
+            mask = torch.zeros_like(param)
+            mask[:, first:last] = 1.0
+            param.register_hook(lambda g, m=mask: g * m)
+            kept.append(f"{key}[:, {first}:{last}]")
+        else:
+            param.register_hook(lambda g: torch.zeros_like(g))
+            frozen += param.numel()
+    print(f"[POLICY_TRAINABLE] {spec}: trainable {kept}; {frozen} policy weights frozen")
 
 
 def _polybots_interface_from_init(args):
@@ -1978,6 +2011,8 @@ if __name__ == "__main__":
             privileged_critic_loaded = load_privileged_critic_for_init(privileged_critic, args.init_from, map_location=device)
     trainable_params = list(agent.parameters()) + (list(privileged_critic.parameters()) if privileged_critic is not None else [])
     optimizer = optim.Adam(trainable_params, lr=args.learning_rate, eps=1e-5)
+    if args.policy_trainable:
+        _mask_policy_gradients(agent, args.policy_trainable)
     # --critic-warmup-steps: everything except the critic head stays frozen during the warm-up.
     non_critic_params = [p for n, p in agent.named_parameters() if not ("." + n).count(".critic.")]
     if privileged_critic is not None:

@@ -19,6 +19,13 @@ All notable changes to this project are documented in this file.
   attacker-dies 308/308 equal what the engine did. B0-US and B0 played identical games (traces included) on data
   seeds 30001-30010, both seats, vs `champion_polybots` (20/20).
 - Old checkpoints are unaffected; B0-US is refused by environments without unit status (version suffix).
+- `ppo.py --policy-trainable unit_status_heads` (training only, opt-in): gradient hooks zero every policy weight's
+  gradient except the action head (`action_feature_encoder`, `action_scorer`) and the stem's unit-status input
+  channels; critics train as usual. Hooks rather than requires_grad, so the critic warm-up cannot undo it.
+- `tools/search_polybots.py --record DIR --record-unit-status CKPT` (data only): every move played on the real game
+  is encoded from our own view with CKPT's interface (e.g. B0-US) by a second wrapper and written as a distillation
+  shard without the privileged observation; allowed with `--worlds` (plain `--record` still is not). The search
+  itself is unchanged.
 
 ## [Phase2-Fast_Paths-116] - (2026-12-03)
 

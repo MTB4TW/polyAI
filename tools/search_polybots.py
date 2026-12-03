@@ -89,8 +89,8 @@ class TurnSearchSeat:
 
             if reply and reply_model != "champion":
                 raise ValueError("--worlds needs --reply-model champion (the exact model reads the opponent's memory)")
-            if writer is not None:
-                raise ValueError("--record reads the true state; it is not available with --worlds")
+            if writer is not None and not getattr(writer, "real_only", False):
+                raise ValueError("--record reads the true state; with --worlds use --record-unit-status")
             self.sampler = ws.WorldSampler(ef, size, rules_path, belief=belief)
             self.memory = ws.ViewMemory()
             self.win_value = float(reward_weights.get("win", 30.0))
@@ -206,6 +206,12 @@ class TurnSearchSeat:
     # --- the real game ---------------------------------------------------------------------------------------
 
     def move_game(self, game) -> int:
+        index = self._move_game(game)
+        if self.writer is not None and getattr(self.writer, "real_only", False):
+            self.writer.add_real(game, index)  # our own view and legal moves only
+        return index
+
+    def _move_game(self, game) -> int:
         self.just_planned = False
         if self.worlds:
             from tools.world_sampler import OwnView
@@ -1065,12 +1071,40 @@ class SearchDataWriter:
     """The search's chosen moves as tools/kevinz_distill shards (one-hot teacher over our legal slots, the outcome,
     and the privileged observation), so tools/kevinz_distill/train.py can fit the policy to the search."""
 
-    def __init__(self, out: Path, meta: dict, worker: int = 0, limit: int = 4000):
+    def __init__(self, out: Path, meta: dict, worker: int = 0, limit: int = 4000, real_encoder=None):
         self.out, self.meta, self.worker, self.limit = Path(out), meta, int(worker), int(limit)
         self.index, self.game_rows, self.rows = 0, [], []
         self.games = 0
+        # --record-unit-status: every move played on the real game is encoded from our own view by `real_encoder`
+        # (another interface than the search's proposer, e.g. B0-US's), without the privileged observation, so
+        # it works with --worlds. The search's own records (`add`) are then ignored.
+        self.real_encoder = real_encoder
+        self.real_only = real_encoder is not None
+        self.real_skipped = 0
+
+    def add_real(self, game, index: int):
+        me = game.mover()
+        te = int(game.turns_ended[me])
+        tr = ab.translate(game.turn(), te)
+        enc = self.real_encoder.encode(tr.obs, tr.legal, te)
+        raws = {r for r, a in enumerate(tr.arena_index) if int(a) == int(index)}
+        gid = next((int(g) for g, r in enc.id_to_raw.items() if r in raws), None)
+        slots = np.flatnonzero(enc.valid)
+        hit = np.flatnonzero(enc.ids[slots] == gid) if gid is not None else []
+        if not len(hit):
+            self.real_skipped += 1  # a move the policy is not offered (e.g. a deferred village capture)
+            return
+        teacher = np.zeros(len(slots), np.float32)
+        teacher[int(hit[0])] = 1.0
+        b = game.batch
+        self.game_rows.append({"obs": enc.vec, "seat": me, "turn": te,
+                               "round": int(b.turn_number()) if hasattr(b, "turn_number") else te,
+                               "ids": enc.ids[slots], "feats": enc.feats[slots], "teacher": teacher,
+                               "chosen": int(hit[0])})
 
     def add(self, game, encoder, record):
+        if self.real_only:
+            return
         vec, ids, valid, feats, gid = record
         slots = np.flatnonzero(valid)
         hit = np.flatnonzero(ids[slots] == gid)
@@ -1103,7 +1137,7 @@ class SearchDataWriter:
             return
         rows, n = self.rows, len(self.rows)
         counts = np.array([len(r["ids"]) for r in rows], np.int64)
-        data = {"obs": np.stack([r["obs"] for r in rows]), "priv": np.stack([r["priv"] for r in rows]),
+        data = {"obs": np.stack([r["obs"] for r in rows]),
                 "value": np.zeros(n, np.float32), "unexpressed": np.zeros(n, np.float32),
                 "outcome": np.asarray([r["outcome"] for r in rows], np.int8),
                 "seat": np.asarray([r["seat"] for r in rows], np.int8), "role": np.zeros(n, np.int8),
@@ -1116,6 +1150,8 @@ class SearchDataWriter:
                 "feats": np.concatenate([r["feats"] for r in rows]).astype(np.float32),
                 "teacher": np.concatenate([r["teacher"] for r in rows]).astype(np.float32),
                 "meta": np.array(json.dumps(self.meta, default=str))}
+        if all("priv" in r for r in rows):
+            data["priv"] = np.stack([r["priv"] for r in rows])
         self.out.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(self.out / f"w{self.worker:03d}_s{self.index:04d}.npz", **data)
         self.index += 1
@@ -1435,6 +1471,10 @@ def main(argv=None):
     p.add_argument("--record", type=Path, default=None,
                    help="write the search's chosen moves here as tools/kevinz_distill shards (for imitation)")
     p.add_argument("--worker", type=int, default=0, help="shard prefix and game ids with --record")
+    p.add_argument("--record-unit-status", type=Path, default=None,
+                   help="with --record: a checkpoint with unit status (e.g. B0-US) whose interface encodes every "
+                        "move played on the real game, from our own view (no privileged observation; works with "
+                        "--worlds)")
     p.add_argument("--first-seed", type=int, default=1, help="engine seeds first-seed .. first-seed + seeds - 1")
     p.add_argument("--fog-critic", type=Path, default=None,
                    help="score with this critic of our own view (tools/fog_critic.py) instead of phi + the privileged "
@@ -1523,7 +1563,19 @@ def main(argv=None):
     snap = pe.load_snapshot(str(model), encoder)
     critic = load_critic(model, int(np.prod(encoder.observation_space.shape)))
     weights = pe.load_combat_reward_weights()
-    writer = SearchDataWriter(args.record, meta, args.worker) if args.record else None
+    real_encoder, record_meta = None, meta
+    if args.record and args.record_unit_status:
+        # A second wrapper with the recording checkpoint's interface; the environment is restored afterwards so
+        # the search's own encoders keep the proposer's interface.
+        record_meta = read_checkpoint_metadata(str(args.record_unit_status.resolve()))
+        saved = dict(os.environ)
+        real_encoder = pe.WrapperEncoder(pe.start_tribes_wrapper(rules=rules, max_turns=horizon,
+                                                                 max_legal_actions=max_legal, meta=record_meta))
+        os.environ.clear()
+        os.environ.update(saved)
+        if int(np.prod(real_encoder.observation_space.shape)) != int(record_meta["observation_dim"]):
+            raise SystemExit("--record-unit-status: the recording encoder does not match the checkpoint")
+    writer = SearchDataWriter(args.record, record_meta, args.worker, real_encoder=real_encoder) if args.record else None
     learner = TurnSearchSeat(snap, encoder, critic, weights, horizon, ef, 11, rules_path, args.k,
                              check_replay=not args.no_check_replay, reply=args.reply, max_turns=max_turns,
                              fog_critic=load_fog_critic(args.fog_critic, int(np.prod(encoder.observation_space.shape)))
