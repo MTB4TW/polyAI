@@ -1,0 +1,461 @@
+{
+  "checkpoint_environment_version": "combat_v5_scaled_scalars_horizon_20+polybots_r124_v1+rules_polytopia_2_15_r2",
+  "encoder_horizon": 20,
+  "engine": "polybots",
+  "label": "polybots diagnostic (not canonical); search on 4 sampled worlds per turn: the forks are worlds built from our own view (tools/world_sampler.py), never the true state, critic of our view, replies by a generic argmax champion, terminal=critic, replay_missing=stop, replan_on=decisions; score: the champion's value of our view (mix, range (-1.0, 1.0) -> loss..win); two-ply scoring: after the reply our next turn is played by the argmax policy",
+  "learner_tribe": "oumaji",
+  "map": 1,
+  "max_turns": 20,
+  "model_path": "/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model",
+  "opponents": [
+    "champion_polybots"
+  ],
+  "policy": "argmax",
+  "record": null,
+  "removed_training_settings": [],
+  "schema_version": "polybots_eval_v1",
+  "search": {
+    "belief": null,
+    "cap_fallback": "plan",
+    "deviation_candidates": 0,
+    "extra_cycles": 0,
+    "fog_critic": "/home/azureuser/polyAI/fog_critic_oumaji_s1.pt",
+    "halving": null,
+    "k": 32,
+    "keep_argmax": "never",
+    "kind": "best_of_k_turns",
+    "lockstep": true,
+    "loss_value": -30.0,
+    "max_replans": 8,
+    "oracle": false,
+    "phase_budget": null,
+    "replan_on": "decisions",
+    "replay_missing": "stop",
+    "reply": true,
+    "reply_model": "champion",
+    "research_candidates": 0,
+    "score": "fog critic after the opponent's reply",
+    "spend_candidates": 0,
+    "temperature": 1.0,
+    "terminal": "critic",
+    "turn_deadline": null,
+    "two_ply": true,
+    "watch_moves": false,
+    "win_value": 100.0,
+    "world_agg": "mean",
+    "world_oracle": null,
+    "worlds": 4
+  },
+  "seats": [
+    1,
+    2
+  ],
+  "seed": 42,
+  "seeds": [
+    1,
+    100
+  ],
+  "started": "2026-12-03T18:02:08.510622+00:00",
+  "workers": [
+    {
+      "folder": "h0_f3base_dev_s1",
+      "seeds": [
+        1,
+        2
+      ],
+      "started": "2026-12-03T18:02:08.510622+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s11",
+      "seeds": [
+        11,
+        12
+      ],
+      "started": "2026-12-03T18:02:08.426241+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s13",
+      "seeds": [
+        13,
+        14
+      ],
+      "started": "2026-12-03T18:02:08.532561+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s15",
+      "seeds": [
+        15,
+        16
+      ],
+      "started": "2026-12-03T18:12:09.372741+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s17",
+      "seeds": [
+        17,
+        18
+      ],
+      "started": "2026-12-03T18:12:32.230149+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s19",
+      "seeds": [
+        19,
+        20
+      ],
+      "started": "2026-12-03T18:12:48.229384+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s21",
+      "seeds": [
+        21,
+        22
+      ],
+      "started": "2026-12-03T18:13:05.799453+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s23",
+      "seeds": [
+        23,
+        24
+      ],
+      "started": "2026-12-03T18:14:37.871434+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s25",
+      "seeds": [
+        25,
+        26
+      ],
+      "started": "2026-12-03T18:14:57.528533+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s27",
+      "seeds": [
+        27,
+        28
+      ],
+      "started": "2026-12-03T18:16:29.656160+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s29",
+      "seeds": [
+        29,
+        30
+      ],
+      "started": "2026-12-03T18:18:09.858777+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s3",
+      "seeds": [
+        3,
+        4
+      ],
+      "started": "2026-12-03T18:02:08.019304+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s31",
+      "seeds": [
+        31,
+        32
+      ],
+      "started": "2026-12-03T18:21:04.386896+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s33",
+      "seeds": [
+        33,
+        34
+      ],
+      "started": "2026-12-03T18:21:59.763380+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s35",
+      "seeds": [
+        35,
+        36
+      ],
+      "started": "2026-12-03T18:24:08.601496+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s37",
+      "seeds": [
+        37,
+        38
+      ],
+      "started": "2026-12-03T18:27:15.813934+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s39",
+      "seeds": [
+        39,
+        40
+      ],
+      "started": "2026-12-03T18:27:32.088297+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s41",
+      "seeds": [
+        41,
+        42
+      ],
+      "started": "2026-12-03T18:28:33.952737+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s43",
+      "seeds": [
+        43,
+        44
+      ],
+      "started": "2026-12-03T18:30:03.448299+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s45",
+      "seeds": [
+        45,
+        46
+      ],
+      "started": "2026-12-03T18:30:48.564229+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s47",
+      "seeds": [
+        47,
+        48
+      ],
+      "started": "2026-12-03T18:31:37.650612+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s49",
+      "seeds": [
+        49,
+        50
+      ],
+      "started": "2026-12-03T18:32:51.110406+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s5",
+      "seeds": [
+        5,
+        6
+      ],
+      "started": "2026-12-03T18:02:08.517045+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s51",
+      "seeds": [
+        51,
+        52
+      ],
+      "started": "2026-12-03T18:02:46.559137+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s53",
+      "seeds": [
+        53,
+        54
+      ],
+      "started": "2026-12-03T18:02:46.559239+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s55",
+      "seeds": [
+        55,
+        56
+      ],
+      "started": "2026-12-03T18:02:46.559152+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s57",
+      "seeds": [
+        57,
+        58
+      ],
+      "started": "2026-12-03T18:02:46.557782+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s59",
+      "seeds": [
+        59,
+        60
+      ],
+      "started": "2026-12-03T18:02:46.559166+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s61",
+      "seeds": [
+        61,
+        62
+      ],
+      "started": "2026-12-03T18:02:46.559101+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s63",
+      "seeds": [
+        63,
+        64
+      ],
+      "started": "2026-12-03T18:02:46.559250+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s65",
+      "seeds": [
+        65,
+        66
+      ],
+      "started": "2026-12-03T18:08:27.374042+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s67",
+      "seeds": [
+        67,
+        68
+      ],
+      "started": "2026-12-03T18:10:16.654965+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s69",
+      "seeds": [
+        69,
+        70
+      ],
+      "started": "2026-12-03T18:11:27.170926+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s7",
+      "seeds": [
+        7,
+        8
+      ],
+      "started": "2026-12-03T18:02:08.472770+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s71",
+      "seeds": [
+        71,
+        72
+      ],
+      "started": "2026-12-03T18:11:37.819016+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s73",
+      "seeds": [
+        73,
+        74
+      ],
+      "started": "2026-12-03T18:12:07.885373+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s75",
+      "seeds": [
+        75,
+        76
+      ],
+      "started": "2026-12-03T18:14:14.952018+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s77",
+      "seeds": [
+        77,
+        78
+      ],
+      "started": "2026-12-03T18:16:09.659417+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s79",
+      "seeds": [
+        79,
+        80
+      ],
+      "started": "2026-12-03T18:17:28.613848+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s81",
+      "seeds": [
+        81,
+        82
+      ],
+      "started": "2026-12-03T18:19:16.683641+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s83",
+      "seeds": [
+        83,
+        84
+      ],
+      "started": "2026-12-03T18:19:51.322815+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s85",
+      "seeds": [
+        85,
+        86
+      ],
+      "started": "2026-12-03T18:24:09.541191+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s87",
+      "seeds": [
+        87,
+        88
+      ],
+      "started": "2026-12-03T18:25:31.562455+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s89",
+      "seeds": [
+        89,
+        90
+      ],
+      "started": "2026-12-03T18:26:18.373989+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s9",
+      "seeds": [
+        9,
+        10
+      ],
+      "started": "2026-12-03T18:02:08.385263+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s91",
+      "seeds": [
+        91,
+        92
+      ],
+      "started": "2026-12-03T18:26:24.953951+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s93",
+      "seeds": [
+        93,
+        94
+      ],
+      "started": "2026-12-03T18:27:04.369593+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s95",
+      "seeds": [
+        95,
+        96
+      ],
+      "started": "2026-12-03T18:29:17.250892+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s97",
+      "seeds": [
+        97,
+        98
+      ],
+      "started": "2026-12-03T18:30:28.345338+00:00"
+    },
+    {
+      "folder": "h0_f3base_dev_s99",
+      "seeds": [
+        99,
+        100
+      ],
+      "started": "2026-12-03T18:32:24.261888+00:00"
+    }
+  ]
+}
