@@ -1,0 +1,30 @@
+[
+  {
+    "baseline": "outputs/evaluations/polybots_diag_worlds4_f2_twoply_vs_champion_20261203",
+    "by_opponent": {
+      "champion_polybots": {
+        "baseline_only_wins": 8,
+        "baseline_win_rate": 0.29,
+        "candidate_only_wins": 4,
+        "candidate_win_rate": 0.25,
+        "difference": -0.04,
+        "games": 100,
+        "standard_error": 0.034582648770150555
+      }
+    }
+  },
+  {
+    "baseline": "outputs/evaluations/polybots_diag_worlds4_f3_halving83_vs_champion_20261203",
+    "by_opponent": {
+      "champion_polybots": {
+        "baseline_only_wins": 18,
+        "baseline_win_rate": 0.3,
+        "candidate_only_wins": 13,
+        "candidate_win_rate": 0.25,
+        "difference": -0.05,
+        "games": 100,
+        "standard_error": 0.055732042902271274
+      }
+    }
+  }
+]
