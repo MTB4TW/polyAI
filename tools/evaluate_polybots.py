@@ -96,7 +96,7 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
             seat_policy.reset()
     this_turn = 0
     last_state = None
-    turn_trace, traced_turn = [], -1
+    turn_trace, traced_turn, attacks = [], -1, []
     spend, turn_counts, start_stars = [], {}, None
     while game.playing():
         mover = game.mover()
@@ -118,6 +118,10 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
             index = opponent.move(turn, game.turns_ended[mover])
         else:
             index = opponent(turn)
+        if trace and mover == g.seat:  # legal attacks with the engine's outcomes, and what was played (diagnostic)
+            entry = attack_trace_entry(game.turns_ended[mover], this_turn, turn, index)
+            if entry is not None:
+                attacks.append(entry)
         kind = game.play(index)
         if trace and mover == g.seat:  # what we did with our stars this turn (diagnostic only)
             if start_stars is None:
@@ -148,6 +152,7 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
     if trace:
         row["trace"] = turn_trace
         row["spend"] = spend
+        row["attacks"] = attacks
     b = game.batch
     if hasattr(b, "capitals_held"):  # their engine: the true end state (not just the learner's view)
         held = b.capitals_held()
@@ -176,6 +181,24 @@ TRACE_FIELDS = ["turn", "own_cities", "enemy_cities", "kills_ours", "kills_their
 SPEND_FIELDS = ["turn", "stars_start", "stars_unspent", "train", "research", "build", "capture", "city_reward",
                 "upgrade", "move", "attack"]
 SPEND_KINDS = ["Train", "Research", "Build", "Capture", "CityReward", "Upgrade", "Move", "Attack"]
+
+
+ATTACK_TRACE_FIELDS = ["turn", "decision", "chosen_kind", "chosen_src", "chosen_dst", "attacks"]
+ATTACK_FIELDS = ["src", "dst", "dealt", "taken", "flags", "att_kind", "att_hp", "def_kind", "def_hp"]
+
+
+def attack_trace_entry(turn_index, decision, turn, index):
+    """One `--trace` attack entry for a learner decision with at least one legal attack that has an engine preview
+    (ATTACK_TRACE_FIELDS; each attack ATTACK_FIELDS; flags 1 kills, 2 attacker dies, 4 retaliation; on a kill
+    `dealt` is the defender's health, when the attacker dies `taken` is its health). Tiles are y * size + x."""
+    from tools.search_polybots import attack_options
+    opts = attack_options(turn)
+    if not opts:
+        return None
+    m = np.asarray(turn.moves)[index]
+    return [int(turn_index), int(decision), pe.move_kind(turn, index), int(m[1]), int(m[2]),
+            [[a["src"], a["dst"], a["dealt"], a["taken"], a["flags"], a["akind"], a["ahp"], a["dkind"], a["dhp"]]
+             for a in opts]]
 
 
 def _stars(turn) -> int:

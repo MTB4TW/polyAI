@@ -75,7 +75,7 @@ class TurnSearchSeat:
                  replay_missing="skip", keep_argmax="never", replan_on="all", research_candidates=0,
                  spend_candidates=0, temperature=1.0, belief=None, phase_budget=None, deviation_candidates=0,
                  two_ply=False, extra_cycles=0, halving=None, turn_deadline=None, cap_fallback="argmax",
-                 counter_candidates=0):
+                 counter_candidates=0, tactical_candidates=0):
         import torch
 
         self.snap, self.encoder, self.critic = snap, encoder, critic
@@ -123,6 +123,9 @@ class TurnSearchSeat:
         # duplicate candidates' slots are refilled with turns that open by attacking the attacker, moving the
         # threatened unit away from it, or retreating it toward our nearest city (the argmax policy plays the rest)
         self.counter_candidates = int(counter_candidates or 0)
+        # H1: up to this many duplicate candidates' slots are refilled with the argmax policy's turn re-played with
+        # attacks chosen from the engine's exact attack previews (TacticalSeat, one weighting per slot)
+        self.tactical_candidates = int(tactical_candidates or 0)
         self.halving = tuple(int(x) for x in halving) if halving else None  # (two-ply survivors, deep survivors)
         # finals only: wall-clock seconds per turn; past it no deeper halving level and no further replan (the
         # best plan so far, else the argmax policy, plays on). Dev runs leave it None so games stay reproducible.
@@ -672,7 +675,7 @@ class TurnSearchSeat:
             else:
                 first[key] = plan[0]
                 unique.append(plan)
-        counter_ks = set()
+        counter_ks, tactical_ks = set(), set()
         if self.lockstep:
             scores = self._finish_lockstep(forks, unique, me)
             dup_ks = [p[0] for p in plans if first[tuple(p[2])] != p[0]]
@@ -682,6 +685,15 @@ class TurnSearchSeat:
                     scores.update(self._finish_lockstep(forks, extra, me))
                     for plan in extra:
                         counter_ks.add(plan[0])
+                        plans[plan[0]] = plan
+                        first[tuple(plan[2])] = plan[0]
+            dup_ks = [p[0] for p in plans if first[tuple(p[2])] != p[0]]
+            if self.tactical_candidates and dup_ks and not self._over_deadline():
+                extra = self._tactical_plans(view, worlds, forks, dup_ks, set(first), me)
+                if extra:
+                    scores.update(self._finish_lockstep(forks, extra, me))
+                    for plan in extra:
+                        tactical_ks.add(plan[0])
                         plans[plan[0]] = plan
                         first[tuple(plan[2])] = plan[0]
         else:
@@ -712,6 +724,8 @@ class TurnSearchSeat:
         self.counts["lost_in_reply"] += sum(int(v == self.loss_value) for v in best[5])
         if self.counter_candidates:
             self.counts["chose_counter"] = self.counts.get("chose_counter", 0) + int(best[1] in counter_ks)
+        if self.tactical_candidates:
+            self.counts["chose_tactical"] = self.counts.get("chose_tactical", 0) + int(best[1] in tactical_ks)
         home = forks[best[1] * n + best[1] % n]
         self.counts["reply_unit_moves"] += int(getattr(home, "reply_unit_moves", 0))
         self.counts["reply_hidden_unit_moves"] += int(getattr(home, "reply_hidden_unit_moves", 0))
@@ -809,6 +823,34 @@ class TurnSearchSeat:
             known.add(tuple(descs))
             out.append((k, home, descs, kinds, views))
         self.counts["counter_candidates"] = self.counts.get("counter_candidates", 0) + len(out)
+        return out
+
+    def _tactical_plans(self, view, worlds, forks, dup_ks, known, me):
+        """H1 tactical candidates in the slots of duplicate candidates (no extra K): reset those slots to their
+        worlds and play the argmax policy in the home world with attacks chosen from the engine's attack previews
+        (TacticalSeat, weighting j for the j-th slot). Reads only the forks' own views (sampled worlds)."""
+        n = self.worlds
+        out = []
+        for j, k in enumerate(dup_ks[:self.tactical_candidates]):
+            for w in range(n):
+                self.sim.import_state(k * n + w, worlds[w].checkpoint)
+                f = pe.EngineGame(self.sim, self.ef, k * n + w)
+                f.seats = list(view.seats)
+                f.kills, f.turns_ended = view.kills, view.turns_ended
+                f.decisions = 0
+                forks[k * n + w] = f
+            home = k % n
+            seat = TacticalSeat(self.encoder.copy(), self._act(True), TACTICAL_WEIGHTINGS[j % len(TACTICAL_WEIGHTINGS)])
+            descs, kinds, views = self._rollout(forks[k * n + home], seat, me)
+            for key, v in seat.counts.items():
+                if key.startswith("tactical_"):
+                    self.counts[key] = self.counts.get(key, 0) + v
+            if tuple(descs) in known or not descs:
+                self.counts["tactical_dropped"] = self.counts.get("tactical_dropped", 0) + 1
+                continue
+            known.add(tuple(descs))
+            out.append((k, home, descs, kinds, views))
+        self.counts["tactical_candidates"] = self.counts.get("tactical_candidates", 0) + len(out)
         return out
 
     def _replay(self, f, descs, kinds, me):
@@ -1245,6 +1287,145 @@ class OpenerSeat:
         return self.seat.move(turn, turns_ended)
 
 
+def attack_options(turn):
+    """The legal attacks of the mover with the engine's exact preview: a list of dicts (index, src, dst, dealt,
+    taken, flags, kills, dies, attacker/defender kind, hp, max hp, cost). `dealt` is the defender's health on a kill
+    and `taken` the attacker's health when it dies (the engine row has 0 there). Our own view only."""
+    moves = np.asarray(turn.moves)
+    previews = np.asarray(turn.previews) if getattr(turn, "previews", None) is not None else np.zeros((0, 4))
+    if not len(moves) or previews.ndim != 2 or len(previews) != len(moves):
+        return []
+    kinds = pe.move_kinds(turn)
+    ukind, health, vet = _planes(turn, "unit_kind"), _planes(turn, "unit_health"), _planes(turn, "unit_veteran")
+
+    def unit(t):
+        name = ab.UNIT_TO_OURS.get(int(ukind[t]), "WARRIOR")
+        cost, hp, _, _ = pe.UNIT_STATS.get(name, pe.UNIT_STATS["WARRIOR"])
+        return int(ukind[t]), max(1, int(health[t])), hp + (pe.VETERAN_HEALTH if int(vet[t]) == 1 else 0), cost
+
+    out = []
+    for i, k in enumerate(kinds):
+        if k != "Attack" or int(previews[i][0]) == 0:
+            continue
+        src, dst = int(moves[i][1]), int(moves[i][2])
+        flags = int(previews[i][3])
+        ak, ahp, amax, acost = unit(src)
+        dk, dhp, dmax, dcost = unit(dst)
+        kills, dies = bool(flags & pe.PREVIEW_KILLS), bool(flags & pe.PREVIEW_ATTACKER_DIES)
+        dealt = dhp if kills else int(previews[i][1])
+        taken = ahp if dies else (int(previews[i][2]) if flags & pe.PREVIEW_RETALIATION else 0)
+        out.append({"index": i, "src": src, "dst": dst, "dealt": dealt, "taken": taken, "flags": flags,
+                    "kills": kills, "dies": dies, "akind": ak, "ahp": ahp, "amax": amax, "acost": acost,
+                    "dkind": dk, "dhp": dhp, "dmax": dmax, "dcost": dcost})
+    return out
+
+
+# H1 weightings, one per tactical slot (cycled): kill = take killing attacks (value-weighted); soften = take an attack
+# that leaves the target killable by another of our units' current preview; trade = also take non-killing attacks
+# whose cost-weighted damage dealt is at least `trade` x what they take (None: leave them to the policy); ratio =
+# block (mask from the policy) attacks taking more than `ratio` x what they deal, and any where the attacker dies;
+# damaged = block attacks by a unit below this health fraction when another unit can attack the same target safely.
+TACTICAL_WEIGHTINGS = (
+    {"name": "kill_soften", "kill": True, "soften": True, "trade": None, "ratio": 1.0, "damaged": 0.5},
+    {"name": "kill", "kill": True, "soften": False, "trade": None, "ratio": 1.0, "damaged": 0.5},
+    {"name": "filter", "kill": False, "soften": False, "trade": None, "ratio": 1.0, "damaged": 0.5},
+    {"name": "aggressive", "kill": True, "soften": True, "trade": 1.5, "ratio": 1.5, "damaged": 0.34},
+    {"name": "careful", "kill": True, "soften": True, "trade": None, "ratio": 0.6, "damaged": 0.7},
+    {"name": "kill_value", "kill": True, "soften": False, "trade": 1.0, "ratio": 1.0, "damaged": 0.5},
+)
+
+
+def _trade_values(a):
+    """(dealt, taken) in unit cost: health fraction x cost, a whole unit's cost on a kill or a death."""
+    dealt = a["dcost"] if a["kills"] else a["dealt"] / a["dmax"] * a["dcost"]
+    taken = a["acost"] if a["dies"] else a["taken"] / a["amax"] * a["acost"]
+    return dealt, taken
+
+
+def tactical_choice(attacks, w):
+    """H1: (forced attack index or None, set of attack indices to mask from the policy) under weighting `w`."""
+    if not attacks:
+        return None, set()
+    blocked = set()
+    for a in attacks:
+        dealt, taken = _trade_values(a)
+        if a["dies"] or (not a["kills"] and taken > w["ratio"] * dealt):
+            blocked.add(a["index"])
+    safe = [a for a in attacks if a["index"] not in blocked]
+    for a in safe:  # a damaged attacker leaves the target to a healthier unit that can hit it safely
+        if a["ahp"] < w["damaged"] * a["amax"] and any(b["dst"] == a["dst"] and b["src"] != a["src"]
+                                                         and b["ahp"] >= w["damaged"] * b["amax"] for b in safe):
+            blocked.add(a["index"])
+    safe = [a for a in safe if a["index"] not in blocked]
+    if w["kill"]:
+        kills = [a for a in safe if a["kills"]]
+        if kills:  # the most valuable target, by the cheapest attacker that survives with the least damage
+            best = max(kills, key=lambda a: (a["dcost"], -_trade_values(a)[1], -a["acost"], -a["index"]))
+            return best["index"], blocked
+    if w["soften"]:
+        soft = []
+        for a in safe:
+            if a["kills"]:
+                continue
+            left = a["dhp"] - a["dealt"]
+            if any(b["dst"] == a["dst"] and b["src"] != a["src"] and b["dealt"] >= left for b in safe):
+                soft.append(a)
+        if soft:
+            best = max(soft, key=lambda a: (a["dcost"], -_trade_values(a)[1], -a["index"]))
+            return best["index"], blocked
+    if w["trade"] is not None:
+        good = [a for a in safe if _trade_values(a)[0] >= w["trade"] * max(_trade_values(a)[1], 1e-9)]
+        if good:
+            best = max(good, key=lambda a: (_trade_values(a)[0] - _trade_values(a)[1], -a["index"]))
+            return best["index"], blocked
+    return None, blocked
+
+
+class TacticalSeat(pe.PolicySeat):
+    """H1: the argmax policy with attacks chosen from the engine's exact attack previews (tactical_choice): a
+    qualifying attack is played as soon as it is legal; the attacks it blocks are masked from the policy's choice
+    (unless nothing else is legal). Reads the mover's own view only."""
+
+    def __init__(self, encoder, act, weighting):
+        super().__init__(encoder, act)
+        self.w = weighting
+        self.counts.update({"tactical_forced": 0, "tactical_masked": 0})
+
+    def _move(self, turn, turns_ended):
+        if self.pending is not None:
+            return super()._move(turn, turns_ended)
+        forced, blocked = tactical_choice(attack_options(turn), self.w)
+        if forced is not None:
+            self.counts["tactical_forced"] += 1
+            return forced, "policy"
+        if not blocked:
+            return super()._move(turn, turns_ended)
+        tr = ab.translate(turn, turns_ended)
+        if not tr.legal:
+            return ab.heuristic_move(turn), "heuristic"
+        enc = self.encoder.encode(tr.obs, tr.legal, turns_ended)
+        if not enc.valid.any():
+            return ab.heuristic_move(turn), "heuristic"
+        bad = {g for g, raw in enc.id_to_raw.items() if int(tr.arena_index[int(raw)]) in blocked}
+        valid = np.asarray(enc.valid).copy()
+        mask = valid & ~np.isin(np.asarray(enc.ids), list(bad))
+        if mask.any() and not np.array_equal(mask, valid):
+            self.counts["tactical_masked"] += 1
+            valid = mask
+        gid = int(self.act(enc.vec, enc.ids, valid, enc.feats))
+        raw = enc.id_to_raw.get(gid)
+        if raw is None:
+            raise RuntimeError(f"policy chose global id {gid} with no legal action")
+        index = int(tr.arena_index[int(raw)])
+        if pe.move_kind(turn, index) == "EndTurn" and enc.queued:
+            self.pending = set(enc.queued)
+            i = pe.deferred_capture_index(turn, turns_ended, self.pending)
+            if i is not None:
+                return i, "deferred_capture"
+            self.pending = None
+        return index, "policy"
+
+
 class StructuredSeat:
     """A candidate that opens its turn with a fixed kind of move, then lets the policy play:
     "research": the j-th affordable research (cheapest first, cycling), once; "spend": Train moves (the cheapest,
@@ -1404,6 +1585,7 @@ def search_label(args) -> str:
                      + (f", phase budget {args.phase_budget}" if getattr(args, "phase_budget", "") else "")
                      + (f", {args.deviation_candidates} deviation candidates" if getattr(args, "deviation_candidates", 0) else "")
                      + (f", {args.counter_candidates} counter-candidates in duplicate slots" if getattr(args, "counter_candidates", 0) else "")
+                     + (f", {args.tactical_candidates} tactical candidates in duplicate slots" if getattr(args, "tactical_candidates", 0) else "")
                      + "".join(f", {k}={getattr(args, k)}" for k, d in (("terminal", "fixed"), ("replay_missing", "skip"),
                                                                        ("keep_argmax", "never"), ("replan_on", "all"))
                                if getattr(args, k, d) != d))
@@ -1446,6 +1628,9 @@ def main(argv=None):
     p.add_argument("--counter-candidates", type=int, default=0,
                    help="rank 3: refill up to N duplicate candidates' slots with turns that answer the kills the reply "
                         "model makes after the argmax candidate (attack the attacker, dodge, retreat to a city)")
+    p.add_argument("--tactical-candidates", type=int, default=0,
+                   help="H1: refill up to N duplicate candidates' slots with the argmax turn re-played with attacks "
+                        "chosen from the engine's exact attack previews (kills, soften-then-kill, no losing trades)")
     p.add_argument("--reply", action="store_true",
                    help="score each candidate after the opponent's whole reply (champion_polybots only; ORACLE: "
                         "the forks use the real opponent policy)")
@@ -1540,7 +1725,8 @@ def main(argv=None):
                              extra_cycles=args.extra_cycles,
                              halving=[int(x) for x in args.halving.split(",")] if args.halving else None,
                              turn_deadline=args.turn_deadline, cap_fallback=args.cap_fallback,
-                             counter_candidates=args.counter_candidates)
+                             counter_candidates=args.counter_candidates,
+                             tactical_candidates=args.tactical_candidates)
     if args.no_lockstep:
         learner.lockstep = False
     seat = WorldDiagnostics(learner) if args.worlds else learner
@@ -1575,6 +1761,7 @@ def main(argv=None):
                                                "halving": args.halving or None, "turn_deadline": args.turn_deadline,
                                                "cap_fallback": args.cap_fallback,
                                                "counter_candidates": args.counter_candidates,
+                                               "tactical_candidates": args.tactical_candidates,
                                                "world_oracle": args.world_oracle or None,
                                                "max_replans": args.max_replans if args.worlds else None,
                                                "oracle": (not args.worlds) or bool(args.world_oracle)},
