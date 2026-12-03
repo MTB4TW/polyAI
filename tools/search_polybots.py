@@ -74,7 +74,7 @@ class TurnSearchSeat:
                  max_replans=8, world_agg="mean", world_oracle=(), terminal="fixed", terminal_values=(100.0, -30.0),
                  replay_missing="skip", keep_argmax="never", replan_on="all", research_candidates=0,
                  spend_candidates=0, temperature=1.0, belief=None, phase_budget=None, deviation_candidates=0,
-                 two_ply=False, extra_cycles=0, halving=None, turn_deadline=None):
+                 two_ply=False, extra_cycles=0, halving=None, turn_deadline=None, cap_fallback="argmax"):
         import torch
 
         self.snap, self.encoder, self.critic = snap, encoder, critic
@@ -123,6 +123,11 @@ class TurnSearchSeat:
         # best plan so far, else the argmax policy, plays on). Dev runs leave it None so games stay reproducible.
         self.turn_deadline = float(turn_deadline) if turn_deadline else None
         self._turn_t0 = time.perf_counter()
+        # at the replan cap (or the deadline): "argmax" drops the plan for the argmax policy (as before); "plan" keeps
+        # playing the current plan (the argmax policy only where its next move is not legal)
+        if cap_fallback not in ("argmax", "plan"):
+            raise ValueError(f"cap_fallback {cap_fallback!r}")
+        self.cap_fallback = cap_fallback
         self.extra_cycles = int(extra_cycles)  # (our turn, reply) cycles after the first reply, before the score  # rank 7: score after our own next turn (argmax policy), not after the reply
         self.temperature = float(temperature)  # for the sampled candidates (k > 0): more varied turns
         self.max_replans = int(max_replans)
@@ -175,7 +180,7 @@ class TurnSearchSeat:
             self.counts.update({"plans": 0, "replans_view": 0, "replans_missing": 0, "unplanned_moves": 0,
                                 "world_view_mismatch": 0, "world_move_mismatch": 0, "world_refused": 0,
                                 "world_replay_skipped": 0, "world_hidden_units": 0, "duplicate_candidates": 0,
-                                "kept_argmax": 0})
+                                "kept_argmax": 0, "kept_plan_at_cap": 0})
         self.timing = {"replay": 0.0, "rollout": 0.0, "score": 0.0, "reply": 0.0}
         self.just_planned = False
         self.last_worlds = []
@@ -208,8 +213,11 @@ class TurnSearchSeat:
             # per game (play_game zeroes the counts after each game): our turns' wall time, total and slowest
             ms = (time.perf_counter() - t0) * 1000.0
             if game_turn != getattr(self, "_timed_turn", None):
-                self._timed_turn, self._turn_ms = game_turn, 0.0
+                self._timed_turn, self._turn_ms, self._turn_late = game_turn, 0.0, False
             self._turn_ms += ms
+            if self.turn_deadline is not None and not self._turn_late and self._turn_ms > 1000 * self.turn_deadline:
+                self._turn_late = True  # a turn whose search time went past the deadline (counted once)
+                self.counts["deadline_turns"] = self.counts.get("deadline_turns", 0) + 1
             self.counts["turn_ms_total"] = self.counts.get("turn_ms_total", 0) + int(ms)
             self.counts["turn_ms_max"] = max(self.counts.get("turn_ms_max", 0), int(self._turn_ms))
             return index
@@ -541,7 +549,10 @@ class TurnSearchSeat:
             differs = view_differences(turn, self.check_view)
             if self.replan_on == "decisions":
                 differs = {k: v for k, v in differs.items() if k in DECISION_PLANES}
-            if differs:
+            capped = self.replans_this_turn > self.max_replans or (self.replans_this_turn and self._over_deadline())
+            if differs and capped and self.cap_fallback == "plan":
+                self.counts["kept_plan_at_cap"] += 1  # no more replans: the plan we have plays on
+            elif differs:
                 self.counts["replans_view"] += 1
                 self.queue, self.queue_views = [], []
         self.check_view = None
@@ -784,7 +795,7 @@ class TurnSearchSeat:
                 if ending:
                     self._step_forks(ending)
                 self._replies_lockstep([f for f in used if f.playing() and f.mover() != me], me)
-            if self.two_ply:  # rank 7: our next turn by the argmax policy in each world, then the score
+            if self.two_ply and not self._over_deadline():  # rank 7: our next turn (argmax policy) in each world
                 nxt = [f for f in used if f.playing() and f.mover() == me]
                 if hasattr(self.snap, "act_batch") and not os.environ.get("POLYAI_TWOPLY_SEQUENTIAL"):
                     self._next_turns_lockstep(nxt, me)
@@ -1386,6 +1397,9 @@ def main(argv=None):
                         "best H2 of those another reply (phase 3)")
     p.add_argument("--turn-deadline", type=float, default=None,
                    help="finals only: wall-clock seconds per turn (deeper levels and replans stop past it)")
+    p.add_argument("--cap-fallback", choices=["argmax", "plan"], default="argmax",
+                   help="at --max-replans (or the deadline): argmax = the argmax policy plays the rest of the turn; "
+                        "plan = the current plan keeps playing")
     p.add_argument("--world-agg", default="mean",
                    help="with --worlds: mean, min, quantile:Q or meanstd:C over the worlds' scores")
     p.add_argument("--world-oracle", default="",
@@ -1433,7 +1447,7 @@ def main(argv=None):
                              deviation_candidates=args.deviation_candidates, two_ply=args.two_ply,
                              extra_cycles=args.extra_cycles,
                              halving=[int(x) for x in args.halving.split(",")] if args.halving else None,
-                             turn_deadline=args.turn_deadline)
+                             turn_deadline=args.turn_deadline, cap_fallback=args.cap_fallback)
     if args.no_lockstep:
         learner.lockstep = False
     if args.record_worlds is not None:
@@ -1471,6 +1485,7 @@ def main(argv=None):
                                                "deviation_candidates": args.deviation_candidates,
                                                "two_ply": args.two_ply, "extra_cycles": args.extra_cycles,
                                                "halving": args.halving or None, "turn_deadline": args.turn_deadline,
+                                               "cap_fallback": args.cap_fallback,
                                                "world_oracle": args.world_oracle or None,
                                                "max_replans": args.max_replans if args.worlds else None,
                                                "oracle": (not args.worlds) or bool(args.world_oracle)},
