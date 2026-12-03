@@ -714,6 +714,10 @@ class TurnSearchSeat:
             if ending:
                 self._step_forks(ending)
             replied = self._replies_lockstep([f for f in used if f.playing() and f.mover() != me], me)
+            if self.two_ply:  # rank 7: our next turn by the argmax policy in each world, then the score
+                for f in used:
+                    if f.playing() and f.mover() == me:
+                        self._play_our_next_turn(f, me)
         else:
             replied = set()
         values = {}
