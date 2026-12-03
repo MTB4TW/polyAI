@@ -71,6 +71,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from tools import arena_bot as ab  # noqa: E402
+from pol_env.Tribes.py import polybots_fast_encoder as fast_encoder  # noqa: E402
 
 ENGINE_ENV_VAR = "POLYVISION_ENGINE"
 ENV_ID = "PolybotsCombat-v0"
@@ -895,13 +896,40 @@ class WrapperEncoder:
         return self.wrapper.action_space
 
     def encode(self, obs: dict, legal: List[dict], turns_ended: int) -> Encoded:
+        """POLYVISION_FAST_ENCODER=1 (default): the same arrays from polybots_fast_encoder (bit-exact; it hands
+        anything it does not reproduce back to this slow path)."""
         w = self.wrapper
         w._turn_count = int(turns_ended)
         w._controlled_tribe_id = 0
-        _mask, id_to_raw, _diag = w._build_action_mask_and_mapping(legal, obs=obs)
+        fast = fast_encoder.fast_encoder_enabled() and fast_encoder.wrapper_supported(w)
+        mapping = board = None
+        if fast:
+            try:
+                board = fast_encoder.Board(w, obs)
+                mapping = fast_encoder.legal_mapping(w, legal, obs, board)
+            except Exception:  # the slow path below decides (and raises its own errors)
+                mapping = None
+            fast_encoder.count("mapping", mapping is not None)
+        if mapping is not None:
+            id_to_raw, queued = mapping
+            w._queued_village_capture_unit_ids = set(queued)  # as the wrapper's filter leaves it
+        else:
+            _mask, id_to_raw, _diag = w._build_action_mask_and_mapping(legal, obs=obs)
         ids, valid = legal_slot_tensors(id_to_raw, int(w.action_space.n), int(w._max_legal_actions))
-        feats = w._build_legal_action_features_padded(ids, valid, id_to_raw, legal, obs)
-        vec = w._dict_to_array(obs)
+        feats = vec = None
+        if fast:
+            try:
+                board = board if board is not None and board.ok else fast_encoder.Board(w, obs)
+                feats = fast_encoder.legal_features(w, ids, valid, id_to_raw, legal, obs, board)
+                vec = fast_encoder.obs_vector(w, obs, board)
+            except Exception:
+                feats = vec = None
+            fast_encoder.count("features", feats is not None)
+            fast_encoder.count("obs", vec is not None)
+        if feats is None:
+            feats = w._build_legal_action_features_padded(ids, valid, id_to_raw, legal, obs)
+        if vec is None:
+            vec = w._dict_to_array(obs)
         queued = {int(u) for u in getattr(w, "_queued_village_capture_unit_ids", set()) or set()}
         return Encoded(np.asarray(vec, dtype=np.float32), np.asarray(ids, dtype=np.int64),
                        np.asarray(valid, dtype=bool), np.asarray(feats, dtype=np.float32),
@@ -909,12 +937,25 @@ class WrapperEncoder:
 
     def array(self, obs: dict, turns_ended: int) -> np.ndarray:
         self.wrapper._turn_count = int(turns_ended)
+        if fast_encoder.fast_encoder_enabled() and fast_encoder.wrapper_supported(self.wrapper):
+            try:
+                vec = fast_encoder.obs_vector(self.wrapper, obs)
+            except Exception:
+                vec = None
+            fast_encoder.count("array", vec is not None)
+            if vec is not None:
+                return vec
         return np.asarray(self.wrapper._dict_to_array(obs), dtype=np.float32)
 
     def copy(self) -> "WrapperEncoder":
-        """An encoder with its own per-game state (for the other seat), sharing the catalog."""
+        """An encoder with its own per-game state (for the other seat), sharing the catalog. With
+        POLYVISION_FAST_ENCODER=1 the copy also shares the wrapper's memo caches of legal-action feature rows
+        (`fast_encoder.SHARED_MEMO_ATTRS`: each entry is reused only when its full input signature matches, so
+        sharing changes no output); deep-copying them made one copy cost ~10-50 ms once they had grown."""
         from pol_env.Tribes.py.combat_selfplay import OpponentView
 
+        if fast_encoder.fast_encoder_enabled():
+            return WrapperEncoder(fast_encoder.opponent_view(self.wrapper))
         return WrapperEncoder(OpponentView(self.wrapper).view)
 
     def metadata(self, actor_mode: str = "legal_features", max_legal_actions: Optional[int] = None) -> dict:
