@@ -184,6 +184,10 @@ def make_networks(args, meta, torch):
     from py_rl.cleanrl.cleanrl.init_from import rules_of_version
 
     os.environ["POLYVISION_RULES"] = rules_of_version(str(meta["phase1_environment_version"]))
+    from pol_env.Tribes.py.environment_contract import unit_status_of_version
+
+    if unit_status_of_version(str(meta["phase1_environment_version"])):  # e.g. B0-US: the network has its planes
+        os.environ.update({"POLYVISION_UNIT_STATUS": "1", "POLYVISION_COMBAT_MODE": "1", "POLYVISION_PHASE": "2"})
     adapter = SimpleNamespace(
         single_observation_space=gym.spaces.Box(-np.inf, np.inf, (int(meta["observation_dim"]),), np.float32),
         single_action_space=gym.spaces.Discrete(int(meta["action_space_n"])))
