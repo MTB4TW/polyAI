@@ -1101,6 +1101,64 @@ def load_critic(model_path: Path, obs_dim: int):
     return critic
 
 
+class GameRecorder:
+    """--record-games DIR: wraps the learner seat and keeps, at each of our turn starts and 1 in `every` other
+    decisions of the real game, (our fog observation, phi + V_privileged, turns ended, phi), one .npz per game in the
+    format of tools/fog_critic.py collect, so a fog critic can be fitted to the search's own games. The labels read
+    the true state (training targets only); the search's moves are unchanged (own RNG, reads only)."""
+
+    def __init__(self, inner, learner, out_dir: Path, every: int = 4, seed: int = 0):
+        self.inner, self.learner, self.out_dir, self.every = inner, learner, Path(out_dir), int(every)
+        self.rng = np.random.default_rng(int(seed) + 991)
+        self.rows, self._last_turns = [], None
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    @property
+    def counts(self):
+        return self.inner.counts
+
+    @counts.setter
+    def counts(self, value):
+        self.inner.counts = value
+
+    def reset(self, *a, **k):
+        self.rows, self._last_turns = [], None
+        return self.inner.reset(*a, **k)
+
+    def move_game(self, game) -> int:
+        me = game.mover()
+        te = int(game.turns_ended[me])
+        turn_start = self._last_turns != te
+        self._last_turns = te
+        if turn_start or self.rng.random() < 1.0 / self.every:
+            import torch
+
+            lt, ot = game.turn(), game.other_turn()
+            state = pe.combat_state_from_views(lt, ot, game.kills, unit_id=game.unit_id)
+            h = self.learner.reward.host
+            h._turn_count = te
+            phi = float(sum(h._combat_phi_terms(state).values()))
+            enc = self.learner.encoder
+            full = enc.array(ab.translate(pe.merge_views(lt, ot), te, with_moves=False).obs, te)
+            fog = enc.array(ab.translate(lt, te, with_moves=False).obs, te)
+            with torch.inference_mode():
+                v = float(self.learner.critic(torch.as_tensor(full, dtype=torch.float32).reshape(1, -1))[0, 0])
+            self.rows.append((np.asarray(fog, dtype=np.float16), phi + v, te, phi))
+        return self.inner.move_game(game)
+
+    def end_game(self, name: str, outcome: str):
+        rows, self.rows = self.rows, []
+        if not rows:
+            return
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(self.out_dir / f"{name}.npz", obs=np.stack([r[0] for r in rows]),
+                            target=np.asarray([r[1] for r in rows], dtype=np.float32),
+                            turns=np.asarray([r[2] for r in rows], dtype=np.int16),
+                            phi=np.asarray([r[3] for r in rows], dtype=np.float32), outcome=np.asarray(outcome))
+
+
 class StructuredSeat:
     """A candidate that opens its turn with a fixed kind of move, then lets the policy play:
     "research": the j-th affordable research (cheapest first, cycling), once; "spend": Train moves (the cheapest,
@@ -1290,6 +1348,8 @@ def main(argv=None):
     p.add_argument("--record", type=Path, default=None,
                    help="write the search's chosen moves here as tools/kevinz_distill shards (for imitation)")
     p.add_argument("--worker", type=int, default=0, help="shard prefix and game ids with --record")
+    p.add_argument("--record-games", type=Path, default=None,
+                   help="keep our fog observation and its labels in the real game, one .npz per game (fog critic data)")
     p.add_argument("--first-seed", type=int, default=1, help="engine seeds first-seed .. first-seed + seeds - 1")
     p.add_argument("--fog-critic", type=Path, default=None,
                    help="score with this critic of our own view (tools/fog_critic.py) instead of phi + the privileged "
@@ -1394,6 +1454,8 @@ def main(argv=None):
     if args.no_lockstep:
         learner.lockstep = False
     seat = WorldDiagnostics(learner) if args.worlds else learner
+    if args.record_games is not None:
+        seat = GameRecorder(seat, learner, args.record_games, seed=args.seed)
     game = RecordingGame(pe.make_batch(ef, 11, rules=rules_path), ef)
     games = ev.schedule(args.opponents, range(args.first_seed, args.first_seed + args.seeds), tuple(args.seats), args.map,
                         learner_tribe=ev.LEARNER_TRIBES[args.learner_tribe])
@@ -1456,6 +1518,8 @@ def main(argv=None):
             t0 = time.perf_counter()
             row = ev.play_game(game, g, seat, opp, max_turns)  # adds learner_kevinz_<count> (the search's counts)
             rows.append(row)
+            if args.record_games is not None:
+                seat.end_game(f"{g.opponent.replace(':', '-')}_s{g.seed}_seat{g.seat}", row["outcome"])
             if writer is not None:
                 writer.end_game(row["outcome"])
             fh.write(json.dumps(row, sort_keys=True) + "\n")
