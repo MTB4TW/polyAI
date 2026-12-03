@@ -75,7 +75,7 @@ class TurnSearchSeat:
                  replay_missing="skip", keep_argmax="never", replan_on="all", research_candidates=0,
                  spend_candidates=0, temperature=1.0, belief=None, phase_budget=None, deviation_candidates=0,
                  two_ply=False, extra_cycles=0, halving=None, turn_deadline=None, cap_fallback="argmax",
-                 counter_candidates=0, tactical_candidates=0):
+                 counter_candidates=0, tactical_candidates=0, tactical_all=None):
         import torch
 
         self.snap, self.encoder, self.critic = snap, encoder, critic
@@ -127,6 +127,10 @@ class TurnSearchSeat:
         # attacks chosen from the engine's exact attack previews (TacticalSeat, one weighting per slot; slots past
         # the six weightings re-play a sampled policy turn with them)
         self.tactical_candidates = int(tactical_candidates or 0)
+        # H1 arm TA: every policy candidate (argmax and sampled) plays through TacticalSeat with this weighting
+        self.tactical_all = next((w for w in TACTICAL_WEIGHTINGS if w["name"] == tactical_all), None) if tactical_all else None
+        if tactical_all and self.tactical_all is None:
+            raise ValueError(f"--tactical-all {tactical_all!r}: one of {[w['name'] for w in TACTICAL_WEIGHTINGS]}")
         self.halving = tuple(int(x) for x in halving) if halving else None  # (two-ply survivors, deep survivors)
         # finals only: wall-clock seconds per turn; past it no deeper halving level and no further replan (the
         # best plan so far, else the argmax policy, plays on). Dev runs leave it None so games stay reproducible.
@@ -275,7 +279,10 @@ class TurnSearchSeat:
         open with a research or with training, then sample)."""
         if 1 <= k <= self.deviation_candidates:
             return pe.PolicySeat(self.encoder.copy(), self._deviate_act(k - 1))
-        seat = pe.PolicySeat(self.encoder.copy(), self._act(k == 0))
+        if self.tactical_all is not None:
+            seat = TacticalSeat(self.encoder.copy(), self._act(k == 0), self.tactical_all)
+        else:
+            seat = pe.PolicySeat(self.encoder.copy(), self._act(k == 0))
         r0 = self.k - self.research_candidates
         s0 = r0 - self.spend_candidates
         if k >= r0:
@@ -1589,6 +1596,7 @@ def search_label(args) -> str:
                      + (f", {args.deviation_candidates} deviation candidates" if getattr(args, "deviation_candidates", 0) else "")
                      + (f", {args.counter_candidates} counter-candidates in duplicate slots" if getattr(args, "counter_candidates", 0) else "")
                      + (f", {args.tactical_candidates} tactical candidates in duplicate slots" if getattr(args, "tactical_candidates", 0) else "")
+                     + (f", every candidate tactical ({args.tactical_all})" if getattr(args, "tactical_all", None) else "")
                      + "".join(f", {k}={getattr(args, k)}" for k, d in (("terminal", "fixed"), ("replay_missing", "skip"),
                                                                        ("keep_argmax", "never"), ("replan_on", "all"))
                                if getattr(args, k, d) != d))
@@ -1634,6 +1642,9 @@ def main(argv=None):
     p.add_argument("--tactical-candidates", type=int, default=0,
                    help="H1: refill up to N duplicate candidates' slots with the argmax turn re-played with attacks "
                         "chosen from the engine's exact attack previews (kills, soften-then-kill, no losing trades)")
+    p.add_argument("--tactical-all", default=None,
+                   help="H1 arm TA: every policy candidate plays through TacticalSeat with this weighting "
+                        "(kill_soften, kill, filter, aggressive, careful, kill_value)")
     p.add_argument("--reply", action="store_true",
                    help="score each candidate after the opponent's whole reply (champion_polybots only; ORACLE: "
                         "the forks use the real opponent policy)")
@@ -1729,7 +1740,7 @@ def main(argv=None):
                              halving=[int(x) for x in args.halving.split(",")] if args.halving else None,
                              turn_deadline=args.turn_deadline, cap_fallback=args.cap_fallback,
                              counter_candidates=args.counter_candidates,
-                             tactical_candidates=args.tactical_candidates)
+                             tactical_candidates=args.tactical_candidates, tactical_all=args.tactical_all)
     if args.no_lockstep:
         learner.lockstep = False
     seat = WorldDiagnostics(learner) if args.worlds else learner
@@ -1765,6 +1776,7 @@ def main(argv=None):
                                                "cap_fallback": args.cap_fallback,
                                                "counter_candidates": args.counter_candidates,
                                                "tactical_candidates": args.tactical_candidates,
+                                               "tactical_all": args.tactical_all,
                                                "world_oracle": args.world_oracle or None,
                                                "max_replans": args.max_replans if args.worlds else None,
                                                "oracle": (not args.worlds) or bool(args.world_oracle)},
