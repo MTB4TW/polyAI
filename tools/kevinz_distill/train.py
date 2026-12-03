@@ -60,6 +60,10 @@ def parse_args(argv=None):
     p.add_argument("--eval-every", type=float, default=0.5, help="epochs between held-out evaluations")
     p.add_argument("--max-positions", type=int, default=0, help="use at most this many positions (0: all)")
     p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--disagree-only", action="store_true",
+                   help="expert iteration: train only on positions where the teacher's move differs from the "
+                        "--init-from network's argmax, plus --anchor-frac agreeing positions")
+    p.add_argument("--anchor-frac", type=float, default=0.2, help="with --disagree-only: share of agreeing anchors")
     return p.parse_args(argv)
 
 
@@ -231,6 +235,20 @@ def evaluate(agent, critic, data, rows, args, torch, device):
     return {k: round(v / max(1, n), 5) for k, v in sums.items()}
 
 
+def init_argmax_agrees(agent, data, rows, torch, device):
+    """Whether the (initial) network's highest-logit legal action is the teacher's choice, per row."""
+    agent.eval()
+    out = np.zeros(len(rows), bool)
+    with torch.no_grad():
+        for i in range(0, len(rows), 1024):
+            b = data.batch(rows[i:i + 1024], torch, device)
+            h, _, grid = agent.encode_state(b.obs, return_grid=True)
+            logits = agent._distribution(h, grid, b.ids, b.valid, b.feats).logits
+            out[i:i + 1024] = (logits.argmax(-1) == b.teacher.argmax(-1)).cpu().numpy()
+    agent.train()
+    return out
+
+
 def write_checkpoint(path: Path, agent, critic, meta_src: dict, args, data: Data, history: list, torch):
     path.parent.mkdir(parents=True, exist_ok=True)
     model = Path(str(path) + ".cleanrl_model")
@@ -292,13 +310,36 @@ def main(argv=None):
     if critic is not None:
         critic.to(device)
         params += list(critic.parameters())
+    held_disagree = None
+    if args.disagree_only:
+        if args.init_from is None:
+            raise SystemExit("--disagree-only needs --init-from (the policy whose disagreements are trained on)")
+        agree_train = init_argmax_agrees(agent, data, train_rows, torch, device)
+        agree_held = init_argmax_agrees(agent, data, held_rows, torch, device)
+        dis = train_rows[~agree_train]
+        anchors = train_rows[agree_train]
+        n_anchor = min(len(anchors), int(round(len(dis) * args.anchor_frac / max(1e-9, 1 - args.anchor_frac))))
+        anchors = rng.choice(anchors, size=n_anchor, replace=False) if n_anchor else anchors[:0]
+        print(json.dumps({"event": "disagree", "train_positions": len(train_rows),
+                          "init_agreement_train": round(float(agree_train.mean()), 4),
+                          "init_agreement_held": round(float(agree_held.mean()), 4),
+                          "disagree": len(dis), "anchors": len(anchors)}), flush=True)
+        train_rows = np.concatenate([dis, anchors])
+        held_disagree = held_rows[~agree_held]
     opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay)
     steps = int(math.ceil(args.epochs * len(train_rows) / args.batch_size))
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / 200) * 0.5 * (1 + math.cos(math.pi * min(1.0, s / steps))))
     eval_every = max(1, int(args.eval_every * len(train_rows) / args.batch_size))
     print(json.dumps({"event": "start", "train": len(train_rows), "held_out": len(held_rows), "steps": steps,
                       "params": sum(p.numel() for p in agent.parameters()), "arch": args.network_arch}), flush=True)
-    history = [{"step": 0, **evaluate(agent, critic, data, held_rows, args, torch, device)}]
+    def held_eval():
+        out = evaluate(agent, critic, data, held_rows, args, torch, device)
+        if held_disagree is not None and len(held_disagree):  # top-1 on the teacher's departures from the init policy
+            d = evaluate(agent, critic, data, held_disagree, args, torch, device)
+            out.update(disagree_top1=d["top1"], disagree_ce=d["ce"])
+        return out
+
+    history = [{"step": 0, **held_eval()}]
     print(json.dumps({"event": "eval", **history[-1]}), flush=True)
     order = rng.permutation(train_rows)
     at, run = 0, {}
@@ -323,7 +364,7 @@ def main(argv=None):
             run = {}
         if step % eval_every == 0 or step == steps:
             history.append({"step": step, "epoch": round(step * args.batch_size / len(train_rows), 3),
-                            **evaluate(agent, critic, data, held_rows, args, torch, device)})
+                            **held_eval()})
             print(json.dumps({"event": "eval", **history[-1]}), flush=True)
             write_checkpoint(args.out, agent.cpu(), critic.cpu() if critic is not None else None, meta_src, args,
                              data, history, torch)
