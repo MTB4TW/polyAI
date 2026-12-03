@@ -267,6 +267,11 @@ def battle(turn, p: Planes, src: tuple[int, int], dst: tuple[int, int]) -> tuple
     return _round_damage(atk * af * 450 // den) // 10, _round_damage(df * de * 4500 // (den * bonus)) // 10
 
 
+# POLYVISION_ATTACK_PREVIEW_FEATURES=1: ATTACK legal dicts carry attack_outcome (true-state previews: not view-only).
+# Default 0: they do not, so a unit-status checkpoint's four attack-outcome features are zero.
+ATTACK_PREVIEW_FEATURES_ENV_VAR = "POLYVISION_ATTACK_PREVIEW_FEATURES"
+
+
 def attack_outcome(turn, p: Planes, row: int, src: tuple[int, int], dst: tuple[int, int]) -> dict:
     """Our engine's attack-outcome fields (PythonEnv with setCombatDetail: damage and retaliation uncapped, no
     retaliation after a kill) from the arena's preview of move `row`. The preview hides the number when it
@@ -543,6 +548,9 @@ def _city_reward_names(turn, p: Planes, rows: list[int]) -> dict[int, str]:
 
 def translate_moves(turn, p: Planes, obs: dict) -> tuple[list[dict], list[int], dict[str, int]]:
     """Our legal-action dicts (Java PythonEnv format) for the arena moves we can express, and their move indices."""
+    # The arena's attack previews are the engine's on the true state (the defence bonus reads the defender's real
+    # techs, which our view does not show), so they reach the policy's attack-outcome features only on request.
+    preview_features = os.environ.get(ATTACK_PREVIEW_FEATURES_ENV_VAR, "0").strip() == "1"
     size = p.size
     kinds = _kind_names(turn)
     moves = np.asarray(turn.moves).tolist()  # rows of Python ints: cheaper to index than numpy rows
@@ -588,7 +596,7 @@ def translate_moves(turn, p: Planes, obs: dict) -> tuple[list[dict], list[int], 
             uid, vid = unit_id_at(sx, sy, size), unit_id_at(tx, ty, size)
             add(i, {"type": "ATTACK", "repr": f"ATTACK by unit {uid} to unit {vid}", "unit_id": uid,
                     "target_unit_id": vid, "src_x": sx, "src_y": sy, "dst_x": tx, "dst_y": ty, "target_x": tx,
-                    "target_y": ty, **attack_outcome(turn, p, i, (sx, sy), (tx, ty))})
+                    "target_y": ty, **(attack_outcome(turn, p, i, (sx, sy), (tx, ty)) if preview_features else {})})
         elif kind in ("Disband", "HealOthers") and src >= 0:
             uid = unit_id_at(sx, sy, size)
             our, text = ("DISBAND", f"DISBAND of unit {uid}") if kind == "Disband" else \

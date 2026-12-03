@@ -19,6 +19,15 @@ All notable changes to this project are documented in this file.
   attacker-dies 308/308 equal what the engine did. B0-US and B0 played identical games (traces included) on data
   seeds 30001-30010, both seats, vs `champion_polybots` (20/20).
 - Old checkpoints are unaffected; B0-US is refused by environments without unit status (version suffix).
+- **Fairness fix (19:45 UTC, audit `mission/audit-tk.md`)**: the attack outcomes above come from the arena's attack
+  previews, which the engine computes on the true state (the defence bonus reads the defender's real techs, which
+  our view does not show), so they are not view-only. `tools/arena_bot.translate` now leaves them out of the ATTACK
+  legal dicts unless `POLYVISION_ATTACK_PREVIEW_FEATURES=1`, so on the polybots path a unit-status checkpoint's four
+  attack-outcome features are always zero and it sees only the five planes (health is a multiple of 10 in the view,
+  veteran is visible, move/attack flags are for our own units). `ab.attack_outcome` itself is unchanged (the H0
+  health diagnostics call it directly). The interface keeps its version: B0-US's weights on those columns are zero, so
+  it plays as before; checkpoints trained with the previews on (the first PPO run, `us_ppo_kl`) are discarded,
+  recorded teacher data has the four columns zeroed before training.
 - `ppo.py --policy-trainable unit_status_heads` (training only, opt-in): gradient hooks zero every policy weight's
   gradient except the action head (`action_feature_encoder`, `action_scorer`) and the stem's unit-status input
   channels; critics train as usual. Hooks rather than requires_grad, so the critic warm-up cannot undo it.
