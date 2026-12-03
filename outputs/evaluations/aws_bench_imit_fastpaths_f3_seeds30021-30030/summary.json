@@ -1,0 +1,425 @@
+{
+ "all_identical": false,
+ "by_mode": {
+  "fast": {
+   "fast_champion_gate_failures": 0,
+   "fast_champion_on": [
+    "True"
+   ],
+   "fast_champion_trunk_selftest": [
+    "11x11=True"
+   ],
+   "fast_encoder_handbacks": 0,
+   "fast_encoder_on": [
+    "True"
+   ],
+   "games": 20,
+   "outcomes": {
+    "loss": 15,
+    "timeout": 2,
+    "win": 3
+   },
+   "process_seconds_per_game": {
+    "max": 823.508,
+    "mean": 159.5655,
+    "median": 112.2285,
+    "n": 20,
+    "p90": 239.7136,
+    "p99": 738.5442,
+    "total": 3191.31
+   },
+   "search_seconds_per_turn": {
+    "max": 138.4969,
+    "mean": 10.461,
+    "median": 7.2718,
+    "n": 298,
+    "p90": 18.3984,
+    "p99": 108.648,
+    "total": 3117.364
+   },
+   "search_seconds_per_turn_excluding_first": {
+    "max": 138.4969,
+    "mean": 11.0909,
+    "median": 7.6495,
+    "n": 278,
+    "p90": 18.933,
+    "p99": 111.1627,
+    "total": 3083.27
+   },
+   "startup_seconds": {
+    "max": 1.697,
+    "mean": 0.3448,
+    "median": 0.1085,
+    "n": 20,
+    "p90": 1.6931,
+    "p99": 1.6964,
+    "total": 6.896
+   },
+   "wall_seconds_per_turn": {
+    "max": 138.5123,
+    "mean": 10.4642,
+    "median": 7.2745,
+    "n": 298,
+    "p90": 18.4033,
+    "p99": 108.6598,
+    "total": 3118.344
+   }
+  },
+  "slow": {
+   "fast_champion_gate_failures": 0,
+   "fast_champion_on": [],
+   "fast_champion_trunk_selftest": [],
+   "fast_encoder_handbacks": 0,
+   "fast_encoder_on": [],
+   "games": 0,
+   "outcomes": {},
+   "process_seconds_per_game": {
+    "n": 0
+   },
+   "search_seconds_per_turn": {
+    "n": 0
+   },
+   "search_seconds_per_turn_excluding_first": {
+    "n": 0
+   },
+   "startup_seconds": {
+    "n": 0
+   },
+   "wall_seconds_per_turn": {
+    "n": 0
+   }
+  }
+ },
+ "config": {
+  "cpus": 8,
+  "extra_flags": [],
+  "f3_flags": [
+   "--learner-tribe",
+   "oumaji",
+   "--map",
+   "1",
+   "--k",
+   "32",
+   "--worlds",
+   "4",
+   "--reply",
+   "--reply-model",
+   "champion",
+   "--terminal",
+   "critic",
+   "--replay-missing",
+   "stop",
+   "--replan-on",
+   "decisions",
+   "--champion-value",
+   "mix",
+   "--two-ply",
+   "--opponents",
+   "champion_polybots"
+  ],
+  "fog_critic": "/home/azureuser/polyAI/fog_critic_oumaji_s1.pt",
+  "git_dirty_files": [
+   "?? fog_critic_oumaji_s1.pt",
+   "?? fog_critic_oumaji_s1.pt.json",
+   "?? pol_env/Tribes/out"
+  ],
+  "git_head": "d76b3ebbcc361de5b7b7a9cefa3716c7a7b0d00c",
+  "host": "polyai-imit",
+  "label": "DIAGNOSTIC (not canonical, CLAUDE.md rule 2): f3 search speed, POLYVISION_FAST_CHAMPION / POLYVISION_FAST_ENCODER off vs on, on data seeds; not a win-rate result",
+  "model_path": "/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model",
+  "modes": {
+   "fast": {
+    "POLYVISION_FAST_CHAMPION": "1",
+    "POLYVISION_FAST_ENCODER": "1"
+   }
+  },
+  "omp_num_threads": "1",
+  "platform": "linux",
+  "processes": 3,
+  "python": "/home/azureuser/imit-fastpaths/.venv/bin/python",
+  "search": "tools/search_champion_candidates.py (f3)",
+  "seats": [
+   1,
+   2
+  ],
+  "seeds": [
+   30021,
+   30022,
+   30023,
+   30024,
+   30025,
+   30026,
+   30027,
+   30028,
+   30029,
+   30030
+  ],
+  "smoke_turns": 0,
+  "source_sha256": {
+   "pol_env/Tribes/py/polybots_env.py": "031561c1d8acb692",
+   "pol_env/Tribes/py/polybots_fast_encoder.py": "b0f705dd24f3c971",
+   "tools/kevinz_bot/champion.py": "53bfd0988818cd7a",
+   "tools/search_champion_candidates.py": "8672ff94e8bb331e",
+   "tools/search_polybots.py": "825ef3697a13b929",
+   "tools/world_sampler.py": "b8488bb60979fee2"
+  },
+  "started": "2026-12-03T18:00:53.187896+00:00"
+ },
+ "failed_jobs": [],
+ "games": [
+  {
+   "identical": null,
+   "missing": "slow",
+   "seat": 1,
+   "seed": 30021
+  },
+  {
+   "identical": null,
+   "missing": "slow",
+   "seat": 2,
+   "seed": 30021
+  },
+  {
+   "identical": null,
+   "missing": "slow",
+   "seat": 1,
+   "seed": 30022
+  },
+  {
+   "identical": null,
+   "missing": "slow",
+   "seat": 2,
+   "seed": 30022
+  },
+  {
+   "identical": null,
+   "missing": "slow",
+   "seat": 1,
+   "seed": 30023
+  },
+  {
+   "identical": null,
+   "missing": "slow",
+   "seat": 2,
+   "seed": 30023
+  },
+  {
+   "identical": null,
+   "missing": "slow",
+   "seat": 1,
+   "seed": 30024
+  },
+  {
+   "identical": null,
+   "missing": "slow",
+   "seat": 2,
+   "seed": 30024
+  },
+  {
+   "identical": null,
+   "missing": "slow",
+   "seat": 1,
+   "seed": 30025
+  },
+  {
+   "identical": null,
+   "missing": "slow",
+   "seat": 2,
+   "seed": 30025
+  },
+  {
+   "identical": null,
+   "missing": "slow",
+   "seat": 1,
+   "seed": 30026
+  },
+  {
+   "identical": null,
+   "missing": "slow",
+   "seat": 2,
+   "seed": 30026
+  },
+  {
+   "identical": null,
+   "missing": "slow",
+   "seat": 1,
+   "seed": 30027
+  },
+  {
+   "identical": null,
+   "missing": "slow",
+   "seat": 2,
+   "seed": 30027
+  },
+  {
+   "identical": null,
+   "missing": "slow",
+   "seat": 1,
+   "seed": 30028
+  },
+  {
+   "identical": null,
+   "missing": "slow",
+   "seat": 2,
+   "seed": 30028
+  },
+  {
+   "identical": null,
+   "missing": "slow",
+   "seat": 1,
+   "seed": 30029
+  },
+  {
+   "identical": null,
+   "missing": "slow",
+   "seat": 2,
+   "seed": 30029
+  },
+  {
+   "identical": null,
+   "missing": "slow",
+   "seat": 1,
+   "seed": 30030
+  },
+  {
+   "identical": null,
+   "missing": "slow",
+   "seat": 2,
+   "seed": 30030
+  }
+ ],
+ "identical_games": {
+  "compared": 0,
+  "divergent": [],
+  "identical": 0,
+  "missing": [
+   {
+    "identical": null,
+    "missing": "slow",
+    "seat": 1,
+    "seed": 30021
+   },
+   {
+    "identical": null,
+    "missing": "slow",
+    "seat": 2,
+    "seed": 30021
+   },
+   {
+    "identical": null,
+    "missing": "slow",
+    "seat": 1,
+    "seed": 30022
+   },
+   {
+    "identical": null,
+    "missing": "slow",
+    "seat": 2,
+    "seed": 30022
+   },
+   {
+    "identical": null,
+    "missing": "slow",
+    "seat": 1,
+    "seed": 30023
+   },
+   {
+    "identical": null,
+    "missing": "slow",
+    "seat": 2,
+    "seed": 30023
+   },
+   {
+    "identical": null,
+    "missing": "slow",
+    "seat": 1,
+    "seed": 30024
+   },
+   {
+    "identical": null,
+    "missing": "slow",
+    "seat": 2,
+    "seed": 30024
+   },
+   {
+    "identical": null,
+    "missing": "slow",
+    "seat": 1,
+    "seed": 30025
+   },
+   {
+    "identical": null,
+    "missing": "slow",
+    "seat": 2,
+    "seed": 30025
+   },
+   {
+    "identical": null,
+    "missing": "slow",
+    "seat": 1,
+    "seed": 30026
+   },
+   {
+    "identical": null,
+    "missing": "slow",
+    "seat": 2,
+    "seed": 30026
+   },
+   {
+    "identical": null,
+    "missing": "slow",
+    "seat": 1,
+    "seed": 30027
+   },
+   {
+    "identical": null,
+    "missing": "slow",
+    "seat": 2,
+    "seed": 30027
+   },
+   {
+    "identical": null,
+    "missing": "slow",
+    "seat": 1,
+    "seed": 30028
+   },
+   {
+    "identical": null,
+    "missing": "slow",
+    "seat": 2,
+    "seed": 30028
+   },
+   {
+    "identical": null,
+    "missing": "slow",
+    "seat": 1,
+    "seed": 30029
+   },
+   {
+    "identical": null,
+    "missing": "slow",
+    "seat": 2,
+    "seed": 30029
+   },
+   {
+    "identical": null,
+    "missing": "slow",
+    "seat": 1,
+    "seed": 30030
+   },
+   {
+    "identical": null,
+    "missing": "slow",
+    "seat": 2,
+    "seed": 30030
+   }
+  ],
+  "with_row_differences": []
+ },
+ "label": "DIAGNOSTIC (not canonical, CLAUDE.md rule 2): f3 search speed, POLYVISION_FAST_CHAMPION / POLYVISION_FAST_ENCODER off vs on, on data seeds; not a win-rate result",
+ "paired_turn_speedup": {
+  "n": 0
+ },
+ "speedup_slow_over_fast_search_seconds_per_turn": {},
+ "written": "2026-12-03T18:19:05.383425+00:00"
+}
