@@ -1,0 +1,16 @@
+== tkf1: 119 traced games
+  ARCHER    attacks   653 (55%)  per game 5.49  losing 10%  dies 6%  retaliated 33%  kills 40%
+  RIDER     attacks   369 (31%)  per game 3.10  losing 52%  dies 18%  retaliated 64%  kills 36%
+  WARRIOR   attacks   166 (14%)  per game 1.39  losing 30%  dies 19%  retaliated 60%  kills 40%
+  SWORDMAN  attacks     1 (0%)  per game 0.01  losing 0%  dies 0%  retaliated 100%  kills 0%
+  games 119 W/L/T 0/113/6 win 0.0%; archers trained per game 5.96, warriors/riders 3.72; Archery researched in 117/119 games, mean turn 4.7; real-game overrides 0.000/game
+== tkf3: 117 traced games
+  RIDER     attacks   873 (49%)  per game 7.46  losing 41%  dies 17%  retaliated 66%  kills 34%
+  ARCHER    attacks   536 (30%)  per game 4.58  losing 9%  dies 7%  retaliated 32%  kills 38%
+  WARRIOR   attacks   355 (20%)  per game 3.03  losing 28%  dies 22%  retaliated 58%  kills 41%
+  SWORDMAN  attacks     5 (0%)  per game 0.04  losing 0%  dies 0%  retaliated 20%  kills 80%
+  games 117 W/L/T 6/96/15 win 5.1%; archers trained per game 5.07, warriors/riders 10.01; Archery researched in 88/117 games, mean turn 8.8; real-game overrides 0.000/game
+== baseline: 177 traced games
+  RIDER     attacks  2766 (74%)  per game 15.63  losing 39%  dies 16%  retaliated 66%  kills 34%
+  WARRIOR   attacks   932 (25%)  per game 5.27  losing 33%  dies 22%  retaliated 65%  kills 35%
+  SWORDMAN  attacks    16 (0%)  per game 0.09  losing 0%  dies 0%  retaliated 31%  kills 69%
