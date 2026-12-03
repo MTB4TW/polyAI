@@ -1,0 +1,43 @@
+{
+  "adapter_version": "arena_adapter_v4",
+  "checkpoint_environment_version": "combat_v5_scaled_scalars_horizon_20+polybots_r124_v1+rules_polytopia_2_15_r2",
+  "checkpoint_origin": "polybots",
+  "encoder_horizon": 20,
+  "engine": "polybots",
+  "engine_rules_version": 124,
+  "environment_version": "combat_v5_scaled_scalars_horizon_20+polybots_r124_v1+rules_polytopia_2_15_r2",
+  "id_changes_from_rule_data": {},
+  "ids": "rules",
+  "interface": {
+    "POLYVISION_COMBAT_EXTRA_ACTIONS": "",
+    "POLYVISION_COMBAT_RULES_OFF": "",
+    "POLYVISION_UNIT_STATUS": "0"
+  },
+  "label": "polybots diagnostic (not canonical)",
+  "learner": null,
+  "learner_tribe": "oumaji",
+  "map": 1,
+  "max_rounds": null,
+  "max_turns": 20,
+  "model_path": "/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_champmix_anchor_s1__1__1796247039/model_checkpoint_2000000.cleanrl_model",
+  "opponents": [
+    "rush"
+  ],
+  "policy": "argmax",
+  "removed_training_settings": [],
+  "research_bonus": 0.0,
+  "schema_version": "polybots_eval_v1",
+  "seats": [
+    1,
+    2
+  ],
+  "seed": 42,
+  "seeds": [
+    1,
+    50
+  ],
+  "size": 11,
+  "started": "2026-12-03T00:08:35.726900+00:00",
+  "train_bonus": 0.0,
+  "train_bonus_turns": 0
+}

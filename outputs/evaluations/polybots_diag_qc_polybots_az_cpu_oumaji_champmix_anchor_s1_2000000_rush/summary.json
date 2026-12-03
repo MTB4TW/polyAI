@@ -1,0 +1,19 @@
+{
+  "by_opponent": {
+    "rush": {
+      "games": 100,
+      "loss_rate": 0.0,
+      "mean_decisions": 130.95,
+      "mean_learner_turns": 10.17,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.03,
+      "win_rate": 0.97,
+      "win_rate_seat1": 0.96,
+      "win_rate_seat2": 0.98
+    }
+  },
+  "finished": "2026-12-03T00:09:28.572450+00:00",
+  "games": 100,
+  "label": "polybots diagnostic (not canonical)",
+  "schema_version": "polybots_eval_v1"
+}
