@@ -1,0 +1,41 @@
+{
+  "baseline": "q/exit/eval/polybots_diag_b0_dev_gate",
+  "by_opponent": {
+    "champion_polybots": {
+      "baseline_only_wins": 10,
+      "baseline_win_rate": 0.075,
+      "candidate_only_wins": 11,
+      "candidate_win_rate": 0.08,
+      "difference": 0.005,
+      "games": 200,
+      "standard_error": 0.02296764164676187
+    },
+    "champion_polybots:sample": {
+      "baseline_only_wins": 25,
+      "baseline_win_rate": 0.155,
+      "candidate_only_wins": 27,
+      "candidate_win_rate": 0.165,
+      "difference": 0.01,
+      "games": 200,
+      "standard_error": 0.03613903915094823
+    },
+    "rush": {
+      "baseline_only_wins": 8,
+      "baseline_win_rate": 0.98,
+      "candidate_only_wins": 3,
+      "candidate_win_rate": 0.955,
+      "difference": -0.025,
+      "games": 200,
+      "standard_error": 0.016530009256807775
+    },
+    "snapshot:runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model": {
+      "baseline_only_wins": 37,
+      "baseline_win_rate": 0.605,
+      "candidate_only_wins": 30,
+      "candidate_win_rate": 0.57,
+      "difference": -0.035,
+      "games": 200,
+      "standard_error": 0.040954380797817755
+    }
+  }
+}
