@@ -10,6 +10,9 @@ All notable changes to this project are documented in this file.
   argmax is in one of FAMILIES (e.g. `TRAIN,RESEARCH_TECH`), and BETA x KL(init || student) over the legal slots
   of every position holds all other decisions at the initial policy (a frozen copy of `--init-from`). Batches take
   every macro position plus as many others. Unset, training is as before.
+- `tools/search_polybots.py --student-turns P` (true forks, with `--record`): turn-level DAgger. A share P of our
+  turns (drawn per turn from the game seed) is played by the plain argmax policy (`--model-path`) and not recorded;
+  the other turns are searched and recorded, so the labels come from states the student reaches. Default 0.
 
 ## [Phase2-World_Search-113] - (2026-12-02)
 

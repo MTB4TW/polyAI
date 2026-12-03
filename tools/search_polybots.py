@@ -74,7 +74,7 @@ class TurnSearchSeat:
                  max_replans=8, world_agg="mean", world_oracle=(), terminal="fixed", terminal_values=(100.0, -30.0),
                  replay_missing="skip", keep_argmax="never", replan_on="all", research_candidates=0,
                  spend_candidates=0, temperature=1.0, belief=None, phase_budget=None, deviation_candidates=0,
-                 two_ply=False, extra_cycles=0):
+                 two_ply=False, extra_cycles=0, student_turns=0.0):
         import torch
 
         self.snap, self.encoder, self.critic = snap, encoder, critic
@@ -118,6 +118,13 @@ class TurnSearchSeat:
         if self.research_candidates + self.spend_candidates >= self.k:
             raise ValueError("structured candidates must leave candidate 0 (the argmax) to the policy")
         self.two_ply = bool(two_ply)
+        # Turn-level DAgger (mission phase 3 #3 round 2): this share of our turns is played by the plain argmax
+        # policy and not recorded, so the recorded (searched) turns start from states the student reaches.
+        self.student_turns = float(student_turns)
+        if self.student_turns and self.worlds:
+            raise ValueError("--student-turns is for true forks (--record); not with --worlds")
+        self._student_mode, self._plain = None, None
+        self.student_rng = np.random.default_rng(0)
         self.extra_cycles = int(extra_cycles)  # (our turn, reply) cycles after the first reply, before the score  # rank 7: score after our own next turn (argmax policy), not after the reply
         self.temperature = float(temperature)  # for the sampled candidates (k > 0): more varied turns
         self.max_replans = int(max_replans)
@@ -178,6 +185,10 @@ class TurnSearchSeat:
         self.queue, self.queue_kinds, self.queue_records = [], [], []
         self.expected = None  # (history length, the moves we expect next: our plan, then the predicted reply)
         self.snap.reseed(int(seed))
+        self._student_mode = None
+        self.student_rng = np.random.default_rng(int(seed) * 31337 + 5)
+        if self.student_turns:
+            self._plain = pe.PolicySeat(self.encoder.copy(), self._act(True))
         if self.worlds:
             from tools import world_sampler as ws
 
@@ -207,9 +218,20 @@ class TurnSearchSeat:
             self.counts["turn_ms_total"] = self.counts.get("turn_ms_total", 0) + int(ms)
             self.counts["turn_ms_max"] = max(self.counts.get("turn_ms_max", 0), int(self._turn_ms))
             return index
+        if self.student_turns and not self.queue:
+            if self._student_mode is None:  # the start of one of our turns
+                self._student_mode = bool(self.student_rng.random() < self.student_turns)
+                self.counts["student_turns"] = self.counts.get("student_turns", 0) + int(self._student_mode)
+            if self._student_mode:
+                index = self._plain.move(game.turn(), game.turns_ended[game.mover()])
+                if game.kind(index) == "EndTurn":
+                    self._student_mode = None
+                return index
         if not self.queue:
             self._plan(game)
         index, kind = self.queue.pop(0), self.queue_kinds.pop(0)
+        if self.student_turns and kind == "EndTurn":
+            self._student_mode = None
         record = self.queue_records.pop(0) if self.queue_records else None
         actual = game.kind(index)
         if actual != kind:
@@ -1280,6 +1302,9 @@ def main(argv=None):
                    help="candidates 1..N: the argmax turn with the second-ranked choice at decision N-1")
     p.add_argument("--two-ply", action="store_true",
                    help="with --reply: after the reply, the argmax policy plays our next turn and the critic scores that")
+    p.add_argument("--student-turns", type=float, default=0.0,
+                   help="true forks only: this share of our turns (drawn per turn) is played by the plain argmax "
+                        "policy and not recorded (turn-level DAgger for --record)")
     p.add_argument("--extra-cycles", type=int, default=0,
                    help="after the reply, N more (our argmax turn, reply) cycles before the score")
     p.add_argument("--world-agg", default="mean",
@@ -1323,7 +1348,7 @@ def main(argv=None):
                              belief=_load_belief(args.belief) if args.belief else None,
                              phase_budget=parse_phase_budget(args.phase_budget),
                              deviation_candidates=args.deviation_candidates, two_ply=args.two_ply,
-                             extra_cycles=args.extra_cycles)
+                             extra_cycles=args.extra_cycles, student_turns=args.student_turns)
     if args.no_lockstep:
         learner.lockstep = False
     seat = WorldDiagnostics(learner) if args.worlds else learner
