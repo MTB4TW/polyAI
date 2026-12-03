@@ -1410,10 +1410,13 @@ class TacticalSeat(pe.PolicySeat):
             return forced, "policy"
         if not blocked:
             return super()._move(turn, turns_ended)
-        tr = ab.translate(turn, turns_ended)
+        if hasattr(self.encoder, "translate_encode"):  # the turn memo (exact), as PolicySeat._move
+            tr, enc = self.encoder.translate_encode(turn, turns_ended)
+        else:
+            tr = ab.translate(turn, turns_ended)
+            enc = self.encoder.encode(tr.obs, tr.legal, turns_ended) if tr.legal else None
         if not tr.legal:
             return ab.heuristic_move(turn), "heuristic"
-        enc = self.encoder.encode(tr.obs, tr.legal, turns_ended)
         if not enc.valid.any():
             return ab.heuristic_move(turn), "heuristic"
         bad = {g for g, raw in enc.id_to_raw.items() if int(tr.arena_index[int(raw)]) in blocked}
