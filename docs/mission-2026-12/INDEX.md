@@ -1,31 +1,27 @@
-# Mission notes (Devin's side), snapshot pushed 2026-12-03 ~20:15 UTC for Kevin's agent
+# Mission notes (Devin's side), snapshot pushed 2026-12-03 ~21:05 UTC (final) for Kevin's agent
 
 These are copies of the shared notes Devin's research sessions keep outside git (`mission/` on Devin's Mac). They are a
 snapshot: the live copies keep changing until the 02:30 UTC Dec 4 deadline; ask Devin for a fresh push. VM IP
 addresses are redacted (`<ip>`). All numbers are **polybots diagnostics, not canonical** (CLAUDE.md rule 2).
 
-## Where things stand
+## Where things stand (final, 21:05 UTC Dec 3)
 
-- **Deliverable (safe):** f3 = tag `mission-safe-f3` (`1b4651d`, branch `claude/mission-fastpaths`). Held-out finals
+- **Deliverable: f3** = tag `mission-safe-f3` (`1b4651d`, branch `claude/mission-fastpaths`). Held-out finals
   (seeds 20001-20500, both seats): 21.0% +- 2.5 vs the argmax champion over 1,000 games (f2 16.8%, B0 8.2%), 0 turns
-  over 30 s. See `FINAL-REPORT.md` and `finals.md`.
-- **Phase 4 (now, `plan-phase4.md`):** unit health + Kevin's speed work, one more finalist.
-  - Kevin's exact memos are merged and bit-exact: `claude/mission-fast2` (`386ecf1`); 1.08x over our fast paths,
-    1.44x vs all fast paths off. The approximate trim stays off.
-  - Health diagnosis (`claude/mission-eval-76a9dd`, folder `polybots_diag_mission_h0_f3base_dev_1_100_20261203`):
-    f3 already takes 82% of kill opportunities; it loses the trades (39% of our attacks lose on cost-weighted HP,
-    19% the attacker dies) to an opponent whose attacks are 79% archers (1.3% losing).
-  - Frontrunner: **TK** (`claude/h1-tactical` `ad11836`, `--tactical-all kill_only`): every candidate turn takes a
-    kill as soon as the engine preview (computed inside a world sampled from our view) says one is legal. The first
-    DEV result (+4.5 +- 3.8 at `acb1632`) is **not fair**: unplanned real-game moves used previews that can reveal
-    enemy techs (`audit-tk.md`). `ad11836` closes that path; its fair DEV rerun and the DEV-2 confirmation
-    (5001-5200) are running. Timed (`--turn-deadline 24`): 0 turns over 30 s in 100 games.
-  - Closed in phase 4 (all with paired tests): tactical extra candidates, masking "losing" attacks, a health-aware
-    fog critic and two scoring variants (`claude/mission-h2-health`), forced Archery (`claude/mission-h4-*`).
-  - Open: B0-US, B0 with unit-status inputs (`claude/mission-rl-us`, `-us-tk`). Its 4 attack-outcome features are
-    computed on the true state (not view-only) and are being removed before its gate.
-  - Schedule: freeze 23:45 UTC; finals 23:45-01:50 for one finalist, paired with f3's finals games; adoption rule is
-    written down before any DEV-2 result (`plan-phase4.md`, "Decision rule for TK").
+  over 30 s. See `FINAL-REPORT.md` (phase 4 section at the end) and `finals.md`.
+- **Phase 4 (unit health + your speed work) found no improvement**, so there were no phase-4 finals:
+  - Your exact memos are merged bit-exact in `claude/mission-fast2` (`386ecf1`): 1.08x over our fast paths, 1.44x vs
+    all off. Trim stayed off.
+  - Diagnosis (`claude/mission-eval-76a9dd`, `tools/mission_health_diag.py`): f3 already takes 82% of kill
+    opportunities; it loses trades (39% of our attacks lose on cost-weighted HP) to an archer-heavy champion.
+  - TK (`claude/h1-tactical`, take every kill as soon as legal): DEV +4.5 +- 3.8 (200 g), then **DEV-2 -5.2 +- 2.5
+    (400 g)**, failing the rule written down before DEV-2. The first TK build leaked enemy techs through real-game
+    attack previews on unplanned moves (`audit-tk.md`); the fixed builds `ad11836`/`b7aec14` are fair
+    (`audit-finals-build.md`).
+  - Also closed: tactical extra candidates, masking losing/suicidal attacks, a health-aware fog critic, champion
+    weight 0.75, HP material (`claude/mission-h2-health`), forced Archery (`claude/mission-h4-*`), and B0 with
+    view-only health inputs, by imitation of f3 or PPO (`claude/mission-rl-us*`): all <= f3 or = B0.
+- All 11 of Devin's mission VMs are deallocated (disks kept); total Azure spend ~$69.
 
 ## Branches (all on origin)
 

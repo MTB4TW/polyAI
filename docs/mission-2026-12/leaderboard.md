@@ -32,6 +32,19 @@ Turn limit (user question, eval-08): B0's 20-turn timeouts are slow losses: at 3
 distribution (encoder horizon 20). Keep 20 turns.
 
 
+## Phase 4 (Dec 3, 17:55-20:50Z): health tactics; no new finalist (polybots diagnostic, not canonical)
+
+- H0 baseline (eval-13): f3 on DEV 1-100, both seats, vs the argmax champion, 25.0% (200 games, traced). f3 takes 82% of
+  kill opportunities; 39% of its attacks are losing trades (the champion's: 5%, mostly ranged archers). Folder
+  `polybots_diag_mission_h0_f3base_dev_1_100_20261203`.
+- Screens vs that baseline (paired, +-1 SE): H1 T6 -2 +- 3, T12 -4 +- 5, losing-trade masks -8 to -10; H2 fog critic v2
+  -5.7 +- 7.3, champion weight 0.75 -1.8 +- 4.5, HP material -7.2 +- 4.2; imitation's forced-archery arm -26 to -32.
+- TK kill_only (every candidate takes a kill its attacker survives): DEV +4.5 +- 3.8 (200 games; audit-fair range
+  +2.5..+7.0); **DEV-2 (ad11836, 400 champion games) -5.2 +- 2.5 (22.8% vs f3 28.0%)**; vs sample +5.0 +- 4.6, snapshot:B0
+  -1.0 +- 4.4, rush 97% (-2.0 +- 1.4). Fails the pre-registered rule (DEV-2 > 0): not a finalist. Timed check 0/50 games
+  over 30 s for TK and f3. Folders `polybots_diag_mission_h0_{f3dev2,tkdev2}_vs_*`, `..._h0_{tk,f3}timed_dev2_*`.
+- **The deliverable stays f3 (mission-safe-f3, 1b4651d)** with its held-out result above (21.0% vs the champion, 1000 games).
+
 ## Finals (held-out, Dec 3; full report: mission/finals.md)
 
 Polybots diagnostic (not canonical); champion-modelled (white-box) for f2/f3. Held-out seeds 20001-20500 vs the champion, 20001-20100 robustness, both seats.

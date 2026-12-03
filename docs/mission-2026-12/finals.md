@@ -10,6 +10,15 @@
 every number against `champion_polybots` is *champion-modelled*, estimated 6-12 points higher than against an
 opponent the search cannot model. B0 is a plain policy and reads nothing of the champion.
 
+## Phase 4 addendum (Dec 3, 20:50Z)
+
+No phase-4 finals were run. The only candidate, TK kill_only (claude/h1-tactical ad11836, finals build b7aec14), failed
+the pre-registered entry rule on DEV-2 (paired -5.2 +- 2.5 vs f3 on 400 champion games; leaderboard Phase 4 section,
+`outputs/evaluations/polybots_diag_mission_h0_tkdev2_vs_champion_5001_5200_20261203/analysis.md`). No held-out seeds were
+used in phase 4. The results below stand; f3 (1b4651d) remains the deliverable. Disclosure from the phase-4 audit: f3's
+real-turn arena-bot heuristic move (rare) could read the real turn's attack previews; a hardened build chose the same
+moves with zeroed previews in 20/20 DEV games, so any bias is small and favours f3.
+
 ## Verdict
 - **The claim "f3 beats the argmax champion" does not hold:** 21.0% (95% CI 18.5-23.5%) over 1,000 games, far below 50%,
   and that is before the white-box discount.

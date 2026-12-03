@@ -208,3 +208,22 @@ Deallocation rule (coordinator 12:50Z): deallocate (not delete) a VM once its fi
 - Spend projection (18:50Z): Azure Cost Management has booked $47.2 so far (Dec 1 $5.6, Dec 2 $13.7, Dec 3 $27.9 partial; it lags several hours, so our running estimate is the operative figure). Running estimate ~$59.6 at 18:45Z ($55.6 at 17:50Z + 12 VMs x $0.37/h x ~0.9 h). Ahead: 12 VMs x $0.37/h x 7.1 h to 01:50Z = $31.4; deallocation tail 01:50-02:15Z (11 VMs x ~0.4 h avg) ~$1.6; train 01:50-02:15Z + parked disks/IPs ~$0.4. **Projection ~$93.0 at 02:15Z**, under the $95 alert line with ~$2 slack. Every VM-hour past 02:15Z costs ~$0.37; if the finals overrun 01:50Z by more than ~20 min on all VMs, the projection crosses $95. Next projection ~20:45Z.
 - Tail rules (coordinator, 18:50Z): deallocate each VM as soon as the evaluator confirms its finals shards are copied (don't wait for 01:50Z). If the running projection passes $97, tell the coordinator at once (it can cut a screening arm or a finals robustness arm). Hard cap $100, including polyai-train's time after 02:15Z (Devin decides on train).
 - Allocation as of ~19:20Z (coordinator; supersedes the 18:45Z/19:30Z imit/x4 changes): evaluator -> eval, x5, x6, imit, x4, value (imit/x4/value for the TK DEV-2 confirmation) | search -> search, x1, x2, x3 | rl -> rl2, train.
+- 20:27Z polyai-search, x1, x2, x3: idle (0 procs, load ~0), RESERVED FOR FINALS. Kept running, not deallocated (coordinator: a restart would need a fresh start approval and the boots were slow). Idle cost ~$1.5/h for the four (~$1.5 at 21:45Z if the evaluator takes them then; ~$5 if idle until 23:45Z). Already inside the projection, which assumes all 12 run.
+- Spend projection (20:30Z): Azure has booked $57.3 (Dec 3 now $38.0, still lagging). Running estimate ~$67.1 at 20:27Z ($59.6 at 18:45Z + 12 x $0.37/h x 1.7 h). Ahead: 12 x $0.37/h x 5.4 h to 01:50Z = $23.9, + tail and train/disks ~$2.0. **Projection ~$93.0 at 02:15Z** (unchanged), under $95. Next ~22:30Z.
+- 20:51Z polyai-search DEALLOCATED (Phase 4 ends without finals; idle, nothing pending; disk kept)
+- 20:51Z polyai-x1 DEALLOCATED (Phase 4 ends without finals; idle, nothing pending; disk kept)
+- 20:51Z polyai-x2 DEALLOCATED (Phase 4 ends without finals; idle, nothing pending; disk kept)
+- 20:51Z polyai-x3 DEALLOCATED (Phase 4 ends without finals; idle, nothing pending; disk kept)
+- 20:53Z: Phase 4 ends without finals (TK failed DEV-2). eval, x5, x6, imit, x4, value, rl2 are idle (0 procs); waiting on the evaluator's copy confirmation (and rl's for rl2) before deallocating. Running estimate ~$68.9 at 20:51Z; now 8 VMs up (~$3.0/h) + 4 more parked disks.
+- 20:52Z polyai-rl2 DEALLOCATED (rl: H3 results copied and committed; weights/data ~/us_students, ~/us_rec stay on the kept disk)
+- 20:55Z polyai-eval DEALLOCATED (evaluator copied; disk kept)
+- 20:55Z polyai-x5 DEALLOCATED (evaluator copied; disk kept)
+- 20:55Z polyai-x6 DEALLOCATED (evaluator copied; disk kept)
+- 20:55Z polyai-value DEALLOCATED (evaluator copied; disk kept)
+- 20:55Z polyai-imit DEALLOCATED (evaluator copied; disk kept)
+- 20:55Z polyai-x4 DEALLOCATED (evaluator copied; disk kept)
+
+### Phase 4 closed (20:55Z Dec 3)
+- All 11 mission VMs DEALLOCATED (search, x1, x2, x3 20:51Z; rl2 ~20:52Z; eval, x5, x6, value, imit, x4 20:55Z). Disks and IPs kept, nothing deleted. Only polyai-train (polyai-rg) is running; Devin decides.
+- **Final spend estimate: ~$69.1 at 20:55Z** ($67.1 at 20:27Z + 12 VMs to ~20:51Z + 8 VMs to ~20:55Z). Azure last booked $57.3 at 20:30Z (lags). Phase 4 cost ~$13.5 (from $55.6 at 17:50Z).
+- From now: ~$0.70/h (train $0.37/h + 11 parked disks/IPs ~$0.33/h). ~$73 at the 02:30Z deadline. At this rate the $100 cap is reached ~16:40Z Dec 5; deallocating train drops it to ~$0.36/h for the parked disks.

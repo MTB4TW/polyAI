@@ -76,3 +76,38 @@ Branches (local unless noted): `claude/world-search-467a10` (pushed `fd155b9`), 
 (final, `1b4651d`), `claude/mission-imitation-154c17` (pushed `61979bf`; later commits local),
 `claude/mission-value-ceda0a`, `claude/mission-rl-*`, `claude/mission-eval-76a9dd` (finals `a02339a`).
 Shared state: `mission/` (log, registry, leaderboard, plans, audits). Pushed 2026-12-03: branch `claude/mission-fastpaths` (tip `d76b3eb` = f3 + the closed, off-by-default `--counter-candidates` flag) and tag `mission-safe-f3` (`1b4651d`). Finals branch `claude/mission-eval-76a9dd` (`a02339a`) pushed too.
+
+## Phase 4 (17:55 UTC Dec 3 - 02:30 UTC Dec 4): unit health and Kevin's speed work
+
+**Outcome: no improvement over f3; f3 (`mission-safe-f3`, `1b4651d`) stays the deliverable.** All numbers are polybots
+diagnostics; DEV = seeds 1-100, DEV-2 = 5001-5200, both seats, vs the argmax champion unless noted, paired with f3.
+
+- **How health is handled.** B0 (the proposer of f3's candidate turns) and the fog critic were trained without unit
+  status: no health, veteran, moved/attacked or attack outcome. The engine inside the search resolves every attack
+  exactly, and the champion network (reply model and half the score) sees health. Health in the view is exact (the
+  engine stores it in steps of 10).
+- **Diagnosis** (`tools/mission_health_diag.py`, 200 traced f3 games): f3 already takes 82% of kill opportunities. It
+  loses the trades: 39% of our attacks lose on cost-weighted HP and 19% end with our attacker dead, against an opponent
+  whose attacks are 79% archers (1.3% losing). Kill ratio 0.38 (1.0 in wins, 0.28 in losses).
+- **Kevin's speed work** merged bit-exact (`claude/mission-fast2`, 20/20 identical games; 1.08x over f3's fast paths,
+  1.44x vs none). His approximate trim stayed off.
+- **Tried, all closed:**
+
+| Track | Best result vs f3 (paired) |
+|---|---|
+| Kill-first rule in every candidate (TK, fair build `ad11836`/`b7aec14`) | DEV +4.5 +- 3.8 (200 g); **DEV-2 -5.2 +- 2.5 (400 g)**; failed the pre-registered rule |
+| Tactical extra candidates (6 / 12) | -2.2 +- 3.4 / -3.3 +- 5.5 |
+| Masking losing or suicidal attacks | -6.6 +- 5.7; suicide-only -6.0 +- 3.4 vs TK |
+| Health-aware fog critic; champion weight 0.75; HP material | -5.7 +- 7.3; -1.8 +- 4.5; -7.2 +- 4.2 |
+| Forced Archery and archers (on TK) | -26 to -32 vs TK |
+| B0 with view-only health inputs (4 imitation students, PPO) | = B0 as plain policy (within 1 SE on DEV-2) |
+
+- **Fairness.** Two independent audits (`audit-tk.md`, `audit-finals-build.md`). The first TK build read the real
+  game's attack previews on unplanned moves, which can reveal enemy techs; those results are marked not fair, and the
+  fixed build reproduced them on 198 of 200 games. The health-aware policy's attack-outcome inputs had the same leak and
+  were removed before its gate. f3's own finals had a rare real-preview channel through an emergency fallback move;
+  with previews blanked the same moves were chosen in 20 of 20 test games, so it probably had no effect.
+- **Lesson.** Kill-first looked +20 after 44 games and +4.5 after 200, then -5.2 on fresh seeds: taking every kill
+  raised our kills (+1.1 per game) and theirs (+0.9). The pre-registered confirmation on a second seed set caught it.
+- **Compute:** all 12 Azure VMs (D8als_v7) from ~18:00 to ~21:00 UTC; mission VMs deallocated afterwards, disks kept;
+  `polyai-train` left running for Devin.
