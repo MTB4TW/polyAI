@@ -191,7 +191,19 @@ class TurnSearchSeat:
         if self.worlds:
             from tools.world_sampler import OwnView
 
-            return self._move_worlds(OwnView(game))
+            t0 = time.perf_counter()
+            view = OwnView(game)
+            turn = view.turn()
+            game_turn = int(turn.scalars[list(turn.names["scalar_fields"]).index("turn")])
+            index = self._move_worlds(view)
+            # per game (play_game zeroes the counts after each game): our turns' wall time, total and slowest
+            ms = (time.perf_counter() - t0) * 1000.0
+            if game_turn != getattr(self, "_timed_turn", None):
+                self._timed_turn, self._turn_ms = game_turn, 0.0
+            self._turn_ms += ms
+            self.counts["turn_ms_total"] = self.counts.get("turn_ms_total", 0) + int(ms)
+            self.counts["turn_ms_max"] = max(self.counts.get("turn_ms_max", 0), int(self._turn_ms))
+            return index
         if not self.queue:
             self._plan(game)
         index, kind = self.queue.pop(0), self.queue_kinds.pop(0)
