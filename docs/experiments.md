@@ -164,6 +164,7 @@ by its fog critic? Answer: no change to the critic beat the original `fog_critic
 | Material prior λ × Δ(kills − losses) over turn + reply, turns 0–10, λ 1 / 4 | f2 | sample, 1–50 | 23% / 24% | −6 ± 3.4 / −5 ± 4.4 | `polybots_diag_value_f2_material{1,4}_vs_sample_20261203` |
 | H4b: critic recalibrated on 2,000 B0 games vs champion and sample (seeds 30000–30499), target = the shaped return each game realised (B0's training reward weights), 3 epochs | f3 | champion, 1–50 | 19% | **−10 ± 5.2** | `polybots_diag_value_f3_realized_vs_champion_20261203` |
 | H4b: same data, target = ½ realised + ½ (phi + V_priv) | f3 | champion, 1–50 | 23% | −6 ± 5.8 | `polybots_diag_value_f3_realmix_vs_champion_20261203` |
+| H4c: critic fitted to the return **f3 itself** realised: 238 fair f3 games vs champion and sample (data seeds 44000–44071 / 44100–44171, recorded with `--record-games`, `claude/mission-value-f3rec` 0ea1ca5), warm start from the original critic (`--init`), 3 epochs | f3 | — | not run | stopped at the fit: held-out R² −0.47 (original) → 0.19 (epoch 1) → −0.34 (epoch 3), win AUC 0.83 → 0.79 → 0.72 | — |
 
 Notes. The ensemble looked like a gain on seeds 1–100 (+4.5 over 200 games), but the bag erased it and the clean DEV-2
 gate gave −1, so it was most likely luck. Seeds 101–600 are contaminated for these critics (their data used them).
@@ -174,7 +175,8 @@ per-plan spread counters (`tools/search_polybots.py`); `--target shaped|mc|mix`,
 AUC, `--target realized|realized_mix` (`tools/fog_critic.py`). H4b: the original critic is optimistic against the champion
 (in B0's eventual losses it reads +66 at turn 2 and +43 at turn 4, against a realised −22), but critics fitted to the realised
 return (held-out R² 0.16 / 0.74, win AUC 0.82 / 0.83) made f3 weaker, not stronger; f3 is the world-search tip `fd155b9`
-(f2 + `--two-ply`, 29% on the same games). Critic weights stay on the VMs (polyai-value:~/value/critics/), not in git.
+(f2 + `--two-ply`, 29% on the same games). H4c: 10,631 positions from f3's own games overfit after one epoch and never
+ranked won games' positions as well as the original critic, so the test was stopped (rule: stop if the fit is poor). Critic weights stay on the VMs (polyai-value:~/value/critics/), not in git.
 
 ### 2026-12-02: turn search on sampled worlds, with no hidden information (diagnostic)
 
