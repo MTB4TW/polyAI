@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Particle_Filter-117] - (2026-12-03)
+
+### Scope (search tool only, opt-in, diagnostic; play unchanged unless --particles is given)
+- `tools/search_polybots.py --particles N [--particle-pool P] [--particle-shadow]` (with --worlds): a particle filter
+  for the hidden enemy units. A pool of worlds is carried from our previous turn, replayed with our own moves of that
+  turn and an argmax or sampled champion reply, and ranked by how well it predicts the enemy units we now see; the
+  best half carries on, and N of the worlds take their hidden units from the best particles (world_sampler's
+  apply_oracle, fed a particle rather than the truth). Only our forks and our moves are read. `--particle-shadow`
+  runs the filter for diagnostics only (WorldDiagnostics `diag_pf_*`) while the search plays the sampler's worlds.
+- Result (mission phase 3 rank 2, polybots diagnostic): no better than the sampler on the same positions (pooled
+  hidden-unit recall within 1 tile 0.44 vs 0.46 over 6 shadow games; 0.60 was the gate). Not adopted.
+
 ## [Phase2-World_Search-113] - (2026-12-02)
 
 ### Scope (evaluation tool only; no environment, observation, action, reward, network or training change)

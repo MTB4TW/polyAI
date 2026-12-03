@@ -74,7 +74,7 @@ class TurnSearchSeat:
                  max_replans=8, world_agg="mean", world_oracle=(), terminal="fixed", terminal_values=(100.0, -30.0),
                  replay_missing="skip", keep_argmax="never", replan_on="all", research_candidates=0,
                  spend_candidates=0, temperature=1.0, belief=None, phase_budget=None, deviation_candidates=0,
-                 two_ply=False, extra_cycles=0):
+                 two_ply=False, extra_cycles=0, particles=0, particle_pool=0, particle_shadow=False):
         import torch
 
         self.snap, self.encoder, self.critic = snap, encoder, critic
@@ -118,6 +118,16 @@ class TurnSearchSeat:
         if self.research_candidates + self.spend_candidates >= self.k:
             raise ValueError("structured candidates must leave candidate 0 (the argmax) to the policy")
         self.two_ply = bool(two_ply)
+        # Particle filter (mission phase 3 rank 2): `particles` of the N worlds take their hidden enemy units from
+        # particles carried over from our previous turn. A particle is a world we used (or sampled) at the start of
+        # that turn; it is replayed with our own moves of that turn, then the champion (argmax) plays the enemy turn
+        # in it, and the particles whose predicted view best matches what we now see are kept. Everything comes
+        # from our forks and our own moves: never from the real game's hidden state.
+        self.particles, self.particle_pool = int(particles), max(int(particle_pool), int(particles))
+        if self.particles and not (self.worlds and self.particles <= self.worlds and self.reply_model_ok(reply_model)):
+            raise ValueError("--particles N needs --worlds >= N and --reply-model champion")
+        self._pf_prev, self._pf_moves, self._pf_truths, self._pf_turn = [], [], [], None
+        self.particle_shadow, self.pf_last_worlds = bool(particle_shadow), []
         self.extra_cycles = int(extra_cycles)  # (our turn, reply) cycles after the first reply, before the score  # rank 7: score after our own next turn (argmax policy), not after the reply
         self.temperature = float(temperature)  # for the sampled candidates (k > 0): more varied turns
         self.max_replans = int(max_replans)
@@ -174,7 +184,12 @@ class TurnSearchSeat:
         self.just_planned = False
         self.last_worlds = []
 
+    @staticmethod
+    def reply_model_ok(reply_model):
+        return reply_model == "champion"
+
     def reset(self, seed=0):
+        self._pf_prev, self._pf_moves, self._pf_truths, self._pf_turn = [], [], [], None
         self.queue, self.queue_kinds, self.queue_records = [], [], []
         self.expected = None  # (history length, the moves we expect next: our plan, then the predicted reply)
         self.snap.reseed(int(seed))
@@ -557,6 +572,8 @@ class TurnSearchSeat:
                 continue
             self.check_view = expect
         self.memory.played(turn, index)
+        if self.particles:
+            self._pf_moves.append(tuple(int(x) for x in np.asarray(turn.moves)[int(index)][:5]))
         return int(index)
 
     def _world_forks(self, view, worlds):
@@ -607,7 +624,13 @@ class TurnSearchSeat:
             self._use_budget(int(view.turns_ended[me]))
         n = self.worlds
         truth = self.oracle_truth() if self.world_oracle else None
-        worlds = [self.sampler.sample(view, self.memory, self.world_rng, truth, self.world_oracle) for _ in range(n)]
+        if self.particles:
+            worlds = self.pf_last_worlds = self._particle_worlds(view)
+            if self.particle_shadow:  # diagnostics only: the filter runs, the search plays the sampler's worlds
+                worlds = [self.sampler.sample(view, self.memory, self.world_rng, truth, self.world_oracle)
+                          for _ in range(n)]
+        else:
+            worlds = [self.sampler.sample(view, self.memory, self.world_rng, truth, self.world_oracle) for _ in range(n)]
         self.last_worlds = worlds
         self.counts["world_hidden_units"] += sum(len(w.hidden_units) for w in worlds)
         forks = self._world_forks(view, worlds)
@@ -678,6 +701,124 @@ class TurnSearchSeat:
         home = forks[best[1] * n + best[1] % n]
         self.counts["reply_unit_moves"] += int(getattr(home, "reply_unit_moves", 0))
         self.counts["reply_hidden_unit_moves"] += int(getattr(home, "reply_hidden_unit_moves", 0))
+
+    PF_PLANES = ("unit_kind", "unit_owner", "unit_health")
+
+    def _particle_worlds(self, view):
+        """The N worlds of this plan: `particles` of them with the hidden enemy units of the best-matching carried
+        particles (world_sampler.apply_oracle, fed a particle, not the truth), the rest freshly sampled."""
+        from tools.world_sampler import apply_oracle, planes
+
+        me, n = view.mover(), self.worlds
+        game_turn = int(view.turn().scalars[list(view.turn().names["scalar_fields"]).index("turn")])
+        if game_turn != self._pf_turn:  # the first plan of this turn: propagate, select, then re-seed the pool
+            keep = max(self.particles, self.particle_pool // 2)  # the best half of the pool carries its history on
+            truths = self._propagate(view, keep) if self._pf_prev else []
+            self._pf_truths = truths[: self.particles]
+            self._pf_turn = game_turn
+            self._pf_moves = []
+            p = planes(view.turn())
+            carried = [apply_oracle(self.sampler.sample(view, self.memory, self.world_rng), t, p, ("units",), self.size)
+                       for t in truths]
+            fresh = [self.sampler.sample(view, self.memory, self.world_rng)
+                     for _ in range(max(n, self.particle_pool) - len(carried))]
+            pool = carried + fresh  # best-matching first
+            self._pf_prev = [w.checkpoint for w in pool[: max(n, self.particle_pool)]]
+            return pool[:n]
+        # a replan inside the turn: the same particles' units in new samples
+        fresh = [self.sampler.sample(view, self.memory, self.world_rng) for _ in range(n - len(self._pf_truths))]
+        return [apply_oracle(self.sampler.sample(view, self.memory, self.world_rng), t, planes(view.turn()),
+                             ("units",), self.size) for t in self._pf_truths] + fresh
+
+    def _propagate(self, view, keep):
+        """Each carried particle through our own moves of the last turn and the champion's reply; the `particles`
+        best by mismatch with our real view (unit planes on the tiles we see) come back as checkpoint dicts."""
+        from tools.kevinz_bot.champion import ChampionPolicy, ChampionSeat
+        from tools.world_sampler import planes
+
+        t0 = time.perf_counter()
+        me = view.mover()
+        real = planes(view.turn())
+        seen = real["explored"] == 1 if "explored" in real else None
+        if self._model_policy is None:
+            self._model_policy = ChampionPolicy(sample=False)
+        if getattr(self, "_pf_sampler", None) is None:  # diversity: the extra pool members get sampled replies
+            self._pf_sampler = ChampionPolicy(sample=True)
+        scored = []
+        for j, cp in enumerate(self._pf_prev[: self.k * self.worlds]):
+            slot = j
+            self.sim.import_state(slot, cp)
+            f = pe.EngineGame(self.sim, self.ef, slot)
+            f.seats = list(view.seats)
+            f.kills, f.turns_ended = dict(view.kills), dict(view.turns_ended)
+            f.turns_ended[me] = max(0, f.turns_ended.get(me, 0) - 1)
+            f.decisions = 0
+            for desc in self._pf_moves:  # our real moves of the last turn, where the particle allows them
+                if not f.playing() or f.mover() != me:
+                    break
+                index = _find_move(f.turn(), desc)
+                if index is not None:
+                    f.play(index)
+            if f.playing() and f.mover() == me:
+                f.play(pe.end_turn_index(f.turn()))
+            if j % 2 == 0 or os.environ.get("PF_ARGMAX_ONLY"):  # half the pool argmax, half sampled (diversity)
+                seat = ChampionSeat(policy=self._model_policy)
+            else:
+                self._pf_sampler.rng = np.random.default_rng(int(self.world_rng.integers(1, 2 ** 62)))
+                seat = ChampionSeat(policy=self._pf_sampler)
+            steps = 0
+            while f.playing() and f.mover() != me and steps < 400:
+                f.play(seat.move_game(f) if steps < ab.MAX_DECISIONS_PER_TURN else pe.end_turn_index(f.turn()))
+                steps += 1
+            if not f.playing():
+                continue
+            pred = planes(f.turn())
+            # how well the particle predicted the enemy units we now see: hits count, false alarms half
+            ro, po = real["unit_owner"].reshape(-1), pred["unit_owner"].reshape(-1)
+            rk, pk = real["unit_kind"].reshape(-1), pred["unit_kind"].reshape(-1)
+            sv = seen.reshape(-1) if seen is not None else np.ones_like(ro, bool)
+            enemy_real = sv & (rk > 0) & (ro != me)
+            enemy_pred = sv & (pk > 0) & (po != me)
+            hits = int((enemy_real & enemy_pred).sum())
+            if os.environ.get("PF_SCORE") == "mismatch":  # the first version: every unit-plane difference
+                miss = sum(int(((pred[k] != real[k]) & seen).sum()) for k in self.PF_PLANES if k in real and k in pred)
+            else:
+                miss = int((enemy_real & ~enemy_pred).sum()) + 0.5 * int((enemy_pred & ~enemy_real).sum()) - hits
+            scored.append((miss, j, json.loads(self.sim.export_state(slot))))
+        scored.sort(key=lambda x: (x[0], x[1]))
+        enemy_seat = next(sd for sd in (1, 2) if sd != me)
+        for _, _, cp in scored[:keep]:
+            if not os.environ.get("PF_NO_DEDUPE"):
+                self._pf_dedupe(cp, real, enemy_seat)
+        self.counts["pf_propagated"] = self.counts.get("pf_propagated", 0) + len(scored)
+        self.counts["pf_kept_miss"] = self.counts.get("pf_kept_miss", 0) + sum(m for m, _, _ in scored[: self.particles])
+        self.timing["particles"] = self.timing.get("particles", 0.0) + time.perf_counter() - t0
+        return [cp for _, _, cp in scored[:keep]]
+
+    def _pf_dedupe(self, cp, real, enemy_seat):
+        """An enemy unit we now see where the particle had none came out of the fog: drop the particle's nearest
+        hidden enemy unit (within 2 tiles), so the particle does not count it twice."""
+        size = self.size
+        st = cp["game"]["state"]
+        tiles, units = st["board"]["tiles"], st["unit_graph"]["units"]
+        explored = real["explored"].reshape(-1) == 1
+        kind, owner = real["unit_kind"].reshape(-1), real["unit_owner"].reshape(-1)
+
+        def enemy_at(i):
+            node = tiles[i]["unit"]
+            return node is not None and int(units[node]["owner"]) == enemy_seat and int(units[node]["health"]) > 0
+
+        hidden = [i for i in range(len(tiles)) if not explored[i] and enemy_at(i)]
+        for r in np.flatnonzero(explored & (kind > 0) & (owner == enemy_seat)):
+            if enemy_at(int(r)) or not hidden:
+                continue
+            j = min(hidden, key=lambda h: pe._cheb(int(h), int(r), size))
+            if pe._cheb(int(j), int(r), size) <= 2:
+                node = tiles[j]["unit"]
+                units[node]["health"] = 0
+                tiles[j]["unit"] = None
+                hidden.remove(j)
+                self.counts["pf_deduped"] = self.counts.get("pf_deduped", 0) + 1
 
     def _replay(self, f, descs, kinds, me):
         """Candidate moves found in another world, looked up among this world's legal moves (skipped if absent)."""
@@ -1131,7 +1272,8 @@ class WorldDiagnostics:
     diag_star_error / diag_star_worlds: summed absolute error of the enemy's stars."""
 
     KEYS = ("diag_plans", "diag_hidden_true", "diag_hidden_near", "diag_guess", "diag_guess_near",
-            "diag_capital_guesses", "diag_capital_exact", "diag_capital_near", "diag_star_error", "diag_star_worlds")
+            "diag_capital_guesses", "diag_capital_exact", "diag_capital_near", "diag_star_error", "diag_star_worlds",
+            "diag_pf_hidden_true", "diag_pf_hidden_near", "diag_pf_guess", "diag_pf_guess_near")
 
     def __init__(self, seat):
         self.seat = seat
@@ -1182,6 +1324,12 @@ class WorldDiagnostics:
                 d["diag_capital_near"] += int(pe._cheb(int(w.capital), int(capital[0]), size) <= 1)
             d["diag_star_error"] += abs(int(w.enemy_stars) - stars)
             d["diag_star_worlds"] += 1
+        for w in getattr(self.seat, "pf_last_worlds", None) or []:  # the particle filter's worlds (--particles)
+            guess = list(w.hidden_units)
+            d["diag_pf_hidden_true"] += len(hidden)
+            d["diag_pf_hidden_near"] += sum(any(pe._cheb(int(h), int(g), size) <= 1 for g in guess) for h in hidden)
+            d["diag_pf_guess"] += len(guess)
+            d["diag_pf_guess_near"] += sum(any(pe._cheb(int(h), int(g), size) <= 1 for h in hidden) for g in guess)
 
 
 def search_label(args) -> str:
@@ -1280,6 +1428,13 @@ def main(argv=None):
                    help="candidates 1..N: the argmax turn with the second-ranked choice at decision N-1")
     p.add_argument("--two-ply", action="store_true",
                    help="with --reply: after the reply, the argmax policy plays our next turn and the critic scores that")
+    p.add_argument("--particles", type=int, default=0,
+                   help="with --worlds: this many of the worlds take their hidden enemy units from particles carried "
+                        "over from our last turn (replayed with our moves and the champion's reply, kept by match)")
+    p.add_argument("--particle-pool", type=int, default=0,
+                   help="with --particles: worlds carried per turn (the used ones plus fresh samples; default N)")
+    p.add_argument("--particle-shadow", action="store_true",
+                   help="with --particles: run the filter for the diagnostics only (diag_pf_*); play the sampler's worlds")
     p.add_argument("--extra-cycles", type=int, default=0,
                    help="after the reply, N more (our argmax turn, reply) cycles before the score")
     p.add_argument("--world-agg", default="mean",
@@ -1323,7 +1478,8 @@ def main(argv=None):
                              belief=_load_belief(args.belief) if args.belief else None,
                              phase_budget=parse_phase_budget(args.phase_budget),
                              deviation_candidates=args.deviation_candidates, two_ply=args.two_ply,
-                             extra_cycles=args.extra_cycles)
+                             extra_cycles=args.extra_cycles, particles=args.particles,
+                             particle_pool=args.particle_pool, particle_shadow=args.particle_shadow)
     if args.no_lockstep:
         learner.lockstep = False
     seat = WorldDiagnostics(learner) if args.worlds else learner
