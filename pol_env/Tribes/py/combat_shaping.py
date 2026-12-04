@@ -320,3 +320,59 @@ def pop_tech_margin(chosen, alternatives, state, board, me):
         return 0.0
     others = [pop_unlocked(t, state, board, me) for t in set(alternatives) if t in POP_TECHS and t != chosen]
     return pop_unlocked(chosen, state, board, me) - (max(others) if others else 0.0)
+
+
+# --- coaching terms (plan 4.1-4.2, CHANGELOG 120) ------------------------------------------------------------
+
+ORGANIZATION = "ORGANIZATION"
+
+
+def own_city_count(state, me):
+    """Cities tribe `me` owns in a combat state (its "tribes" totals)."""
+    t = ((state or {}).get("tribes") or {}).get(str(int(me))) or {}
+    return int(t.get("cities", 0) or 0)
+
+
+def organization_first(action_type, action, pre, legal_actions, stars, me):
+    """+1 for researching ORGANIZATION while we own at most 2 cities; -1 for a village capture while we own 2 or
+    more cities and ORGANIZATION is unowned and affordable (offered among the legal actions at no more than our
+    stars); else 0. The fruit tech first: a city that cannot harvest its fruit levels up late."""
+    cities = own_city_count(pre, me)
+    if action_type == "RESEARCH_TECH":
+        return 1.0 if str(action.get("tech_type")) == ORGANIZATION and cities <= 2 else 0.0
+    if action_type == "CAPTURE" and str(action.get("capture_type")) == "VILLAGE" and cities >= 2:
+        for a in legal_actions or []:
+            if (a.get("type") == "RESEARCH_TECH" and str(a.get("tech_type")) == ORGANIZATION
+                    and float(a.get("star_cost", 0) or 0) <= float(stars)):
+                return -1.0
+    return 0.0
+
+
+DEFAULT_UNIT_COST = 2.0  # a warrior, for an own unit the state does not list (it always should)
+
+
+def unit_exposure(view, pre, post, me=0):
+    """(exposed, lost) for the learner's END_TURN, from its own view `view` (an engine turn: tools/unit_safety.py):
+
+    exposed: sum of unit cost / 3 over own units the visible enemy could kill where they stand next turn
+             (threat >= HP), except units in or next to an own city under attack and units on a village or an
+             enemy city (capturing);
+    lost:    sum of unit cost over those of them that moved this turn and are gone in `post` (killed or converted
+             in the opponent's reply; nothing else removes a unit then).
+
+    Costs come from `pre` (the combat state at this decision, same tiles as the view). Enemy units hidden from the
+    learner never count."""
+    from tools import unit_safety
+
+    cost = {(int(u["x"]), int(u["y"])): float(u.get("cost", DEFAULT_UNIT_COST))
+            for u in own_units(pre or {}, me)}
+    alive = {(int(u["x"]), int(u["y"])) for u in own_units(post or {}, me)}
+    exposed = lost = 0.0
+    for u in unit_safety.exposed_units(view):
+        if not u["lethal"] or u["exempt"]:
+            continue
+        c = cost.get((u["x"], u["y"]), DEFAULT_UNIT_COST)
+        exposed += c / 3.0
+        if u["moved"] and post is not None and (u["x"], u["y"]) not in alive:
+            lost += c
+    return exposed, lost

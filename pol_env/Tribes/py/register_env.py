@@ -5668,6 +5668,8 @@ class TribesGymWrapper(gym.Env):
         "rider": 0.0,                   # phi: per Rider of ours alive (prefer Riders; a potential, so a Rider
                                         # that dies takes its reward back and churn cannot be farmed)
         "train_rider": 0.0,             # event: per Rider trained (faster than Warriors/Swordsmen, Escape skill)
+        "train_rider_turns": 0.0,       # parameter, not a weight: > 0 pays train_rider only while fewer than this
+                                        # many of our turns have ended (4: the opening turns 0-3); 0 every turn
         "train_infantry": 0.0,          # event: penalty per Warrior or Swordsman trained
         "rider_attack": 0.0,            # event: per attack made by one of our Riders
         "embassy": 0.0,                 # event: penalty per embassy built (2.15 rules: in a 1v1 it pays the enemy
@@ -5676,6 +5678,16 @@ class TribesGymWrapper(gym.Env):
         "star_hoard": 0.0,              # event: penalty per star above star_hoard_threshold still held at END_TURN
                                         # (stars carried into the next turn buy nothing; see CHANGELOG 081)
         "star_hoard_threshold": 10.0,   # parameter, not a weight: stars that may be saved without penalty
+        # Coaching terms (plan 4.1-4.2, CHANGELOG 120). unit_exposed and exposed_loss need the learner's own view
+        # (tools/unit_safety.py threat map): polybots engine only; on the Tribes engine they stay 0.
+        "unit_exposed": 0.0,            # event: at our END_TURN, penalty of unit cost / 3 per own unit the visible
+                                        # enemy could kill where it stands (threat >= its HP), except units in or
+                                        # next to an own city under attack and units on a village / enemy city
+        "exposed_loss": 0.0,            # event: penalty of unit cost per unit that moved this turn onto such a
+                                        # lethal tile (same exemptions) and was killed in the opponent's reply
+        "organization_first": 0.0,      # event: + for researching ORGANIZATION while we own <= 2 cities; - for a
+                                        # village capture while we own >= 2 cities with ORGANIZATION unowned and
+                                        # affordable (researchable now)
     }
 
     # Outcome terms: what the game result and its timing pay. Everything else is shaping ("who is ahead" potential
@@ -5683,7 +5695,7 @@ class TribesGymWrapper(gym.Env):
     # can fade the shaping out or train on the outcome alone (0).
     COMBAT_OUTCOME_TERMS = ("win", "loss", "timeout", "early_win", "terminal_potential", "turn_penalty")
     # Parameters read from POLYVISION_COMBAT_REWARD_<NAME> that are not reward weights (never scaled).
-    COMBAT_REWARD_PARAMETERS = ("star_hoard_threshold",)
+    COMBAT_REWARD_PARAMETERS = ("star_hoard_threshold", "train_rider_turns")
 
     @classmethod
     def _load_combat_reward_weights(cls, environ=None):
@@ -5705,6 +5717,9 @@ class TribesGymWrapper(gym.Env):
             raise ValueError("POLYVISION_COMBAT_REWARD_TERMINAL_POTENTIAL must be between 0 and 1")
         if weights["star_hoard"] < 0 or weights["star_hoard_threshold"] < 0:
             raise ValueError("POLYVISION_COMBAT_REWARD_STAR_HOARD and _STAR_HOARD_THRESHOLD must be >= 0")
+        for name in ("unit_exposed", "exposed_loss", "organization_first", "train_rider_turns"):
+            if weights[name] < 0:
+                raise ValueError(f"POLYVISION_COMBAT_REWARD_{name.upper()} must be >= 0 (the sign is built in)")
         raw_scale = environ.get("POLYVISION_COMBAT_REWARD_SHAPING_SCALE")
         scale = 1.0 if raw_scale is None or str(raw_scale).strip() == "" else float(raw_scale)
         if not (np.isfinite(scale) and scale >= 0.0):
@@ -5790,7 +5805,8 @@ class TribesGymWrapper(gym.Env):
     COMBAT_EVENT_TERMS = ("regional_attack", "role_positioning", "damage_trade", "hanging_population", "tech_order",
                           "pop_tech", "unused_tech", "tech_cost", "avoid_fishing", "avoid_philosophy_meditation",
                           "avoid_whaling", "riding_tech", "roads_tech", "capital_hold", "capital_region_kill", "train_rider", "train_infantry",
-                          "rider_attack", "embassy", "turn_penalty", "star_hoard")
+                          "rider_attack", "embassy", "turn_penalty", "star_hoard", "unit_exposed", "exposed_loss",
+                          "organization_first")
 
     def _combat_reset_turn_trackers(self):
         self._combat_turn_research = []      # (tech, tier) researched this turn
@@ -5827,15 +5843,22 @@ class TribesGymWrapper(gym.Env):
             if w["tech_order"] and self._combat_turn_captures:
                 # Tech cost grows by `tier` stars per city, so researching after this turn's captures paid extra.
                 out["tech_order"] = -w["tech_order"] * float(tier * self._combat_turn_captures)
+            if w["organization_first"]:
+                out["organization_first"] = w["organization_first"] * combat_shaping.organization_first(
+                    action_type, action, pre, legal_actions, self._get_tribe_stars(start_obs or {}, tribe_id=me), me)
             self._combat_turn_research.append((tech, tier))
             self._combat_ep_research_turn.setdefault(tech, int(self._turn_count) + 1)
         elif action_type == "CAPTURE" and str(action.get("capture_type")) in ("CITY", "VILLAGE"):
             if w["tech_order"] and self._combat_turn_research:
                 out["tech_order"] = w["tech_order"] * float(sum(t for _, t in self._combat_turn_research))
+            if w["organization_first"]:
+                out["organization_first"] = w["organization_first"] * combat_shaping.organization_first(
+                    action_type, action, pre, legal_actions, self._get_tribe_stars(start_obs or {}, tribe_id=me), me)
             self._combat_turn_captures += 1
         if action_type == "SPAWN":
             unit_type = str(action.get("unit_type"))
-            if w["train_rider"] and unit_type == "RIDER":
+            if w["train_rider"] and unit_type == "RIDER" and (
+                    not w.get("train_rider_turns") or float(self._turn_count) < w["train_rider_turns"]):
                 out["train_rider"] = w["train_rider"]
             if w["train_infantry"] and unit_type in ("WARRIOR", "SWORDMAN"):
                 out["train_infantry"] = -w["train_infantry"]
@@ -5885,6 +5908,14 @@ class TribesGymWrapper(gym.Env):
         if w["hanging_population"] and action_type == "END_TURN" and self._combat_turn_start_state is not None:
             out["hanging_population"] = -w["hanging_population"] * combat_shaping.hanging_population(
                 self._combat_turn_start_state, pre, me)
+        if (w["unit_exposed"] or w["exposed_loss"]) and action_type == "END_TURN":
+            # The learner's own view at this END_TURN decision (polybots env: an engine turn); None on Tribes.
+            view = getattr(self, "_combat_learner_view", None)
+            exposed, lost = combat_shaping.unit_exposure(view, pre, post, me) if view is not None else (0.0, 0.0)
+            if w["unit_exposed"]:
+                out["unit_exposed"] = -w["unit_exposed"] * exposed
+            if w["exposed_loss"]:
+                out["exposed_loss"] = -w["exposed_loss"] * lost
         return out
 
     def _combat_end_techs(self, obs, me="0"):

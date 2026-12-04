@@ -2,6 +2,133 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Coach_Metrics_And_Unit_Safety_Filter-121] - (2026-12-04)
+
+### Scope (evaluation and play-time only, opt-in: the filter is off unless `--unit-safety` or `POLYVISION_POLYBOTS_UNIT_SAFETY` turns it on; no environment, observation, action, reward, network or training change, so no contract version changes)
+
+Plan sections 4.1 (the play-time filter) and 6 (the extra metrics), "FOR DEVIN'S CLAUDE.md".
+
+### Changes
+- `tools/coach_metrics.py` (new): per-game coaching metrics, read only from the learner's own view.
+  - Units lost: own units gone between our END_TURN and our next turn (killed or converted), plus attackers that
+    die to retaliation (the engine's attack preview). Disbanded units do not count.
+  - Units that made a Move this turn and end it on a threatened tile (any visible enemy in reach, from the
+    `tools/unit_safety.py` threat map), and how many of them are lost by our next turn. The same for lethal tiles
+    that are not exempt, which is the `unit_exposed` test.
+  - Moves are followed through the moves played. The view's `unit_moved` flag is not used because a freshly
+    trained unit carries it too.
+  - Exposed units at each END_TURN, the turn ORGANIZATION was first owned, own cities after 10 turns, the sum of
+    own city levels after 15 turns, Giants gained and owned at most, and monuments on our territory (0 while
+    monuments are not in the action space).
+  - `summarize` gives per-opponent means and rates. `paired` gives paired per-game differences.
+- `tools/evaluate_polybots.py`:
+  - Every polybots-engine game row carries the metrics. `--no-coach-metrics` leaves them out, and the kevinz
+    engine never computes them.
+  - `summary.json` shows the metrics per opponent. `paired.json` (`--baseline`) adds a `metrics` block with the
+    paired differences.
+  - `--unit-safety [basic|strict]` turns on the learner's filter (a bare flag means basic). It applies to a
+    `--model-path` learner only; opponents never filter. Rows record `learner_unit_safety_vetoes`, and
+    `config.json` records `unit_safety`.
+- `pol_env/Tribes/py/polybots_env.py`:
+  - `PolicySeat(unit_safety=...)`. The default comes from `POLYVISION_POLYBOTS_UNIT_SAFETY` (0/off, 1/basic,
+    2/strict) and is off.
+  - When the policy picks a MOVE the filter flags, the flagged rows are masked out of the legal slots and `act`
+    chooses again: the best safe move under argmax, or a draw from the renormalised safe moves when sampling.
+    Sampling this way gives the same distribution as masking first.
+  - An unflagged choice is played unchanged, with no extra forward pass. The shared `Encoded` is never modified.
+  - Basic uses `unit_safety.unsafe_moves`. Strict (`unsafe_moves_strict`) also stops a unit that already stands
+    in lethal reach from walking onto another lethal tile when the same unit has a safe or exempt destination.
+- `tools/tests/test_coach_metrics.py` (new, 11 tests): the metric bookkeeping, summaries and pairing, the veto
+  and its fallback, strict versus basic, and the levels and default.
+
+### Validation (polybots diagnostic, data seeds 30000+, allfeat 1M argmax, with the checkpoint's own interface)
+- Filter off: the 8 games (seeds 30000-30001, both seats, vs champion_polybots and rush) have the same rows as
+  before this change in every field (outcome, decisions, kills, cities, move counts), apart from the new fields.
+- 80 games (seeds 30000-30019, both seats, vs champion_polybots and rush). Paired against filter off:
+
+| filter | vs champion: win | vs champion: lost after exposed move / game | vs champion: exposed at END_TURN / game | vs champion: units lost / game | vs rush: win |
+|---|---|---|---|---|---|
+| off | 0.0% | 8.33 | 20.0 (1.34 per turn) | 18.15 | 90.0% |
+| basic | 0.0% | 6.90 (-1.43 +- 0.59) | 16.9 (-3.15 +- 1.12) | 18.10 (-0.05 +- 0.61) | 87.5% (-2.5 +- 6.7 pts) |
+| strict | 0.0% | 3.85 (-4.47 +- 0.53) | 13.2 (-6.83 +- 1.21) | 16.30 (-1.85 +- 0.82) | 70.0% (-20 +- 7.3 pts) |
+
+  - Strict halves the exposed-move losses against the champion, but costs wins against rush. Basic is safe
+    against rush but leaves most exposures in place. Most of the exposures that remain under basic come from
+    units already in lethal reach, which the basic rule lets move anywhere in reach.
+  - The other metrics on these games: Organization owned at turn 1.4 (champion) and 1.5 (rush), cities after
+    10 turns 1.8 and 2.6, city levels after 15 turns 1.7 and 8.0, Giants 0.03 per game, no monuments.
+  - 1M won none of the 40 champion games on these seeds, against 18.75% on the dev seeds (plan section 3), so
+    this sample cannot show whether the filter changes the win rate against the champion.
+
+## [Phase2-Coach_Unit_Safety_Rewards-120] - (2026-12-04)
+
+### Scope (combat reward only, opt-in: every new term defaults to 0 and `train_rider` keeps its old behaviour unless `TRAIN_RIDER_TURNS` is set; no environment, observation, action, network or training-loop change, so no contract version changes; Phase 1, Tribes and every existing checkpoint are untouched)
+
+Plan sections 4.1-4.3 ("FOR DEVIN'S CLAUDE.md"): punish units left where the visible enemy can kill them, the
+fruit tech before a second village, a rider opening, and Giants (weights only).
+
+### Changes
+- `tools/unit_safety.py` (new): a threat map from one seat's own view, which other code can share.
+  - Movement and attack reach come from `polybots_extra/threat.py` (`Board.reach`: terrain, roads, zone of control,
+    ranged units, dash).
+  - Damage uses the engine's `battle` formula, the arithmetic of `arena_bot.battle`: one attack per enemy unit,
+    strongest first, with the defender's health falling after each hit. A mind bender in reach counts as lethal.
+  - Our unit's defence bonus is the engine's `defence` output when the turn carries it. Otherwise it follows the
+    engine's rule: terrain 1.5 with the tech, and in our own city 1.5 (walls 4) only for units with Fortify.
+  - Only enemy units on explored tiles count.
+  - API: `threat_map`, `ThreatMap.damage/grid/attackers_at`, `own_units`, `lethal_for`, `exempt`,
+    `exposed_units`, and `unsafe_moves`/`safe_mask`, the play-time filter, which is not wired into `PolicySeat` yet.
+    It flags a MOVE that ends on a lethal tile for no gain: not a village or enemy city, not our city or next to
+    one under attack, and the unit's current tile not already lethal.
+- `register_env.py` (`COMBAT_REWARD_DEFAULTS`, `COMBAT_EVENT_TERMS`, `_combat_event_rewards`):
+  - `unit_exposed` (`POLYVISION_COMBAT_REWARD_UNIT_EXPOSED`): at our END_TURN, `-w x cost / 3` for each own unit the
+    visible enemy could kill where it stands. Units in or next to an own city under attack, and units on a village
+    or enemy city (capturing), are exempt.
+  - `exposed_loss` (`..._EXPOSED_LOSS`): `-w x cost` for each such unit that moved this turn and is gone after the
+    opponent's reply.
+  - Both terms read the learner's own engine view at the decision. They are polybots-only and stay 0 on the Tribes
+    engine.
+  - `organization_first` (`..._ORGANIZATION_FIRST`, next to `tech_order`) pays `+w` for researching ORGANIZATION while
+    we own <= 2 cities. It charges `-w` for a village capture while we own >= 2 cities and ORGANIZATION is still
+    offered at no more than our stars.
+  - `train_rider_turns` (`..._TRAIN_RIDER_TURNS`, a parameter, never scaled): when > 0, `train_rider` pays only while
+    fewer turns than this have ended. 0 keeps the old every-turn behaviour.
+  - New weights must be >= 0.
+- `combat_shaping.py`: `organization_first`, `unit_exposure` and `own_city_count` (pure functions).
+- `polybots_env.py`: `CombatReward.step(..., view=)` gets the learner's view at the decision, and the env passes it.
+  Each of the three new terms is logged per game (`combat_end_component_*`) whenever its weight is on, even at 0.
+- `cluster/combat_coach_v1.env` (new): 1M's settings (INIT_FROM allfeat 1M, unit status, extras, rules off, the 7
+  extra action families, horizon 20) over `champion_polybots.env`.
+  - Coaching weights: UNIT_EXPOSED 1.0, EXPOSED_LOSS 0.5, HANGING_POPULATION 1.0, ORGANIZATION_FIRST 1.0,
+    TRAIN_RIDER 0.5 for turns 0-3, GIANT 3.
+  - Opponents: rush in 35% of the non-champion games (was 20%).
+  - Training: an anchor KL to INIT_FROM and a 100k-step critic warm-up.
+  - It wraps `source`, so its weights are exported again after every file `train.sh` sources later. Without that,
+    `combat_cap_all.env` would set HANGING_POPULATION back to 0.1 and GIANT back to 0.5.
+  - RULES_OFF is spelled in sorted order, as the 1M checkpoint's interface stores it. `use_checkpoint_interface`
+    compares the string, so the plan's order made ppo.py refuse the `--init-from`.
+
+### Validation (diagnostics, data seeds 30100+)
+- Against the engine, rush vs rush, 12 games (`pol_env/Tribes/py/tests/test_unit_safety.py`):
+  - Damage formula vs the engine's attack previews: exact in 114 of 114 attacks, with the rule's defence bonus.
+    It also equals `arena_bot.battle` in all 114.
+  - Defence rule vs the engine's defence output: 6,416 of 6,416 own-unit readings equal.
+  - Enemy attacks on our units that hit a tile the map marked threatened: 296 of 326 (91%).
+  - Own units killed on a tile predicted lethal: 185 of 212 (87%). Units predicted lethal that died: 185 of 239.
+- A 20-game probe, with the learner 15% random, gave 538 of 564 (95%) threatened and 330 of 351 (94%) killed units
+  predicted lethal. All 26 missed attacks came from units hidden in fog at the start of the enemy turn (each
+  attacker followed back to its starting tile), so the reach model missed no visible attacker.
+- A smoke test of the real env, a random learner against rush, 6 games with the recipe's weights: every new term
+  is non-zero in the game info (for example unit_exposed -0.7 to -3.7 and exposed_loss up to -4 per game).
+  `hanging_population`, `train_rider` and the Giant potential already worked on the polybots path.
+- Training path, `RECIPE=cluster/combat_coach_v1.env bash cluster/cloud/train.sh` with NUM_ENVS=2, 4,096 steps
+  (CRITIC_WARMUP=1280), twice (synchronous and `--async-update`): no crash. Every coaching term is non-zero in the
+  training logs (per game, last 100: unit_exposed about -10.5, exposed_loss about -7.6, hanging_population about
+  -1.9, organization_first +1.0, train_rider about 1.0); the anchor KL is logged (0.005-0.023). About 75-95 steps/s.
+- Step 0, all coaching terms off, 2,000 decisions vs the champion (data seeds 30000+): the network ppo.py's
+  `--init-from` builds from 1M, and the run's checkpoint saved inside the critic warm-up, both give max |delta
+  logit| 0.0 against 1M, with 0 argmax differences; value and privileged critic also 0.0.
+
 ## [Phase2-Real_Game_Explorer_Fix-119] - (2026-12-04)
 
 ### Scope (the real-game bot and the patched engine's state reader only; no environment, observation, action, reward, network or training change, so no contract version changes)

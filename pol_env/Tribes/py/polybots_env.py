@@ -116,6 +116,67 @@ def polybots_enabled(environ=None) -> bool:
     raise ValueError(f"{ENGINE_ENV_VAR}={raw!r}: expected tribes or polybots")
 
 
+UNIT_SAFETY_ENV_VAR = "POLYVISION_POLYBOTS_UNIT_SAFETY"  # the PolicySeat play-time unit-safety filter (default 0)
+UNIT_SAFETY_LEVELS = {"0": 0, "off": 0, "": 0, "1": 1, "basic": 1, "on": 1, "true": 1, "2": 2, "strict": 2}
+UNIT_SAFETY_NAMES = {0: "off", 1: "basic", 2: "strict"}
+
+
+def unit_safety_level(raw) -> int:
+    """0 off, 1 basic (tools/unit_safety.unsafe_moves), 2 strict (see `unsafe_moves_strict`), from a flag or env
+    value (0/off, 1/basic/on, 2/strict; an int or bool passes through)."""
+    if isinstance(raw, bool) or isinstance(raw, int):
+        level = int(raw)
+    else:
+        key = str(raw if raw is not None else "").strip().lower()
+        if key not in UNIT_SAFETY_LEVELS:
+            raise ValueError(f"{UNIT_SAFETY_ENV_VAR}={raw!r}: expected 0/off, 1/basic or 2/strict")
+        level = UNIT_SAFETY_LEVELS[key]
+    if level not in UNIT_SAFETY_NAMES:
+        raise ValueError(f"unit safety level {raw!r}: expected 0, 1 or 2")
+    return level
+
+
+def unit_safety_enabled(environ=None) -> int:
+    """POLYVISION_POLYBOTS_UNIT_SAFETY (default 0: off): the filter level of every PolicySeat built without an
+    explicit unit_safety= (tools/unit_safety.py; 1 basic, 2 strict). Truthy when on."""
+    environ = os.environ if environ is None else environ
+    return unit_safety_level(environ.get(UNIT_SAFETY_ENV_VAR, "0"))
+
+
+def unsafe_moves_strict(turn, legal, threat=None) -> np.ndarray:
+    """tools/unit_safety.unsafe_moves, and also a MOVE from a tile that is lethal already onto another lethal tile
+    (not exempt) when the same unit has a MOVE to a tile that is not lethal, or exempt: the basic rule lets a unit
+    the enemy can already reach walk anywhere in reach ("moving is no worse than staying"), which is how a rider
+    bounces along the front; strict sends it to the safe tile instead. A unit with no safe destination is not
+    restricted."""
+    from tools import unit_safety
+
+    threat = unit_safety.threat_map(turn) if threat is None else threat
+    out = unit_safety.unsafe_moves(turn, legal, threat)
+    if not threat.attackers:
+        return out
+    units = {(u.x, u.y): u for u in unit_safety.own_units(turn, threat.me)}
+    rows: Dict[tuple, List[tuple]] = {}  # unit tile -> [(row, destination lethal and not exempt)]
+    for i, a in enumerate(legal):
+        if a.get("type") != "MOVE":
+            continue
+        u = units.get((int(a.get("src_x", -1)), int(a.get("src_y", -1))))
+        if u is None:
+            continue
+        dx, dy = int(a["dst_x"]), int(a["dst_y"])
+        bad = (threat.threatened(dx, dy) and not threat.exempt(dx, dy) and unit_safety.lethal_for(u, threat, dx, dy))
+        rows.setdefault((u.x, u.y), []).append((i, bad))
+    for key, moves in rows.items():
+        if not any(bad for _, bad in moves) or all(bad for _, bad in moves):
+            continue
+        if not unit_safety.lethal_for(units[key], threat):
+            continue  # the basic rule already flags these
+        for i, bad in moves:
+            if bad:
+                out[i] = True
+    return out
+
+
 def combat_mode_enabled(environ=None) -> bool:
     environ = os.environ if environ is None else environ
     return (str(environ.get("POLYVISION_PHASE", "1")).strip() == "2"
@@ -516,14 +577,24 @@ def snapshot_reads_extra(snapshot) -> bool:
 
 class PolicySeat:
     """A checkpoint playing one seat: translate the turn, encode it with the wrapper's code, ask `act` for a global
-    action id, and play the arena move it stands for (with the env's deferred village captures)."""
+    action id, and play the arena move it stands for (with the env's deferred village captures).
 
-    def __init__(self, encoder, act: Callable, needs_extra: bool = True):
+    unit_safety (default: POLYVISION_POLYBOTS_UNIT_SAFETY, off; 1/"basic" or 2/"strict"): the play-time filter of
+    plan 4.1. When the policy picks a MOVE that tools/unit_safety.unsafe_moves flags (it ends the unit where the
+    visible enemy can kill it next turn, for no gain; strict: `unsafe_moves_strict`), the flagged moves are masked
+    out of the legal slots and `act` chooses again: its best safe move (argmax), or a sample from the safe moves
+    renormalised (sampled; the same distribution as masking before the first draw). A choice that is not flagged
+    is played as before, so the filter changes nothing until it vetoes. END_TURN and non-MOVE rows are never
+    flagged, so a safe choice always remains."""
+
+    def __init__(self, encoder, act: Callable, needs_extra: bool = True, unit_safety=None):
         self.encoder, self.act = encoder, act
         self.needs_extra = bool(needs_extra)  # False: the snapshot drops the extra inputs, so they are not computed
         self.pending: Optional[set] = None
         self.counts = {"policy": 0, "deferred_capture": 0, "heuristic": 0}
         self.memory: dict = {}  # the extra polybots inputs' memory of this seat's game (POLYVISION_POLYBOTS_EXTRA)
+        self.unit_safety = unit_safety_enabled() if unit_safety is None else unit_safety_level(unit_safety)
+        self.safety_counts = {"unit_safety_vetoes": 0}  # policy choices the filter replaced
 
     def reset(self):
         self.pending = None
@@ -559,6 +630,8 @@ class PolicySeat:
         raw = enc.id_to_raw.get(gid)
         if raw is None:
             raise RuntimeError(f"policy chose global id {gid} with no legal action")
+        if self.unit_safety and tr.legal[int(raw)].get("type") == "MOVE":
+            gid, raw = self._safe_choice(turn, tr, enc, gid, int(raw))
         index = int(tr.arena_index[int(raw)])
         if move_kind(turn, index) == "EndTurn" and enc.queued:
             self.pending = set(enc.queued)
@@ -567,6 +640,28 @@ class PolicySeat:
                 return i, "deferred_capture"
             self.pending = None
         return index, "policy"
+
+    def _safe_choice(self, turn, tr, enc, gid: int, raw: int):
+        """(gid, raw) of the policy's choice, or of its choice among the safe moves when unit_safety flags it."""
+        from tools import unit_safety
+
+        unsafe = (unsafe_moves_strict(turn, tr.legal) if self.unit_safety >= 2
+                  else unit_safety.unsafe_moves(turn, tr.legal))
+        if not unsafe[raw]:
+            return gid, raw
+        valid = np.array(enc.valid, dtype=bool, copy=True)  # the Encoded may be shared through the turn memo
+        for slot in np.flatnonzero(valid):
+            r = enc.id_to_raw.get(int(enc.ids[slot]))
+            if r is not None and unsafe[int(r)]:
+                valid[slot] = False
+        if not valid.any():  # cannot happen (END_TURN is never flagged); keep the policy's move
+            return gid, raw
+        gid = int(self.act(enc.vec, enc.ids, valid, enc.feats))
+        raw = enc.id_to_raw.get(gid)
+        if raw is None:
+            raise RuntimeError(f"policy chose global id {gid} with no legal action")
+        self.safety_counts["unit_safety_vetoes"] = self.safety_counts.get("unit_safety_vetoes", 0) + 1
+        return gid, int(raw)
 
 
 # --- the true per-side state, from the two views ------------------------------------------------------------
@@ -707,6 +802,7 @@ def _reward_host_class():
             self._combat_ep_research_turn = {}
             self._combat_turn_start_state = None
             self._combat_enemy_capital_tiles = None
+            self._combat_learner_view = None  # the learner's own view at the decision (unit_exposed, exposed_loss)
             self._combat_reset_turn_trackers()
 
     return RewardHost
@@ -737,13 +833,18 @@ class CombatReward:
         h._combat_turn_start_state = state
         self.prev_terms = h._combat_phi_terms(state)
         self.prev_state = state
-        self.components = {}
+        # the coaching terms (CHANGELOG 120) are logged every game they are on, even when they never fire
+        self.components = {k: 0.0 for k in self.LOGGED_TERMS if self.weights.get(k)}
+
+    LOGGED_TERMS = ("unit_exposed", "exposed_loss", "organization_first")
 
     def step(self, post: dict, action: dict, legal: List[dict], start_obs: dict, outcome: str, terminated: bool,
-             truncated: bool, turns_ended: int, next_pre: Optional[dict] = None) -> dict:
+             truncated: bool, turns_ended: int, next_pre: Optional[dict] = None, view=None) -> dict:
         """`post`: the state after the action (and the opponent's reply), unit ids followed from the decision state;
-        `next_pre`: the same state with the ids the next decision's actions use (default `post`)."""
+        `next_pre`: the same state with the ids the next decision's actions use (default `post`); `view`: the
+        learner's own engine view at the decision (the threat of unit_exposed / exposed_loss reads only it)."""
         w, h = self.weights, self.host
+        h._combat_learner_view = view
         if outcome == "win":
             outcome_reward = w["win"]
         elif outcome == "loss":
@@ -1458,6 +1559,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         chosen = dict(self._tr.legal[raw])
         index = int(self._tr.arena_index[raw])
         start_obs, legal = self._tr.obs, self._tr.legal
+        view = self._turn  # the learner's own view at this decision (the reward's threat map reads only this)
         learner_turns = self.game.turns_ended[self.learner_seat]
         if chosen["type"] == "END_TURN" and self._enc.queued:
             pending = set(self._enc.queued)
@@ -1499,7 +1601,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             post, self._state = self._combat_states(self.game.unit_id, None)
             self.game.snapshot_ids()
         r = self.reward.step(post, chosen, legal, start_obs, outcome, terminated, truncated,
-                             self.game.turns_ended[self.learner_seat], next_pre=self._state)
+                             self.game.turns_ended[self.learner_seat], next_pre=self._state, view=view)
         info = self._info()
         info.update({"combat_event_reward": r["events"], "combat_outcome_reward": r["outcome_reward"],
                      "combat_shaping_reward": r["shaping"], "combat_potential": r["potential"],
