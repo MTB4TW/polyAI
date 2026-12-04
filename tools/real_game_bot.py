@@ -239,7 +239,8 @@ class RealGameBot:
             self._summarised.add(key)
             self.seen.add(gid)
             if gid not in self.info and facts.get("opponent"):
-                self.info[gid] = {"opponent": facts["opponent"], "opponent_tribe": "?", "our_tribe": "?", "seat": "?"}
+                self.info[gid] = {"opponent": facts["opponent"], "opponent_tribe": facts.get("opponent_tribe", "?"),
+                                  "our_tribe": facts.get("our_tribe", "?"), "seat": "?"}
             self.record(gid, "game_summary", summary=row, facts=facts, ratings=rating_fields(row))
             opp = f"opponent Elo {facts['opponent_rating']}" if facts.get("opponent_rating") is not None else ""
             if facts.get("ended") and facts.get("result"):
@@ -337,7 +338,7 @@ class RealGameBot:
         if game_id in self.reported:
             return True
         self.reported.add(game_id)
-        if game_id not in self.info:
+        if self.info.get(game_id, {}).get("seat") in (None, "?"):  # known only from the game list: read the players
             self._meet(game_id)
         winner, me = self.game.winner(), self.seat_id
         result = "WIN" if winner == me else ("LOSS" if winner > 0 else "no winner")
@@ -483,6 +484,14 @@ def summary_names(data) -> Dict[str, str]:
     return names
 
 
+def _tribe(tribe_type) -> Optional[str]:
+    """The game list numbers tribes as the engine does (10 Oumaji, 7 Imperius, 12 Vengir)."""
+    if not isinstance(tribe_type, int):
+        return None
+    from tools.play_polybots import tribe_name
+    return tribe_name(tribe_type)
+
+
 def summary_facts(row, me: Optional[str]) -> dict:
     """What a game-list entry says about one game, from the bot's side: whether it ended, the opponent's name, Elo
     and games played, and once it ended the rank, scores, result and the bot's Elo after it and its change.
@@ -502,11 +511,16 @@ def summary_facts(row, me: Optional[str]) -> dict:
                          opponent_games=_field(p, "numberOfMultiplayerGames"))
     for r in _field(_field(row, "result"), "playerRankings") or []:
         if str(_field(r, "polytopiaUserId")) == me:
-            facts.update(rank=_field(r, "rank"), our_score=_field(r, "score"),
+            facts.update(rank=_field(r, "rank"), our_score=_field(r, "score"), our_tribe=_tribe(_field(r, "tribeType")),
                          rating_after=_field(r, "resultingMultiplayerRating"),
                          rating_change=_field(r, "multiplayerRatingChange"))
         else:
-            facts.update(their_rank=_field(r, "rank"), their_score=_field(r, "score"))
+            facts.update(their_rank=_field(r, "rank"), their_score=_field(r, "score"),
+                         opponent_tribe=_tribe(_field(r, "tribeType")),
+                         their_rating_after=_field(r, "resultingMultiplayerRating"),
+                         their_rating_change=_field(r, "multiplayerRatingChange"))
+    if isinstance(facts.get("their_rating_after"), int) and isinstance(facts.get("their_rating_change"), int):
+        facts["opponent_rating_before"] = facts["their_rating_after"] - facts["their_rating_change"]
     if facts["ended"] and facts.get("rank") is not None and facts.get("their_rank") is not None:
         facts["result"] = "win" if facts["rank"] < facts["their_rank"] else (
             "loss" if facts["rank"] > facts["their_rank"] else "draw")
@@ -567,6 +581,65 @@ def _svg_lines(series: dict, width=520, height=150, ylabel="", xlabel="turn", ze
     return "".join(parts) + f'<div class="legend">{legend}</div>'
 
 
+ELO_BAND = 200
+ELO_BANDS = [(None, 1000)] + [(lo, lo + ELO_BAND) for lo in range(1000, 2000, ELO_BAND)] + [(2000, None)]
+
+
+def opponent_elo(facts: dict) -> Optional[int]:
+    """The opponent's Elo when the game was played: their rating after it minus their change, else their rating
+    in the game list (which is their current one)."""
+    v = facts.get("opponent_rating_before", facts.get("opponent_rating"))
+    return v if isinstance(v, (int, float)) else None
+
+
+def _svg_win_rate_by_band(games: list, width=520, height=170) -> str:
+    """Bars of the bot's win rate against opponents in fixed Elo bands (finished games with a known opponent Elo),
+    each labelled with the record; empty bands show as a stub so the scale stays the same from game to game."""
+    counts = [[0, 0] for _ in ELO_BANDS]  # [wins, finished]
+    for elo, result in games:
+        if elo is None or result not in ("win", "loss", "draw"):
+            continue
+        i = next(j for j, (lo, hi) in enumerate(ELO_BANDS) if (lo is None or elo >= lo) and (hi is None or elo < hi))
+        counts[i][1] += 1
+        counts[i][0] += result == "win"
+    if not any(n for _, n in counts):
+        return '<p class="muted">no finished game with a known opponent Elo yet</p>'
+    L, R, T, B = 36, 6, 18, 34
+    plot_w, plot_h = width - L - R, height - T - B
+    slot = plot_w / len(ELO_BANDS)
+    bar = min(44.0, slot - 2)
+
+    def Y(rate):
+        return T + (1 - rate) * plot_h
+
+    parts = [f'<svg viewBox="0 0 {width} {height}" class="chart" role="img" aria-label="bot win rate by opponent Elo">']
+    for rate in (0, 0.5, 1):
+        parts.append(f'<line x1="{L}" y1="{Y(rate):.1f}" x2="{width-R}" y2="{Y(rate):.1f}" class="axis"/>'
+                     f'<text x="{L-6}" y="{Y(rate)+3:.1f}" class="tick" text-anchor="end">{rate:.0%}</text>')
+    for i, ((lo, hi), (w, n)) in enumerate(zip(ELO_BANDS, counts)):
+        cx = L + slot * (i + 0.5)
+        name = f"under {hi}" if lo is None else (f"{lo}+" if hi is None else f"{lo}-{hi - 1}")
+        short = f"<{hi}" if lo is None else (f"{lo}+" if hi is None else f"{lo}")
+        parts.append(f'<text x="{cx:.1f}" y="{height-B+14}" class="tick" text-anchor="middle">{short}</text>')
+        if n == 0:
+            parts.append(f'<rect x="{cx-bar/2:.1f}" y="{Y(0)-1:.1f}" width="{bar:.1f}" height="1" fill="var(--line)">'
+                         f'<title>opponents {name}: no games</title></rect>')
+            continue
+        rate = w / n
+        top, h = Y(rate), max(Y(0) - Y(rate), 2.0)
+        r = min(4.0, h / 2, bar / 2)  # rounded at the data end, square at the baseline
+        x0, x1, y0 = cx - bar / 2, cx + bar / 2, Y(0)
+        d = (f"M{x0:.1f},{y0:.1f} V{y0-h+r:.1f} Q{x0:.1f},{y0-h:.1f} {x0+r:.1f},{y0-h:.1f} H{x1-r:.1f} "
+             f"Q{x1:.1f},{y0-h:.1f} {x1:.1f},{y0-h+r:.1f} V{y0:.1f} Z")
+        parts.append(f'<g><path d="{d}" fill="var(--us)"/><rect x="{cx-slot/2:.1f}" y="{T}" width="{slot:.1f}" '
+                     f'height="{plot_h}" fill="transparent"><title>opponents {name}: {w} wins in {n} '
+                     f'({rate:.0%})</title></rect></g>'
+                     f'<text x="{cx:.1f}" y="{min(top, y0 - 2) - 4:.1f}" class="tick" text-anchor="middle">{w}/{n}</text>')
+    parts.append(f'<text x="{L + plot_w / 2:.1f}" y="{height-4}" class="tick" text-anchor="middle">'
+                 f'opponent Elo when the game was played (bands of {ELO_BAND})</text></svg>')
+    return "".join(parts)
+
+
 def write_dashboard(log_path: Path, out_path: Path):
     """One HTML page from the log: the record, a row per game (opponent, tribes, result, why, ratings if the game
     list has any) and per game charts of score, stars and cities by turn. It reloads itself every 20 s."""
@@ -590,8 +663,9 @@ def write_dashboard(log_path: Path, out_path: Path):
             g["first"] = min(g["first"] or "", g["facts"].get("date_created") or g["first"] or "") or g["first"]
     for g in games.values():  # the game list fills what the bot did not see itself (games before logging, results)
         f = g.get("facts") or {}
-        if not g.get("opponent") and f.get("opponent"):
-            g["opponent"] = f["opponent"]
+        for k in ("opponent", "opponent_tribe", "our_tribe"):
+            if g.get(k) in (None, "?") and f.get(k):
+                g[k] = f[k]
         if g.get("result") in (None, "unknown") and f.get("result"):
             g["result"], g["reason"] = f["result"], g.get("reason") or "from the game list"
     played = [g for g in games.values() if g.get("opponent") or g["turns"] or g.get("result")]
@@ -604,10 +678,8 @@ def write_dashboard(log_path: Path, out_path: Path):
         elo_pts += [(i + 1, g["facts"]["rating_after"]) for i, g in enumerate(rated)]
     elo_now = next((ev.get("rating") for ev in reversed(load_events(log_path)) if ev.get("event") == "rating"),
                    elo_pts[-1][1] if elo_pts else None)
-    elo_chart = _svg_lines({"bot Elo": ("var(--us)", elo_pts),
-                            "opponent Elo": ("var(--them)", [(i + 1, g["facts"].get("opponent_rating"))
-                                                             for i, g in enumerate(rated)])},
-                           ylabel="multiplayer Elo", xlabel="game", zero=False)
+    elo_chart = _svg_lines({"bot Elo": ("var(--us)", elo_pts)}, ylabel="multiplayer Elo", xlabel="game", zero=False)
+    bands = _svg_win_rate_by_band([(opponent_elo(g.get("facts") or {}), g.get("result")) for g in played])
     wins = sum(1 for g in played if g.get("result") == "win")
     losses = sum(1 for g in played if g.get("result") == "loss")
     live = sum(1 for g in played if not g.get("result"))
@@ -618,7 +690,7 @@ def write_dashboard(log_path: Path, out_path: Path):
         badge = {"win": "win", "loss": "loss"}.get(res, "live")
         last_turn = max(g["turns"]) if g["turns"] else "-"
         f = g.get("facts") or {}
-        opp_elo = f.get("opponent_rating", "?")
+        opp_elo = opponent_elo(f) if opponent_elo(f) is not None else "?"
         change = f.get("rating_change")
         elo = (f"{f['rating_after']} ({change:+d})" if f.get("rating_after") is not None and isinstance(change, int)
                else "-")
@@ -661,7 +733,8 @@ th, td {{ text-align:left; padding:6px 8px; border-bottom:1px solid var(--line);
 <div class="stat"><b>{losses}</b>losses</div><div class="stat"><b>{live}</b>in progress</div>
 <div class="stat"><b>{(f"{100*wins/(wins+losses):.0f}%" if wins + losses else "-")}</b>win rate (finished)</div>
 <div class="stat"><b>{elo_now if elo_now is not None else "-"}</b>bot Elo now</div></div>
-<section class="card"><h3>Bot Elo after each rated game</h3>{elo_chart}</section>
+<div class="grid"><section class="card"><h3>Bot Elo after each rated game</h3>{elo_chart}</section>
+<section class="card"><h3>Bot win rate by opponent Elo</h3>{bands}</section></div>
 <div class="card wrap"><table><tr><th>Opponent</th><th>Their tribe</th><th>Bot</th><th>Result</th><th>Why</th><th>Last turn</th>
 <th>Their Elo</th><th>Bot Elo after</th><th>Game</th><th>Last update</th></tr>{''.join(rows) or '<tr><td colspan=9 class=muted>no games yet</td></tr>'}</table></div>
 {''.join(charts)}
