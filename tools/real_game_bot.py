@@ -103,7 +103,9 @@ def public_setup(batch, slot: int) -> dict:
     st = json.loads(batch.export_state(slot))["game"]["state"]
     sets = st["settings"]
     return {"tribes": [int(pl["tribe"]) for pl in st["players"][:2]], "map": int(sets["map_preset"]),
-            "mode": int(sets["base_mode"]), "size": int(sets["map_size"]), "opponents": int(sets["opponent_count"])}
+            "mode": int(sets["base_mode"]), "size": int(sets["map_size"]),
+            # players other than Nature (tribe 1), minus us (the settings' opponent_count is not this in multiplayer)
+            "opponents": sum(1 for pl in st["players"] if int(pl["tribe"]) != 1) - 1}
 
 
 TRAINED_SETUP = {"map": 1, "mode": pe.MODE_MIGHT, "size": BOARD_SIZE, "opponents": 1}
@@ -111,15 +113,19 @@ TRAINED_SETUP = {"map": 1, "mode": pe.MODE_MIGHT, "size": BOARD_SIZE, "opponents
 
 @dataclass
 class GameSeat:
-    """The bot's seat in one multiplayer game: its own PolicySeat (the extra inputs' memory lives there)."""
+    """The bot's seat in one multiplayer game: its own PolicySeat or f3 search (the memory lives there)."""
     seat: object
     game: Optional[LoadedGame] = None  # f3 only: its own loaded-game adapter (kills are counted per game)
     decisions: Dict[int, int] = field(default_factory=dict)  # game turn -> decisions made in it
     last_index: int = -1
+    turn_no: int = -1  # the turn the moves below belong to
+    turn_moves: list = field(default_factory=list)  # kinds of our moves this turn
+    turn_seconds: float = 0.0  # thinking time this turn
 
 
 class RealGameBot:
-    def __init__(self, model_path: Path, account_id: Optional[str] = None, dry_run: bool = False, f3: bool = False):
+    def __init__(self, model_path: Path, account_id: Optional[str] = None, dry_run: bool = False, f3: bool = False,
+                 log_path: Optional[Path] = None):
         from pol_env.Tribes.py.environment_contract import read_checkpoint_metadata
         from tools.evaluate_combat import clear_training_only_environment, environment_settings
 
@@ -150,11 +156,85 @@ class RealGameBot:
         if f3 and not hasattr(self.batch, "export_state"):
             raise SystemExit("--f3 needs the patched engine (PYTHONPATH=$HOME/engine-fast-patched)")
         self.account_id = account_id
+        self.seat_id = -1
         self.dry_run = dry_run
+        self.log_path = log_path
         self.games: Dict[str, GameSeat] = {}
+        self.info: Dict[str, dict] = {}  # game -> who and what (opponent's name and tribe, our tribe and seat)
+        self.seen: set = set()      # games decide was called for in this run
+        self.reported: set = set()  # games whose end was logged
 
-    def _log(self, **row):
-        print(json.dumps({"t": time.strftime("%H:%M:%S"), **row}), flush=True)
+    # --- output: one readable line per event on the console, the same as JSON in the log file -------------------
+
+    def say(self, text: str):
+        print(f"{time.strftime('%H:%M:%S')}  {text}", flush=True)
+
+    def record(self, game_id: Optional[str], event: str, **row):
+        if self.log_path is None:
+            return
+        try:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.log_path, "a") as fh:
+                fh.write(json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "game": game_id, "event": event,
+                                     **row}, default=str) + "\n")
+        except OSError:
+            return
+        if event in ("game_found", "turn_done", "game_over", "game_summary"):
+            try:
+                write_dashboard(self.log_path, self.log_path.with_name("dashboard.html"))
+            except Exception:  # noqa: BLE001  (the page is a convenience: never stop a game for it)
+                pass
+
+    def note_summaries(self, summaries):
+        """The backend's game list (the client fetches it every pass): keep each of our games' entry once, and any
+        rating-like field in it (Elo, rating, rank, trophies) for the console and the dashboard."""
+        if not isinstance(summaries, list):
+            return
+        for row in summaries:
+            if not isinstance(row, dict):
+                continue
+            gid = next((str(v) for k, v in row.items() if k.lower() == "gameid"), None)
+            if not gid or gid in getattr(self, "_summarised", set()):
+                continue
+            self._summarised = getattr(self, "_summarised", set()) | {gid}
+            ratings = rating_fields(row)
+            self.record(gid, "game_summary", summary=row, ratings=ratings)
+            if ratings:
+                self.say(f"{self.tag(gid)} ratings in the game list: {ratings}")
+
+    def tag(self, game_id) -> str:
+        i = self.info.get(str(game_id))
+        short = str(game_id)[:8]
+        return f"[{short} vs {i['opponent']} ({i['opponent_tribe']})]" if i else f"[{short}]"
+
+    def _players(self) -> list:
+        try:
+            return json.loads(self.batch.export_state(0))["game"]["state"]["players"][:2]
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _meet(self, game_id: str):
+        """First sight of a game in this run: who we play and how, from the game's public player list."""
+        from tools.play_polybots import tribe_name
+        pl = self._players()
+        me = self.seat_id
+        if len(pl) == 2 and me in (1, 2):
+            opp = pl[2 - me]
+            info = {"opponent": opp.get("user_name") or "?", "opponent_tribe": tribe_name(opp.get("tribe", -1)),
+                    "our_tribe": tribe_name(pl[me - 1].get("tribe", -1)), "seat": me}
+        else:
+            info = {"opponent": "?", "opponent_tribe": "?", "our_tribe": "?", "seat": me}
+        self.info[game_id] = info
+        try:
+            setup = public_setup(self.batch, 0)
+        except Exception:  # noqa: BLE001
+            setup = {}
+        off = {k: setup[k] for k, v in TRAINED_SETUP.items() if k in setup and setup[k] != v}
+        where = "Drylands 11x11, Might" if not off else f"setup {setup}"
+        self.say(f"{self.tag(game_id)} game found: we play {info['our_tribe']}, seat {me} "
+                 f"({'moves first' if me == 1 else 'moves second'}); {where}"
+                 + (f"  [outside training: {off}]" if off else ""))
+        self.record(game_id, "game_found", **info, setup=setup)
 
     def f3_seat(self):
         """Devin's f3 search with the flags of its evaluation (K=32, 4 worlds sampled from our own view, argmax
@@ -187,12 +267,68 @@ class RealGameBot:
     def load(self, state: bytes):
         """Put the backend's state in slot 0 for the bot's account. Returns the index the command is sent with, or
         None when the bot is not to move (another player's turn, or the game is over)."""
-        _, index = self.batch.load(0, state, self.account_id)
+        seat, index = self.batch.load(0, state, self.account_id)
+        self.seat_id = int(seat)
         self.game._turn = self.game._other = None
         self.game.snapshot_ids()
         if self.game.status != pe.STATUS_PLAYING:
             return None
         return int(index)
+
+    def report_end(self, game_id: str, state: Optional[bytes] = None) -> bool:
+        """Say once that a game is over and why (a resignation, a player wiped out, a capital taken), from its
+        loaded state. With `state`, load it first. True if the game is over."""
+        if state is not None:
+            self.load(state)
+        status = self.game.status
+        if status in (pe.STATUS_EMPTY, pe.STATUS_PLAYING):
+            return False
+        game_id = str(game_id)
+        if game_id in self.reported:
+            return True
+        self.reported.add(game_id)
+        if game_id not in self.info:
+            self._meet(game_id)
+        winner, me = self.game.winner(), self.seat_id
+        result = "WIN" if winner == me else ("LOSS" if winner > 0 else "no winner")
+        pl, why = self._players(), ""
+        if len(pl) == 2 and me in (1, 2):
+            ours, theirs = pl[me - 1], pl[2 - me]
+            if int(theirs.get("resigned_at_command", -1)) >= 0:
+                why = "the opponent resigned"
+            elif int(ours.get("resigned_at_command", -1)) >= 0:
+                why = "we resigned (the bot never does: resigned in the app?)"
+            elif int(theirs.get("wiped_at_command", -1)) >= 0:
+                why = "the opponent was eliminated (their capital or last city was taken)"
+            elif int(ours.get("wiped_at_command", -1)) >= 0:
+                why = "the bot was eliminated (its capital or last city was taken)"
+        if not why:
+            why = {pe.STATUS_TRUNCATED: "the action limit was reached", pe.STATUS_REFUSED: "the engine refused the game",
+                   pe.STATUS_FAILED: "the engine failed"}.get(status, "capital taken" if winner > 0 else "game ended")
+        self.say(f"{self.tag(game_id)} GAME OVER: {result}, {why}")
+        self.record(game_id, "game_over", result=result.lower(), reason=why, our_seat=me, winner=winner,
+                    status=status)
+        return True
+
+    def _turn_summary(self, game_id: str, g: GameSeat, turn):
+        from tools import arena_bot as ab
+        from collections import Counter
+        p = ab.planes(turn)
+        me = self.seat_id
+        cities = sum(1 for x in range(p.size) for y in range(p.size)
+                     if int(p["improvement"][x, y]) == ab.IMPROVEMENT_CITY and int(p["owner"][x, y]) == me
+                     and ab.is_city(p, x, y))
+        sc = {k: int(v) for k, v in zip(turn.names["scalar_fields"], np.asarray(turn.scalars).tolist())}
+        pf = list(turn.names["player_fields"])
+        rows = {int(r[pf.index("seat")]): int(r[pf.index("score")]) for r in np.asarray(turn.players)}
+        score, opp_score = rows.get(me, -1), rows.get(3 - me)  # the opponent's once we have met them
+        counts = Counter(k for k in g.turn_moves if k != "EndTurn")
+        what = ", ".join(f"{n} {k}" for k, n in counts.most_common()) or "nothing"
+        self.say(f"{self.tag(game_id)} turn {g.turn_no} done in {g.turn_seconds:.0f}s: {what}. "
+                 f"Stars {sc.get('stars', '?')}, cities {cities}, score {score}"
+                 + (f" vs {opp_score}" if opp_score is not None else ""))
+        self.record(game_id, "turn_done", turn=g.turn_no, moves=dict(counts), seconds=round(g.turn_seconds, 1),
+                    stars=sc.get("stars"), cities=cities, score=score, opponent_score=opp_score)
 
     def choose(self, game_id: str) -> int:
         """The checkpoint's move for the loaded turn (an index into its legal moves)."""
@@ -202,14 +338,6 @@ class RealGameBot:
         g = self.games.get(game_id)
         if g is None:
             g = self.games[game_id] = self.new_seat(game_id)
-            try:
-                setup = public_setup(self.batch, 0) if hasattr(self.batch, "export_state") else None
-            except Exception:  # noqa: BLE001
-                setup = None
-            if setup is not None:
-                off = {k: setup[k] for k, v in TRAINED_SETUP.items() if setup[k] != v}
-                self._log(game=str(game_id), setup=setup,
-                          note=("outside the training setup: " + json.dumps(off)) if off else "as trained")
         n = g.decisions.get(game_turn, 0)
         if n >= MAX_DECISIONS_PER_TURN:
             index = pe.end_turn_index(turn)
@@ -224,20 +352,189 @@ class RealGameBot:
 
     def decide(self, game_id, state: bytes):
         """polybots-client's callback: None to wait, or (command, index)."""
+        game_id = str(game_id)
+        self.seen.add(game_id)
         index = self.load(state)
+        if game_id not in self.info and self.game.status != pe.STATUS_EMPTY:
+            self._meet(game_id)
         if index is None:
+            self.report_end(game_id)  # the opponent resigned or the game otherwise ended (said once)
             return None
         g = self.games.get(game_id)
-        if g is not None and index == g.last_index:  # the same state again (the command is still on its way)
+        # polybots-client never calls again for a state it already answered (its journal), and after a dropped
+        # ("stale") command the next state may hold the same command count: only a dry run, which answers
+        # nothing, sees the same state again and must not move the seat twice on it.
+        if self.dry_run and g is not None and index == g.last_index:
             return None
+        turn = self.game.turn()
+        game_turn = int(turn.scalars[list(turn.names["scalar_fields"]).index("turn")])
+        t0 = time.perf_counter()
         choice = self.choose(game_id)
-        kind = pe.move_kind(self.game.turn(), choice)
-        self._log(game=str(game_id), index=index, move=kind, legal=len(self.game.turn().moves),
-                  turn=int(self.game.turn().scalars[1]), dry_run=self.dry_run)
-        self.games[game_id].last_index = index
+        g = self.games[game_id]
+        if g.turn_no != game_turn:
+            g.turn_no, g.turn_moves, g.turn_seconds = game_turn, [], 0.0
+        g.turn_seconds += time.perf_counter() - t0
+        kind = pe.move_kind(turn, choice)
+        try:
+            from tools.play_polybots import move_label
+            label = move_label(turn, choice)
+        except Exception:  # noqa: BLE001
+            label = kind
+        g.turn_moves.append(kind)
+        self.say(f"{self.tag(game_id)} turn {game_turn}: {label}" + ("  (dry run: not sent)" if self.dry_run else ""))
+        self.record(game_id, "move", turn=game_turn, kind=kind, label=label, legal=len(turn.moves), index=index,
+                    dry_run=self.dry_run)
+        if kind == "EndTurn":
+            self._turn_summary(game_id, g, turn)
+        g.last_index = index
         if self.dry_run:
             return None
         return self.batch.command(0, choice), index
+
+
+RATING_WORDS = ("elo", "rating", "rank", "trophy", "trophies", "skill", "mmr")
+
+
+def rating_fields(obj, path="") -> dict:
+    """Every field whose name looks like a rating (Elo, rating, rank, trophies, skill, MMR), by path."""
+    out = {}
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            here = f"{path}.{k}" if path else str(k)
+            if any(w in str(k).lower() for w in RATING_WORDS) and not isinstance(v, (dict, list)):
+                out[here] = v
+            out.update(rating_fields(v, here))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj[:16]):
+            out.update(rating_fields(v, f"{path}[{i}]"))
+    return out
+
+
+def load_events(log_path: Path) -> list:
+    rows = []
+    try:
+        with open(log_path) as fh:
+            for line in fh:
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return rows
+
+
+def _svg_lines(series: dict, width=520, height=150, ylabel="") -> str:
+    """A small inline SVG line chart: series name -> (color, [(x, y), ...])."""
+    pts = [pt for _, (_, xy) in series.items() for pt in xy if pt[1] is not None]
+    if not pts:
+        return '<p class="muted">no data yet</p>'
+    x0, x1 = min(p[0] for p in pts), max(max(p[0] for p in pts), min(p[0] for p in pts) + 1)
+    y0, y1 = min(0, min(p[1] for p in pts)), max(p[1] for p in pts) or 1
+    L, R, T, B = 44, 10, 10, 22
+
+    def X(x):
+        return L + (x - x0) / (x1 - x0) * (width - L - R)
+
+    def Y(y):
+        return height - B - (y - y0) / ((y1 - y0) or 1) * (height - T - B)
+
+    parts = [f'<svg viewBox="0 0 {width} {height}" class="chart" role="img" aria-label="{ylabel}">',
+             f'<line x1="{L}" y1="{height-B}" x2="{width-R}" y2="{height-B}" class="axis"/>',
+             f'<text x="{L-6}" y="{T+8}" class="tick" text-anchor="end">{y1:g}</text>',
+             f'<text x="{L-6}" y="{height-B}" class="tick" text-anchor="end">{y0:g}</text>',
+             f'<text x="{L}" y="{height-6}" class="tick">turn {x0}</text>',
+             f'<text x="{width-R}" y="{height-6}" class="tick" text-anchor="end">turn {x1}</text>']
+    for name, (color, xy) in series.items():
+        xy = [p for p in xy if p[1] is not None]
+        if not xy:
+            continue
+        d = " ".join(f"{X(x):.1f},{Y(y):.1f}" for x, y in xy)
+        parts.append(f'<polyline points="{d}" fill="none" stroke="{color}" stroke-width="2"/>')
+        parts += [f'<circle cx="{X(x):.1f}" cy="{Y(y):.1f}" r="2.5" fill="{color}"><title>{name}, turn {x}: {y}</title></circle>'
+                  for x, y in xy]
+    parts.append("</svg>")
+    legend = " ".join(f'<span class="key"><i style="background:{c}"></i>{n}</span>' for n, (c, xy) in series.items()
+                      if any(p[1] is not None for p in xy))
+    return "".join(parts) + f'<div class="legend">{legend}</div>'
+
+
+def write_dashboard(log_path: Path, out_path: Path):
+    """One HTML page from the log: the record, a row per game (opponent, tribes, result, why, ratings if the game
+    list has any) and per game charts of score, stars and cities by turn. It reloads itself every 20 s."""
+    import html
+    games: Dict[str, dict] = {}
+    for ev in load_events(log_path):
+        gid = ev.get("game")
+        if not gid:
+            continue
+        g = games.setdefault(gid, {"id": gid, "turns": {}, "first": ev.get("time"), "last": ev.get("time")})
+        g["last"] = ev.get("time")
+        kind = ev.get("event")
+        if kind == "game_found":
+            g.update({k: ev.get(k) for k in ("opponent", "opponent_tribe", "our_tribe", "seat")})
+        elif kind == "turn_done":
+            g["turns"][int(ev.get("turn", 0))] = ev
+        elif kind == "game_over":
+            g["result"], g["reason"] = ev.get("result"), ev.get("reason")
+        elif kind == "game_summary" and ev.get("ratings"):
+            g["ratings"] = ev["ratings"]
+    played = [g for g in games.values() if g.get("opponent") or g["turns"] or g.get("result")]
+    wins = sum(1 for g in played if g.get("result") == "win")
+    losses = sum(1 for g in played if g.get("result") == "loss")
+    live = sum(1 for g in played if not g.get("result"))
+    rows, charts = [], []
+    for g in sorted(played, key=lambda g: g.get("last") or "", reverse=True):
+        e = html.escape
+        res = g.get("result") or "playing"
+        badge = {"win": "win", "loss": "loss"}.get(res, "live")
+        last_turn = max(g["turns"]) if g["turns"] else "-"
+        ratings = ", ".join(f"{e(str(k))}: {e(str(v))}" for k, v in (g.get("ratings") or {}).items()) or "none in game list"
+        rows.append(f"<tr><td>{e(str(g.get('opponent', '?')))}</td><td>{e(str(g.get('opponent_tribe', '?')))}</td>"
+                    f"<td>{e(str(g.get('our_tribe', '?')))}, seat {e(str(g.get('seat', '?')))}</td>"
+                    f"<td><span class='badge {badge}'>{e(res)}</span></td><td>{e(str(g.get('reason') or ''))}</td>"
+                    f"<td>{last_turn}</td><td class='muted'>{e(ratings)}</td><td class='muted'>{e(g['id'][:8])}</td>"
+                    f"<td class='muted'>{e(str(g.get('last') or ''))}</td></tr>")
+        t = sorted(g["turns"].items())
+        score = _svg_lines({"our score": ("var(--us)", [(k, v.get("score")) for k, v in t]),
+                            "their score": ("var(--them)", [(k, v.get("opponent_score")) for k, v in t])}, ylabel="score")
+        econ = _svg_lines({"stars": ("var(--stars)", [(k, v.get("stars")) for k, v in t]),
+                           "cities": ("var(--us)", [(k, v.get("cities")) for k, v in t])}, ylabel="stars and cities")
+        think = _svg_lines({"seconds thinking": ("var(--muted-ink)", [(k, v.get("seconds")) for k, v in t])},
+                           ylabel="seconds per turn")
+        charts.append(f"<section class='card'><h3>vs {e(str(g.get('opponent', '?')))} "
+                      f"({e(str(g.get('opponent_tribe', '?')))}) <span class='badge {badge}'>{e(res)}</span></h3>"
+                      f"<div class='grid'><div><h4>Score</h4>{score}</div><div><h4>Stars and cities</h4>{econ}</div>"
+                      f"<div><h4>Bot thinking time</h4>{think}</div></div></section>")
+    page = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="20">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>PolyAI Bot Games</title>
+<style>
+:root {{ --bg:#f6f5f1; --card:#fff; --ink:#1d1f24; --muted-ink:#6b6f76; --line:#e2e0da; --us:#2f6fdb; --them:#c8442f;
+        --stars:#c99a06; --win:#1f8a4c; --loss:#b3261e; --live:#6b6f76; }}
+@media (prefers-color-scheme: dark) {{ :root {{ --bg:#16171a; --card:#1f2125; --ink:#e8e6e1; --muted-ink:#9a9da3;
+        --line:#33363b; --us:#6c9cf0; --them:#ec7a66; --stars:#e3b93a; --win:#4cc082; --loss:#f07067; }} }}
+body {{ margin:0; padding:16px; background:var(--bg); color:var(--ink); font:14px/1.45 system-ui,-apple-system,sans-serif; }}
+h1 {{ font-size:20px; margin:0 0 4px; }} h3 {{ margin:0 0 8px; font-size:15px; }} h4 {{ margin:0 0 4px; font-size:12px; color:var(--muted-ink); font-weight:600; }}
+.muted {{ color:var(--muted-ink); }} .card {{ background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; margin:12px 0; }}
+.stats {{ display:flex; gap:10px; flex-wrap:wrap; margin:10px 0; }} .stat {{ background:var(--card); border:1px solid var(--line); border-radius:10px; padding:8px 14px; }}
+.stat b {{ display:block; font-size:20px; }} table {{ width:100%; border-collapse:collapse; }} .wrap {{ overflow-x:auto; }}
+th, td {{ text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); white-space:nowrap; }} th {{ font-size:12px; color:var(--muted-ink); }}
+.badge {{ padding:1px 8px; border-radius:99px; font-size:12px; color:#fff; }} .badge.win {{ background:var(--win); }} .badge.loss {{ background:var(--loss); }} .badge.live {{ background:var(--live); }}
+.grid {{ display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:12px; }}
+.chart {{ width:100%; height:auto; }} .axis {{ stroke:var(--line); }} .tick {{ fill:var(--muted-ink); font-size:10px; }}
+.legend {{ font-size:12px; color:var(--muted-ink); }} .key {{ margin-right:10px; }} .key i {{ display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:4px; vertical-align:-1px; }}
+</style></head><body>
+<h1>PolyAI bot games</h1><div class="muted">From {html.escape(str(log_path))}; updated {time.strftime('%Y-%m-%d %H:%M:%S')}; reloads every 20 s.</div>
+<div class="stats"><div class="stat"><b>{len(played)}</b>games</div><div class="stat"><b>{wins}</b>wins</div>
+<div class="stat"><b>{losses}</b>losses</div><div class="stat"><b>{live}</b>in progress</div>
+<div class="stat"><b>{(f"{100*wins/(wins+losses):.0f}%" if wins + losses else "-")}</b>win rate (finished)</div></div>
+<div class="card wrap"><table><tr><th>Opponent</th><th>Their tribe</th><th>Bot</th><th>Result</th><th>Why</th><th>Last turn</th>
+<th>Ratings</th><th>Game</th><th>Last update</th></tr>{''.join(rows) or '<tr><td colspan=9 class=muted>no games yet</td></tr>'}</table></div>
+{''.join(charts)}
+</body></html>"""
+    tmp = out_path.with_suffix(".tmp")
+    tmp.write_text(page)
+    tmp.replace(out_path)
 
 
 def main(argv=None):
@@ -252,31 +549,111 @@ def main(argv=None):
     p.add_argument("--semantic-version", default="2.18.1.16768", help="your installed game's version")
     p.add_argument("--no-friends", action="store_true", help="do not accept friend requests automatically")
     p.add_argument("--dry-run", action="store_true", help="print the move it would send; send nothing")
+    p.add_argument("--log", type=Path, default=Path("~/.local/state/polyai-bot/games.jsonl").expanduser(),
+                   help="every event as one JSON line (games found, moves, turn summaries, results)")
     p.add_argument("--f3", action="store_true", help="play with Devin's f3 search (slow: tens of seconds per turn; "
                                                      "needs the patched engine)")
     args = p.parse_args(argv)
     from polybots_client import client  # pip install a clone of polybots-client
 
-    bot = RealGameBot(args.model_path, args.account_id, args.dry_run, args.f3)
-    print(f"checkpoint {bot.model_path.name}; engine rules {getattr(bot.ef, 'RULES', '?')}", flush=True)
+    bot = RealGameBot(args.model_path, args.account_id, args.dry_run, args.f3, args.log)
+    bot.say(f"bot ready: {bot.model_path.name}{' with f3 search' if args.f3 else ''}"
+            f"{' (DRY RUN: no moves sent)' if args.dry_run else ''}")
+    dash = args.log.with_name("dashboard.html")
+    try:
+        args.log.parent.mkdir(parents=True, exist_ok=True)
+        write_dashboard(args.log, dash)
+    except OSError:
+        pass
+    bot.say(f"all game data: {args.log}; live dashboard: {dash} (open it in a browser; it reloads itself)")
 
     class AccountTee:
-        """polybots-client prints {"event": "account", "id": ...} once at login, before any game: take the id."""
+        """Reads polybots-client's JSON lines: takes the account id from the login line, and turns its status lines
+        into readable ones (the bot's own lines pass through)."""
+        STATUS = {"waiting": "waiting for the opponent",
+                  "unconfirmed": "move sent, waiting for the server to apply it",
+                  "stale": "the game changed while the bot was thinking: move not sent, thinking again"}
+
         def __init__(self, out):
-            self.out = out
+            self.out, self.buf = out, ""
 
         def write(self, text):
-            if bot.account_id is None and '"event": "account"' in text:
-                try:
-                    bot.account_id = json.loads(text.strip().splitlines()[-1])["id"]
-                except (ValueError, KeyError, IndexError):
-                    pass
-            return self.out.write(text)
+            self.buf += text
+            while "\n" in self.buf:
+                line, self.buf = self.buf.split("\n", 1)
+                out = self.translate(line)
+                if out is not None:
+                    self.out.write(out + "\n")
+            return len(text)
+
+        def translate(self, line):
+            if not line.startswith("{"):
+                return line
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                return line
+            stamp = time.strftime("%H:%M:%S") + "  "
+            kind = ev.get("event")
+            if kind == "account":
+                if bot.account_id is None:
+                    bot.account_id = ev.get("id")
+                return stamp + f"logged in as {args.name}"
+            if kind == "game":
+                status = str(ev.get("status"))
+                if status == "sent":
+                    return None  # our own move lines already say it
+                bot.record(ev.get("game"), "client_status", status=status)
+                return stamp + f"{bot.tag(ev.get('game'))} {self.STATUS.get(status, 'problem: ' + status)}"
+            if kind == "connection_error":
+                return stamp + f"connection problem ({ev.get('error_type')}); reconnecting"
+            return line
+
+        def flush(self):
+            return self.out.flush()
 
         def __getattr__(self, name):
             return getattr(self.out, name)
 
     sys.stdout = AccountTee(sys.stdout)
+
+    # The client stops calling decide for a game once the backend lists it as ended (a resignation ends a 2-player
+    # game at once): fetch the final state of each game this run played, once, and log its end.
+    list_games = client.games
+
+    def games(a):
+        captured = {}
+        real_call = a.call
+
+        def call(name, *rest, **kw):  # the client's own call, unchanged: just keep its reply
+            out = real_call(name, *rest, **kw)
+            if name == "GetGameSummariesByParticipation":
+                captured["rows"] = out
+            return out
+
+        a.call = call
+        try:
+            playing, ended = list_games(a)
+        finally:
+            del a.call
+        try:
+            bot.note_summaries(captured.get("rows"))
+        except Exception:  # noqa: BLE001
+            pass
+        for gid in ended:
+            if gid in bot.seen and gid not in bot.reported and bot.account_id is not None:
+                try:
+                    if not bot.report_end(gid, client.state(a, gid)):
+                        bot.say(f"{bot.tag(gid)} GAME OVER (the server lists it as ended; result unknown)")
+                        bot.record(gid, "game_over", result="unknown")
+                        bot.reported.add(gid)
+                except Exception as e:  # noqa: BLE001
+                    bot.say(f"{bot.tag(gid)} GAME OVER (could not read the final state: {type(e).__name__})")
+                    bot.record(gid, "game_over", result="unknown", error=type(e).__name__)
+                    bot.reported.add(gid)
+        return playing, ended
+
+    client.games = games
 
     def decide(game_id, state):
         if bot.account_id is None:
