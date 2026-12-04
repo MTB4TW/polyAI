@@ -58,8 +58,14 @@ that fails.
 - **CHANGELOG 121, monuments**, behind `POLYVISION_POLYBOTS_MONUMENTS=1` (version suffix `+monuments_v1`, growable by
   `--init-from`; old snapshots in the league get monument builds masked).
 - **CHANGELOG 122 (if present), play-time unit-safety filter**: `tools/unit_safety.py`, plus `--unit-safety` on
-  `real_game_bot.py`, `evaluate_polybots.py` and `search_extras.py`. It is play-time only. Use it in evaluations to
-  see how much of the gap the filter closes without training.
+  `real_game_bot.py`, `evaluate_polybots.py` and `search_extras.py`. It is play-time only.
+  **Measured overnight (AWS, 200 games per arm, dev seeds 5001-5100, both seats, diagnostic):** it halves the units
+  lost after a lethal move but does not win more games. On the plain 1M policy: vs champion 12.5% on vs 16.5% off
+  (-4.0 +/- 3.3), vs champion:sample +0.5. On 1M + f3 it is clearly harmful: -17.0 +/- 4.0 vs champion and
+  -16.0 +/- 4.1 vs champion:sample, because the filter also runs in the search's imagined playouts (about 2,300
+  imagined vetoes per game) and removes the aggressive lines the search wins with. **Do not use `--unit-safety`
+  with f3.** `search_extras.py --unit-safety-real` filters real moves only (results pending when this was written).
+  So the rider problem has to be fixed in training (4.1 rewards), not with a play-time filter.
 - `tools/human_replay.py` turns human games into Elo-weighted imitation shards (4.6). Very little data so far.
 - Known test failures that are older than this work: `test_league_snapshot_plays_the_opponent_seat` and
   `test_ppo_init_from_passes_unit_status_as_growable`.
@@ -125,12 +131,13 @@ The original spec follows for reference.
   cannot be farmed. Watch that it does not make the policy passive: the win reward of 60 dominates, and step 7 below
   checks this.
 
-**Play-time filter** (no retraining, immediate win for the live bot):
-- Mask moves that end a unit on a lethal tile for no gain (not a capture, not entering a village or city, not defending a
-  city) before argmax in `PolicySeat`.
-- In f3, apply it to candidate 0 / unplanned moves and as a final veto on the real move. A vetoed planned move falls
-  back to the safe argmax, and the plan replans.
-- Measure it with `evaluate_polybots.py --unit-safety` on dev seeds.
+**Play-time filter** (built: CHANGELOG 122; measured, and it is NOT a win, see section 2):
+- It masks moves that end a unit on a lethal tile for no gain (not a capture, not entering a village or city, not
+  defending a city) before argmax in `PolicySeat`.
+- In f3, filtering the candidates' imagined turns costs about 16-17 points of win rate. Do not do that. Only the
+  real-move variant (`--unit-safety-real`) is still open.
+- The training terms (UNIT_EXPOSED, EXPOSED_LOSS) are the real fix: the policy has to learn which pushes are worth
+  a unit, and a hand rule cannot tell.
 
 ### 4.2 Economy: level cities, fruit tech before the second village
 
