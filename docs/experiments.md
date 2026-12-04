@@ -120,6 +120,40 @@ polybots evaluation yet. Paired by game (same seed, seat and opponent); ± is on
 | 2026-11-15 | combat_v2b_s1_pcritic_warm_2m | 2M | 1, 2 (3 pending) | Devin (Claude agent) | `outputs/evaluations/20261115_combat_v2b_s1_pcritic_warm_2m_seed{1,2}_combat_eval_validation_canonical` | 84.3% (80.0 [74.7, 85.0], 88.5 [84.0, 92.5]) | 3.5% | 12.3% | 84.3% (81.0, 87.7) | Warm start from v2b seed 1 with `--privileged-critic --critic-warmup-steps 150000 --learning-rate 1e-4 --target-kl 0.015 --ent-coef 0.005`. Paired vs v2b seed 1: win −4.5 [−10.5, +1.3] and +4.0 [−1.3, +9.3] points, so no measurable change; the warm start keeps the policy near its source. Seed 3 trained (job 1986036) but its evaluation (job 1987832) had not run when this was recorded. Commit `11bcd1c`, W&B `ewyc9la3`, `ywdiu3qi` (seed 3 `4cll3jee`). |
 | 2026-11-14 | combat_cap_all_v2b_2m | 2M | 1, 2, 3 | Devin | `outputs/evaluations/20261114_combat_cap_all_v2b_2m_seed{1,2,3}_combat_eval_validation_canonical` | **76.1%** (84.5 [79.5, 89.3], 73.5 [67.7, 79.2], 70.2 [64.3, 75.7]) | 5.3% | 18.7% | 48.7% (65.3, 40.0, 40.8) | 2.15 rules, `spatial_resnet_composed`, `cluster/combat_cap_all_v2.env` (win 60, loss −15, timeout −10, early win 60, rider potential). First canonical combat result; no earlier checkpoint exists to pair against (Kevin's cap_all checkpoints are not shared; the 2.15 cap_all runs saved none). Paired vs `random_legal` (0.3%): +84.2, +73.2, +69.8 points, no map worse. Training-game diagnostic (last 500 games, final 250k steps): 60.2 / 37.0 / 37.2% win. W&B `eeocxup2`, `97zognmo`, `5m7758zh`. |
 
+### 2026-12-04: coaching fine-tunes of allfeat 1M, unit safety and economy (Devin's Claude agents, diagnostics)
+
+**Plan:** Kevin's `FOR DEVIN'S CLAUDE.md` (stop suicidal unit moves, then the economy, without losing strength vs
+bots). **Code:** branch `claude/coach-v1` (CHANGELOG 120-122): view-only threat map `tools/unit_safety.py`, opt-in
+rewards `UNIT_EXPOSED`, `EXPOSED_LOSS`, `ORGANIZATION_FIRST`, `TRAIN_RIDER_TURNS`, `LEVEL_UP`, recipe
+`cluster/combat_coach_v1.env`, coach metrics in the evaluator, Modal app `cluster/modal/`. **Runs:** 12 fine-tunes of
+`kevin_b0_allfeat_1m:v0` (Modal CPU/L4 and Azure D8als_v7), varying the anchor KL to 1M (1.0 / 0.2 / none) and the
+exposure weights (1.0/0.5, 1.5/0.75, 2.0/1.0). **Evaluation:** plain argmax, DEV 1-100 + DEV-2 5001-5100 both seats,
+400 games per opponent, paired vs the 1M reference `polybots_diag_coach_ref_allfeat_1m_dev_dev2_20261204` (reproduces
+Kevin's 220d3ad1 1200/1200); folders `polybots_diag_coach_<run>_<step>_dev_dev2_20261204`. Polybots diagnostics,
+not canonical.
+
+| Save | Anchor / exposure | vs champion (Δ vs 1M ± SE) | vs :sample | vs rush | Lost after exposed move (cut) | Units lost | Cities t10 / levels t15 |
+|---|---|---|---|---|---|---|---|
+| allfeat 1M (reference) | — | 18.8% | 27.0% | 97.0% | 8.91 | 18.6 | 2.50 / 3.80 |
+| **modal s11 1.5M (shipped)** | none / 1.0, 0.5 | **26.8% (+8.0 ± 2.8)** | 38.8% | 96.5% | 5.79 (35%) | 13.9 | 2.32 / 3.44 |
+| modal s11 2.5M | none / 1.0, 0.5 | 27.5% (+8.8 ± 2.8) | 39.2% | 94.0% | 5.60 (37%) | 13.1 | 2.31 / 3.25 |
+| modal s15 750k (s11 1.5M + 750k, `LEVEL_UP` 1.0) | none / 1.0, 0.5 | 30.8% (+12.0 ± 2.8) | 35.5% | 96.2% | 5.17 (42%) | 13.1 | 2.32 / 3.80 |
+| modal s12 1.25M | none / 1.5, 0.75 | 25.0% (+6.2 ± 2.5) | 29.2% | 95.8% | 5.55 (38%) | 11.9 | 2.24 / 3.06 |
+| az noanchor_s6 2.28M | none / 1.0, 0.5 | 19.0% (+0.2 ± 2.7) | 25.8% | 95.0% | 6.35 (29%) | 13.6 | 2.27 / 2.90 |
+| az strong_noanchor_s4 1M | none / 2.0, 1.0 | 14.8% (−4.0 ± 2.3) | 20.0% | 91.5% | 4.95 (44%) | 11.8 | 1.89 / 2.35 |
+| anchored runs (s2, sample_s5, modal s1) to 1-2M | 1.0 / 1.0, 0.5 | within noise of 1M | | ~97% | 0-10% cut | | |
+
+- **f3** (`search_extras.py`, DEV-2 200 games, paired with Kevin's 1M + f3 42.5%): s11 1.5M + f3 **46.0%**
+  (+3.5 ± 4.7); noanchor_s6 1.25M + f3 36.0% (−6.5 ± 4.3). Folders `polybots_diag_coach_f3_*_vs_champion_dev2_20261204`.
+- **Shipped:** W&B `devin_coach_v1_modal_s11_1500k:v0` (sha256 daa6bfaf). Passes "vs champion ≥ 1M" and rush ≥ 95,
+  **misses the 50% exposure cut** (no save with rush ≥ 95 reached 50%). Follow-up candidate: W&B
+  `devin_coach_v1_modal_s15_750k:v0` (sha256 7825190d; +4.0 ± 2.8 vs s11 1.5M, cut 42%, levels t15 +0.35 ± 0.23, none
+  significant, no f3 yet).
+- **Findings:** the anchor KL (1.0) kept every anchored run equal to 1M; no-anchor runs peak (~1.5M) then lose rush;
+  doubled exposure weights cut 64-71% but lose wins; the play-time filter (`--unit-safety strict`) cuts exposed losses
+  62-69% but wins fall to 6-8% with total losses unchanged; the opening is unchanged (rider turn 1, Organization turn 2).
+- Details: `docs/coach-v1-handback.md`.
+
 ### 2026-12-04: B0 fine-tuned with all the extra polybots inputs, alone and under f3 (Kevin, diagnostics)
 
 **Run:** `kevin_b0_allfeat_e24` on Kevin's Mac. It fine-tunes B0 (`--init-from`, CHANGELOG 117) with all the extra polybots inputs: `POLYVISION_POLYBOTS_EXTRA=1`, unit status, the wrapper's village rules and city-wall mask off, and 7 extra action families. 24 envs, about 1.5M steps, paused. The checkpoints are not on W&B yet; model_checkpoint_1000000 is sha256 04d9a09714d3.
