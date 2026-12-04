@@ -1,0 +1,18 @@
+{
+  "label": "polybots diagnostic (not canonical); Devin's f3 (Kevin's 1M + f3 flags: worlds 4, k 32, reply champion, two-ply, fog critic oumaji_s1, champion-value mix, max-replans 8, cap-fallback argmax, seed 42) through tools/search_extras.py on the coach v1 no-anchor save devin_coach_v1_modal_s11 model_checkpoint_1500000 vs champion_polybots, DEV-2 5001-5100 both seats; one game per process on polyai-train (4 workers) and the Mac (2-3 workers), untimed; 13 Mac games that failed to load the checkpoint at 17:02Z (file being re-pulled; md5 since verified equal to the VM copy) were rerun; paired by (seed, seat) with Kevin's polybots_diag_worlds4_f3_allfeat1m_twoply_vs_champion_dev2_20261204",
+  "schema_version": "polybots_eval_v1",
+  "games": 200,
+  "by_opponent": {
+    "champion_polybots": {
+      "games": 200,
+      "win_rate": 0.46,
+      "loss_rate": 0.455,
+      "timeout_rate": 0.085,
+      "win_rate_seat1": 0.46,
+      "win_rate_seat2": 0.46,
+      "kills_ours": 7.4,
+      "kills_theirs": 11.815,
+      "mean_decisions": 273.215
+    }
+  }
+}
