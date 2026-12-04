@@ -36,13 +36,17 @@ import modal
 APP_NAME = "polyai-coach"
 VOLUME_NAME = "polyai-coach-runs"
 PYTHON_VERSION = "3.11"
-CPU = 16.0
-MEMORY_MIB = 32 * 1024
+# Hardware is chosen per launch through the environment of `modal run` (the app is re-imported with it):
+# POLYAI_MODAL_CPU (physical cores), POLYAI_MODAL_MEM_GIB, POLYAI_MODAL_GPU (e.g. L4, T4, A10G; unset = CPU only).
+CPU = float(os.environ.get("POLYAI_MODAL_CPU", "16"))
+MEMORY_MIB = int(float(os.environ.get("POLYAI_MODAL_MEM_GIB", "32")) * 1024)
+GPU = os.environ.get("POLYAI_MODAL_GPU") or None
+GPU_PRICE_PER_HOUR = {"T4": 0.59, "L4": 0.80, "A10G": 1.10, "A100": 2.10, "L40S": 1.95}
 TIMEOUT_S = 6 * 3600  # Modal's hard limit per call; the trainer is stopped (and saves) before it
 STOP_MARGIN_S = 15 * 60  # SIGTERM this long before the timeout: ppo.py saves, then the Volume is committed
 COMMIT_EVERY_S = 10 * 60
 # Price of one container (`modal billing rates`, 2026-12-04): $0.0473 per core-hour, $0.008 per GiB-hour.
-PRICE_PER_HOUR = CPU * 0.0473 + (MEMORY_MIB / 1024) * 0.008
+PRICE_PER_HOUR = CPU * 0.0473 + (MEMORY_MIB / 1024) * 0.008 + GPU_PRICE_PER_HOUR.get(GPU or "", 0.0)
 
 ENGINE_URL = "https://github.com/polybots-dev/polybots-engine"
 ENGINE_COMMIT = "73c9bc30f5ff719d1455db8bbd7ab85d907d21c3"  # v0.2.0, the commit reviewed in docs/polybots-engine.md
@@ -127,7 +131,7 @@ image = (
                   " | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path")
     .env({"PATH": f"/root/.cargo/bin:{JAVA_HOME}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
           "JAVA_HOME": JAVA_HOME})
-    .pip_install("torch", index_url="https://download.pytorch.org/whl/cpu")
+    .pip_install("torch", index_url="https://download.pytorch.org/whl/" + ("cu121" if GPU else "cpu"))
     .pip_install_from_requirements(str(REPO / "cluster/requirements-linux.txt"))
     .pip_install("maturin>=1.16,<2")
     .add_local_dir(REPO / "tools/engine_patches", "/opt/engine_patches", copy=True)
@@ -238,7 +242,7 @@ def _stamp() -> str:
     return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
 
 
-@app.function(cpu=CPU, memory=MEMORY_MIB, timeout=TIMEOUT_S, volumes={REMOTE_RUNS: runs_volume})
+@app.function(cpu=CPU, memory=MEMORY_MIB, gpu=GPU, timeout=TIMEOUT_S, volumes={REMOTE_RUNS: runs_volume})
 def train(env: dict, budget_s: float = TIMEOUT_S - STOP_MARGIN_S) -> dict:
     """Run cluster/cloud/train.sh with these variables (EXP_NAME, TOTAL_TIMESTEPS, RECIPE, INIT_FROM, ...)."""
     budget_s = min(budget_s, TIMEOUT_S - STOP_MARGIN_S)
@@ -255,7 +259,7 @@ def train(env: dict, budget_s: float = TIMEOUT_S - STOP_MARGIN_S) -> dict:
     return result
 
 
-@app.function(cpu=CPU, memory=MEMORY_MIB, timeout=30 * 60, volumes={REMOTE_RUNS: runs_volume})
+@app.function(cpu=CPU, memory=MEMORY_MIB, gpu=GPU, timeout=30 * 60, volumes={REMOTE_RUNS: runs_volume})
 def benchmark(env: dict, seconds: float = 120) -> dict:
     """Real training for `seconds` (nothing kept), then steps/s by part (tools/speed_report.py) and $/1M steps."""
     _machine_report()
