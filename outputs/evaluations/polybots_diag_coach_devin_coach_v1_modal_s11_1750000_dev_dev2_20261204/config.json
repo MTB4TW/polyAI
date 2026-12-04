@@ -1,0 +1,63 @@
+{
+  "adapter_version": "arena_adapter_v4",
+  "checkpoint_environment_version": "combat_v5_scaled_scalars_horizon_20+unit_status_v1+polybots_extra_v1+extra_actions_build_road-disband-burn_forest-destroy-make_veteran-heal_others-convert+polybots_r124_v1+wrapper_rules_off_city_wall_mask-unit2_backtrack-village_capture_freeze-village_forced_moves-village_progress_moves+rules_polytopia_2_15_r2",
+  "checkpoint_origin": "polybots",
+  "coach_metrics": true,
+  "encoder_horizon": 20,
+  "engine": "polybots",
+  "engine_rules_version": 124,
+  "environment_version": "combat_v5_scaled_scalars_horizon_20+unit_status_v1+polybots_extra_v1+extra_actions_build_road-disband-burn_forest-destroy-make_veteran-heal_others-convert+polybots_r124_v1+wrapper_rules_off_city_wall_mask-unit2_backtrack-village_capture_freeze-village_forced_moves-village_progress_moves+rules_polytopia_2_15_r2",
+  "id_changes_from_rule_data": {},
+  "ids": "rules",
+  "interface": {
+    "POLYVISION_COMBAT_EXTRA_ACTIONS": "BUILD_ROAD,DISBAND,BURN_FOREST,DESTROY,MAKE_VETERAN,HEAL_OTHERS,CONVERT",
+    "POLYVISION_COMBAT_RULES_OFF": "city_wall_mask,unit2_backtrack,village_capture_freeze,village_forced_moves,village_progress_moves",
+    "POLYVISION_POLYBOTS_EXTRA": "1",
+    "POLYVISION_UNIT_STATUS": "1"
+  },
+  "label": "polybots diagnostic (not canonical)",
+  "learner": null,
+  "learner_tribe": "oumaji",
+  "map": 1,
+  "max_rounds": null,
+  "max_turns": 20,
+  "model_path": "/Users/devin/repos/polyAI-coach/runs/modal/devin_coach_v1_modal_s11/PolybotsCombat-v0__devin_coach_v1_modal_s11__11__1796389101/model_checkpoint_1750000.cleanrl_model",
+  "opponents": [
+    "champion_polybots",
+    "champion_polybots:sample",
+    "rush"
+  ],
+  "policy": "argmax",
+  "removed_training_settings": [],
+  "schema_version": "polybots_eval_v1",
+  "seats": [
+    1,
+    2
+  ],
+  "seed": 42,
+  "seeds": [
+    1,
+    5100
+  ],
+  "size": 11,
+  "started": "2026-12-04T16:19:23.022951+00:00",
+  "unit_safety": "off",
+  "workers": [
+    {
+      "folder": "polybots_diag_coach_devin_coach_v1_modal_s11_1750000_dev_dev2_20261204_dev",
+      "seeds": [
+        1,
+        100
+      ],
+      "started": "2026-12-04T16:19:23.022951+00:00"
+    },
+    {
+      "folder": "polybots_diag_coach_devin_coach_v1_modal_s11_1750000_dev_dev2_20261204_dev2",
+      "seeds": [
+        5001,
+        5100
+      ],
+      "started": "2026-12-04T16:19:23.022964+00:00"
+    }
+  ]
+}
