@@ -2,6 +2,46 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-F3_For_Extras_Checkpoints-118] - (2026-12-04)
+
+### Scope (evaluation only: the f3 search and evaluation of extras checkpoints; no environment, observation, action, reward, network or training change, so no contract version changes)
+- Branch `exp/kevin-allfeat-f3` = the all-features branch (117) merged with `kevin/overnight-speed` (Devin's
+  sampled-world search, 113, and the exact fast paths, 116). B0 and every checkpoint without the extra polybots
+  inputs play exactly as before: same f3 game on data seed 30000 seat 1 (B0, 180 moves) at 9bf6387, at the merge
+  and with this entry.
+- New `tools/search_extras.py`: f3 (`tools/search_champion_candidates.py` flags, unchanged) for a checkpoint that
+  reads `POLYVISION_POLYBOTS_EXTRA`. For any other checkpoint it runs `search_champion_candidates.py` with nothing
+  installed. The search files (`search_polybots.py`, `search_champion_candidates.py`, `world_sampler.py`) are not
+  edited: a subclass goes under the champion-candidates class.
+  - The extras' per-seat game memory: a real memory updated from our real own view after every real decision, by
+    PolicySeat's rule (not at the env's held-back village captures). Every candidate (and the unplanned argmax
+    seat) plays on a copy of it as it was before the decision; each replayed world gets its own copy, updated at
+    each replayed move of ours from that world's own view; the two-ply turn reads each fork's own memory. Imagined
+    moves never touch the real memory.
+  - The fog critic keeps B0's input (it was distilled from B0's privileged critic): built with B0's layout, it
+    reads the run's observation without the unit-status planes and the extra planes and scalars.
+- `polybots_extra.copy_memory`: an independent copy of a seat's memory (without the last turn object it holds by
+  identity).
+- Merge fixes: `PolicySeat` encodes an extras seat on the slow path without the turn memo (the extras depend on the
+  seat's memory, the memo key is the turn alone); `polybots_fast_encoder.wrapper_supported` is False for extras or
+  extra-action wrappers (no extra block in its layout); `SnapshotOpponent.act_batch` strips an older snapshot's
+  inputs with 117's range list; `evaluate_polybots --first-seed` is an alias of `--seed-start`.
+
+### Validation (polybots diagnostics on data seeds 30000+, not canonical)
+- Extras plain evaluation unchanged by the merge: the 1M all-features checkpoint vs champion_polybots, seed 30700
+  seat 1, 499 moves, identical at 98ee20f and here.
+- Memory: f3's code with K=1, 1 world (the argmax policy planned in a sampled world) plays the same 499 moves as the
+  plain evaluation; without `search_extras.py` (fresh memory per candidate) it departs at move 85.
+- Replayed worlds: with every hidden component from the true state (ORACLE worlds, K=4, 2 worlds, seed 30701),
+  46/53 replay-built memories equal the home seat's exactly; the 7 others are the forks whose own views departed
+  during our turn.
+- Fog critic: on 600 positions (seeds 30710-30711, random play) its input from the 1M run's observation and its
+  value are bit-identical to B0's.
+- `tools/tests/test_search_extras.py`.
+- Speed: one f3 game of the 1M checkpoint vs champion_polybots (seed 30700 seat 1, Mac, one process beside a
+  training run): 79 s of search per learner turn (B0 on the same Mac: 3-8 s). The extras take the slow encoder,
+  every decision computes the extra inputs, and the replayed worlds' memory updates took 152 s of the 1351 s.
+
 ## [Phase2-Polybots_Extra_Inputs-117] - (2026-12-03)
 
 ### Scope (combat on polybots-engine only, opt-in; Phase 1, Tribes and every existing checkpoint are untouched)

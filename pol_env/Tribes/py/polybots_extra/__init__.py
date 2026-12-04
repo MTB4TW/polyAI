@@ -109,6 +109,22 @@ def compute_all(ctx: Ctx) -> dict:
     return out
 
 
+def copy_memory(memory: Optional[dict]) -> Optional[dict]:
+    """An independent copy of a seat's memory, for an imagined continuation (a search rollout) that must never
+    change the real seat's memory. The decision the memory last saw is kept by identity only (the memory group's
+    `turn_obj`); the copy drops it instead of deep-copying the turn, so its next decision always counts (it is
+    always a different turn object anyway)."""
+    if memory is None:
+        return None
+    import copy
+
+    memo = {}
+    st = memory.get("memory")
+    if isinstance(st, dict) and st.get("turn_obj") is not None:
+        memo[id(st["turn_obj"])] = None
+    return copy.deepcopy(memory, memo)
+
+
 def attach(tr, turn, turns_ended: int, memory: Optional[dict]) -> None:
     """Compute the extras for a translated turn and store them in its obs dict, where register_env reads them."""
     tr.obs[PBX_OBS_KEY] = compute_all(Ctx(turn=turn, tr=tr, turns_ended=int(turns_ended), memory=memory))
