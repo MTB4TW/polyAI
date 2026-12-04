@@ -2,6 +2,29 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Real_Game_Explorer_Fix-119] - (2026-12-04)
+
+### Scope (the real-game bot and the patched engine's state reader only; no environment, observation, action, reward, network or training change, so no contract version changes)
+
+### Changes
+- `tools/engine_patches/polybots-engine-0.2.0-scout-wire.patch` (new, applied on top of the export/import patch):
+  polybots-engine's reader of the game's own state (`src/wire.rs`) refused any state with a queued action of
+  wire kind 30, an explorer's walk waiting behind a pending choice (the walk stops at a popup, e.g. a city
+  level-up, with its remaining steps queued). The bot could not load such a state, so the game froze on its turn
+  until the turn timer skipped it. Kind 30 is now read as the engine's `Economy::Scout`: unit u32, steps left i32,
+  seed u32, the tile it stands on, the path count i32 and the tiles visited (start first); the game stores no
+  `behaviour` (non-zero only for the tutorial's explorer). Bounds as the engine queues it: 1 to 12 steps left, at
+  most 12 tiles, path and steps left at most 13 together.
+- `tools/real_game_bot.py`: a state the engine refuses is saved once to `~/.local/state/polyai-bot/unreadable/`
+  (mode 600; the whole game, fog included; the bot never reads these files) and logged as `unreadable_state`.
+
+### Validation
+- Three real frozen states (games 9a65b778, a9b5ead7, 0d24b6f2) load with the patched engine; the unpatched
+  engine refuses them. On 9a65b778 the bot chose the capital's level-up reward and built the 17-byte command
+  (rules 124, kind 11, tile (8,3), option 7) with command index 68; live, after the restart, the game resumed with
+  that move. The engine's tests pass (29). Two independent reviews derived the layout from the bytes; every other
+  layout tried (64-bit steps, `behaviour` stored, path before tile, 16-bit count) fails to parse the state to its end.
+
 ## [Phase2-F3_For_Extras_Checkpoints-118] - (2026-12-04)
 
 ### Scope (evaluation only: the f3 search and evaluation of extras checkpoints; no environment, observation, action, reward, network or training change, so no contract version changes)

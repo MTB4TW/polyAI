@@ -326,6 +326,27 @@ class RealGameBot:
             return None
         return int(index)
 
+    def _save_unreadable(self, game_id: str, state: bytes, error: Exception):
+        """A state engine_fast refused: keep its bytes (once each) to teach the engine what it holds. The bot never
+        reads these files; they hold the whole game, fog included, so they stay private (mode 600)."""
+        if self.log_path is None:
+            return
+        import hashlib
+        folder = self.log_path.parent / "unreadable"
+        path = folder / f"{game_id[:8]}_{hashlib.sha256(state).hexdigest()[:12]}.bin"
+        if path.exists():
+            return
+        try:
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(state)
+        except OSError:
+            return
+        self.say(f"{self.tag(game_id)} the engine cannot read this state ({str(error)[:80]}): saved it to {path}; "
+                 f"the game waits until the state changes")
+        self.record(game_id, "unreadable_state", error=str(error)[:200], file=str(path))
+
     def report_end(self, game_id: str, state: Optional[bytes] = None) -> bool:
         """Say once that a game is over and why (a resignation, a player wiped out, a capital taken), from its
         loaded state. With `state`, load it first. True if the game is over."""
@@ -405,7 +426,11 @@ class RealGameBot:
         """polybots-client's callback: None to wait, or (command, index)."""
         game_id = str(game_id)
         self.seen.add(game_id)
-        index = self.load(state)
+        try:
+            index = self.load(state)
+        except Exception as e:  # noqa: BLE001
+            self._save_unreadable(game_id, state, e)
+            raise
         if game_id not in self.info and self.game.status != pe.STATUS_EMPTY:
             self._meet(game_id)
         if index is None:
