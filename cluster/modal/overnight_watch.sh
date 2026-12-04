@@ -16,8 +16,8 @@ cost() { "$MODAL" billing summary 2>/dev/null | awk '/Metered Cost/ {gsub(/[$,]/
 running_apps() { "$MODAL" app list --json 2>/dev/null | python3 -c "import json,sys; [print(a.get('App ID') or a.get('app_id')) for a in json.load(sys.stdin) if 'detached' in str(a.get('State') or a.get('state'))]"; }
 stop_all() { for a in $(running_apps); do "$MODAL" app stop --yes "$a" >/dev/null 2>&1 && echo "$(date -u +%H:%M) stopped $a"; done; }
 run_dir() { "$MODAL" volume ls polyai-coach-runs / 2>/dev/null | grep -oE "PolybotsCombat-v0__devin_coach_v1_modal_s$1__[0-9]+__[0-9]+" | sort | tail -1; }
-ne_of() { case "$1" in 9|10|11|12) echo 32;; *) echo 16;; esac; }
-sets_of() { case "$1" in 10) echo "RECOMPUTE_TOL=0.02,COACH_ANCHOR_COEF=0.2";; 11) echo "RECOMPUTE_TOL=0.02,COACH_ANCHOR=0";; 12) echo "RECOMPUTE_TOL=0.02,COACH_ANCHOR=0,POLYVISION_COMBAT_REWARD_UNIT_EXPOSED=1.5,POLYVISION_COMBAT_REWARD_EXPOSED_LOSS=0.75";; *) echo "RECOMPUTE_TOL=0.02";; esac; }  # parallel games per run (fixed for a run: resume refuses a change)
+ne_of() { case "$1" in 9|10|11|12|13) echo 32;; *) echo 16;; esac; }
+sets_of() { case "$1" in 10) echo "RECOMPUTE_TOL=0.02,COACH_ANCHOR_COEF=0.2";; 11) echo "RECOMPUTE_TOL=0.02,COACH_ANCHOR=0";; 12) echo "RECOMPUTE_TOL=0.02,COACH_ANCHOR=0,POLYVISION_COMBAT_REWARD_UNIT_EXPOSED=1.5,POLYVISION_COMBAT_REWARD_EXPOSED_LOSS=0.75";; 13) echo "RECOMPUTE_TOL=0.02,COACH_ANCHOR=0,POLYVISION_COMBAT_REWARD_LEVEL_UP=1.0";; *) echo "RECOMPUTE_TOL=0.02";; esac; }  # parallel games per run (fixed for a run: resume refuses a change)
 LAUNCH_LOGS=${LAUNCH_LOGS:-/private/tmp/claude-501/-Users-devin-repos-polyAI/6d63d41b-cb1f-42e3-b802-08315d1e116a/scratchpad/modalruns}
 app_of() {  # the newest Modal app id printed by run s$1's launches
     cat "$LAUNCH_LOGS/s$1.call1.log" "$LAUNCH_LOGS/s$1.gpu1.log" "logs/modal_s$1.relaunch.log" 2>/dev/null | grep -oE 'ap-[A-Za-z0-9]{20,}' | tail -1; }
