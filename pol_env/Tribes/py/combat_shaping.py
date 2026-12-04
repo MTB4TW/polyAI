@@ -206,6 +206,20 @@ def hanging_population(turn_start, end_of_turn, me):
     return float(added)
 
 
+def level_ups(turn_start, end_of_turn, me):
+    """Levels our cities reached this turn, each counted by the level reached (a city going 2 -> 3 adds 3, 1 -> 3
+    adds 2 + 3). Only cities we held at the turn's start count, so capturing a city pays nothing here, and levels
+    never go down, so the term cannot be farmed."""
+    start = {int(c["id"]): c for c in turn_start.get("cities", []) if int(c["tribe"]) == int(me)}
+    total = 0
+    for c in end_of_turn.get("cities", []):
+        s = start.get(int(c["id"]))
+        if int(c["tribe"]) != int(me) or s is None:
+            continue
+        total += sum(range(int(s["level"]) + 1, int(c["level"]) + 1))
+    return float(total)
+
+
 # --- capital terms ---------------------------------------------------------------------------------------
 
 def units_on_enemy_capital(state, me):

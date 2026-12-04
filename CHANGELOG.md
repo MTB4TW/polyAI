@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Coach_Level_Up_Reward-122] - (2026-12-04)
+
+- **New opt-in reward `level_up`** (`POLYVISION_COMBAT_REWARD_LEVEL_UP`, default 0 = off): at our END_TURN, the weight
+  times each level our cities reached during the turn, counted by the level reached (2 -> 3 pays 3, 1 -> 3 pays 2 + 3),
+  so higher-level cities pay more (Devin: "economy is very important"). Only cities we held at the turn's start count,
+  so capturing a city pays nothing, and levels never go down, so it cannot be farmed. `combat_shaping.level_ups`,
+  logged per game like the other event terms; test in `tools/tests/test_combat_shaping_terms.py`.
+- Reward-only (no observation, action or contract change). First used by the Modal run `devin_coach_v1_modal_s13`
+  (the s11 recipe: coach v1 weights, no anchor, plus `LEVEL_UP=1.0`).
+
 ## [Phase2-Coach_Metrics_And_Unit_Safety_Filter-121] - (2026-12-04)
 
 ### Scope (evaluation and play-time only, opt-in: the filter is off unless `--unit-safety` or `POLYVISION_POLYBOTS_UNIT_SAFETY` turns it on; no environment, observation, action, reward, network or training change, so no contract version changes)

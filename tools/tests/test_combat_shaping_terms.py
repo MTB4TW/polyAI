@@ -77,6 +77,15 @@ class TermTests(unittest.TestCase):
         end = state([], [{"id": 1, "tribe": 0, "level": 1, "population": 1}, {"id": 2, "tribe": 0, "level": 2, "population": 0}])
         self.assertEqual(cs.hanging_population(start, end, 0), 1.0)  # city 2 levelled up, so it does not count
 
+    def test_level_ups(self):
+        start = state([], [{"id": 1, "tribe": 0, "level": 2, "population": 2}, {"id": 2, "tribe": 0, "level": 1, "population": 1},
+                           {"id": 3, "tribe": 1, "level": 4, "population": 0}])
+        end = state([], [{"id": 1, "tribe": 0, "level": 3, "population": 0}, {"id": 2, "tribe": 0, "level": 3, "population": 0},
+                         {"id": 3, "tribe": 0, "level": 4, "population": 0}, {"id": 4, "tribe": 0, "level": 1, "population": 0}])
+        # city 1: 2 -> 3 pays 3; city 2: 1 -> 3 pays 2 + 3; city 3 was captured (not ours at the start); city 4 is new
+        self.assertEqual(cs.level_ups(start, end, 0), 8.0)
+        self.assertEqual(cs.level_ups(start, end, 1), 0.0)
+
     def test_totals(self):
         tc = [[-1] * 11 for _ in range(11)]
         road = [[False] * 11 for _ in range(11)]

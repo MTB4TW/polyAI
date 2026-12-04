@@ -5650,6 +5650,8 @@ class TribesGymWrapper(gym.Env):
                                         # archer retaliation, attacking riders/archers, moving onto roads)
         "damage_trade": 0.0,            # event: per HP of (enemy HP lost - our HP lost) each step
         "hanging_population": 0.0,      # event: penalty per population gained this turn without a level-up
+        "level_up": 0.0,                # event: at our END_TURN, per level our cities reached this turn, times
+                                        # the level reached (2 -> 3 pays 3x); held cities only (CHANGELOG 122)
         "early_win": 0.0,               # outcome: extra win reward, max(0, 1 - turns / MAX_TURNS) x this
         "tech_order": 0.0,              # event: per star of tech cost saved by researching before a capture in the
                                         # same turn (+ on the capture) or wasted by researching after one (-)
@@ -5806,7 +5808,7 @@ class TribesGymWrapper(gym.Env):
                           "pop_tech", "unused_tech", "tech_cost", "avoid_fishing", "avoid_philosophy_meditation",
                           "avoid_whaling", "riding_tech", "roads_tech", "capital_hold", "capital_region_kill", "train_rider", "train_infantry",
                           "rider_attack", "embassy", "turn_penalty", "star_hoard", "unit_exposed", "exposed_loss",
-                          "organization_first")
+                          "organization_first", "level_up")
 
     def _combat_reset_turn_trackers(self):
         self._combat_turn_research = []      # (tech, tier) researched this turn
@@ -5908,6 +5910,8 @@ class TribesGymWrapper(gym.Env):
         if w["hanging_population"] and action_type == "END_TURN" and self._combat_turn_start_state is not None:
             out["hanging_population"] = -w["hanging_population"] * combat_shaping.hanging_population(
                 self._combat_turn_start_state, pre, me)
+        if w["level_up"] and action_type == "END_TURN" and self._combat_turn_start_state is not None:
+            out["level_up"] = w["level_up"] * combat_shaping.level_ups(self._combat_turn_start_state, pre, me)
         if (w["unit_exposed"] or w["exposed_loss"]) and action_type == "END_TURN":
             # The learner's own view at this END_TURN decision (polybots env: an engine turn); None on Tribes.
             view = getattr(self, "_combat_learner_view", None)
