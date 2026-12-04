@@ -1,0 +1,51 @@
+# PolyAI bot: finished online games
+
+Games the bot `polyAI#7317` played online in *The Battle of Polytopia* (11x11 Drylands, Oumaji), built by `tools/bot_game_pages.py` from the bot's log. Live games, not an evaluation. Opponents are shown as letters, and games appear only after they end.
+
+**28 finished games: 8 wins, 20 losses.**
+
+## Record by model
+
+| Model | Games | Wins | Losses | Win rate | Elo change |
+|---|---|---|---|---|---|
+| no bot moves logged | 2 | 1 | 1 | 50% | - |
+| allfeat_1m | 1 | 0 | 1 | 0% | -1 |
+| allfeat_1m + f3 | 21 | 4 | 17 | 19% | +36 |
+| coach_s11_1500k + f3 | 4 | 3 | 1 | 75% | +24 |
+
+![Bot Elo by model](charts/elo.svg)
+
+## Games (newest first)
+
+| Ended (Pacific) | Result | Opponent | Their tribe | Their Elo | Model | Bot Elo after | Turns |
+|---|---|---|---|---|---|---|---|
+| 2026-12-04 12:42 | [loss](2026-12-04-fbd2f503.md) | Opponent J | Xin-xi | 994 | coach_s11_1500k + f3 | 1066 (-20) | 17 |
+| 2026-12-04 12:28 | [win](2026-12-04-8dfd257f.md) | Opponent V | Tribe #17 | 996 | coach_s11_1500k + f3 | - | 7 |
+| 2026-12-04 12:18 | [win](2026-12-04-78292fdc.md) | Opponent V | Tribe #17 | 1009 | coach_s11_1500k + f3 | 1086 (+13) | 7 |
+| 2026-12-04 11:14 | [win](2026-12-04-912dc2f9.md) | Opponent A | Bardur | 1643 | coach_s11_1500k + f3 | 1073 (+31) | 9 |
+| 2026-12-04 08:19 | [loss](2026-12-04-3b9e19b1.md) | Opponent T | Imperius | 919 | allfeat_1m + f3 | 1042 (-22) | 13 |
+| 2026-12-04 08:18 | [win](2026-12-04-69ddf18c.md) | Opponent U | Zebasi | 1262 | allfeat_1m + f3 | 1064 (+25) | 6 |
+| 2026-12-04 07:49 | [loss](2026-12-04-205fd905.md) | Opponent S | Quetzali | 1765 | allfeat_1m + f3 | 1039 (+0) | 9 |
+| 2026-12-04 05:08 | [loss](2026-12-04-cf57f864.md) | Opponent R | Oumaji | 1379 | allfeat_1m + f3 | 1039 (-4) | 11 |
+| 2026-12-04 05:00 | [loss](2026-12-04-96668408.md) | Opponent Q | Oumaji | 1732 | allfeat_1m + f3 | 1043 (-1) | 10 |
+| 2026-12-04 04:32 | [loss](2026-12-04-3d583d8e.md) | Opponent P | Oumaji | 1641 | allfeat_1m + f3 | 1044 (-1) | 11 |
+| 2026-12-04 04:27 | [loss](2026-12-04-6a7ad06d.md) | Opponent Q | Oumaji | 1717 | allfeat_1m + f3 | 1045 (-1) | 5 |
+| 2026-12-04 04:14 | [loss](2026-12-04-f579c0dd.md) | Opponent P | Oumaji | 1640 | allfeat_1m + f3 | 1046 (-1) | 11 |
+| 2026-12-04 02:39 | [win](2026-12-04-031b6bf0.md) | Opponent O | Vengir | 1000 | allfeat_1m + f3 | 1047 (+15) | 5 |
+| 2026-12-04 02:26 | [loss](2026-12-04-f4b7e1cf.md) | Opponent N | Oumaji | 1668 | allfeat_1m + f3 | 1032 (-1) | 8 |
+| 2026-12-04 02:18 | [loss](2026-12-04-575bcd91.md) | Opponent N | Oumaji | 1667 | allfeat_1m + f3 | 1033 (-1) | 2 |
+| 2026-12-04 01:55 | [loss](2026-12-04-677b9ffe.md) | Opponent K | Vengir | 1461 | allfeat_1m + f3 | 1034 (-3) | 13 |
+| 2026-12-04 01:42 | [loss](2026-12-04-d3e5a98d.md) | Opponent N | Oumaji | 1666 | allfeat_1m + f3 | 1037 (-1) | 10 |
+| 2026-12-04 01:03 | [win](2026-12-04-09bc6f4c.md) | Opponent J | Xin-xi | 1009 | allfeat_1m + f3 | 1039 (+15) | 4 |
+| 2026-12-04 00:55 | [win](2026-12-04-d49774c2.md) | Opponent A | Bardur | 1674 | allfeat_1m + f3 | 1024 (+31) | 1 |
+| 2026-12-04 00:51 | [loss](2026-12-04-932c6654.md) | Opponent A | Bardur | 1673 | allfeat_1m + f3 | 993 (-1) | 11 |
+| 2026-12-04 00:37 | [loss](2026-12-03-9a65b778.md) | Opponent D | Xin-xi | 1501 | allfeat_1m + f3 | 994 (-2) | 11 |
+| 2026-12-04 00:34 | [loss](2026-12-04-50ad05b0.md) | Opponent G | Oumaji | 1982 | allfeat_1m + f3 | 1013 (+0) | 10 |
+| 2026-12-04 00:30 | [loss](2026-12-04-0d24b6f2.md) | Opponent F | Oumaji | 1196 | allfeat_1m + f3 | 1013 (-9) | 14 |
+| 2026-12-04 00:06 | [loss](2026-12-03-a9b5ead7.md) | Opponent E | Oumaji | 1656 | allfeat_1m + f3 | 1022 (-1) | 9 |
+| 2026-12-03 23:59 | [loss](2026-12-03-8959354c.md) | Opponent A | Bardur | 1672 | allfeat_1m + f3 | 1023 (-1) | 11 |
+| 2026-12-03 22:50 | [loss](2026-12-03-79c651c1.md) | Opponent C | Oumaji | 1553 | allfeat_1m | 1024 (-1) | 28 |
+| 2026-12-03 22:25 | win | Opponent A | Imperius | ? | no bot moves logged | - | - |
+| 2026-12-03 22:25 | loss | Opponent B | Vengir | ? | no bot moves logged | - | - |
+
+"no bot moves logged": the game ended before the bot's log started, or the log has no move of the bot in it; those games have no page.
