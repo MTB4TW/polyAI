@@ -218,7 +218,9 @@ def make_opponent(spec: str, encoder, game_seed: int, sampled: bool = False):
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--model-path", type=Path, default=None, help="X.cleanrl_model (its sidecar beside it)")
-    p.add_argument("--learner", default=None, help="instead of --model-path, with --engine kevinz: kevinz:BOT[+search]")
+    p.add_argument("--learner", default=None,
+                   help="instead of --model-path: kevinz:BOT[+search] (--engine kevinz) or champion_polybots[:sample] "
+                        "(the ported champion as the learner, any --learner-tribe, polybots engine)")
     p.add_argument("--opponents", nargs="+", default=["rush", "heuristic"],
                    help="rush | heuristic | random | snapshot:PATH | champion_polybots[:sample] | "
                         "kevinz:BOT[+search] (--engine kevinz) "
@@ -230,8 +232,9 @@ def parse_args(argv=None):
                    help="each side's turn limit (default: the checkpoint's training horizon, 20; kevinz learner: 30)")
     p.add_argument("--max-rounds", type=int, default=200, help="--engine kevinz: their engine's own round cap")
     p.add_argument("--seeds", type=int, default=100, help="number of map seeds: --seed-start .. --seed-start + N - 1")
-    p.add_argument("--seed-start", type=int, default=1,
-                   help="first map seed (default 1; seeds 20000-29999 are held out and refused)")
+    p.add_argument("--seed-start", "--first-seed", dest="seed_start", type=int, default=1,
+                   help="first map seed (default 1; seeds 20000-29999 are held out and refused); --first-seed is "
+                        "the same flag under the name tools/search_polybots.py uses")
     p.add_argument("--seats", type=int, nargs="+", default=[1, 2], choices=[1, 2])
     p.add_argument("--learner-tribe", choices=sorted(LEARNER_TRIBES), default="bardur",
                    help="the tribe our checkpoint plays (polybots engine only; their engine is Bardur only)")
@@ -248,8 +251,11 @@ def parse_args(argv=None):
     args = p.parse_args(argv)
     if (args.model_path is None) == (args.learner is None):
         p.error("give exactly one of --model-path and --learner")
-    if args.learner is not None and (args.engine != "kevinz" or not args.learner.startswith("kevinz:")):
-        p.error("--learner takes kevinz:BOT and needs --engine kevinz")
+    if args.learner is not None and pe.is_champion_spec(args.learner):
+        if args.engine != "polybots":
+            p.error("--learner champion_polybots plays on --engine polybots")
+    elif args.learner is not None and (args.engine != "kevinz" or not args.learner.startswith("kevinz:")):
+        p.error("--learner takes kevinz:BOT (with --engine kevinz) or champion_polybots[:sample]")
     if any(o.startswith("kevinz:") for o in args.opponents) and args.engine != "kevinz":
         p.error("kevinz:BOT opponents need --engine kevinz")
     if any(pe.is_champion_spec(o) for o in args.opponents) and args.engine != "polybots":
@@ -288,6 +294,9 @@ def main(argv=None):
     rules_path = None if kevinz else (os.environ.get(pe.RULES_ENV_VAR) or None)  # None: engine_fast's own rules
     model = args.model_path.resolve() if args.model_path else None
     meta = read_checkpoint_metadata(str(model)) if model else None
+    snapshots = [o.split(":", 1)[1] for o in args.opponents if o.startswith("snapshot:")]
+    if meta is None and snapshots:  # a champion learner: the snapshot opponents' encoder follows their checkpoint
+        meta = read_checkpoint_metadata(str(Path(snapshots[0]).resolve()))
     rules, max_turns, max_legal = environment_settings(meta, "polytopia_2_15", 20) if meta else (None, 30, None)
     horizon = max_turns  # the encoder's turn horizon is part of the checkpoint's contract; the game limit is not
     if args.max_turns is not None:
@@ -296,7 +305,7 @@ def main(argv=None):
     os.environ.update({"POLYVISION_PHASE": "2", "POLYVISION_COMBAT_MODE": "1", "POLYVISION_FOG_MEMORY": "0"})
     ef = pe.import_engine()
     id_changes = pe.use_rule_ids(rules_path) if args.ids == "rules" and not kevinz else {}
-    needs_encoder = model is not None or any(o.startswith("snapshot:") for o in args.opponents)
+    needs_encoder = model is not None or bool(snapshots)
     encoder = (pe.WrapperEncoder(pe.start_tribes_wrapper(rules=rules, max_turns=horizon, max_legal_actions=max_legal,
                                                            meta=meta))
                if needs_encoder else None)
@@ -306,6 +315,9 @@ def main(argv=None):
         learner = pe.PolicySeat(encoder.copy(), learner_snap.act)
         origin = pe.checkpoint_origin(meta, encoder.metadata(actor_mode=meta["actor_mode"],
                                                             max_legal_actions=meta["max_legal_actions"]))
+    elif pe.is_champion_spec(args.learner):  # the ported champion plays our seat, as --learner-tribe
+        learner_snap, origin = None, "kevinz_champion_polybots"
+        learner = pe.make_kevinz_seat(args.learner, ef, args.size)
     else:
         learner_snap, origin = None, "kevinz"
         learner = make_kevinz_seat(args.learner, args.size, args.max_rounds)

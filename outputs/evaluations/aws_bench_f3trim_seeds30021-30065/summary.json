@@ -1,0 +1,1756 @@
+{
+ "all_identical": true,
+ "by_mode": {
+  "fast": {
+   "fast_champion_gate_failures": 0,
+   "fast_champion_on": [
+    "True"
+   ],
+   "fast_champion_trunk_selftest": [
+    "11x11=True"
+   ],
+   "fast_encoder_handbacks": 0,
+   "fast_encoder_on": [
+    "True"
+   ],
+   "fast_policy_memo_calls": 551586,
+   "fast_policy_memo_hits": 235901,
+   "fast_policy_on": [
+    "True"
+   ],
+   "fast_turn_memo_calls": 552590,
+   "fast_turn_memo_hits": 228039,
+   "games": 81,
+   "outcomes": {
+    "loss": 49,
+    "timeout": 12,
+    "win": 20
+   },
+   "policy_trim_on": [
+    "True"
+   ],
+   "process_seconds_per_game": {
+    "max": 1056.828,
+    "mean": 162.6904,
+    "median": 132.897,
+    "n": 81,
+    "p90": 255.148,
+    "p99": 554.8192,
+    "total": 13177.92
+   },
+   "search_seconds_per_turn": {
+    "max": 182.5518,
+    "mean": 10.7644,
+    "median": 8.6202,
+    "n": 1201,
+    "p90": 21.3067,
+    "p99": 47.4703,
+    "total": 12928.024
+   },
+   "search_seconds_per_turn_excluding_first": {
+    "max": 182.5518,
+    "mean": 11.3998,
+    "median": 9.2012,
+    "n": 1120,
+    "p90": 22.202,
+    "p99": 47.4741,
+    "total": 12767.829
+   },
+   "startup_seconds": {
+    "max": 0.145,
+    "mean": 0.129,
+    "median": 0.13,
+    "n": 81,
+    "p90": 0.14,
+    "p99": 0.1442,
+    "total": 10.446
+   },
+   "wall_seconds_per_turn": {
+    "max": 182.5695,
+    "mean": 10.7691,
+    "median": 8.6245,
+    "n": 1201,
+    "p90": 21.3157,
+    "p99": 47.4839,
+    "total": 12933.667
+   }
+  },
+  "slow": {
+   "fast_champion_gate_failures": 0,
+   "fast_champion_on": [
+    "False"
+   ],
+   "fast_champion_trunk_selftest": [],
+   "fast_encoder_handbacks": 0,
+   "fast_encoder_on": [
+    "False"
+   ],
+   "fast_policy_memo_calls": 0,
+   "fast_policy_memo_hits": 0,
+   "fast_policy_on": [
+    "False"
+   ],
+   "fast_turn_memo_calls": 0,
+   "fast_turn_memo_hits": 0,
+   "games": 81,
+   "outcomes": {
+    "loss": 49,
+    "timeout": 12,
+    "win": 20
+   },
+   "policy_trim_on": [
+    "False"
+   ],
+   "process_seconds_per_game": {
+    "max": 1439.217,
+    "mean": 232.057,
+    "median": 191.606,
+    "n": 81,
+    "p90": 366.409,
+    "p99": 778.6914,
+    "total": 18796.621
+   },
+   "search_seconds_per_turn": {
+    "max": 275.8257,
+    "mean": 15.468,
+    "median": 11.733,
+    "n": 1201,
+    "p90": 30.6446,
+    "p99": 69.0777,
+    "total": 18577.052
+   },
+   "search_seconds_per_turn_excluding_first": {
+    "max": 275.8257,
+    "mean": 16.4051,
+    "median": 12.5957,
+    "n": 1120,
+    "p90": 32.162,
+    "p99": 74.5709,
+    "total": 18373.683
+   },
+   "startup_seconds": {
+    "max": 0.148,
+    "mean": 0.1293,
+    "median": 0.13,
+    "n": 81,
+    "p90": 0.14,
+    "p99": 0.1456,
+    "total": 10.471
+   },
+   "wall_seconds_per_turn": {
+    "max": 275.844,
+    "mean": 15.4717,
+    "median": 11.7371,
+    "n": 1201,
+    "p90": 30.6519,
+    "p99": 69.0872,
+    "total": 18581.545
+   }
+  }
+ },
+ "config": {
+  "cpus": 2,
+  "extra_flags": [],
+  "f3_flags": [
+   "--learner-tribe",
+   "oumaji",
+   "--map",
+   "1",
+   "--k",
+   "32",
+   "--worlds",
+   "4",
+   "--reply",
+   "--reply-model",
+   "champion",
+   "--terminal",
+   "critic",
+   "--replay-missing",
+   "stop",
+   "--replan-on",
+   "decisions",
+   "--champion-value",
+   "mix",
+   "--two-ply",
+   "--opponents",
+   "champion_polybots"
+  ],
+  "fog_critic": "/home/ubuntu/polyAI/runs/init/b0/fog_critic_oumaji_s1.pt",
+  "git_dirty_files": [
+   "?? outputs/evaluations/aws_bench_f3_s30000_seat1/",
+   "?? outputs/evaluations/aws_bench_f3_s30001_seat2/",
+   "?? outputs/evaluations/aws_bench_f3_s30008_seat1/",
+   "?? outputs/evaluations/aws_bench_f3t_s30000_seat2/",
+   "?? outputs/evaluations/aws_bench_f3t_s30007_seat2/",
+   "?? outputs/evaluations/aws_bench_f3trim_s30000_seat2/",
+   "?? outputs/evaluations/aws_bench_f3trim_s30007_seat2/",
+   "?? outputs/evaluations/aws_bench_f3trim_s30010_seat2/",
+   "?? outputs/evaluations/aws_bench_f3trim_s30016_seat1/",
+   "?? outputs/evaluations/aws_bench_f3x_s30000_seat2/",
+   "?? outputs/evaluations/aws_bench_f3x_s30007_seat2/"
+  ],
+  "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+  "host": "ip-172-31-34-38",
+  "label": "DIAGNOSTIC (not canonical, CLAUDE.md rule 2): f3 search speed, POLYVISION_FAST_CHAMPION / POLYVISION_FAST_ENCODER / POLYVISION_FAST_POLICY / POLYVISION_FAST_TURN_MEMO off vs on, on data seeds; not a win-rate result",
+  "merged_from": [
+   {
+    "folder": "aws_bench_f3trim_s30022_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-115",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30022
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30022_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-37-140",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30022
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30023_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-32-70",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30023
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30023_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-32-70",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30023
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30024_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-38-88",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30024
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30024_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-43-183",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30024
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30025_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-237",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30025
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30025_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-76",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30025
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30026_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-35-33",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30026
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30027_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-34-38",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30027
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30027_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-115",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30027
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30028_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-37-140",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30028
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30028_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-32-70",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30028
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30029_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-32-70",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30029
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30029_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-38-88",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30029
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30030_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-43-183",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30030
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30030_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-237",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30030
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30031_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-76",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30031
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30031_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-35-33",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30031
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30032_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-34-38",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30032
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30033_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-115",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30033
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30033_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-37-140",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30033
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30034_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-32-70",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30034
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30034_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-32-70",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30034
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30035_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-38-88",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30035
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30035_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-43-183",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30035
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30036_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-237",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30036
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30036_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-76",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30036
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30037_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-35-33",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30037
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30038_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-34-38",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30038
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30038_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-115",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30038
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30039_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-37-140",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30039
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30039_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-32-70",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30039
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30040_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-32-70",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30040
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30040_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-38-88",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30040
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30041_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-43-183",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30041
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30041_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-237",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30041
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30042_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-76",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30042
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30042_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-35-33",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30042
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30043_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-34-38",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30043
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30044_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-115",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30044
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30044_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-37-140",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30044
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30045_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-43-183",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30045
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30045_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-32-70",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30045
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30046_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-38-88",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30046
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30046_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-43-183",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30046
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30047_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-237",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30047
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30047_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-76",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30047
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30048_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-35-33",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30048
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30049_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-34-38",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30049
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30049_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-115",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30049
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30050_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-37-140",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30050
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30050_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-43-183",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30050
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30051_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-32-70",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30051
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30051_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-38-88",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30051
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30052_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-43-183",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30052
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30052_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-237",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30052
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30053_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-76",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30053
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30053_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-35-33",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30053
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30054_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-34-38",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30054
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30055_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-115",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30055
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30055_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-37-140",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30055
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30056_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-43-183",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30056
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30056_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-32-70",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30056
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30057_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-38-88",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30057
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30057_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-43-183",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30057
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30058_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-237",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30058
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30058_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-76",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30058
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30059_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-35-33",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30059
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30060_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-34-38",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30060
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30060_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-115",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30060
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30061_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-37-140",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30061
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30061_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-43-183",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30061
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30062_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-32-70",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30062
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30062_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-38-88",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30062
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30063_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-43-183",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30063
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30063_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-237",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30063
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30064_seat1",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-46-76",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30064
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30064_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-35-33",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30064
+    ]
+   },
+   {
+    "folder": "aws_bench_f3trim_s30065_seat2",
+    "git_head": "a64125d60841d769e49979ee4828f72e13cdfb23",
+    "host": "ip-172-31-34-38",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30065
+    ]
+   }
+  ],
+  "model_path": "/home/ubuntu/polyAI/runs/init/b0/model_checkpoint_6832896.cleanrl_model",
+  "modes": {
+   "fast": {
+    "POLYVISION_FAST_CHAMPION": "1",
+    "POLYVISION_FAST_ENCODER": "1",
+    "POLYVISION_FAST_POLICY": "1",
+    "POLYVISION_FAST_TURN_MEMO": "1",
+    "POLYVISION_POLICY_TRIM": "1"
+   },
+   "slow": {
+    "POLYVISION_FAST_CHAMPION": "0",
+    "POLYVISION_FAST_ENCODER": "0",
+    "POLYVISION_FAST_POLICY": "0",
+    "POLYVISION_FAST_TURN_MEMO": "0"
+   }
+  },
+  "omp_num_threads": "1",
+  "platform": "linux",
+  "processes": 2,
+  "python": "/home/ubuntu/polyAI/.venv/bin/python",
+  "search": "tools/search_champion_candidates.py (f3)",
+  "seats": [
+   1,
+   2
+  ],
+  "seeds": [
+   30021,
+   30022,
+   30023,
+   30024,
+   30025,
+   30026,
+   30027,
+   30028,
+   30029,
+   30030,
+   30031,
+   30032,
+   30033,
+   30034,
+   30035,
+   30036,
+   30037,
+   30038,
+   30039,
+   30040,
+   30041,
+   30042,
+   30043,
+   30044,
+   30045,
+   30046,
+   30047,
+   30048,
+   30049,
+   30050,
+   30051,
+   30052,
+   30053,
+   30054,
+   30055,
+   30056,
+   30057,
+   30058,
+   30059,
+   30060,
+   30061,
+   30062,
+   30063,
+   30064,
+   30065
+  ],
+  "smoke_turns": 0,
+  "source_sha256": {
+   "pol_env/Tribes/py/polybots_env.py": "3af986c2408b448f",
+   "pol_env/Tribes/py/polybots_fast_encoder.py": "b0f705dd24f3c971",
+   "pol_env/Tribes/py/polybots_fast_policy.py": "2092fa5456f62b1f",
+   "pol_env/Tribes/py/polybots_trim_policy.py": "3e97ff3a87ad4956",
+   "tools/kevinz_bot/champion.py": "53bfd0988818cd7a",
+   "tools/search_champion_candidates.py": "8672ff94e8bb331e",
+   "tools/search_polybots.py": "8676026d03a15018",
+   "tools/world_sampler.py": "b8488bb60979fee2"
+  },
+  "started": "2026-12-03T17:05:35.424196+00:00"
+ },
+ "games": [
+  {
+   "identical": true,
+   "moves": 559,
+   "outcome": "timeout",
+   "seat": 2,
+   "seed": 30021
+  },
+  {
+   "identical": true,
+   "moves": 163,
+   "outcome": "win",
+   "seat": 1,
+   "seed": 30022
+  },
+  {
+   "identical": true,
+   "moves": 245,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30022
+  },
+  {
+   "identical": true,
+   "moves": 200,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30023
+  },
+  {
+   "identical": true,
+   "moves": 357,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30023
+  },
+  {
+   "identical": true,
+   "moves": 453,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30024
+  },
+  {
+   "identical": true,
+   "moves": 114,
+   "outcome": "win",
+   "seat": 2,
+   "seed": 30024
+  },
+  {
+   "identical": true,
+   "moves": 461,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30025
+  },
+  {
+   "identical": true,
+   "moves": 189,
+   "outcome": "win",
+   "seat": 2,
+   "seed": 30025
+  },
+  {
+   "identical": true,
+   "moves": 217,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30026
+  },
+  {
+   "identical": true,
+   "moves": 337,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30027
+  },
+  {
+   "identical": true,
+   "moves": 534,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30027
+  },
+  {
+   "identical": true,
+   "moves": 257,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30028
+  },
+  {
+   "identical": true,
+   "moves": 280,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30028
+  },
+  {
+   "identical": true,
+   "moves": 228,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30029
+  },
+  {
+   "identical": true,
+   "moves": 254,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30029
+  },
+  {
+   "identical": true,
+   "moves": 340,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30030
+  },
+  {
+   "identical": true,
+   "moves": 375,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30030
+  },
+  {
+   "identical": true,
+   "moves": 131,
+   "outcome": "win",
+   "seat": 1,
+   "seed": 30031
+  },
+  {
+   "identical": true,
+   "moves": 469,
+   "outcome": "timeout",
+   "seat": 2,
+   "seed": 30031
+  },
+  {
+   "identical": true,
+   "moves": 243,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30032
+  },
+  {
+   "identical": true,
+   "moves": 300,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30033
+  },
+  {
+   "identical": true,
+   "moves": 372,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30033
+  },
+  {
+   "identical": true,
+   "moves": 462,
+   "outcome": "timeout",
+   "seat": 1,
+   "seed": 30034
+  },
+  {
+   "identical": true,
+   "moves": 198,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30034
+  },
+  {
+   "identical": true,
+   "moves": 212,
+   "outcome": "win",
+   "seat": 1,
+   "seed": 30035
+  },
+  {
+   "identical": true,
+   "moves": 401,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30035
+  },
+  {
+   "identical": true,
+   "moves": 442,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30036
+  },
+  {
+   "identical": true,
+   "moves": 485,
+   "outcome": "timeout",
+   "seat": 2,
+   "seed": 30036
+  },
+  {
+   "identical": true,
+   "moves": 364,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30037
+  },
+  {
+   "identical": true,
+   "moves": 148,
+   "outcome": "win",
+   "seat": 1,
+   "seed": 30038
+  },
+  {
+   "identical": true,
+   "moves": 130,
+   "outcome": "win",
+   "seat": 2,
+   "seed": 30038
+  },
+  {
+   "identical": true,
+   "moves": 350,
+   "outcome": "win",
+   "seat": 1,
+   "seed": 30039
+  },
+  {
+   "identical": true,
+   "moves": 381,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30039
+  },
+  {
+   "identical": true,
+   "moves": 361,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30040
+  },
+  {
+   "identical": true,
+   "moves": 432,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30040
+  },
+  {
+   "identical": true,
+   "moves": 184,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30041
+  },
+  {
+   "identical": true,
+   "moves": 128,
+   "outcome": "win",
+   "seat": 2,
+   "seed": 30041
+  },
+  {
+   "identical": true,
+   "moves": 363,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30042
+  },
+  {
+   "identical": true,
+   "moves": 556,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30042
+  },
+  {
+   "identical": true,
+   "moves": 72,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30043
+  },
+  {
+   "identical": true,
+   "moves": 504,
+   "outcome": "timeout",
+   "seat": 1,
+   "seed": 30044
+  },
+  {
+   "identical": true,
+   "moves": 356,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30044
+  },
+  {
+   "identical": true,
+   "moves": 493,
+   "outcome": "timeout",
+   "seat": 1,
+   "seed": 30045
+  },
+  {
+   "identical": true,
+   "moves": 77,
+   "outcome": "win",
+   "seat": 2,
+   "seed": 30045
+  },
+  {
+   "identical": true,
+   "moves": 319,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30046
+  },
+  {
+   "identical": true,
+   "moves": 395,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30046
+  },
+  {
+   "identical": true,
+   "moves": 450,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30047
+  },
+  {
+   "identical": true,
+   "moves": 50,
+   "outcome": "win",
+   "seat": 2,
+   "seed": 30047
+  },
+  {
+   "identical": true,
+   "moves": 314,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30048
+  },
+  {
+   "identical": true,
+   "moves": 224,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30049
+  },
+  {
+   "identical": true,
+   "moves": 476,
+   "outcome": "timeout",
+   "seat": 2,
+   "seed": 30049
+  },
+  {
+   "identical": true,
+   "moves": 328,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30050
+  },
+  {
+   "identical": true,
+   "moves": 74,
+   "outcome": "win",
+   "seat": 2,
+   "seed": 30050
+  },
+  {
+   "identical": true,
+   "moves": 330,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30051
+  },
+  {
+   "identical": true,
+   "moves": 329,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30051
+  },
+  {
+   "identical": true,
+   "moves": 377,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30052
+  },
+  {
+   "identical": true,
+   "moves": 184,
+   "outcome": "win",
+   "seat": 2,
+   "seed": 30052
+  },
+  {
+   "identical": true,
+   "moves": 398,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30053
+  },
+  {
+   "identical": true,
+   "moves": 144,
+   "outcome": "win",
+   "seat": 2,
+   "seed": 30053
+  },
+  {
+   "identical": true,
+   "moves": 392,
+   "outcome": "timeout",
+   "seat": 2,
+   "seed": 30054
+  },
+  {
+   "identical": true,
+   "moves": 439,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30055
+  },
+  {
+   "identical": true,
+   "moves": 452,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30055
+  },
+  {
+   "identical": true,
+   "moves": 183,
+   "outcome": "win",
+   "seat": 1,
+   "seed": 30056
+  },
+  {
+   "identical": true,
+   "moves": 278,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30056
+  },
+  {
+   "identical": true,
+   "moves": 421,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30057
+  },
+  {
+   "identical": true,
+   "moves": 271,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30057
+  },
+  {
+   "identical": true,
+   "moves": 327,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30058
+  },
+  {
+   "identical": true,
+   "moves": 466,
+   "outcome": "timeout",
+   "seat": 2,
+   "seed": 30058
+  },
+  {
+   "identical": true,
+   "moves": 32,
+   "outcome": "win",
+   "seat": 1,
+   "seed": 30059
+  },
+  {
+   "identical": true,
+   "moves": 199,
+   "outcome": "win",
+   "seat": 1,
+   "seed": 30060
+  },
+  {
+   "identical": true,
+   "moves": 275,
+   "outcome": "win",
+   "seat": 2,
+   "seed": 30060
+  },
+  {
+   "identical": true,
+   "moves": 212,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30061
+  },
+  {
+   "identical": true,
+   "moves": 347,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30061
+  },
+  {
+   "identical": true,
+   "moves": 558,
+   "outcome": "timeout",
+   "seat": 1,
+   "seed": 30062
+  },
+  {
+   "identical": true,
+   "moves": 428,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30062
+  },
+  {
+   "identical": true,
+   "moves": 122,
+   "outcome": "win",
+   "seat": 1,
+   "seed": 30063
+  },
+  {
+   "identical": true,
+   "moves": 404,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30063
+  },
+  {
+   "identical": true,
+   "moves": 368,
+   "outcome": "timeout",
+   "seat": 1,
+   "seed": 30064
+  },
+  {
+   "identical": true,
+   "moves": 465,
+   "outcome": "timeout",
+   "seat": 2,
+   "seed": 30064
+  },
+  {
+   "identical": true,
+   "moves": 68,
+   "outcome": "win",
+   "seat": 2,
+   "seed": 30065
+  }
+ ],
+ "identical_games": {
+  "compared": 81,
+  "divergent": [],
+  "identical": 81,
+  "missing": [],
+  "with_row_differences": []
+ },
+ "label": "DIAGNOSTIC (not canonical, CLAUDE.md rule 2): f3 search speed, POLYVISION_FAST_CHAMPION / POLYVISION_FAST_ENCODER / POLYVISION_FAST_POLICY / POLYVISION_FAST_TURN_MEMO off vs on, on data seeds; not a win-rate result",
+ "paired_turn_speedup": {
+  "max": 3.4206,
+  "mean": 1.5123,
+  "median": 1.6027,
+  "n": 1201,
+  "p90": 1.9703,
+  "p99": 2.3479,
+  "total": 1816.218
+ },
+ "speedup_slow_over_fast_search_seconds_per_turn": {
+  "mean": 1.437,
+  "median": 1.3611,
+  "p90": 1.4383,
+  "p99": 1.4552,
+  "total": 1.437
+ },
+ "written": "2026-12-03T18:14:48.579669+00:00"
+}

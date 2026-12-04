@@ -215,8 +215,9 @@ class WidenRoundTripTest(unittest.TestCase):
         encoder = SimpleNamespace(wrapper=Wrapper(), metadata=lambda **_kw: dict(run))
         seen = []
         with patch("pol_env.Tribes.py.combat_selfplay.SnapshotOpponent", lambda p, view: seen.append((p, view)) or p):
-            self.assertEqual(pe.load_snapshot(self.src, encoder), self.src)  # B0 itself (LEAGUE_GLOB=INIT_FROM)
-            self.assertEqual(pe.load_snapshot(self.out, encoder), self.out)  # and the widened copy
+            # memo=False: the stub snapshot (a path) has no network for polybots_fast_policy to wrap
+            self.assertEqual(pe.load_snapshot(self.src, encoder, memo=False), self.src)  # B0 itself (LEAGUE_GLOB=INIT_FROM)
+            self.assertEqual(pe.load_snapshot(self.out, encoder, memo=False), self.out)  # and the widened copy
         self.assertEqual([v.PHASE1_ENVIRONMENT_VERSION for _p, v in seen], [B0_VERSION, US_VERSION])
         bad = os.path.join(self.tmp, "bad.cleanrl_model")  # anything else still refused
         Path(bad + ".action_interface.json").write_text(json.dumps(dict(self.meta, action_space_n="1")))

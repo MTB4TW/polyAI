@@ -1,0 +1,62 @@
+{
+  "by_opponent": {
+    "champion_polybots": {
+      "games": 100,
+      "loss_rate": 0.65,
+      "mean_decisions": 325.28,
+      "mean_learner_turns": 15.23,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.21,
+      "win_rate": 0.14,
+      "win_rate_seat1": 0.12,
+      "win_rate_seat2": 0.16
+    }
+  },
+  "finished": "2026-12-02T22:44:20.555399+00:00",
+  "games": 100,
+  "label": "polybots diagnostic (not canonical); ORACLE ablation: the sampled worlds take cities from the true state; search on 4 sampled worlds per turn: the forks are worlds built from our own view (tools/world_sampler.py), never the true state, critic of our view, replies by a generic argmax champion, terminal=critic, replay_missing=stop, replan_on=decisions",
+  "mean_seconds_per_game": 85.8,
+  "schema_version": "polybots_eval_v1",
+  "search_counts": {
+    "chose_sampled": 2029,
+    "diag_capital_exact": 3584,
+    "diag_capital_guesses": 3584,
+    "diag_capital_near": 3584,
+    "diag_guess": 8302,
+    "diag_guess_near": 3047,
+    "diag_hidden_near": 3137,
+    "diag_hidden_true": 9260,
+    "diag_plans": 2385,
+    "diag_star_error": 40796,
+    "diag_star_worlds": 9540,
+    "duplicate_candidates": 27934,
+    "kept_argmax": 0,
+    "lost_in_reply": 267,
+    "plan_reveals": 0,
+    "plans": 2487,
+    "replans_missing": 138,
+    "replans_view": 825,
+    "replay_steps": 0,
+    "replied": 205544,
+    "reply_checked": 0,
+    "reply_hidden_unit_moves": 1975,
+    "reply_matched": 0,
+    "reply_unit_moves": 18301,
+    "revealed_tiles": 0,
+    "searched_moves": 18589,
+    "turns": 1537,
+    "unplanned_moves": 192,
+    "won_in_search": 56,
+    "world_hidden_units": 8885,
+    "world_move_mismatch": 707,
+    "world_refused": 0,
+    "world_replay_skipped": 8542,
+    "world_view_mismatch": 0
+  },
+  "timing_seconds": {
+    "replay": 789.0,
+    "reply": 3996.5,
+    "rollout": 3378.4,
+    "score": 189.2
+  }
+}
