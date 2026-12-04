@@ -161,8 +161,39 @@ class RealGameBot:
         self.log_path = log_path
         self.games: Dict[str, GameSeat] = {}
         self.info: Dict[str, dict] = {}  # game -> who and what (opponent's name and tribe, our tribe and seat)
-        self.seen: set = set()      # games decide was called for in this run
+        self.seen: set = set()      # games we played (this run, or earlier runs from the log): their end is reported
         self.reported: set = set()  # games whose end was logged
+        self._summarised: set = set()  # (game, ended): its game-list entry is logged when first seen and when it ends
+        self.rating: Optional[int] = None  # the bot's multiplayer Elo, as the game list last showed it
+        self._resume_from_log()
+
+    def _resume_from_log(self):
+        """The log keeps every game across runs: after a restart, know the games played before (their opponents, and
+        which still need a result: a game that ended while the bot was stopped is reported once it sees the list)."""
+        if self.log_path is None:
+            return
+        for ev in load_events(self.log_path):
+            gid, kind = ev.get("game"), ev.get("event")
+            if not gid:
+                continue
+            if kind == "game_found":
+                self.seen.add(gid)
+                self.info[gid] = {k: ev.get(k) for k in ("opponent", "opponent_tribe", "our_tribe", "seat")}
+            elif kind in ("move", "turn_done"):
+                self.seen.add(gid)
+            elif kind == "game_over":
+                self.reported.add(gid)
+            elif kind == "game_summary":
+                facts = ev.get("facts") or summary_facts(ev.get("summary"), self.account_id)
+                self._summarised.add((gid, False))
+                if facts.get("ended"):
+                    self._summarised.add((gid, True))
+                if facts.get("our_rating") is not None:
+                    self.rating = facts["our_rating"]
+                self.seen.add(gid)  # a private game of ours from the backend's list
+        if self.seen:
+            open_games = len(self.seen - self.reported)
+            self.say(f"history: {len(self.seen)} games in the log ({len(self.reported)} finished, {open_games} open)")
 
     # --- output: one readable line per event on the console, the same as JSON in the log file -------------------
 
@@ -194,13 +225,32 @@ class RealGameBot:
             if not isinstance(row, dict):
                 continue
             gid = next((str(v) for k, v in row.items() if k.lower() == "gameid"), None)
-            if not gid or gid in getattr(self, "_summarised", set()):
+            if not gid:
                 continue
-            self._summarised = getattr(self, "_summarised", set()) | {gid}
-            ratings = rating_fields(row)
-            self.record(gid, "game_summary", summary=row, ratings=ratings)
-            if ratings:
-                self.say(f"{self.tag(gid)} ratings in the game list: {ratings}")
+            facts = summary_facts(row, self.account_id)
+            now = facts.get("our_rating")
+            if now is not None and now != self.rating:
+                was, self.rating = self.rating, now
+                self.say(f"bot Elo: {now}" + (f" (was {was})" if was is not None else ""))
+                self.record(None, "rating", rating=now, previous=was)
+            key = (gid, bool(facts.get("ended")))
+            if key in self._summarised:
+                continue
+            self._summarised.add(key)
+            self.seen.add(gid)
+            if gid not in self.info and facts.get("opponent"):
+                self.info[gid] = {"opponent": facts["opponent"], "opponent_tribe": "?", "our_tribe": "?", "seat": "?"}
+            self.record(gid, "game_summary", summary=row, facts=facts, ratings=rating_fields(row))
+            opp = f"opponent Elo {facts['opponent_rating']}" if facts.get("opponent_rating") is not None else ""
+            if facts.get("ended") and facts.get("result"):
+                after, change = facts.get("rating_after"), facts.get("rating_change")
+                elo = (f"bot Elo {after - change} -> {after} ({change:+d})" if isinstance(after, int)
+                       and isinstance(change, int) else "")
+                self.say(f"{self.tag(gid)} rated result: {facts['result'].upper()}, score {facts.get('our_score')} "
+                         f"vs {facts.get('their_score')}; " + "; ".join(x for x in (elo, opp) if x))
+            elif opp:
+                self.say(f"{self.tag(gid)} in the game list: {opp} "
+                         f"({facts.get('opponent_games', '?')} multiplayer games played)")
 
     def tag(self, game_id) -> str:
         i = self.info.get(str(game_id))
@@ -392,6 +442,7 @@ class RealGameBot:
         return self.batch.command(0, choice), index
 
 
+BOT_ACCOUNT_ID = "03dbe843-0405-40f0-9e8d-39fd9630706a"  # polyAI#7317; the login line overrides it
 RATING_WORDS = ("elo", "rating", "rank", "trophy", "trophies", "skill", "mmr")
 
 
@@ -410,6 +461,58 @@ def rating_fields(obj, path="") -> dict:
     return out
 
 
+def _field(obj, name):
+    return next((v for k, v in obj.items() if k.lower() == name.lower()), None) if isinstance(obj, dict) else None
+
+
+def summary_names(data) -> Dict[str, str]:
+    """Player names from a game-list entry's gameSummaryData: each player is its id ('$' + 36 characters) followed
+    by a length-prefixed name."""
+    import base64
+    import re
+    try:
+        raw = base64.b64decode(data or "")
+    except Exception:  # noqa: BLE001
+        return {}
+    names = {}
+    for m in re.finditer(rb"\$([0-9a-f-]{36})", raw):
+        at = m.end()
+        if at < len(raw):
+            n = raw[at]
+            names[m.group(1).decode()] = raw[at + 1:at + 1 + n].decode("utf-8", "replace")
+    return names
+
+
+def summary_facts(row, me: Optional[str]) -> dict:
+    """What a game-list entry says about one game, from the bot's side: whether it ended, the opponent's name, Elo
+    and games played, and once it ended the rank, scores, result and the bot's Elo after it and its change.
+    Participants carry their current multiplayerRating; the result carries each player's rating after the game."""
+    if not isinstance(row, dict):
+        return {}
+    me = me or BOT_ACCOUNT_ID
+    facts = {"ended": _field(row, "dateEnded") is not None, "date_ended": _field(row, "dateEnded"),
+             "date_created": _field(row, "dateCreated")}
+    names = summary_names(_field(row, "gameSummaryData"))
+    for p in _field(row, "participators") or []:
+        uid = str(_field(p, "userId"))
+        if uid == me:
+            facts["our_rating"] = _field(p, "multiplayerRating")
+        elif uid != "00000000-0000-0000-0000-000000000000":
+            facts.update(opponent_id=uid, opponent=names.get(uid), opponent_rating=_field(p, "multiplayerRating"),
+                         opponent_games=_field(p, "numberOfMultiplayerGames"))
+    for r in _field(_field(row, "result"), "playerRankings") or []:
+        if str(_field(r, "polytopiaUserId")) == me:
+            facts.update(rank=_field(r, "rank"), our_score=_field(r, "score"),
+                         rating_after=_field(r, "resultingMultiplayerRating"),
+                         rating_change=_field(r, "multiplayerRatingChange"))
+        else:
+            facts.update(their_rank=_field(r, "rank"), their_score=_field(r, "score"))
+    if facts["ended"] and facts.get("rank") is not None and facts.get("their_rank") is not None:
+        facts["result"] = "win" if facts["rank"] < facts["their_rank"] else (
+            "loss" if facts["rank"] > facts["their_rank"] else "draw")
+    return {k: v for k, v in facts.items() if v is not None}
+
+
 def load_events(log_path: Path) -> list:
     rows = []
     try:
@@ -424,13 +527,18 @@ def load_events(log_path: Path) -> list:
     return rows
 
 
-def _svg_lines(series: dict, width=520, height=150, ylabel="") -> str:
+def _svg_lines(series: dict, width=520, height=150, ylabel="", xlabel="turn", zero=True) -> str:
     """A small inline SVG line chart: series name -> (color, [(x, y), ...])."""
     pts = [pt for _, (_, xy) in series.items() for pt in xy if pt[1] is not None]
     if not pts:
         return '<p class="muted">no data yet</p>'
     x0, x1 = min(p[0] for p in pts), max(max(p[0] for p in pts), min(p[0] for p in pts) + 1)
-    y0, y1 = min(0, min(p[1] for p in pts)), max(p[1] for p in pts) or 1
+    lo, hi = min(p[1] for p in pts), max(p[1] for p in pts)
+    if zero:
+        y0, y1 = min(0, lo), hi or 1
+    else:  # a rating: frame the values with a margin
+        pad = max(10, (hi - lo) * 0.15)
+        y0, y1 = int(lo - pad), int(hi + pad)
     L, R, T, B = 44, 10, 10, 22
 
     def X(x):
@@ -443,15 +551,15 @@ def _svg_lines(series: dict, width=520, height=150, ylabel="") -> str:
              f'<line x1="{L}" y1="{height-B}" x2="{width-R}" y2="{height-B}" class="axis"/>',
              f'<text x="{L-6}" y="{T+8}" class="tick" text-anchor="end">{y1:g}</text>',
              f'<text x="{L-6}" y="{height-B}" class="tick" text-anchor="end">{y0:g}</text>',
-             f'<text x="{L}" y="{height-6}" class="tick">turn {x0}</text>',
-             f'<text x="{width-R}" y="{height-6}" class="tick" text-anchor="end">turn {x1}</text>']
+             f'<text x="{L}" y="{height-6}" class="tick">{xlabel} {x0}</text>',
+             f'<text x="{width-R}" y="{height-6}" class="tick" text-anchor="end">{xlabel} {x1}</text>']
     for name, (color, xy) in series.items():
         xy = [p for p in xy if p[1] is not None]
         if not xy:
             continue
         d = " ".join(f"{X(x):.1f},{Y(y):.1f}" for x, y in xy)
         parts.append(f'<polyline points="{d}" fill="none" stroke="{color}" stroke-width="2"/>')
-        parts += [f'<circle cx="{X(x):.1f}" cy="{Y(y):.1f}" r="2.5" fill="{color}"><title>{name}, turn {x}: {y}</title></circle>'
+        parts += [f'<circle cx="{X(x):.1f}" cy="{Y(y):.1f}" r="2.5" fill="{color}"><title>{name}, {xlabel} {x}: {y}</title></circle>'
                   for x, y in xy]
     parts.append("</svg>")
     legend = " ".join(f'<span class="key"><i style="background:{c}"></i>{n}</span>' for n, (c, xy) in series.items()
@@ -477,9 +585,29 @@ def write_dashboard(log_path: Path, out_path: Path):
             g["turns"][int(ev.get("turn", 0))] = ev
         elif kind == "game_over":
             g["result"], g["reason"] = ev.get("result"), ev.get("reason")
-        elif kind == "game_summary" and ev.get("ratings"):
-            g["ratings"] = ev["ratings"]
+        elif kind == "game_summary":
+            g["facts"] = ev.get("facts") or summary_facts(ev.get("summary"), None)
+            g["first"] = min(g["first"] or "", g["facts"].get("date_created") or g["first"] or "") or g["first"]
+    for g in games.values():  # the game list fills what the bot did not see itself (games before logging, results)
+        f = g.get("facts") or {}
+        if not g.get("opponent") and f.get("opponent"):
+            g["opponent"] = f["opponent"]
+        if g.get("result") in (None, "unknown") and f.get("result"):
+            g["result"], g["reason"] = f["result"], g.get("reason") or "from the game list"
     played = [g for g in games.values() if g.get("opponent") or g["turns"] or g.get("result")]
+    rated = sorted((g for g in played if (g.get("facts") or {}).get("rating_after") is not None),
+                   key=lambda g: g["facts"].get("date_ended") or "")
+    elo_pts = []
+    if rated:
+        f0 = rated[0]["facts"]
+        elo_pts.append((0, f0["rating_after"] - (f0.get("rating_change") or 0)))
+        elo_pts += [(i + 1, g["facts"]["rating_after"]) for i, g in enumerate(rated)]
+    elo_now = next((ev.get("rating") for ev in reversed(load_events(log_path)) if ev.get("event") == "rating"),
+                   elo_pts[-1][1] if elo_pts else None)
+    elo_chart = _svg_lines({"bot Elo": ("var(--us)", elo_pts),
+                            "opponent Elo": ("var(--them)", [(i + 1, g["facts"].get("opponent_rating"))
+                                                             for i, g in enumerate(rated)])},
+                           ylabel="multiplayer Elo", xlabel="game", zero=False)
     wins = sum(1 for g in played if g.get("result") == "win")
     losses = sum(1 for g in played if g.get("result") == "loss")
     live = sum(1 for g in played if not g.get("result"))
@@ -489,11 +617,15 @@ def write_dashboard(log_path: Path, out_path: Path):
         res = g.get("result") or "playing"
         badge = {"win": "win", "loss": "loss"}.get(res, "live")
         last_turn = max(g["turns"]) if g["turns"] else "-"
-        ratings = ", ".join(f"{e(str(k))}: {e(str(v))}" for k, v in (g.get("ratings") or {}).items()) or "none in game list"
+        f = g.get("facts") or {}
+        opp_elo = f.get("opponent_rating", "?")
+        change = f.get("rating_change")
+        elo = (f"{f['rating_after']} ({change:+d})" if f.get("rating_after") is not None and isinstance(change, int)
+               else "-")
         rows.append(f"<tr><td>{e(str(g.get('opponent', '?')))}</td><td>{e(str(g.get('opponent_tribe', '?')))}</td>"
                     f"<td>{e(str(g.get('our_tribe', '?')))}, seat {e(str(g.get('seat', '?')))}</td>"
                     f"<td><span class='badge {badge}'>{e(res)}</span></td><td>{e(str(g.get('reason') or ''))}</td>"
-                    f"<td>{last_turn}</td><td class='muted'>{e(ratings)}</td><td class='muted'>{e(g['id'][:8])}</td>"
+                    f"<td>{last_turn}</td><td>{e(str(opp_elo))}</td><td>{e(elo)}</td><td class='muted'>{e(g['id'][:8])}</td>"
                     f"<td class='muted'>{e(str(g.get('last') or ''))}</td></tr>")
         t = sorted(g["turns"].items())
         score = _svg_lines({"our score": ("var(--us)", [(k, v.get("score")) for k, v in t]),
@@ -527,9 +659,11 @@ th, td {{ text-align:left; padding:6px 8px; border-bottom:1px solid var(--line);
 <h1>PolyAI bot games</h1><div class="muted">From {html.escape(str(log_path))}; updated {time.strftime('%Y-%m-%d %H:%M:%S')}; reloads every 20 s.</div>
 <div class="stats"><div class="stat"><b>{len(played)}</b>games</div><div class="stat"><b>{wins}</b>wins</div>
 <div class="stat"><b>{losses}</b>losses</div><div class="stat"><b>{live}</b>in progress</div>
-<div class="stat"><b>{(f"{100*wins/(wins+losses):.0f}%" if wins + losses else "-")}</b>win rate (finished)</div></div>
+<div class="stat"><b>{(f"{100*wins/(wins+losses):.0f}%" if wins + losses else "-")}</b>win rate (finished)</div>
+<div class="stat"><b>{elo_now if elo_now is not None else "-"}</b>bot Elo now</div></div>
+<section class="card"><h3>Bot Elo after each rated game</h3>{elo_chart}</section>
 <div class="card wrap"><table><tr><th>Opponent</th><th>Their tribe</th><th>Bot</th><th>Result</th><th>Why</th><th>Last turn</th>
-<th>Ratings</th><th>Game</th><th>Last update</th></tr>{''.join(rows) or '<tr><td colspan=9 class=muted>no games yet</td></tr>'}</table></div>
+<th>Their Elo</th><th>Bot Elo after</th><th>Game</th><th>Last update</th></tr>{''.join(rows) or '<tr><td colspan=9 class=muted>no games yet</td></tr>'}</table></div>
 {''.join(charts)}
 </body></html>"""
     tmp = out_path.with_suffix(".tmp")
