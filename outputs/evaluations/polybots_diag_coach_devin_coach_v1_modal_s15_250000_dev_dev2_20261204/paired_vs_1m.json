@@ -1,0 +1,238 @@
+{
+ "candidate": "/Users/devin/repos/polyAI-coach/outputs/evaluations/polybots_diag_coach_devin_coach_v1_modal_s15_250000_dev_dev2_20261204",
+ "reference": "/Users/devin/repos/polyAI-coach/outputs/evaluations/polybots_diag_coach_ref_allfeat_1m_dev_dev2_20261204",
+ "by_opponent": {
+  "champion_polybots": {
+   "pairs": 400,
+   "win_cand": 0.2775,
+   "win_ref": 0.1875,
+   "win_diff": 0.09,
+   "win_diff_se": 0.02840364267648137,
+   "units_lost": {
+    "cand": 13.6325,
+    "ref": 18.5675,
+    "diff": -4.935,
+    "se": 0.6767454458629482
+   },
+   "lost_after_threatened_move": {
+    "cand": 6.97,
+    "ref": 10.335,
+    "diff": -3.365,
+    "se": 0.4073164669647564
+   },
+   "lost_after_exposed_move": {
+    "cand": 5.7875,
+    "ref": 8.9125,
+    "diff": -3.125,
+    "se": 0.37159270761261876
+   },
+   "threatened_moves": {
+    "cand": 18.34,
+    "ref": 23.1725,
+    "diff": -4.8325,
+    "se": 1.1059527286326143
+   },
+   "exposed_moves": {
+    "cand": 12.155,
+    "ref": 17.03,
+    "diff": -4.875,
+    "se": 0.8428519657034832
+   },
+   "kills_ours": {
+    "cand": 5.5525,
+    "ref": 6.0975,
+    "diff": -0.545,
+    "se": 0.2687247102981264
+   },
+   "giants_gained": {
+    "cand": 0.0125,
+    "ref": 0.0025,
+    "diff": 0.01,
+    "se": 0.00498116754136901
+   },
+   "cities_turn10": {
+    "cand": 2.255,
+    "ref": 2.4975,
+    "diff": -0.2425,
+    "se": 0.07515554046880288
+   },
+   "city_levels_turn15": {
+    "cand": 3.4775,
+    "ref": 3.8025,
+    "diff": -0.325,
+    "se": 0.227051356075535
+   },
+   "exposed_per_end_turn": {
+    "cand": 1.2351097178683386,
+    "ref": 1.563163481953291
+   },
+   "organization_turn": {
+    "cand": {
+     "mean": 0.9975,
+     "never": 0
+    },
+    "ref": {
+     "mean": 1.0,
+     "never": 0
+    }
+   }
+  },
+  "champion_polybots:sample": {
+   "pairs": 400,
+   "win_cand": 0.3825,
+   "win_ref": 0.27,
+   "win_diff": 0.1125,
+   "win_diff_se": 0.029184563073729825,
+   "units_lost": {
+    "cand": 15.2275,
+    "ref": 21.5325,
+    "diff": -6.305,
+    "se": 0.7110865261127141
+   },
+   "lost_after_threatened_move": {
+    "cand": 7.78,
+    "ref": 12.4425,
+    "diff": -4.6625,
+    "se": 0.4398780696572781
+   },
+   "lost_after_exposed_move": {
+    "cand": 6.365,
+    "ref": 10.7425,
+    "diff": -4.3775,
+    "se": 0.40335371564522887
+   },
+   "threatened_moves": {
+    "cand": 24.5625,
+    "ref": 30.5525,
+    "diff": -5.99,
+    "se": 1.232257439007765
+   },
+   "exposed_moves": {
+    "cand": 15.755,
+    "ref": 22.41,
+    "diff": -6.655,
+    "se": 0.9411385615200081
+   },
+   "kills_ours": {
+    "cand": 6.9925,
+    "ref": 8.2625,
+    "diff": -1.27,
+    "se": 0.2970283059513702
+   },
+   "giants_gained": {
+    "cand": 0.01,
+    "ref": 0.01,
+    "diff": 0.0,
+    "se": 0.006131393394849658
+   },
+   "cities_turn10": {
+    "cand": 2.47,
+    "ref": 2.78,
+    "diff": -0.31,
+    "se": 0.07515897937339955
+   },
+   "city_levels_turn15": {
+    "cand": 5.5075,
+    "ref": 5.965,
+    "diff": -0.4575,
+    "se": 0.21969558427372482
+   },
+   "exposed_per_end_turn": {
+    "cand": 1.414233257562511,
+    "ref": 1.83703819661866
+   },
+   "organization_turn": {
+    "cand": {
+     "mean": 0.9975,
+     "never": 0
+    },
+    "ref": {
+     "mean": 1.0,
+     "never": 0
+    }
+   }
+  },
+  "rush": {
+   "pairs": 400,
+   "win_cand": 0.9675,
+   "win_ref": 0.97,
+   "win_diff": -0.0025,
+   "win_diff_se": 0.010319914077472563,
+   "units_lost": {
+    "cand": 4.1825,
+    "ref": 4.9225,
+    "diff": -0.74,
+    "se": 0.24932188734399555
+   },
+   "lost_after_threatened_move": {
+    "cand": 2.57,
+    "ref": 3.115,
+    "diff": -0.545,
+    "se": 0.16737674550947437
+   },
+   "lost_after_exposed_move": {
+    "cand": 2.1425,
+    "ref": 2.7275,
+    "diff": -0.585,
+    "se": 0.15228234395589563
+   },
+   "threatened_moves": {
+    "cand": 7.0975,
+    "ref": 8.7875,
+    "diff": -1.69,
+    "se": 0.3978605062784446
+   },
+   "exposed_moves": {
+    "cand": 3.1125,
+    "ref": 3.935,
+    "diff": -0.8225,
+    "se": 0.2239483568623657
+   },
+   "kills_ours": {
+    "cand": 3.9275,
+    "ref": 4.355,
+    "diff": -0.4275,
+    "se": 0.1862083328776742
+   },
+   "giants_gained": {
+    "cand": 0.0025,
+    "ref": 0.0,
+    "diff": 0.0025,
+    "se": 0.002499999999999994
+   },
+   "cities_turn10": {
+    "cand": 3.28,
+    "ref": 3.755,
+    "diff": -0.475,
+    "se": 0.07140507132218488
+   },
+   "city_levels_turn15": {
+    "cand": 6.43,
+    "ref": 7.375,
+    "diff": -0.945,
+    "se": 0.1391162132966715
+   },
+   "exposed_per_end_turn": {
+    "cand": 0.3919350159559037,
+    "ref": 0.4735099337748344
+   },
+   "organization_turn": {
+    "cand": {
+     "mean": 0.9875,
+     "never": 0
+    },
+    "ref": {
+     "mean": 0.99,
+     "never": 0
+    }
+   }
+  }
+ },
+ "ship_rule": {
+  "champion_win_within_noise": true,
+  "exposed_losses_cut": 0.35063113604488083,
+  "exposed_losses_cut_ge_50pct": false,
+  "rush_ge_95": true,
+  "ship": false
+ }
+}
