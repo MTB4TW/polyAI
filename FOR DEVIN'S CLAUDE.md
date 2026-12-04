@@ -41,14 +41,28 @@ W&B artifact.
 | PPO losses | `py_rl/cleanrl/cleanrl/ppo.py` (anchor KL about 2577, teacher CE about 2583, total loss about 2647) |
 | Evaluator | `tools/evaluate_polybots.py` (plain policy); `tools/search_extras.py` (f3 search for extras checkpoints) |
 
-**What Kevin's Claude is building tonight on `exp/kevin-allfeat-f3`** (it may be pushed by the time you read this; if not,
-build it yourself from the specs below):
-- `tools/unit_safety.py`: a threat map from one seat's own view, plus a play-time filter that vetoes suicidal moves;
-- the reward terms in 4.1-4.3 and a recipe `cluster/combat_coach_v1.env`;
-- monuments behind a flag (4.4);
-- `tools/human_replay.py`: human games to Elo-weighted imitation shards (4.6).
-
-**Check `git log origin/exp/kevin-allfeat-f3` first and reuse what is there.**
+**Already built tonight (Dec 4) by Kevin's Claude: use it, don't rewrite it.** Kevin will push it as branch
+**`exp/kevin-coaching-v1`** (= `exp/kevin-allfeat-f3` + CHANGELOG 120-122; core CI checks pass). If the branch is not on
+GitHub yet, **ask Devin to ask Kevin to push it** rather than rebuilding it. Only build from the specs in section 4 if
+that fails.
+- **CHANGELOG 120, coaching reward terms**, all off by default. Code is in `combat_shaping.py` (`attack_damage`,
+  `threat_reach`, `killable_next_turn`, `visible_enemy_tiles`, `exposed_units`) and `register_env.py`.
+  - The terms are `POLYVISION_COMBAT_REWARD_` + `UNIT_EXPOSED`, `EXPOSED_LOSS`, `ORGANIZATION_FIRST`, `WASTED_HARVEST`,
+    `CITY_LEVEL` and `TRAIN_RIDER_MAX_TURN`.
+  - **`POLYVISION_COMBAT_REWARD_OVERRIDES="name=value,..."` is read last and wins.** It is needed because `train.sh`
+    sources the cap_all chain *after* the recipe, which resets `hanging_population` to 0.1 and `giant` to 0.5.
+  - The recipe is **`cluster/combat_coach_v1.env`**, with knobs `COACH_UNIT_EXPOSED`, `COACH_EXPOSED_LOSS`,
+    `COACH_ORGANIZATION_FIRST`, `COACH_TRAIN_RIDER`, `COACH_TRAIN_RIDER_MAX_TURN`, `COACH_WASTED_HARVEST`,
+    `COACH_CITY_LEVEL`, `COACH_HANGING_POPULATION` and `COACH_GIANT`.
+  - A 3,072-step smoke run passed with every term firing; 56 reward tests pass.
+- **CHANGELOG 121, monuments**, behind `POLYVISION_POLYBOTS_MONUMENTS=1` (version suffix `+monuments_v1`, growable by
+  `--init-from`; old snapshots in the league get monument builds masked).
+- **CHANGELOG 122 (if present), play-time unit-safety filter**: `tools/unit_safety.py`, plus `--unit-safety` on
+  `real_game_bot.py`, `evaluate_polybots.py` and `search_extras.py`. It is play-time only. Use it in evaluations to
+  see how much of the gap the filter closes without training.
+- `tools/human_replay.py` turns human games into Elo-weighted imitation shards (4.6). Very little data so far.
+- Known test failures that are older than this work: `test_league_snapshot_plays_the_opponent_seat` and
+  `test_ppo_init_from_passes_unit_status_as_growable`.
 
 ---
 
@@ -86,7 +100,22 @@ what a checkpoint sees or can do needs a version bump (rule 5).
   `tools/kevinz_bot` for damage/attack/defence/threat, and check a handful of positions against `engine_fast` outcomes.
 - Read **only the learner's own view**, never fog.
 
-**Training term `unit_exposed`** (env `POLYVISION_COMBAT_REWARD_UNIT_EXPOSED`, suggested weight 1.0):
+**Built (CHANGELOG 120).** The recipe pays `unit_exposed` 0.2 per star of unit cost (a rider is 3 stars, so -0.6 a
+turn) and `exposed_loss` 0.1 per star. In the smoke run, `unit_exposed` was about 13% of total reward.
+
+Its reviewer flagged these risks. Watch them on W&B:
+- **Disbanding dodges the penalty.** DISBAND is an extra action family. Once the agent has Free Spirit, disbanding an
+  exposed rider (about 0.275 of shaping) pays better than keeping it (-0.6 a turn). Track DISBAND counts.
+- **The penalty is charged on where units stand, not on whether the move was avoidable.** A warrior defending the
+  capital against a Giant pays every turn, which pushes toward passive play.
+- **If the run comes out passive** (fewer captures, lower win rate vs rush), lower `COACH_UNIT_EXPOSED` to 0.1, or
+  charge only units that moved this turn (the bounce).
+- `unit_exposed` and `exposed_loss` only fire when the policy itself picks END_TURN. Turns ended automatically skip
+  them. This is minor.
+
+The original spec follows for reference.
+
+**Training term `unit_exposed`** (env `POLYVISION_COMBAT_REWARD_UNIT_EXPOSED`):
 - At our END_TURN, pay `-w x unit_cost / 3` for each own unit whose tile's threat is at least its current HP.
 - Exempt a unit that stands in or next to one of our cities under attack, or that is capturing.
 - Add `POLYVISION_COMBAT_REWARD_EXPOSED_LOSS` (suggested 0.5 x cost) when a unit that **moved last turn** onto a
@@ -129,7 +158,29 @@ what a checkpoint sees or can do needs a version bump (rule 5).
 - Pair it with a city-level potential so the model builds the economy that affords Giants.
 - Report Giants per game in the evaluation. The target is about 1 per game, as riders 4M gets.
 
-### 4.4 Monuments (needs a contract bump)
+### 4.4 Monuments (needs a contract bump). Built as CHANGELOG 121.
+
+**Measured (diagnostic).**
+- In champion self-play on dev seeds 1-100, 134 of 200 seat-games are offered a monument (median first offer:
+  turn 14), and the champion builds one almost every time. Monuments cost 0 stars and give +3 population.
+- In 40 games vs the champion, allfeat_1m's seat was offered one in 16, but it puts probability 0-0.02 on them,
+  because it never trained with them.
+- So turn it on: `POLYVISION_POLYBOTS_MONUMENTS=1`.
+- If monument builds stay near zero after about 1M steps, add a small opt-in build reward (not implemented).
+- Id mapping found from engine outputs, not rules.json: 27 Gate of Power (10 kills), 28 Park of Fortune (city level
+  5), 29 Eye of God (all corners explored). 23-26 are almost never offered within 20 turns.
+- Side finding: `tools/kevinz_bot/champion.py` `TASK_MONUMENT` may be off by one for Eye of God. Not changed.
+- **Reviewer caveats:**
+  - **`--teacher checkpoint:<old>` crashes at startup in a monuments warm start.** `anchor_kl._base_version` strips
+    only the engine marker. None of the recipes uses a teacher; fix it if you add one.
+  - **A monuments checkpoint cannot be loaded into a run without monuments** (`snap:` opponent, LEAGUE_GLOB). It fails
+    loudly. Evaluate monuments checkpoints as the learner.
+  - Old league snapshots in a monuments run have monument builds masked, but still see monument channels they never
+    trained on. Their play degrades slightly; nothing crashes.
+  - Ids 23-26 are inferred, not observed. If the table ever changes, bump `+monuments_v1`.
+
+The original spec follows.
+
 
 - Engine improvements 23-29 are the 7 monuments. `IMPROVEMENT_TO_BUILDING` has no entry for them, so
   `translate_moves` drops those Build rows.
@@ -140,7 +191,7 @@ what a checkpoint sees or can do needs a version bump (rule 5).
 - **Never read rules.json** to work out which id is which. Use the engine's own outputs, or a fixed arbitrary order.
 - First measure how often a monument is even offered within 20 turns on 11x11. If it is almost never, skip this.
 
-### 4.5 Horizon
+### 4.5 Horizon (not in the recipe: run it as its own experiment, for example the Modal variant)
 
 - Train with `POLYVISION_MAX_TURNS=30`.
   - The version string changes by itself.
@@ -179,23 +230,26 @@ what a checkpoint sees or can do needs a version bump (rule 5).
 - Close heavy apps. The Air has no fan and will throttle under sustained load, so expect fewer steps per second than
   a desktop.
 
-**Command** (from the repo root on `exp/kevin-allfeat-f3`, plus the new terms):
+**Command** (from the repo root on `exp/kevin-coaching-v1`):
 ```bash
 export KEVINZ_BOT_SRC=$HOME/repos/kevinz-bot/src
-export RECIPE=cluster/cloud/recipes/champion_polybots.env          # or cluster/combat_coach_v1.env if it exists
-export INIT_FROM=runs/init/allfeat_1m/model_checkpoint_1000000.cleanrl_model
-export LEAGUE_GLOB=$INIT_FROM
-export POLYVISION_UNIT_STATUS=1 POLYVISION_POLYBOTS_EXTRA=1
-export POLYVISION_COMBAT_RULES_OFF=village_capture_freeze,village_forced_moves,village_progress_moves,unit2_backtrack,city_wall_mask
-export POLYVISION_COMBAT_EXTRA_ACTIONS=BUILD_ROAD,DISBAND,BURN_FOREST,DESTROY,MAKE_VETERAN,HEAL_OTHERS,CONVERT
-# coaching terms (4.1-4.3); names as you implement them
-export POLYVISION_COMBAT_REWARD_UNIT_EXPOSED=1.0 POLYVISION_COMBAT_REWARD_EXPOSED_LOSS=0.5
-export POLYVISION_COMBAT_REWARD_HANGING_POPULATION=1.0 POLYVISION_COMBAT_REWARD_ORGANIZATION_FIRST=1.0
-export POLYVISION_COMBAT_REWARD_TRAIN_RIDER=0.5 POLYVISION_COMBAT_REWARD_GIANT=3
-EXP_NAME=devin_coach_v1 TOTAL_TIMESTEPS=3000000 NUM_ENVS=8 SAVE_EVERY=250000 TRACK=1 bash cluster/cloud/train.sh
+python tools/wandb_checkpoint.py --entity polyai-stanford --project polyAI download kevin_b0_allfeat_1m:latest --dest runs/play/allfeat_1m
+# The recipe sources champion_polybots.env and takes allfeat_1m's interface (unit status, extra inputs, rules off,
+# extra actions) from the checkpoint's sidecar. Do NOT re-export those lists: a different order is refused.
+caffeinate -dimsu env RECIPE=cluster/combat_coach_v1.env \
+  INIT_FROM=runs/play/allfeat_1m/model_checkpoint_1000000.cleanrl_model \
+  POLYVISION_POLYBOTS_MONUMENTS=1 \
+  EXP_NAME=devin_coach_v1 TOTAL_TIMESTEPS=3000000 NUM_ENVS=8 SAVE_EVERY=250000 CRITIC_WARMUP=100000 TRACK=1 \
+  bash cluster/cloud/train.sh > logs/devin_coach_v1.log 2>&1 &
 ```
-- Make sure the recipe file does not override the new terms. Exports made **after** sourcing win, so put them in the
-  recipe, or check `train.sh`'s order.
+- Check the download path. The recipe defaults `INIT_FROM` to `runs/play/allfeat_1m/model_checkpoint_1000000.cleanrl_model`,
+  so the checkpoint, its `.action_interface.json` and its `.privileged_critic.pt` must sit there together.
+- `CRITIC_WARMUP=100000`: 100k steps of critic-only training first, because 1M's critic was fitted to the old reward.
+- Re-running the same command resumes from the newest checkpoint.
+- Weights are tuned with `COACH_*` variables, with no file edits (defaults: exposed 0.2, exposed_loss 0.1,
+  organization 2, train_rider 0.5 for turns ≤3, wasted_harvest 0.5, city_level 1, hanging_population 1.0, giant 4).
+- If monuments + init-from gives any trouble, drop `POLYVISION_POLYBOTS_MONUMENTS=1` and run monuments as the Modal
+  variant instead.
 
 **Before the long run**
 1. A 2-minute smoke run with `NUM_ENVS=2`. Check that every new term is non-zero in the episode info and that nothing
