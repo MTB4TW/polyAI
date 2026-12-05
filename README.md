@@ -29,7 +29,7 @@ Expect a few seconds to a minute per turn: the search thinks before every move.
 
 - **Game version:** you need the bot's game version (2.18.1). On another version the bot cannot read the game and
   makes no moves.
-- **Map size:** invitations to other map sizes are left unanswered.
+- **Map size:** use 11×11. The bot cannot read other map sizes and makes no moves in them.
 - **Other settings:** other tribes, modes or more players are accepted, but the bot was not trained on them.
 - **Resigning:** the bot never resigns.
 
@@ -57,7 +57,7 @@ Open http://127.0.0.1:8766.
 
 ### Setup (Mac or Linux)
 
-You need Python 3.11+, JDK 11 (`javac` on `PATH`, or a JDK unpacked in `.runtime/jdk-*`) and, for the real-rules
+You need Python 3.11+, JDK 11 (`javac` on `PATH`; on a Mac, a JDK unpacked in `.runtime/jdk-*` also works) and, for the real-rules
 engine, Rust (`rustup`).
 
 ```bash
@@ -88,8 +88,10 @@ f3 (the play page's `f3` policy and the online bot's `--f3`) needs four more thi
 - **Patched engine:** both patches in [tools/engine_patches/](tools/engine_patches/README.md), installed in
   `~/engine-fast-patched`. Run with `PYTHONPATH=~/engine-fast-patched`.
 - **Champion weights** for the opponent's replies:
-  `git clone https://github.com/kevinz917/superhuman-polytopia-bot ~/repos/kevinz-bot`, then set
-  `KEVINZ_BOT_SRC=~/repos/kevinz-bot/src`.
+  `git clone https://github.com/kevinz917/superhuman-polytopia-bot ~/repos/kevinz-bot/src`, then
+  `git -C ~/repos/kevinz-bot/src checkout 03b8dd2680e2fbff716e1a14d9857e951b87f0ea` (the audited commit,
+  [docs/kevinz-bot.md](docs/kevinz-bot.md)). `KEVINZ_BOT_SRC` points at that clone (the default is
+  `~/repos/kevinz-bot/src`).
 - **Fog critic:**
   `wandb artifact get polyai-stanford/polyAI/fog_critic_oumaji_s1:v0 --root runs/init/b0/fog_critic_artifact`
   (or point `F3_FOG_CRITIC` at the file).
@@ -158,11 +160,10 @@ PYTHONPATH=~/engine-fast-patched KEVINZ_BOT_SRC=~/repos/kevinz-bot/src \
 - `--name` must match the account's in-game name exactly. Otherwise the client reconnects every 30 s.
 - `--semantic-version` (default `2.18.1.16768`) must match the game's About screen. A game update stops the bot
   until the engine and this flag are updated.
-- `--workers 4` (the default) thinks for four games at once, about 2 GB of memory each. `--workers 0` thinks in the
-  main process.
 - `--dry-run` prints each move instead of sending it.
 - The bot logs every game to `~/.local/state/polyai-bot/games.jsonl` and writes a live `dashboard.html` next to it.
-- Saved game states in that folder are private.
+- Everything in that folder is private: it holds opponents' usernames and saved game states. Never commit or share
+  it.
 
 ## Repository layout
 
