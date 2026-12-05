@@ -529,14 +529,27 @@ def _gym_make_id(env_id):
 
 def _polybots_interface_from_init(args):
     """POLYVISION_ENGINE=polybots with --init-from: the env takes the init checkpoint's interface (unit status, the
-    wrapper rules it trained without, its extra actions), set before any worker starts its wrapper. On Tribes these
-    stay whatever the environment says, as before."""
-    if not args.init_from or str(os.environ.get("POLYVISION_ENGINE", "") or "").strip().lower() != "polybots":
+    wrapper rules it trained without, its extra actions), set before any worker starts its wrapper. With --resume:
+    the resumed checkpoint's own interface, so a restart with a clean environment (launch.sh resume after a Spot
+    eviction) encodes what the run trained on, unit status it added included (CHANGELOG 115). On Tribes these stay
+    whatever the environment says, as before."""
+    if str(os.environ.get("POLYVISION_ENGINE", "") or "").strip().lower() != "polybots":
         return None
-    from pol_env.Tribes.py.environment_contract import read_checkpoint_metadata
+    from pol_env.Tribes.py.environment_contract import (
+        COMBAT_EXTRA_ACTIONS_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR, POLYBOTS_EXTRA_ENV_VAR, UNIT_STATUS_ENV_VAR,
+        read_checkpoint_metadata,
+    )
     from pol_env.Tribes.py.polybots_env import use_checkpoint_interface
 
-    return use_checkpoint_interface(read_checkpoint_metadata(args.init_from), source="--init-from checkpoint")
+    if getattr(args, "resume", None) and not args.init_from:  # both: refused below (exclusive)
+        checkpoint = resume_lib.find_resume_checkpoint(args.resume)
+        return use_checkpoint_interface(read_checkpoint_metadata(checkpoint), source="resumed checkpoint")
+    if not args.init_from:
+        return None
+    # POLYVISION_UNIT_STATUS=1 may be added to a checkpoint without it (CHANGELOG 115: zero-weight inputs).
+    return use_checkpoint_interface(read_checkpoint_metadata(args.init_from), source="--init-from checkpoint",
+                                    growable=(UNIT_STATUS_ENV_VAR, POLYBOTS_EXTRA_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR,
+                                              COMBAT_EXTRA_ACTIONS_ENV_VAR))
 
 
 def _configure_polybots_engine(args):
@@ -1758,6 +1771,12 @@ if __name__ == "__main__":
         # POLYVISION_UNIT_STATUS=1 appends the attack-outcome features (environment_contract.UNIT_STATUS_ACTION_FEATURES).
         args.legal_action_feature_dim = int(TribesGymWrapper.ACTION_FEATURE_DIM) + len(UNIT_STATUS_ACTION_FEATURES)
         print(f"[UNIT_STATUS] legal-action features: {args.legal_action_feature_dim}")
+    from pol_env.Tribes.py.environment_contract import resolve_polybots_extra
+    if resolve_polybots_extra() and int(args.legal_action_feature_dim) <= int(TribesGymWrapper.ACTION_FEATURE_DIM) + 4:
+        # POLYVISION_POLYBOTS_EXTRA=1 appends its legal-action features after those (CHANGELOG 117).
+        from pol_env.Tribes.py import polybots_extra
+        args.legal_action_feature_dim = int(args.legal_action_feature_dim) + len(polybots_extra.legal_names())
+        print(f"[POLYBOTS_EXTRA] legal-action features: {args.legal_action_feature_dim}")
     if int(args.step_diagnostics_log_every) <= 0:
         raise RuntimeError("--step-diagnostics-log-every must be > 0.")
     os.environ.setdefault("POLYVISION_SOLO_NO_OPPONENT_MODE", "1")

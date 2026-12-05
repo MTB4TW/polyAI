@@ -120,6 +120,194 @@ polybots evaluation yet. Paired by game (same seed, seat and opponent); ± is on
 | 2026-11-15 | combat_v2b_s1_pcritic_warm_2m | 2M | 1, 2 (3 pending) | Devin (Claude agent) | `outputs/evaluations/20261115_combat_v2b_s1_pcritic_warm_2m_seed{1,2}_combat_eval_validation_canonical` | 84.3% (80.0 [74.7, 85.0], 88.5 [84.0, 92.5]) | 3.5% | 12.3% | 84.3% (81.0, 87.7) | Warm start from v2b seed 1 with `--privileged-critic --critic-warmup-steps 150000 --learning-rate 1e-4 --target-kl 0.015 --ent-coef 0.005`. Paired vs v2b seed 1: win −4.5 [−10.5, +1.3] and +4.0 [−1.3, +9.3] points, so no measurable change; the warm start keeps the policy near its source. Seed 3 trained (job 1986036) but its evaluation (job 1987832) had not run when this was recorded. Commit `11bcd1c`, W&B `ewyc9la3`, `ywdiu3qi` (seed 3 `4cll3jee`). |
 | 2026-11-14 | combat_cap_all_v2b_2m | 2M | 1, 2, 3 | Devin | `outputs/evaluations/20261114_combat_cap_all_v2b_2m_seed{1,2,3}_combat_eval_validation_canonical` | **76.1%** (84.5 [79.5, 89.3], 73.5 [67.7, 79.2], 70.2 [64.3, 75.7]) | 5.3% | 18.7% | 48.7% (65.3, 40.0, 40.8) | 2.15 rules, `spatial_resnet_composed`, `cluster/combat_cap_all_v2.env` (win 60, loss −15, timeout −10, early win 60, rider potential). First canonical combat result; no earlier checkpoint exists to pair against (Kevin's cap_all checkpoints are not shared; the 2.15 cap_all runs saved none). Paired vs `random_legal` (0.3%): +84.2, +73.2, +69.8 points, no map worse. Training-game diagnostic (last 500 games, final 250k steps): 60.2 / 37.0 / 37.2% win. W&B `eeocxup2`, `97zognmo`, `5m7758zh`. |
 
+### 2026-12-04: B0 fine-tuned with all the extra polybots inputs, alone and under f3 (Kevin, diagnostics)
+
+**Run:** `kevin_b0_allfeat_e24` on Kevin's Mac. It fine-tunes B0 (`--init-from`, CHANGELOG 117) with all the extra polybots inputs: `POLYVISION_POLYBOTS_EXTRA=1`, unit status, the wrapper's village rules and city-wall mask off, and 7 extra action families. 24 envs, about 1.5M steps, paused. The checkpoints are not on W&B yet; model_checkpoint_1000000 is sha256 04d9a09714d3.
+
+**Without search.** Each cell is 400 games: DEV 1-100 plus DEV-2 5001-5100, both seats, argmax. Δ is the paired difference against the B0 rerun on the same games.
+
+| Checkpoint | vs champion | vs champion:sample | vs rush | Folder (`outputs/evaluations/`) |
+|---|---|---|---|---|
+| B0 (rerun) | 8.0% | 17.2% | 98.0% | `polybots_diag_b0_rerun_dev_dev2_20261204` |
+| step 0 (B0 grown to the new interface) | 5.2% (Δ −2.8 ± 1.5) | 11.3% (Δ −6.0 ± 2.2) | 92.2% (Δ −5.8 ± 1.4) | `polybots_diag_allfeat_step0_dev_dev2_20261204` |
+| 200k | 5.2% (Δ −2.8 ± 1.6) | 9.5% (Δ −7.7 ± 2.2) | 90.7% (Δ −7.2 ± 1.6) | `polybots_diag_allfeat_200k_dev_dev2_20261204` |
+| **1M** | **18.8% (Δ +10.7 ± 2.3)** | **27.0% (Δ +9.8 ± 2.8)** | 97.0% (Δ −1.0 ± 1.1) | `polybots_diag_allfeat_1m_dev_dev2_20261204` |
+| 1.2M | 17.7% (Δ +9.8 ± 2.2) | 25.0% (Δ +7.7 ± 2.6) | 96.8% (Δ −1.3 ± 1.1) | `polybots_diag_allfeat_1200k_dev_dev2_20261204` |
+
+- The step-0 drop comes from the interface change itself: with the rules off, B0 loses the wrapper's forced village moves.
+- PPO recovers and then passes B0.
+- 1M was picked as best on these dev seeds, so it is a selection, not a held-out result.
+
+**Under f3.** This is Devin's f3 search with the flags of `polybots_diag_worlds4_f2_twoply_vs_champion_dev2s1_20261203`, run through `tools/search_extras.py` (CHANGELOG 118). AWS m7i-flex.large, DEV-2 5001-5100. The baselines are paired on the same games.
+
+| Opponent | 1M + f3 | B0 + f3 (Devin) | Δ | 1M alone | B0 alone | Folder |
+|---|---|---|---|---|---|---|
+| champion (200 games, both seats) | **42.5%** | 23.5% | +19.0 ± 4.1 (55 / 17) | 16.6% | 8.5% | `polybots_diag_worlds4_f3_allfeat1m_twoply_vs_champion_dev2_20261204` |
+| champion:sample (90 games, seat 1; time ran out) | 41.1% | 37.8% | +3.3 ± 7.3 (23 / 20) | 28.9% | 16.7% | `polybots_diag_worlds4_f3_allfeat1m_twoply_vs_sample_dev2s1_20261204` |
+
+- Under f3 the 1M checkpoint takes about 27 s per turn on the VMs, against about 12 s for B0. The difference is the extra inputs, which have no fast encoder path.
+- f3's model of the opponent's reply is the argmax champion. That may explain why the gain is large against the argmax champion and not significant against the sampling one.
+
+### 2026-12-02: turn search on sampled worlds, with no hidden information (diagnostic)
+
+Run by Devin (Claude agent) on Devin's Mac (CPU, 6 processes), on the `oumaji_s1` final checkpoint
+(`model_checkpoint_6832896` of `PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974`). **Diagnostic, not
+canonical**: seeds 1–50 in both seats against the argmax champion (100 games), argmax learner, ± is one standard error
+of the paired difference.
+
+Settings are those of the fair K=32 row below (`--reply --reply-model champion --fog-critic`), plus `--worlds 4`.
+The forks are no longer the true game. Each candidate turn, and the reply model's turn after it, is played in 4 worlds
+built from our own view (`tools/world_sampler.py`), and the score is averaged over the worlds (a game that ends in a
+world scores the outcome reward: 30 for a win, −10 for a loss).
+- **How a world is built:** explored tiles, our stars, techs, tasks, units and cities are copied from our view. The
+  rest is sampled:
+  - unexplored terrain;
+  - the enemy capital (on one of the quadrant centres);
+  - other enemy cities and units (units last seen near where they walked into the clouds, plus enough to match our
+    unit count);
+  - enemy stars (what we had left at the end of our last turn) and enemy techs.
+- **Reading the real game:** the search reads it only through `OwnView`. Tests make the other seat's view and
+  true-state forks raise (`tools/tests/test_world_search.py`).
+- **Engine patch:** this needs the small patch to polybots-engine in `tools/engine_patches/` (state export/import).
+- **Replanning:** when the real game departs from the world the plan came from (a move into the clouds finds
+  something else, or the next move is not legal), the rest of the turn is planned again.
+
+| Search | K | Worlds | Win / loss / timeout | Paired Δ vs plain (7%) | Paired Δ vs fair, true-state forks (29%) | s per game | Evaluation |
+|---|---:|---:|---|---|---|---:|---|
+| Sampled worlds (no hidden information) | 32 | 4 | **13%** / 74% / 13% (seat 1: 16%, seat 2: 10%) | **+6 ± 4.0** (11 vs 5 games) | **−16 ± 4.9** (5 vs 21 games) | ~57 alone, 179 with 6 in parallel | `polybots_diag_worlds4_reply_k32_vs_champion_20261202` |
+
+Baselines: `polybots_diag_oumaji_s1_final_vs_champion_20261201` (plain) and
+`polybots_diag_fair_reply_k32_vs_champion_20261202` (fair, true-state forks).
+
+How good the worlds were (checked against the true state after each plan, by `WorldDiagnostics`; the search never
+sees these numbers):
+- **Our view:** every one of the 12,840 worlds showed exactly our real view. 6.8% of them offered different legal
+  moves: moves into the clouds, which depend on the terrain there. That part is the true game's legal-move list, which
+  the plain policy also gets.
+- **Hidden enemy units:** 37% of the true ones had a sampled unit within one tile (4,944 of 13,508, over worlds ×
+  plans). 41% of the sampled ones had a true one within one tile (4,772 of 11,572).
+- **Enemy capital:** when not yet seen, it was put on the right tile in 65% of worlds (3,609 of 5,560).
+- **Enemy stars:** off by 3.4 on average.
+- **Reply moves by hidden units:** 13% of the reply's unit moves came from units we cannot see, now sampled ones. The
+  fair search on true forks had 15% from true hidden units.
+- **Replanning:** 2.2 plans per turn. 1,592 replans came from the view departing from the world, and 167 from a planned
+  move not being legal. 77 moves were left to the plain policy after 8 replans in one turn.
+
+Results:
+- Without hidden information the search still helps (+6 points over the plain policy, about 1.5 standard errors), but
+  it keeps only about a quarter of the true-fork search's gain. So most of that search's +22 came from the hidden
+  information.
+- Losses rose to 74% (48% for the true-fork search). One likely cause is a confident plan built on a sampled position:
+  the plan "wins" in a world by taking a capital or a city that is not where it was sampled. Another is a reply that
+  misses the enemy units actually massing in the fog. Only 37% of hidden units are guessed within a tile.
+- Next steps that would test this:
+  - more worlds per turn (the average over 4 is noisy);
+  - a better unit prior (from the enemy's score and its turns of production, rather than our own unit count);
+  - scoring that discounts wins found only in some worlds.
+
+### 2026-12-02: a fairer turn search against the champion (diagnostics)
+
+Run by Devin (Claude agent) on Devin's Azure VM (CPU), on the `oumaji_s1` final checkpoint, with the same settings
+as the 2026-12-01 section below. **Diagnostics, not canonical**: seeds 1–50 in both seats (100 games per row), argmax
+learner, ± is one standard error of the paired difference. The search scores each candidate after the opponent's
+whole reply. Two of the oracle's three leaks are removed:
+- **Fog critic** (`tools/fog_critic.py`, `--fog-critic`): the critic reads only our observation. It was trained to
+  predict φ + V_privileged on the true state, warm-started from the privileged critic, on 3,000 games
+  (179k positions; seeds kept apart from these). Held-out R² is 0.966, against 0.786 for the privileged weights
+  applied to the fogged input.
+- **Generic reply model** (`--reply-model champion`): the reply comes from a fresh argmax champion with no game
+  memory, not a copy of the real opponent.
+
+**PARTLY ORACLE**: the forks still play out on the true state, so units and terrain under fog take part in the reply.
+About 15% of the reply's unit moves came from units we could not see (`reply_hidden_unit_moves`). On 0.5 of our turns
+per game the plan revealed new tiles, about 11 tiles each time (`plan_reveals`).
+
+| Search | K | Opponent | Plain | Search win / loss / timeout | Paired Δ | Reply matched the real one | s per game | Evaluation |
+|---|---:|---|---:|---|---|---|---:|---|
+| Fair (fog critic, generic reply) | 32 | champion | 7% | 29% / 48% / 23% | +22 ± 4.4 | 1,278 / 1,381 | ~40 | `polybots_diag_fair_reply_k32_vs_champion_20261202` |
+| Fair | 64 | champion | 7% | **32%** / 53% / 15% | **+25 ± 5.2** | 1,258 / 1,352 | ~54 | `polybots_diag_fair_reply_k64_vs_champion_20261202` |
+| Fog critic, exact reply | 32 | champion | 7% | 30% / 48% / 22% | +23 ± 4.5 | 1,365 / 1,365 | ~40 | `polybots_diag_fogcritic_exactreply_k32_vs_champion_20261202` |
+| Fair | 32 | champion:sample | 18% | 30% / 20% / 50% | +12 ± 5.6 | 167 / 1,556 | ~39 | `polybots_diag_fair_reply_k32_vs_sample_20261202` |
+| Privileged critic, generic reply | 32 | champion:sample | 18% | 33% / 16% / 51% | +15 ± 5.8 | 181 / 1,515 | ~39 | `polybots_diag_oracle_modelreply_k32_vs_sample_20261202` |
+| Fair | 32 | rush | 97% | 99% / 0% / 1% | +2 ± 2.0 | | ~21 | `polybots_diag_fair_reply_k32_vs_rush_20261202` |
+| Plain policy (K=1) | 1 | champion:sample | | 18% / 30% / 52% | | | ~1 | `polybots_diag_plain_k1_vs_sample_20261202` |
+
+"Plain" is the same checkpoint without search on the same games. For the argmax champion that is
+`polybots_diag_oumaji_s1_final_vs_champion_20261201`.
+
+Results:
+- Most of the oracle's gain survives. Fair K=32 against the argmax champion is −7 ± 5.7 points from the full oracle
+  (36%, `polybots_diag_search_oracle_reply_k32_20261201`).
+- The fog critic costs nothing measurable: with the exact reply, it scores 30% against 29%.
+- An imperfect opponent model still helps. Against the sampling champion, the generic model predicts the reply on
+  only 11% of turns, and the search still gains +12.
+- Not yet removed: forks on the true state. Fully fair worlds need a determinized state, which engine_fast cannot write. (Done the same day with a small engine patch: see the section above.)
+
+**Expert iteration, round 1** (queued on the VM after these evaluations; `cluster/cloud/fair_search_next.sh`):
+- **Search games:** fair search, K=8, 8 workers, seeds 1001+ (apart from evaluation seeds). 2,880 games against our
+  own final snapshot, rush and both champions, 93 shards (`fair/out/searchdata_r1_w*` on the VM, not committed).
+  The search won about 68% against our snapshot, 98% against rush, about 20% against the argmax champion and about
+  24% against the sampling one.
+- **Imitation:** `tools/kevinz_distill/train.py --init-from` the final checkpoint, 2 epochs, `--value-mix 0`.
+  **It learned nothing measurable.** On held-out positions, agreement with the search's move was 64.8% before
+  training and 63.4% after, and cross-entropy went from 1.197 to 1.211. The search picks a sampled turn over the argmax
+  one on most turns (88% at K=32), but a sampled turn differs from the argmax one in only some of its moves, and
+  which sample wins depends on the replayed forks, so the policy cannot predict it from its observation.
+- **PPO:** league run `polybots_az_cpu_oumaji_searchimit_s1` from the imitated policy, with the champion in 10% of
+  games and $5 capped. Since imitation changed little, this is in effect a league continuation of `oumaji_s1`. It was
+  still training when this was written; it will be recorded when it finishes.
+
+### 2026-12-01: Oumaji on polybots-engine, and an oracle turn search against the champion (diagnostics)
+
+Ran by Devin (Claude agent): training on Devin's Azure VM (CPU), evaluations on the Mac. **Diagnostics, not
+canonical**: `tools/evaluate_polybots.py --learner-tribe oumaji`, seeds 1–100 (search: 1–50) in both seats, drylands,
+20 turns, argmax. Opponents are `champion_polybots` (kevinz917's champion ported onto polybots-engine, argmax;
+its strength is theirs) and the rush bot. ± is one standard error of the paired difference.
+
+**Training.** `polybots_az_cpu_oumaji_s1`: 6.83M steps from `distill_d332k_sp:v0` (Oumaji learner,
+`CRITIC_WARMUP=200000`), W&B run `gfvm1w4r`, `outputs/experiments/polybots_az_cpu_oumaji_s1.json`.
+`polybots_az_cpu_oumaji_vs_champion_s1` (still training when this was written) continues it against the champion;
+its 2M checkpoint was evaluated to decide whether to keep it.
+
+| Checkpoint | vs champion W / L / T | vs rush win | Paired vs `oumaji_s1` final | Evaluation |
+|---|---|---:|---|---|
+| `oumaji_s1` final (6.83M) | 7.5% / 78.5% / 14% | 98.0% | | `polybots_diag_oumaji_s1_final_vs_champion_20261201` |
+| `oumaji_vs_champion_s1` 2M | 6.0% / 86.5% / 7.5% | 92.5% | champion −1.5 ± 2.2 (8 / 11), rush −5.5 ± 2.0 (3 / 14) | `polybots_diag_oumaji_vs_champion_2m_vs_champion_20261201` |
+
+Head to head, 2M (A) against the `oumaji_s1` final (B), 200 games: A wins 45.5%, B 39.5%, timeout 15%
+(`polybots_diag_oumaji_vs_champion_2m_h2h_oumaji_s1_20261201`). Training against the champion had not
+helped by 2M steps (its training-game win rate against the champion stayed at 3–5%).
+
+**Oracle turn search** (`tools/search_polybots.py`, on the `oumaji_s1` final). At each of our turns the game is forked
+K times (reset with the same seed and a replay of every move; the engine is deterministic). Fork 0 plays the argmax
+turn, the others sample it. The best candidate is played. **ORACLE**: the forks are the true game, and the score uses
+the privileged critic (full board) and the opponent's own view. With `--reply` a copy of the real opponent (the argmax
+champion, with its own copy of the game memory) plays its whole reply in each fork, so the search knows the exact reply
+(the prediction matched the real reply in 2,645 of 2,645 checked turns). These are upper bounds for a fair search,
+never arena results. K=1 reproduces the plain policy (8 of 8 games identical,
+`polybots_diag_search_oracle_k1_check_20261201`). 100 games against the champion per row, paired with the plain policy
+on the same games (7%).
+
+| Score | K | vs champion win | Paired Δ (only search won / only plain won) | Loss / timeout | s per game | Evaluation |
+|---|---:|---:|---|---|---:|---|
+| φ + V before EndTurn | 8 | 10% | +3 ± 3.6 (8 / 5) | 65% / 25% | ~3 | `polybots_diag_search_oracle_k8_20261201` |
+| φ + V before EndTurn | 32 | 23% | +16 ± 4.7 (20 / 4) | 63% / 14% | ~5 | `polybots_diag_search_oracle_k32_20261201` |
+| φ + V before EndTurn | 64 | 7% | 0 ± 3.5 (6 / 6) | 71% / 22% | ~10 | `polybots_diag_search_oracle_k64_20261201` |
+| φ + V before EndTurn | 128 | 17% | +10 ± 4.1 (14 / 4) | 66% / 17% | ~20 | `polybots_diag_search_oracle_k128_20261201` |
+| φ + V after the reply | 8 | 26% | +19 ± 4.9 (23 / 4) | 63% / 11% | ~8 | `polybots_diag_search_oracle_reply_k8_20261201` |
+| φ + V after the reply | 32 | 36% | +29 ± 5.0 (31 / 2) | 45% / 19% | ~26 | `polybots_diag_search_oracle_reply_k32_20261201` |
+| φ + V after the reply | 64 | **40%** | **+33 ± 5.3** (36 / 3) | 38% / 22% | ~41 | `polybots_diag_search_oracle_reply_k64_20261201` |
+
+Results:
+- Scored before EndTurn, more candidates stop helping after K=32 (pooled K ≥ 32: about 16%, +9 points): picking the
+  best of many by a noisy score picks the critic's errors.
+- Scored after the opponent's reply, the gain grows with K. The before-EndTurn score could not see the
+  counterattack.
+- Against rush (K=8 and K=32, before EndTurn): 99% against 97%, +2.
+- Not yet measured: how much of the gain survives without hidden information (fog-only critic, φ from our own view,
+  a mismatched opponent model, commit up to the first reveal; fully fair worlds would need kevinz917's `belief.py`
+  sampler, since engine_fast cannot write a state).
+
 ### 2026-11-30: distillation of kevinz917's champion into the 4M interface (diagnostic)
 
 Ran by Devin (Claude agent), on the Mac. **The strength comes from kevinz917's champion** (Apache-2.0, 7.7B samples

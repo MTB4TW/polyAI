@@ -408,6 +408,25 @@ an asynchronous learner.
   checkpoint, `outputs/evaluations/polybots_diag_league4m_scripted_20261123`, for fine-tunes from that one. A
   `snapshot:` opponent must have the evaluated checkpoint's interface.
 
+### Turn search on sampled worlds (no hidden information)
+
+`tools/search_polybots.py --worlds N` plays each candidate turn, and the reply model's turn, in N worlds built from our
+own view (`tools/world_sampler.py`, priors in its docstring), never in forks of the true game. The engine cannot copy
+a state, and a `Batch.load` state plays one seat only. So this needs the small engine patch in `tools/engine_patches/`
+(`Batch.export_state`/`import_state`, the engine's own JSON checkpoint), built into its own directory:
+
+```bash
+PYTHONPATH=~/engine-fast-patched .venv/bin/python tools/search_polybots.py --model-path X.cleanrl_model \
+    --learner-tribe oumaji --opponents champion_polybots --k 32 --worlds 4 --reply --reply-model champion \
+    --fog-critic fog_critic_oumaji_s1.pt --baseline outputs/evaluations/<plain eval>
+```
+
+Polytopia's fog is the unexplored tiles only, so every explored tile is copied from the view. Each world shows us
+exactly our real view (`world_view_mismatch`). It also offers our real legal moves, except moves into the clouds,
+which depend on the terrain there (`world_move_mismatch`). The search reads the real game only through `OwnView`,
+which raises on the rest (`tools/tests/test_world_search.py`). `WorldDiagnostics` checks the worlds against the true
+state for the record (`diag_*` counters in `episodes.jsonl`). Results: docs/experiments.md, 2026-12-02.
+
 ## Known limits
 
 - **11×11 only with today's networks.** Other sizes need a network of that size and a Tribes level pool of that size

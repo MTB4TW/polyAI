@@ -1,0 +1,223 @@
+{
+ "label": "polybots diagnostic (not canonical)",
+ "games": 600,
+ "positions": 8595,
+ "by_opponent": {
+  "champion_polybots:sample": {
+   "all": {
+    "n": 3410,
+    "wins": 275,
+    "auc_champion": 0.824,
+    "auc_fog": 0.852,
+    "auc_mean_rank": 0.856
+   },
+   "t0-4": {
+    "n": 1000,
+    "wins": 135,
+    "auc_champion": 0.485,
+    "auc_fog": 0.555,
+    "auc_mean_rank": 0.52
+   },
+   "t5-9": {
+    "n": 955,
+    "wins": 104,
+    "auc_champion": 0.882,
+    "auc_fog": 0.889,
+    "auc_mean_rank": 0.906
+   },
+   "t10-14": {
+    "n": 818,
+    "wins": 34,
+    "auc_champion": 0.984,
+    "auc_fog": 0.99,
+    "auc_mean_rank": 0.989
+   },
+   "t15+": {
+    "n": 637,
+    "wins": 2,
+    "auc_champion": 1.0,
+    "auc_fog": 1.0,
+    "auc_mean_rank": 1.0
+   },
+   "range": {
+    "champion": [
+     -1.012,
+     -0.904,
+     -0.571,
+     -0.116,
+     0.824
+    ],
+    "fog": [
+     -26.08,
+     -17.82,
+     -3.4,
+     62.14,
+     81.44
+    ],
+    "corr": 0.713
+   }
+  },
+  "champion_polybots": {
+   "all": {
+    "n": 2928,
+    "wins": 161,
+    "auc_champion": 0.764,
+    "auc_fog": 0.836,
+    "auc_mean_rank": 0.82
+   },
+   "t0-4": {
+    "n": 1000,
+    "wins": 90,
+    "auc_champion": 0.491,
+    "auc_fog": 0.583,
+    "auc_mean_rank": 0.543
+   },
+   "t5-9": {
+    "n": 939,
+    "wins": 53,
+    "auc_champion": 0.843,
+    "auc_fog": 0.879,
+    "auc_mean_rank": 0.874
+   },
+   "t10-14": {
+    "n": 722,
+    "wins": 15,
+    "auc_champion": 0.995,
+    "auc_fog": 0.997,
+    "auc_mean_rank": 0.998
+   },
+   "t15+": {
+    "n": 267,
+    "wins": 3,
+    "auc_champion": 0.999,
+    "auc_fog": 0.996,
+    "auc_mean_rank": 0.999
+   },
+   "range": {
+    "champion": [
+     -1.0,
+     -0.888,
+     -0.484,
+     -0.086,
+     0.795
+    ],
+    "fog": [
+     -26.5,
+     -15.84,
+     7.41,
+     65.89,
+     81.72
+    ],
+    "corr": 0.671
+   }
+  },
+  "rush": {
+   "all": {
+    "n": 2257,
+    "wins": 2125,
+    "auc_champion": 0.738,
+    "auc_fog": 0.862,
+    "auc_mean_rank": 0.82
+   },
+   "t0-4": {
+    "n": 1000,
+    "wins": 960,
+    "auc_champion": 0.542,
+    "auc_fog": 0.649,
+    "auc_mean_rank": 0.611
+   },
+   "t5-9": {
+    "n": 888,
+    "wins": 853,
+    "auc_champion": 0.875,
+    "auc_fog": 0.876,
+    "auc_mean_rank": 0.885
+   },
+   "t10-14": {
+    "n": 312,
+    "wins": 282,
+    "auc_champion": 0.964,
+    "auc_fog": 0.967,
+    "auc_mean_rank": 0.97
+   },
+   "t15+": {
+    "n": 57,
+    "wins": 30,
+    "auc_champion": 0.914,
+    "auc_fog": 0.975,
+    "auc_mean_rank": 0.948
+   },
+   "range": {
+    "champion": [
+     -0.717,
+     -0.135,
+     0.179,
+     0.59,
+     0.895
+    ],
+    "fog": [
+     -6.91,
+     65.59,
+     70.85,
+     81.74,
+     93.83
+    ],
+    "corr": 0.472
+   }
+  }
+ },
+ "all": {
+  "all": {
+   "n": 8595,
+   "wins": 2561,
+   "auc_champion": 0.852,
+   "auc_fog": 0.886,
+   "auc_mean_rank": 0.892
+  },
+  "t0-4": {
+   "n": 3000,
+   "wins": 1185,
+   "auc_champion": 0.596,
+   "auc_fog": 0.64,
+   "auc_mean_rank": 0.637
+  },
+  "t5-9": {
+   "n": 2782,
+   "wins": 1010,
+   "auc_champion": 0.923,
+   "auc_fog": 0.946,
+   "auc_mean_rank": 0.948
+  },
+  "t10-14": {
+   "n": 1852,
+   "wins": 331,
+   "auc_champion": 0.978,
+   "auc_fog": 0.991,
+   "auc_mean_rank": 0.987
+  },
+  "t15+": {
+   "n": 961,
+   "wins": 35,
+   "auc_champion": 0.977,
+   "auc_fog": 0.995,
+   "auc_mean_rank": 0.989
+  },
+  "range": {
+   "champion": [
+    -1.002,
+    -0.819,
+    -0.315,
+    0.077,
+    0.857
+   ],
+   "fog": [
+    -25.98,
+    -13.92,
+    42.95,
+    69.13,
+    91.15
+   ],
+   "corr": 0.749
+  }
+ }
+}

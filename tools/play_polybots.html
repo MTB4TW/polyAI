@@ -1,0 +1,505 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Polytopia vs Agent</title>
+<style>
+  :root {
+    --bg: #f5f4f0; --card: #ffffff; --text: #1d1f24; --muted: #6b6f78; --border: #dedcd4;
+    --you: #2563eb; --you-soft: #dbe6fd; --bot: #dc2626; --bot-soft: #fde0e0; --neutral: #6b7280;
+    --win: #15803d; --loss: #b91c1c; --timeout: #a16207; --sel: #f59e0b; --target: #10b981;
+    --fog: #2b2e35; --field: #c9d98a; --forest: #6f9a52; --mountain: #9c9488; --water: #7fb6d9; --ocean: #3f7fb0;
+    --ice: #e4eef2; --wetland: #9fb889; --mangrove: #5c8a64;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #15171c; --card: #1e2128; --text: #e7e8ec; --muted: #9aa0ab; --border: #30343d;
+      --you: #60a5fa; --you-soft: #1e3352; --bot: #f87171; --bot-soft: #4a2020; --neutral: #9ca3af;
+      --win: #4ade80; --loss: #f87171; --timeout: #facc15; --sel: #fbbf24; --target: #34d399;
+      --fog: #0b0c0f; --field: #7d8a4c; --forest: #3f6131; --mountain: #6c665d; --water: #3e6f8f; --ocean: #24496a;
+      --ice: #a9b9c0; --wetland: #5e7650; --mangrove: #35553b;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #15171c; --card: #1e2128; --text: #e7e8ec; --muted: #9aa0ab; --border: #30343d;
+    --you: #60a5fa; --you-soft: #1e3352; --bot: #f87171; --bot-soft: #4a2020; --neutral: #9ca3af;
+    --win: #4ade80; --loss: #f87171; --timeout: #facc15; --sel: #fbbf24; --target: #34d399;
+    --fog: #0b0c0f; --field: #7d8a4c; --forest: #3f6131; --mountain: #6c665d; --water: #3e6f8f; --ocean: #24496a;
+    --ice: #a9b9c0; --wetland: #5e7650; --mangrove: #35553b;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  header { max-width: 1280px; margin: 0 auto; padding: 14px 16px 6px; display: flex; flex-wrap: wrap;
+           gap: 6px 16px; align-items: baseline; }
+  h1 { font-size: 20px; margin: 0; }
+  .sub { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+  .topbar { max-width: 1280px; margin: 0 auto; padding: 0 16px 8px; display: flex; flex-wrap: wrap; gap: 6px 18px;
+            font-variant-numeric: tabular-nums; align-items: center; }
+  .topbar .pill { background: var(--card); border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px; }
+  .topbar .k { color: var(--muted); font-size: 12px; margin-right: 4px; }
+  main { max-width: 1280px; margin: 0 auto; padding: 0 16px 32px; display: grid;
+         grid-template-columns: minmax(0, 660px) minmax(0, 1fr); gap: 16px; }
+  @media (max-width: 980px) { main { grid-template-columns: minmax(0, 1fr); } }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px; min-width: 0; }
+  .side { display: grid; gap: 12px; align-content: start; min-width: 0; }
+  h2 { font-size: 12px; margin: 0 0 6px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+  button { background: transparent; color: var(--text); border: 1px solid var(--border); border-radius: 6px;
+           padding: 5px 9px; font: inherit; cursor: pointer; text-align: left; }
+  button:hover:not(:disabled) { border-color: var(--muted); }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: var(--you); border-color: var(--you); color: #fff; font-weight: 600; }
+  select, input { font: inherit; color: var(--text); background: var(--card); border: 1px solid var(--border);
+                  border-radius: 6px; padding: 5px 6px; max-width: 100%; }
+  .newgrid { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 10px; align-items: center; }
+  .newgrid label { color: var(--muted); font-size: 13px; }
+  .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .status { font-weight: 700; font-size: 15px; margin-bottom: 8px; }
+  .status.wait { color: var(--muted); }
+  .err { color: var(--loss); min-height: 1.2em; font-size: 13px; margin-top: 4px; }
+  /* board */
+  .board { display: grid; gap: 2px; width: 100%; aspect-ratio: 1 / 1; user-select: none; }
+  .tile { position: relative; border-radius: 4px; overflow: hidden; cursor: pointer; min-width: 0; min-height: 0;
+          font-size: clamp(8px, 1.9vw, 13px); line-height: 1; }
+  .tile.fog { background: var(--fog); cursor: default; }
+  .tile .own { position: absolute; inset: 0; border: 3px solid transparent; border-radius: 4px; pointer-events: none; }
+  .tile .coord { position: absolute; left: 2px; top: 2px; font-size: .7em; opacity: .55; color: #000; }
+  .tile .res { position: absolute; right: 2px; bottom: 2px; font-size: .75em; color: #1d1f24; background: rgba(255,255,255,.65);
+               border-radius: 3px; padding: 0 2px; }
+  .tile .imp { position: absolute; left: 2px; bottom: 2px; font-size: .75em; color: #1d1f24; background: rgba(255,255,255,.65);
+               border-radius: 3px; padding: 0 2px; }
+  .tile .road { position: absolute; left: 0; right: 0; top: 47%; height: 6%; background: rgba(120,80,40,.55); }
+  .tile .city { position: absolute; left: 16%; top: 5%; width: 68%; height: 34%; border-radius: 4px 4px 2px 2px; color: #fff;
+                display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: .85em;
+                border: 2px solid rgba(255,255,255,.85); box-shadow: 0 1px 2px rgba(0,0,0,.4); }
+  .tile .city.wall { outline: 2px solid #111; }
+  .tile .cap { position: absolute; right: 2px; top: 2px; font-size: .7em; font-weight: 700; color: #1d1f24;
+               background: rgba(255,255,255,.75); border-radius: 3px; padding: 0 2px; }
+  .tile .cap.full { background: #b3261e; color: #fff; }
+  .tile .finders { position: absolute; left: 2px; bottom: 14px; display: flex; gap: 1px; }
+  .tile .finders i { width: 7px; height: 7px; border-radius: 50%; border: 1px solid #fff; display: block; }
+  .tile .village { position: absolute; left: 30%; top: 22%; width: 40%; height: 34%; border-radius: 50% 50% 4px 4px;
+                   background: #b08b5a; border: 1px solid #5b4428; }
+  .tile .unit { position: absolute; left: 50%; top: 66%; transform: translate(-50%, -50%); min-width: 62%;
+                padding: 2px 3px; border-radius: 5px; color: #fff; font-weight: 700; text-align: center;
+                box-shadow: 0 1px 2px rgba(0,0,0,.4); }
+  .tile .unit.done { opacity: .6; }
+  .tile .unit .hp { display: block; font-size: .72em; font-weight: 600; }
+  .tile .unit.vet::after { content: "\2605"; position: absolute; right: -4px; top: -6px; color: gold; font-size: .9em; }
+  @media (max-width: 600px) {  /* small tiles: letter only (HP shows in "Selected tile"), city box and unit apart */
+    .tile .unit .hp, .tile .coord { display: none; }
+    .tile .unit { top: 74%; min-width: 48%; padding: 1px 2px; }
+    .tile .city { height: 40%; border-width: 1px; }
+  }
+  .tile.sel { box-shadow: inset 0 0 0 3px var(--sel); }
+  .tile.tgt::after { content: ""; position: absolute; inset: 0; background: color-mix(in srgb, var(--target) 38%, transparent);
+                     box-shadow: inset 0 0 0 2px var(--target); pointer-events: none; }
+  .tile.src::before { content: ""; position: absolute; right: 2px; top: 2px; width: 6px; height: 6px; border-radius: 50%;
+                      background: var(--sel); z-index: 2; }
+  .legend { color: var(--muted); font-size: 12px; margin-top: 8px; display: flex; flex-wrap: wrap; gap: 2px 14px; }
+  .you { color: var(--you); } .bot { color: var(--bot); }
+  /* moves */
+  .moves { max-height: 460px; overflow-y: auto; display: grid; gap: 8px; }
+  .group h3 { font-size: 12px; margin: 0 0 4px; color: var(--muted); font-weight: 600; }
+  .group .list { display: flex; flex-wrap: wrap; gap: 4px; }
+  .group button { font-size: 13px; padding: 3px 7px; }
+  #selinfo { font-size: 13px; margin-bottom: 6px; }
+  #selmoves { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 6px; }
+  .log { max-height: 260px; overflow-y: auto; font-size: 13px; }
+  .log div { padding: 1px 0 1px 8px; border-left: 3px solid var(--bot); margin-bottom: 2px; }
+  .log .t { color: var(--muted); font-weight: 600; border: 0; padding-left: 0; margin-top: 6px; }
+  .over { font-size: 18px; font-weight: 700; }
+  .over.win { color: var(--win); } .over.loss { color: var(--loss); } .over.timeout, .over.stopped { color: var(--timeout); }
+  .banner { display: none; border-left: 4px solid var(--timeout); }
+  .banner.show { display: block; }
+  .techs { font-size: 12px; color: var(--muted); }
+  .players { display: grid; grid-template-columns: auto auto auto; gap: 2px 12px; font-size: 13px; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Polytopia vs the agent</h1>
+  <span class="sub" id="meta">connecting…</span>
+</header>
+<div class="topbar" id="topbar"></div>
+<main>
+  <section class="card">
+    <div class="status wait" id="status">Start a game.</div>
+    <div class="board" id="board" aria-label="Game board"></div>
+    <div class="legend">
+      <span><b class="you">■</b> you</span><span><b class="bot">■</b> agent</span>
+      <span>City box: level (★ = capital, outline = wall) · unit badge: letter + HP (★ veteran, faded = has moved/attacked) · n/m on your cities = units supported / cap (level + 1; red = full, no training) · dots on a lighthouse = who found it, in order</span>
+      <span>W warrior · R rider · D defender · A archer · S swordsman · C catapult · K knight · M mind bender · G giant · Ck cloak · Dg dagger</span>
+      <span>Dark tiles: not explored. Click one of your units or cities, then a green tile.</span>
+    </div>
+    <div class="card banner" id="banner" style="margin-top:10px">
+      <div class="over" id="overtext"></div>
+      <div class="sub" id="overdet"></div>
+      <div class="row" style="margin-top:6px"><label><input type="checkbox" id="reveal"> Show the full board (reveal)</label></div>
+      <div class="row" style="margin-top:6px;gap:6px;flex-wrap:wrap;align-items:center">
+        <button id="rpopen">Watch replay</button>
+        <span id="rpctl" style="display:none;gap:6px;align-items:center;flex-wrap:wrap">
+          <button id="rpfirst" title="first">⏮</button><button id="rpprev" title="previous move">◀</button>
+          <button id="rpplay" title="play / pause">▶ Play</button><button id="rpnext" title="next move">▶</button>
+          <button id="rplast" title="last">⏭</button><button id="rpprevturn" title="previous turn">« turn</button><button id="rpnextturn" title="next turn">turn »</button>
+          <input id="rpslider" type="range" min="0" value="0" style="width:180px">
+          <button id="rpclose">Close replay</button>
+        </span>
+      </div>
+      <div class="sub" id="rplabel" style="margin-top:4px"></div>
+    </div>
+  </section>
+  <div class="side">
+    <section class="card">
+      <h2>Selected tile</h2>
+      <div id="selinfo" class="sub">Nothing selected.</div>
+      <div id="selmoves"></div>
+      <div class="row"><button class="primary" id="endturn" disabled>End turn</button></div>
+      <div class="err" id="err"></div>
+    </section>
+    <section class="card">
+      <h2>Your legal moves</h2>
+      <div class="moves" id="moves"><span class="sub">No game.</span></div>
+    </section>
+    <section class="card">
+      <h2>Agent's turns (what you could see)</h2>
+      <div class="log" id="agentlog"><span class="sub">Nothing yet.</span></div>
+    </section>
+    <section class="card">
+      <h2>New game</h2>
+      <div class="newgrid">
+        <label for="seat">Your seat</label>
+        <select id="seat"><option value="1">1 (you move first)</option><option value="2">2 (agent moves first)</option></select>
+        <label for="htribe">Your tribe</label><select id="htribe"></select>
+        <label for="atribe">Agent tribe</label><select id="atribe"></select>
+        <label for="seed">Map seed</label>
+        <input id="seed" type="number" min="1" placeholder="random 40000-49999">
+        <label for="policy">Agent policy</label>
+        <select id="policy"><option value="argmax">argmax (as evaluated)</option><option value="sample">sample</option><option value="f3">f3 search (slow: ~5-15 s per agent turn)</option></select>
+      </div>
+      <div class="row" style="margin-top:8px"><button class="primary" id="newgame">Start game</button></div>
+      <div class="sub" id="seednote" style="margin-top:6px"></div>
+    </section>
+    <section class="card">
+      <h2>Players and techs</h2>
+      <div class="players" id="players"></div>
+      <div class="techs" id="techs" style="margin-top:6px"></div>
+    </section>
+  </div>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let S = null, selected = null, busy = false;
+let RP = null, rpIdx = 0, rpTimer = null;  // the after-game replay
+const TERRAIN_VAR = {Field: "--field", Forest: "--forest", Mountain: "--mountain", Water: "--water", Ocean: "--ocean",
+                     Ice: "--ice", Wetland: "--wetland", Mangrove: "--mangrove"};
+const RES_ICON = {"Wild animal": "🦌", Crop: "🌾", Fish: "🐟", Whale: "🐋", Metal: "⛏", Fruit: "🍒"};
+const KIND_ORDER = ["EndTurn", "Attack", "Capture", "Move", "Train", "Research", "Build", "CityReward"];
+
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c])); }
+function ownerColor(seat) {
+  if (!S || !seat) return "var(--neutral)";
+  return seat === S.human_seat ? "var(--you)" : "var(--bot)";
+}
+function key(p) { return p ? p[0] + "," + p[1] : ""; }
+
+async function api(path, body) {
+  const opt = body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)};
+  const r = await fetch(path, opt);
+  const j = await r.json().catch(() => ({error: "bad response"}));
+  if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+  return j;
+}
+
+async function act(fn, keep) {
+  if (busy) return;
+  busy = true; $("err").textContent = "";
+  setStatus("Agent is thinking…", true);
+  let error = "";
+  try {
+    S = await fn(); selected = null;
+    // keep the same unit selected after its move (move then attack/capture) when it still has moves
+    if (keep && S.phase === "your_turn" && movesByTile().bySrc[keep]) selected = keep;
+  }
+  catch (e) { error = e.message; try { S = await api("/api/state"); } catch (_) {} }
+  busy = false;
+  render();
+  $("err").textContent = error;
+}
+function playMove(m) {
+  const keep = m.kind === "Move" ? key(m.target) : key(m.source);
+  act(() => api("/api/move", {index: m.index, version: S.version}), keep);
+}
+
+function setStatus(text, wait) { const el = $("status"); el.textContent = text; el.className = "status" + (wait ? " wait" : ""); }
+
+function fillTribes() {
+  const opts = S.tribes.map(t => `<option value="${t.id}">${esc(t.name)}${t.trained ? " (trained vs)" : ""}</option>`).join("");
+  if (!$("htribe").options.length) {
+    $("htribe").innerHTML = opts; $("atribe").innerHTML = opts;
+    $("htribe").value = "7"; $("atribe").value = "10";
+  }
+  const f = S.forbidden_seed_ranges.map(r => r[0] + "-" + r[1]).join(", ");
+  $("seednote").textContent = `Blank seed = random in ${S.default_seed_range[0]}-${S.default_seed_range[1]}. Held-out seeds refused: ${f}. The agent was trained as Oumaji vs Imperius / Xin-xi / Oumaji.`;
+}
+
+function movesByTile() {
+  const bySrc = {}, byTgtNoSrc = {};
+  for (const m of (S.legal_moves || [])) {
+    if (m.source) (bySrc[key(m.source)] ||= []).push(m);
+    else if (m.target) (byTgtNoSrc[key(m.target)] ||= []).push(m);
+  }
+  return {bySrc, byTgtNoSrc};
+}
+
+function renderBoard() {
+  const b = $("board");
+  const n = S.size || 11;
+  b.style.gridTemplateColumns = `repeat(${n}, minmax(0, 1fr))`;
+  const revealOn = S.game_over && S.reveal && $("reveal").checked;
+  const tiles = RP ? RP.frames[rpIdx].tiles : (revealOn ? S.reveal.tiles : (S.tiles || []));
+  const {bySrc, byTgtNoSrc} = S.tiles ? movesByTile() : {bySrc: {}, byTgtNoSrc: {}};
+  const targets = new Set();
+  if (selected) for (const m of (bySrc[selected] || [])) if (m.target) targets.add(key(m.target));
+  let html = "";
+  for (let i = 0; i < n * n; i++) {
+    const t = tiles[i] || {x: i % n, y: Math.floor(i / n), explored: false};
+    const k = t.x + "," + t.y;
+    const cls = ["tile"];
+    if (!t.explored) cls.push("fog");
+    if (selected === k) cls.push("sel");
+    if (targets.has(k)) cls.push("tgt");
+    if (bySrc[k] || byTgtNoSrc[k]) cls.push("src");
+    let inner = "";
+    let style = "";
+    if (t.explored) {
+      style = `background: var(${TERRAIN_VAR[t.terrain] || "--field"});`;
+      if (t.owner) inner += `<div class="own" style="border-color: color-mix(in srgb, ${ownerColor(t.owner)} 55%, transparent)"></div>`;
+      if (t.road) inner += `<div class="road"></div>`;
+      if (t.city) {
+        const c = t.city;
+        inner += `<div class="city${c.wall ? " wall" : ""}" style="background:${ownerColor(c.owner)}">${c.capital ? "★" : ""}${c.level}</div>`;
+        if (c.cap) inner += `<span class="cap${c.units >= c.cap ? " full" : ""}" title="units supported / cap (level + 1)">${c.units}/${c.cap}</span>`;
+      } else if (t.village) inner += `<div class="village"></div>`;
+      if (t.resource) inner += `<span class="res" title="${esc(t.resource)}">${RES_ICON[t.resource] || esc(t.resource[0])}</span>`;
+      if (t.improvement) inner += `<span class="imp" title="${esc(t.improvement)}">${esc(t.improvement.slice(0, 2))}</span>`;
+      if (t.found_by && t.found_by.length) inner += `<span class="finders" title="found by: ${esc(finderNames(t.found_by))}">${t.found_by.map(s => `<i style="background:${ownerColor(s)}"></i>`).join("")}</span>`;
+      if (t.unit) {
+        const u = t.unit;
+        const done = (u.moved || u.attacked) && u.owner === S.human_seat;
+        inner += `<div class="unit${u.veteran ? " vet" : ""}${done ? " done" : ""}" style="background:${ownerColor(u.owner)}" title="${esc(u.kind)}">${esc(u.letter)}<span class="hp">${u.hp}/${u.max_hp}</span></div>`;
+      }
+    }
+    inner += `<span class="coord">${t.x},${t.y}</span>`;
+    html += `<div class="${cls.join(" ")}" data-k="${k}" style="${style}">${inner}</div>`;
+  }
+  b.innerHTML = html;
+}
+
+function tileAt(k) {
+  const [x, y] = k.split(",").map(Number);
+  return (S.tiles || [])[y * S.size + x];
+}
+
+function finderNames(seats) {
+  return seats.map(s => s === S.human_seat ? "you" : "the agent").join(", then ");
+}
+
+function describeTile(t) {
+  if (!t) return "";
+  if (!t.explored) return `(${t.x},${t.y}) not explored`;
+  const parts = [`(${t.x},${t.y}) ${t.terrain}`];
+  if (t.resource) parts.push(t.resource);
+  if (t.improvement) parts.push(t.improvement + (t.improvement_level ? " L" + t.improvement_level : "")
+    + (t.found_by ? (t.found_by.length ? ", found by " + finderNames(t.found_by) : ", not found yet") : ""));
+  if (t.village) parts.push("village");
+  if (t.city) {
+    const c = t.city, who = c.owner === S.human_seat ? "your" : "agent's";
+    const known = (label, v) => (v === null || v === undefined || v < 0) ? "" : `, ${label} ${v}`;
+    parts.push(`${who} ${c.capital ? "capital" : "city"} level ${c.level}${known("population", c.population)}${known("progress", c.progress)}${c.wall ? ", wall" : ""}${c.parks ? ", parks " + c.parks : ""}${c.cap ? `, units ${c.units}/${c.cap}${c.units >= c.cap ? " (full: no training)" : ""}` : ""}`);
+  }
+  if (t.unit) {
+    const u = t.unit, who = u.owner === S.human_seat ? "your" : "agent's";
+    parts.push(`${who} ${u.kind} HP ${u.hp}/${u.max_hp}${u.veteran ? " veteran" : ""}${u.kills ? ", kills " + u.kills : ""}${u.moved ? ", moved" : ""}${u.attacked ? ", attacked" : ""}${u.home ? `, home city (${u.home[0]},${u.home[1]})` : ""}`);
+  }
+  return parts.join(" · ");
+}
+
+function renderSelection() {
+  const info = $("selinfo"), box = $("selmoves");
+  box.innerHTML = "";
+  if (!selected || !S.tiles) { info.textContent = "Nothing selected."; return; }
+  info.textContent = describeTile(tileAt(selected));
+  const {bySrc, byTgtNoSrc} = movesByTile();
+  const list = [...(bySrc[selected] || []), ...(byTgtNoSrc[selected] || [])];
+  for (const m of list) box.appendChild(moveButton(m));
+}
+
+function moveButton(m) {
+  const el = document.createElement("button");
+  el.textContent = m.label;
+  el.disabled = busy || S.phase !== "your_turn";
+  el.onclick = () => {
+    if (m.kind === "Resign" && !confirm("Resign this game?")) return;
+    playMove(m);
+  };
+  return el;
+}
+
+function renderMoves() {
+  const box = $("moves");
+  box.innerHTML = "";
+  if (S.phase !== "your_turn") { box.innerHTML = `<span class="sub">${S.game_over ? "Game over." : S.phase === "none" ? "No game." : "Waiting for the agent."}</span>`; return; }
+  const groups = {};
+  for (const m of S.legal_moves) (groups[m.kind] ||= []).push(m);
+  const kinds = Object.keys(groups).sort((a, b) => {
+    const ia = KIND_ORDER.indexOf(a), ib = KIND_ORDER.indexOf(b);
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
+  });
+  for (const k of kinds) {
+    const g = document.createElement("div"); g.className = "group";
+    g.innerHTML = `<h3>${esc(k)} (${groups[k].length})</h3>`;
+    const l = document.createElement("div"); l.className = "list";
+    for (const m of groups[k]) l.appendChild(moveButton(m));
+    g.appendChild(l); box.appendChild(g);
+  }
+}
+
+function renderLog() {
+  const box = $("agentlog");
+  const h = S.agent_history || [];
+  if (!h.length) { box.innerHTML = `<span class="sub">Nothing yet.</span>`; return; }
+  let html = "";
+  for (const turn of h.slice().reverse()) {
+    html += `<div class="t">Agent turn ${turn.turn}</div>`;
+    for (const line of turn.lines) html += `<div>${esc(line)}</div>`;
+  }
+  box.innerHTML = html;
+}
+
+function renderTop() {
+  const tb = $("topbar");
+  if (!S || S.phase === "none") { tb.innerHTML = ""; return; }
+  const turnNo = Math.min(S.turns_ended.human + (S.game_over ? 0 : 1), S.max_turns);
+  const me = (S.players || []).find(p => p.seat === S.human_seat);
+  const them = (S.players || []).find(p => p.seat === S.agent_seat);
+  tb.innerHTML = [
+    `<span class="pill"><span class="k">Your turn</span>${turnNo}/${S.max_turns}</span>`,
+    `<span class="pill"><span class="k">Stars</span>${S.scalars.stars}★</span>`,
+    `<span class="pill"><span class="k">Score</span><span class="you">${me ? me.score : "?"}</span> vs <span class="bot">${them ? them.score : "not met"}</span></span>`,
+    `<span class="pill"><span class="k">Kills</span><span class="you">${S.kills.human}</span> / <span class="bot">${S.kills.agent}</span></span>`,
+    `<span class="pill"><span class="k">Seed</span>${S.seed}</span>`,
+    `<span class="pill"><span class="k">You</span><span class="you">${esc(S.human_tribe.name)}</span> seat ${S.human_seat} · <span class="k">Agent</span><span class="bot">${esc(S.agent_tribe.name)}</span> (${esc(S.policy)})</span>`,
+  ].join("");
+  const rows = (S.players || []).map(p => `<span class="${p.seat === S.human_seat ? "you" : "bot"}">${p.seat === S.human_seat ? "You" : "Agent"}</span><span>${esc(p.tribe_name)}</span><span>score ${p.score}</span>`);
+  $("players").innerHTML = rows.join("") || `<span class="sub">-</span>`;
+  let techs = "Your techs: " + (S.techs || []).join(", ");
+  if (S.game_over && S.reveal) techs += "<br>Agent's techs (revealed): " + S.reveal.agent_techs.join(", ");
+  $("techs").innerHTML = techs;
+}
+
+function renderBanner() {
+  const b = $("banner");
+  if (!S.game_over) { b.className = "card banner"; if (RP) { rpStop(); RP = null; $("rpctl").style.display = "none"; $("rpopen").style.display = ""; $("rplabel").textContent = ""; } return; }
+  b.className = "card banner show";
+  const text = {win: "You won!", loss: "The agent won.", timeout: `Turn limit reached (${S.max_turns} turns each): timeout.`, stopped: "The game was stopped."}[S.outcome] || S.outcome;
+  $("overtext").textContent = text; $("overtext").className = "over " + S.outcome;
+  $("overdet").textContent = (S.stop_reason ? S.stop_reason + " · " : "") + (S.record_file ? "Saved: " + S.record_file : "");
+}
+
+function renderControls() {
+  if (!S) return;
+  const yours = S.phase === "your_turn" && !busy;
+  const end = (S.legal_moves || []).find(m => m.kind === "EndTurn");
+  $("endturn").disabled = !(yours && end);
+  $("newgame").disabled = busy;
+}
+
+function render() {
+  if (!S) return;
+  fillTribes();
+  $("meta").textContent = `Checkpoint ${S.checkpoint.name} · sha256 ${S.checkpoint.sha_short} · ${S.map} ${S.size}x${S.size}, might, ${S.max_turns} turns each`;
+  if (S.phase === "none") setStatus("Start a game (New game, below).", true);
+  else if (S.game_over) setStatus("Game over.", true);
+  else if (S.phase === "your_turn") setStatus(`Your turn (${S.legal_moves.length} legal moves).`, false);
+  else setStatus("Agent's turn…", true);
+  renderTop(); renderBoard(); renderSelection(); renderMoves(); renderLog(); renderBanner(); renderControls();
+}
+
+$("board").addEventListener("click", (ev) => {
+  const el = ev.target.closest(".tile");
+  if (!el || !S || !S.tiles) return;
+  const k = el.dataset.k;
+  if (selected && selected !== k && S.phase === "your_turn" && !busy) {
+    const {bySrc} = movesByTile();
+    const ms = (bySrc[selected] || []).filter(m => key(m.target) === k);
+    if (ms.length === 1) { playMove(ms[0]); return; }
+    if (ms.length > 1) {  // several moves to this tile: let the player choose
+      $("selmoves").innerHTML = ""; $("selinfo").textContent = "Choose: " + describeTile(tileAt(k));
+      for (const m of ms) $("selmoves").appendChild(moveButton(m));
+      return;
+    }
+  }
+  selected = selected === k ? null : k;
+  renderBoard(); renderSelection();
+});
+$("endturn").onclick = () => act(() => api("/api/end_turn", {version: S.version}));
+$("newgame").onclick = () => {
+  const seed = $("seed").value.trim();
+  const body = {seat: Number($("seat").value), human_tribe: Number($("htribe").value),
+                agent_tribe: Number($("atribe").value), policy: $("policy").value};
+  if (seed) body.seed = Number(seed);
+  if (S && S.phase !== "none" && !S.game_over && !confirm("Abandon the current game?")) return;
+  act(() => api("/api/new", body));
+};
+$("reveal").onchange = () => renderBoard();
+function rpShow() {
+  if (!RP) return;
+  const f = RP.frames[rpIdx];
+  $("rpslider").value = rpIdx;
+  const who = f.who === "human" ? "You" : (f.who === "agent" ? "Agent" : "");
+  $("rplabel").textContent = `Replay ${rpIdx}/${RP.frames.length - 1} · turns played: you ${f.turn.human}, agent ${f.turn.agent}` +
+    (f.label ? ` · ${who ? who + ": " : ""}${f.label}` : "");
+  selected = null; renderBoard();
+}
+function rpStop() { if (rpTimer) { clearInterval(rpTimer); rpTimer = null; } $("rpplay").textContent = "▶ Play"; }
+function rpGo(i) { if (!RP) return; rpIdx = Math.max(0, Math.min(RP.frames.length - 1, i)); rpShow(); }
+function rpTurnJump(dir) {
+  if (!RP) return;
+  const tot = (f) => f.turn.human + f.turn.agent, cur = tot(RP.frames[rpIdx]);
+  let i = rpIdx;
+  if (dir > 0) { while (i < RP.frames.length - 1 && tot(RP.frames[i]) === cur) i++; }
+  else { while (i > 0 && tot(RP.frames[i]) >= cur) i--; const t = tot(RP.frames[i]); while (i > 0 && tot(RP.frames[i - 1]) === t) i--; }
+  rpGo(i);
+}
+$("rpopen").onclick = async () => {
+  try {
+    RP = await api("/api/replay"); rpIdx = 0;
+    $("rpslider").max = RP.frames.length - 1;
+    $("rpctl").style.display = "inline-flex"; $("rpopen").style.display = "none"; rpShow();
+  } catch (e) { $("rplabel").textContent = "Replay unavailable: " + e.message; }
+};
+$("rpclose").onclick = () => { rpStop(); RP = null; $("rpctl").style.display = "none"; $("rpopen").style.display = ""; $("rplabel").textContent = ""; renderBoard(); };
+$("rpfirst").onclick = () => { rpStop(); rpGo(0); };
+$("rplast").onclick = () => { rpStop(); rpGo(1e9); };
+$("rpprev").onclick = () => { rpStop(); rpGo(rpIdx - 1); };
+$("rpnext").onclick = () => { rpStop(); rpGo(rpIdx + 1); };
+$("rpprevturn").onclick = () => { rpStop(); rpTurnJump(-1); };
+$("rpnextturn").onclick = () => { rpStop(); rpTurnJump(1); };
+$("rpslider").oninput = () => { rpStop(); rpGo(Number($("rpslider").value)); };
+$("rpplay").onclick = () => {
+  if (rpTimer) return rpStop();
+  if (rpIdx >= RP.frames.length - 1) rpIdx = 0;
+  $("rpplay").textContent = "⏸ Pause";
+  rpTimer = setInterval(() => { if (rpIdx >= RP.frames.length - 1) return rpStop(); rpGo(rpIdx + 1); }, 350);
+};
+
+(async () => {
+  try { S = await api("/api/state"); render(); }
+  catch (e) { $("meta").textContent = "Cannot reach the server: " + e.message; }
+})();
+</script>
+</body>
+</html>

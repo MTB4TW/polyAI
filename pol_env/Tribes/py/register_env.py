@@ -58,6 +58,9 @@ from .environment_contract import (
     UNIT_STATUS_ACTION_FEATURES,
     UNIT_STATUS_DAMAGE_SCALE,
     UNIT_STATUS_FEATURE_VERSION_SUFFIX,
+    POLYBOTS_EXTRA_FEATURE_VERSION_SUFFIX,
+    resolve_polybots_extra,
+    versioned_for_polybots_extra,
     PRIVILEGED_OBS_INFO_KEY,
     resolve_privileged_obs,
 )
@@ -477,6 +480,10 @@ class TribesGymWrapper(gym.Env):
         # engine's attack outcome as extra legal-action features. A version suffix keeps old checkpoints out.
         self.UNIT_STATUS = resolve_unit_status()
         self.PHASE1_ENVIRONMENT_VERSION = versioned_for_unit_status(self.PHASE1_ENVIRONMENT_VERSION, self.UNIT_STATUS)
+        # Extra polybots inputs (POLYVISION_POLYBOTS_EXTRA=1, polybots engine only, CHANGELOG 117): planes, scalars
+        # and legal-action features from pol_env/Tribes/py/polybots_extra, given in the obs dict by polybots_env.
+        self.POLYBOTS_EXTRA = resolve_polybots_extra()
+        self.PHASE1_ENVIRONMENT_VERSION = versioned_for_polybots_extra(self.PHASE1_ENVIRONMENT_VERSION, self.POLYBOTS_EXTRA)
         # Optional wrapper rules (POLYVISION_COMBAT_RULES_OFF, combat only; environment_contract.COMBAT_OPTIONAL_RULES).
         # Optional extra action families (POLYVISION_COMBAT_EXTRA_ACTIONS, combat only): appended catalog blocks.
         self.EXTRA_ACTIONS = resolve_combat_extra_actions()
@@ -489,6 +496,15 @@ class TribesGymWrapper(gym.Env):
             self.LEGAL_ACTION_FEATURE_NAMES = tuple(type(self).LEGAL_ACTION_FEATURE_NAMES) + tuple(UNIT_STATUS_ACTION_FEATURES)
             self.ACTION_FEATURE_DIM = len(self.LEGAL_ACTION_FEATURE_NAMES)
             self.LEGAL_ACTION_FEATURE_VERSION = type(self).LEGAL_ACTION_FEATURE_VERSION + UNIT_STATUS_FEATURE_VERSION_SUFFIX
+        if self.POLYBOTS_EXTRA:
+            from pol_env.Tribes.py import polybots_extra as _pbx
+
+            self.LEGAL_ACTION_FEATURE_NAMES = tuple(self.LEGAL_ACTION_FEATURE_NAMES) + tuple(
+                f"pbx.{n}" for n in _pbx.legal_names())
+            self.ACTION_FEATURE_DIM = len(self.LEGAL_ACTION_FEATURE_NAMES)
+            self.LEGAL_ACTION_FEATURE_VERSION = str(getattr(self, "LEGAL_ACTION_FEATURE_VERSION",
+                                                            type(self).LEGAL_ACTION_FEATURE_VERSION)) \
+                + POLYBOTS_EXTRA_FEATURE_VERSION_SUFFIX
         self.PHASE1_ENVIRONMENT_VERSION = versioned_for_rules(self.PHASE1_ENVIRONMENT_VERSION, self.RULES_VERSION)
         self._has_diplomacy = rules_have_diplomacy(self.RULES_VERSION)
         if self._is_combat_mode and self._has_diplomacy:
@@ -2856,6 +2872,32 @@ class TribesGymWrapper(gym.Env):
         if getattr(self, "UNIT_STATUS", False):
             features = self._append_attack_outcome_features(
                 features, legal_global_ids_padded, legal_action_valid_mask, legal_id_to_raw_index, legal_actions)
+        if getattr(self, "POLYBOTS_EXTRA", False):
+            features = self._append_polybots_extra_features(
+                features, legal_global_ids_padded, legal_action_valid_mask, legal_id_to_raw_index, legal_actions, obs)
+        return features
+
+    def _append_polybots_extra_features(self, features, legal_global_ids_padded, legal_action_valid_mask,
+                                        legal_id_to_raw_index, legal_actions, obs):
+        """Fill the extra polybots legal-action columns (after the unit-status ones) from the rows polybots_env put
+        in the obs dict (polybots_extra.attach, one row per legal action); zeros where it gave none."""
+        from pol_env.Tribes.py.polybots_extra import PBX_OBS_KEY
+
+        n_extra = len(self.LEGAL_ACTION_FEATURE_NAMES) - len(type(self).LEGAL_ACTION_FEATURE_NAMES) \
+            - (len(UNIT_STATUS_ACTION_FEATURES) if getattr(self, "UNIT_STATUS", False) else 0)
+        base = int(features.shape[1]) - n_extra
+        block = obs.get(PBX_OBS_KEY) if isinstance(obs, dict) else None
+        rows = None if block is None else np.asarray(block["legal"], dtype=np.float32)
+        if rows is None or n_extra <= 0 or legal_global_ids_padded is None or legal_action_valid_mask is None:
+            return features
+        if rows.shape[1] != n_extra or rows.shape[0] != len(legal_actions):
+            raise ObservationContractError(f"polybots extra legal rows {rows.shape} != ({len(legal_actions)}, {n_extra})")
+        ids = np.asarray(legal_global_ids_padded, dtype=np.int64).reshape(-1)
+        valid = np.asarray(legal_action_valid_mask, dtype=bool).reshape(-1)
+        for slot in np.flatnonzero(valid[: features.shape[0]]):
+            raw = legal_id_to_raw_index.get(int(ids[slot]))
+            if raw is not None and 0 <= int(raw) < rows.shape[0]:
+                features[slot, base:] = rows[int(raw)]
         return features
 
     def _build_legal_action_features_padded_base(self, legal_global_ids_padded, legal_action_valid_mask, legal_id_to_raw_index, legal_actions, obs):
@@ -6375,7 +6417,7 @@ class TribesGymWrapper(gym.Env):
         else:
             width, height = 0, 0
         layout = observation_layout(width, height, getattr(self, "RULES_VERSION", None), getattr(self, "FOG_MEMORY", None),
-                                    getattr(self, "UNIT_STATUS", None))
+                                    getattr(self, "UNIT_STATUS", None), bool(getattr(self, "POLYBOTS_EXTRA", False)))
 
         # 1. Terrain Channel (1 channel: width x height)
         terrain_raw = np.asarray(board.get("terrain", []), dtype=np.int16)
@@ -6533,6 +6575,12 @@ class TribesGymWrapper(gym.Env):
         if layout.unit_status_end > layout.unit_status_start:
             features.extend(self._unit_status_channels(unit_map, fog_mask, width, height, controlled_tribe))
 
+        # 6e. Extra polybots inputs only: the planes polybots_env computed (zeros when the obs has none, e.g. the
+        # wrapper's own Tribes reset that sizes the observation space).
+        if layout.polybots_extra_end > layout.polybots_extra_start:
+            features.extend(self._polybots_extra_block(obs_dict, "planes",
+                                                       layout.polybots_extra_end - layout.polybots_extra_start))
+
         # 7. Legacy Scalars (6 values)
         tribes_info = obs_dict.get("tribes", {})
         tribe0 = tribes_info.get(str(controlled_tribe), {}) if isinstance(tribes_info, dict) else {}
@@ -6606,6 +6654,11 @@ class TribesGymWrapper(gym.Env):
         if layout.fog_scalar_end > layout.fog_scalar_start:
             features.extend(self._fog_memory_scalars(obs_dict.get("fogMemory")))
 
+        # 13. Extra polybots inputs only: their scalars.
+        if layout.polybots_extra_scalar_end > layout.polybots_extra_scalar_start:
+            features.extend(self._polybots_extra_block(
+                obs_dict, "scalars", layout.polybots_extra_scalar_end - layout.polybots_extra_scalar_start))
+
         if len(features) != layout.expected_obs_dim:
             raise ObservationContractError(
                 f"Constructed observation vector length {len(features)} != expected {layout.expected_obs_dim}"
@@ -6669,6 +6722,18 @@ class TribesGymWrapper(gym.Env):
             features[slot, base + 2] = 1.0 if a.get("attack_kills") else 0.0
             features[slot, base + 3] = 1.0 if a.get("attack_attacker_dies") else 0.0
         return features
+
+    @staticmethod
+    def _polybots_extra_block(obs_dict, key, n):
+        from pol_env.Tribes.py.polybots_extra import PBX_OBS_KEY
+
+        block = obs_dict.get(PBX_OBS_KEY) if isinstance(obs_dict, dict) else None
+        if block is None:
+            return np.zeros(int(n), dtype=np.float32)
+        arr = np.asarray(block[key], dtype=np.float32).reshape(-1)  # planes: [c][x][y], as the other channels
+        if arr.shape[0] != int(n):
+            raise ObservationContractError(f"polybots extra {key}: {arr.shape[0]} values, layout expects {n}")
+        return arr
 
     # Java FogMemory grid keys, in FOG_MEMORY_CHANNELS order.
     FOG_MEMORY_GRID_KEYS = ("presence", "attack", "lastSeen", "unseen")

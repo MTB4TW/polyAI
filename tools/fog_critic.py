@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""A critic of our own (fogged) view for tools/search_polybots.py, distilled from the checkpoint's privileged critic.
+
+The oracle search scores a position by phi(state) + V_privileged(state), which reads the whole board and the
+opponent's own view. This critic learns that same number from what we can see: its input is the observation the
+policy gets (our view, encoded by the wrapper), its target phi + V_privileged on the true state. The best such
+predictor is the expected value of the target given our view, so the search can use it without hidden information.
+
+    collect: play the checkpoint (argmax in even games, sampled in odd ones) against the given opponents on
+             polybots-engine, record (our observation, target) at every turn start and a share of other decisions
+    fit:     warm-start from the privileged critic (same network, different input), regress the targets, hold out
+             whole games, save X.cleanrl_model.fog_critic.pt
+
+    python tools/fog_critic.py collect --model-path X.cleanrl_model --out data/fog --seeds 1-100 \\
+        --opponents champion_polybots champion_polybots:sample rush
+    python tools/fog_critic.py fit --model-path X.cleanrl_model --data data/fog
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT))
+
+from pol_env.Tribes.py import polybots_env as pe  # noqa: E402
+from tools import evaluate_polybots as ev  # noqa: E402
+from tools import search_polybots as sp  # noqa: E402
+
+ab = pe.ab
+
+
+def fog_critic_path(model_path) -> str:
+    return f"{model_path}.fog_critic.pt"
+
+
+def setup(model_path: Path):
+    """The engine, encoder, policy snapshot and privileged critic of a checkpoint (as search_polybots.main)."""
+    from pol_env.Tribes.py.environment_contract import read_checkpoint_metadata
+    from tools.evaluate_combat import clear_training_only_environment, environment_settings
+
+    meta = read_checkpoint_metadata(str(model_path))
+    rules, max_turns, max_legal = environment_settings(meta, "polytopia_2_15", 20)
+    clear_training_only_environment(os.environ)
+    os.environ.update({"POLYVISION_PHASE": "2", "POLYVISION_COMBAT_MODE": "1", "POLYVISION_FOG_MEMORY": "0"})
+    ef = pe.import_engine()
+    rules_path = os.environ.get(pe.RULES_ENV_VAR) or None
+    pe.use_rule_ids(rules_path)
+    encoder = pe.WrapperEncoder(pe.start_tribes_wrapper(rules=rules, max_turns=max_turns, max_legal_actions=max_legal,
+                                                        meta=meta))
+    snap = pe.load_snapshot(str(model_path), encoder)
+    obs_dim = int(np.prod(encoder.observation_space.shape))
+    critic = sp.load_critic(model_path, obs_dim)
+    return ef, rules_path, encoder, snap, critic, max_turns, obs_dim
+
+
+class RecordingSeat:
+    """Our checkpoint on one seat (through `move_game`), recording (our observation, phi + V_privileged)."""
+
+    def __init__(self, snap, encoder, critic, horizon, every: int, rng):
+        import torch
+
+        self.snap, self.encoder, self.critic = snap, encoder, critic
+        self.reward = pe.CombatReward(pe.load_combat_reward_weights(), horizon)
+        self.every, self.rng, self._torch = int(every), rng, torch
+        self.seat = None
+        self.rows = []  # (obs float16, target, turns_ended)
+        self.counts = {"recorded": 0}
+        self._last_turns = None
+
+    def reset(self, seed=0):
+        self.snap.reseed(int(seed))
+        self.snap.deterministic = (int(seed) // 2) % 2 == 0  # argmax in half the games, sampled in the others
+        self.seat = pe.PolicySeat(self.encoder.copy(), self.snap.act)
+        self._last_turns = None
+
+    def move_game(self, game) -> int:
+        me = game.mover()
+        te = int(game.turns_ended[me])
+        turn = game.turn()
+        turn_start = self._last_turns != te
+        self._last_turns = te
+        if turn_start or self.rng.random() < 1.0 / self.every:
+            self._record(game, turn, me, te)
+        return self.seat.move(turn, te)
+
+    def _record(self, game, turn, me, te):
+        torch = self._torch
+        ot = game.other_turn()
+        state = pe.combat_state_from_views(turn, ot, game.kills, unit_id=game.unit_id)
+        h = self.reward.host
+        h._turn_count = te
+        phi = float(sum(h._combat_phi_terms(state).values()))
+        full = self.encoder.array(ab.translate(pe.merge_views(turn, ot), te, with_moves=False).obs, te)
+        fog = self.encoder.array(ab.translate(turn, te, with_moves=False).obs, te)
+        with torch.inference_mode():
+            v = float(self.critic(torch.as_tensor(full, dtype=torch.float32).reshape(1, -1))[0, 0])
+        self.rows.append((np.asarray(fog, dtype=np.float16), phi + v, te))
+        self.counts["recorded"] += 1
+
+
+def parse_seeds(text: str):
+    a, _, b = text.partition("-")
+    return range(int(a), int(b or a) + 1)
+
+
+def collect(args):
+    model = args.model_path.resolve()
+    ef, rules_path, encoder, snap, critic, max_turns, _ = setup(model)
+    rng = np.random.default_rng(args.seed)
+    seat = RecordingSeat(snap, encoder, critic, max_turns, args.every, rng)
+    game = sp.RecordingGame(pe.make_batch(ef, 11, rules=rules_path), ef)
+    games = ev.schedule(args.opponents, parse_seeds(args.seeds), (1, 2), 1,
+                        learner_tribe=ev.LEARNER_TRIBES[args.learner_tribe])
+    args.out.mkdir(parents=True, exist_ok=True)
+    opponents = {}
+    t0 = time.perf_counter()
+    for i, g in enumerate(games):
+        if pe.is_champion_spec(g.opponent):
+            if g.opponent not in opponents:
+                opponents[g.opponent] = pe.make_kevinz_seat(g.opponent, ef, 11)
+            opp = opponents[g.opponent]
+        else:
+            opp = ev.make_opponent(g.opponent, encoder, g.seed)
+        seat.rows = []
+        row = ev.play_game(game, g, seat, opp, max_turns)
+        if seat.rows:
+            obs = np.stack([r[0] for r in seat.rows])
+            target = np.asarray([r[1] for r in seat.rows], dtype=np.float32)
+            turns = np.asarray([r[2] for r in seat.rows], dtype=np.int16)
+            name = f"{g.opponent.replace(':', '-')}_s{g.seed}_seat{g.seat}"
+            np.savez_compressed(args.out / f"{name}.npz", obs=obs, target=target, turns=turns,
+                                outcome=np.asarray(row["outcome"]))
+        print(f"[{i + 1}/{len(games)}] {g.opponent} seed {g.seed} seat {g.seat}: {row['outcome']}, "
+              f"{len(seat.rows)} positions ({time.perf_counter() - t0:.0f}s)", flush=True)
+
+
+def fit(args):
+    import torch
+
+    model = args.model_path.resolve()
+    files = sorted(glob.glob(str(args.data / "*.npz")))
+    if not files:
+        raise SystemExit(f"no .npz files in {args.data}")
+    rng = np.random.default_rng(args.seed)
+    order = rng.permutation(len(files))
+    n_val = max(1, int(round(len(files) * args.val_share)))
+    val_files = {files[i] for i in order[:n_val]}
+
+    def load(names):
+        obs, target = [], []
+        for f in names:
+            with np.load(f) as d:
+                obs.append(d["obs"])
+                target.append(d["target"])
+        return np.concatenate(obs), np.concatenate(target)
+
+    x_tr, y_tr = load([f for f in files if f not in val_files])
+    x_va, y_va = load(sorted(val_files))
+    print(f"{len(files)} games: train {len(y_tr)} positions, held out {len(y_va)} ({n_val} games)", flush=True)
+
+    from py_rl.cleanrl.cleanrl.privileged_critic import privileged_critic_path
+
+    # The checkpoint's environment settings fix the observation layout the critic is built for.
+    _, _, _, _, critic, _, obs_dim = setup(model)  # warm start: the privileged critic's weights and return statistics
+    if x_tr.shape[1] != obs_dim:
+        raise SystemExit(f"positions have {x_tr.shape[1]} features, the checkpoint's observation {obs_dim}")
+    if args.fresh:
+        from py_rl.cleanrl.cleanrl.privileged_critic import PrivilegedCritic
+
+        critic = PrivilegedCritic(obs_dim, value_norm=True)
+        critic.update_return_stats(torch.as_tensor(y_tr))
+    device = torch.device(args.device)
+    critic.to(device).train()
+    opt = torch.optim.Adam(critic.parameters(), lr=args.lr)
+
+    def evaluate(x, y):
+        critic.eval()
+        out = []
+        with torch.inference_mode():
+            for i in range(0, len(x), 2048):
+                out.append(critic(torch.as_tensor(x[i:i + 2048], dtype=torch.float32, device=device)).view(-1).cpu())
+        critic.train()
+        pred = torch.cat(out).numpy()
+        mse = float(((pred - y) ** 2).mean())
+        return {"mse": round(mse, 3), "r2": round(1.0 - mse / float(y.var()), 4)}
+
+    log = {"privileged_critic": privileged_critic_path(str(model)), "train_positions": int(len(y_tr)),
+           "held_out_positions": int(len(y_va)), "held_out_games": int(n_val), "target_std": float(y_tr.std()),
+           "epochs": []}
+    print("start: held out", evaluate(x_va, y_va), flush=True)
+    for epoch in range(args.epochs):
+        perm = rng.permutation(len(y_tr))
+        total = 0.0
+        for i in range(0, len(perm), args.batch_size):
+            b = perm[i:i + args.batch_size]
+            x = torch.as_tensor(x_tr[b], dtype=torch.float32, device=device)
+            y = torch.as_tensor(y_tr[b], dtype=torch.float32, device=device)
+            loss = critic.value_loss(x, y)
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
+            opt.step()
+            total += float(loss) * len(b)
+        row = {"epoch": epoch + 1, "train_loss": round(total / len(perm), 4), "held_out": evaluate(x_va, y_va)}
+        log["epochs"].append(row)
+        print(json.dumps(row), flush=True)
+    out = Path(args.out or fog_critic_path(model))
+    critic.cpu().eval()
+    torch.save(critic.state_dict(), out)
+    log["train"] = evaluate(x_tr[: 20000], y_tr[: 20000]) if device.type == "cpu" else None
+    Path(str(out) + ".json").write_text(json.dumps(log, indent=2) + "\n")
+    print(f"wrote {out}")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("collect")
+    c.add_argument("--model-path", type=Path, required=True)
+    c.add_argument("--out", type=Path, required=True)
+    c.add_argument("--seeds", default="1-100", help="engine seeds, e.g. 101-300 (keep them apart from evaluation's)")
+    c.add_argument("--opponents", nargs="+", default=["champion_polybots", "champion_polybots:sample", "rush"])
+    c.add_argument("--learner-tribe", choices=sorted(ev.LEARNER_TRIBES), default="oumaji")
+    c.add_argument("--every", type=int, default=4, help="record 1 in N decisions besides every turn start")
+    c.add_argument("--seed", type=int, default=0)
+    f = sub.add_parser("fit")
+    f.add_argument("--model-path", type=Path, required=True)
+    f.add_argument("--data", type=Path, required=True)
+    f.add_argument("--out", default=None)
+    f.add_argument("--epochs", type=int, default=6)
+    f.add_argument("--batch-size", type=int, default=256)
+    f.add_argument("--lr", type=float, default=3e-4)
+    f.add_argument("--val-share", type=float, default=0.1)
+    f.add_argument("--fresh", action="store_true", help="start from random weights, not the privileged critic's")
+    f.add_argument("--device", default="cpu")
+    f.add_argument("--seed", type=int, default=0)
+    args = p.parse_args(argv)
+    {"collect": collect, "fit": fit}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,30 @@
+[
+  {
+    "baseline": "/Users/devin/repos/polyAI/.claude/worktrees/mission-value-ceda0a/outputs/evaluations/polybots_diag_value_dev2_f2_vs_sample_20261203",
+    "by_opponent": {
+      "champion_polybots:sample": {
+        "baseline_only_wins": 22,
+        "baseline_win_rate": 0.235,
+        "candidate_only_wins": 53,
+        "candidate_win_rate": 0.39,
+        "difference": 0.155,
+        "games": 200,
+        "standard_error": 0.04199635064308187
+      }
+    }
+  },
+  {
+    "baseline": "outputs/evaluations/polybots_diag_oumaji_s1_final_vs_champions_dev2s1_20261203",
+    "by_opponent": {
+      "champion_polybots:sample": {
+        "baseline_only_wins": 17,
+        "baseline_win_rate": 0.19,
+        "candidate_only_wins": 57,
+        "candidate_win_rate": 0.39,
+        "difference": 0.2,
+        "games": 200,
+        "standard_error": 0.04072212491123753
+      }
+    }
+  }
+]
