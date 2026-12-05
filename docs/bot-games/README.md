@@ -19,7 +19,7 @@ Games the bot `polyAI#7317` played online in *The Battle of Polytopia* (11x11 Dr
 
 | Ended (Pacific) | Result | Opponent | Their tribe | Their Elo | Model | Bot Elo after | Turns |
 |---|---|---|---|---|---|---|---|
-| 2026-12-04 17:37 | [win](2026-12-04-8dfd257f.md) | Opponent V | Tribe #17 | 996 | coach_s11_1500k + f3 | - | 7 |
+| 2026-12-04 18:59 | [win](2026-12-04-8dfd257f.md) | Opponent V | Tribe #17 | 996 | coach_s11_1500k + f3 | - | 7 |
 | 2026-12-04 17:37 | [win](2026-12-04-d011517b.md) | Opponent O | Vengir | 985 | coach_s11_1500k + f3 | - | 20 |
 | 2026-12-04 15:15 | [loss](2026-12-04-2060b93c.md) | Opponent V | Tribe #17 | 996 | coach_s11_1500k + f3 | 1061 (-20) | 16 |
 | 2026-12-04 14:46 | [win](2026-12-04-98811ced.md) | Opponent X | Zebasi | 1073 | coach_s11_1500k + f3 | 1081 (+16) | 2 |
