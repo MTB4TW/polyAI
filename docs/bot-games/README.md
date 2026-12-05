@@ -19,12 +19,12 @@ Games the bot `polyAI#7317` played online in *The Battle of Polytopia* (11x11 Dr
 
 | Ended (Pacific) | Result | Opponent | Their tribe | Their Elo | Model | Bot Elo after | Turns |
 |---|---|---|---|---|---|---|---|
-| 2026-12-04 15:36 | [win](2026-12-04-d011517b.md) | Opponent O | Vengir | 985 | coach_s11_1500k + f3 | - | 20 |
+| 2026-12-04 17:15 | [win](2026-12-04-d011517b.md) | Opponent O | Vengir | 985 | coach_s11_1500k + f3 | - | 20 |
+| 2026-12-04 17:15 | [win](2026-12-04-8dfd257f.md) | Opponent V | Tribe #17 | 996 | coach_s11_1500k + f3 | - | 7 |
 | 2026-12-04 15:15 | [loss](2026-12-04-2060b93c.md) | Opponent V | Tribe #17 | 996 | coach_s11_1500k + f3 | 1061 (-20) | 16 |
 | 2026-12-04 14:46 | [win](2026-12-04-98811ced.md) | Opponent X | Zebasi | 1073 | coach_s11_1500k + f3 | 1081 (+16) | 2 |
 | 2026-12-04 14:14 | [loss](2026-12-04-5e94d6f5.md) | Opponent S | Quetzali | 1779 | coach_s11_1500k + f3 | 1065 (-1) | 16 |
 | 2026-12-04 12:42 | [loss](2026-12-04-fbd2f503.md) | Opponent J | Xin-xi | 994 | coach_s11_1500k + f3 | 1066 (-20) | 17 |
-| 2026-12-04 12:28 | [win](2026-12-04-8dfd257f.md) | Opponent V | Tribe #17 | 996 | coach_s11_1500k + f3 | - | 7 |
 | 2026-12-04 12:18 | [win](2026-12-04-78292fdc.md) | Opponent V | Tribe #17 | 1009 | coach_s11_1500k + f3 | 1086 (+13) | 7 |
 | 2026-12-04 11:14 | [win](2026-12-04-912dc2f9.md) | Opponent A | Bardur | 1643 | coach_s11_1500k + f3 | 1073 (+31) | 9 |
 | 2026-12-04 08:19 | [loss](2026-12-04-3b9e19b1.md) | Opponent T | Imperius | 919 | allfeat_1m + f3 | 1042 (-22) | 13 |
