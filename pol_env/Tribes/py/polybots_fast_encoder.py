@@ -60,6 +60,11 @@ def wrapper_supported(w) -> bool:
     """The wrapper settings the fast path reproduces (others: the slow path)."""
     if getattr(w, "_profile_sps_enabled", False) or getattr(w, "_feature_equiv_check_enabled", False):
         return False
+    # the extra polybots inputs (CHANGELOG 117: their planes, scalars and legal columns) and extra action families
+    # are not written here (the layout below has no extra block): an extras checkpoint takes the slow path it
+    # was trained on
+    if getattr(w, "POLYBOTS_EXTRA", False) or getattr(w, "EXTRA_ACTIONS", ()):
+        return False
     if getattr(w, "_filter_equiv_check_enabled", False):
         return False
     # the slow path's village-coordinate validation can print (debug info mode) or raise (strict)

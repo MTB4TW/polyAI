@@ -265,6 +265,53 @@ def unit_status_of_version(environment_version) -> bool:
     return UNIT_STATUS_VERSION_SUFFIX in str(environment_version or "")
 
 
+# Extra polybots inputs (opt-in, POLYVISION_POLYBOTS_EXTRA=1, combat on POLYVISION_ENGINE=polybots only; CHANGELOG
+# 117): per-tile planes after the unit-status block, scalars at the very end, and legal-action features after the
+# unit-status ones, computed from the mover's own view by pol_env/Tribes/py/polybots_extra (its GROUPS and name
+# tuples are the layout). The version gains POLYBOTS_EXTRA_VERSION_SUFFIX, the features ..._FEATURE_VERSION_SUFFIX.
+POLYBOTS_EXTRA_ENV_VAR = "POLYVISION_POLYBOTS_EXTRA"
+POLYBOTS_EXTRA_VERSION_SUFFIX = "+polybots_extra_v1"
+POLYBOTS_EXTRA_FEATURE_VERSION_SUFFIX = "+polybots_extra_features_v1"
+
+
+def resolve_polybots_extra(environ: Mapping[str, str] | None = None) -> bool:
+    import os
+
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(POLYBOTS_EXTRA_ENV_VAR, "") or "").strip()
+    if raw in ("", "0"):
+        return False
+    if raw != "1":
+        raise ValueError(f"{POLYBOTS_EXTRA_ENV_VAR}={raw!r}: expected 0 or 1")
+    # Refused on an explicit other engine (the Tribes env never gives these inputs). Unset is allowed: the
+    # polybots tools (evaluate_polybots, start_tribes_wrapper) start the encoder's wrapper without the variable.
+    if str(environ.get("POLYVISION_ENGINE", "polybots") or "polybots").strip().lower() != "polybots":
+        raise ValueError(f"{POLYBOTS_EXTRA_ENV_VAR}=1 needs POLYVISION_ENGINE=polybots (its inputs come from that engine)")
+    return True
+
+
+def versioned_for_polybots_extra(environment_version: str, extra: bool) -> str:
+    return f"{environment_version}{POLYBOTS_EXTRA_VERSION_SUFFIX}" if extra else str(environment_version)
+
+
+def polybots_extra_of_version(environment_version) -> bool:
+    return POLYBOTS_EXTRA_VERSION_SUFFIX in str(environment_version or "")
+
+
+_POLYBOTS_EXTRA_SIZES: tuple = ()
+
+
+def polybots_extra_sizes() -> tuple:
+    """(planes, scalars, legal features) of the extra polybots inputs (read once per process)."""
+    global _POLYBOTS_EXTRA_SIZES
+    if not _POLYBOTS_EXTRA_SIZES:
+        from pol_env.Tribes.py import polybots_extra
+
+        _POLYBOTS_EXTRA_SIZES = (len(polybots_extra.plane_names()), len(polybots_extra.scalar_names()),
+                                 len(polybots_extra.legal_names()))
+    return _POLYBOTS_EXTRA_SIZES
+
+
 # Optional wrapper rules (combat only). The wrapper hard-codes some rules on the learner's choices; each can be
 # switched off with POLYVISION_COMBAT_RULES_OFF (comma-separated names, or "all"). Switching any off changes what a
 # checkpoint may do, so the environment version gains "+wrapper_rules_off_<names>" (sorted). Observations are unchanged.
@@ -639,6 +686,11 @@ class ObservationLayout:
     unit_status_end: int = 0
     fog_scalar_start: int = 0
     fog_scalar_end: int = 0
+    # Extra polybots inputs only; empty ranges when they are off.
+    polybots_extra_start: int = 0
+    polybots_extra_end: int = 0
+    polybots_extra_scalar_start: int = 0
+    polybots_extra_scalar_end: int = 0
 
     @property
     def spatial_channels(self) -> int:
@@ -651,12 +703,15 @@ class ObservationLayout:
 
 
 def observation_layout(width: int, height: int, rules_version: str | None = None,
-                       fog_memory: bool | None = None, unit_status: bool | None = None) -> ObservationLayout:
+                       fog_memory: bool | None = None, unit_status: bool | None = None,
+                       polybots_extra: bool | None = None) -> ObservationLayout:
     """Observation layout for a board; ``rules_version`` defaults to the POLYVISION_RULES setting, ``fog_memory`` to
     POLYVISION_FOG_MEMORY and ``unit_status`` to POLYVISION_UNIT_STATUS."""
     diplomacy = rules_have_diplomacy(rules_version)
     fog_memory = resolve_fog_memory() if fog_memory is None else bool(fog_memory)
     unit_status = resolve_unit_status() if unit_status is None else bool(unit_status)
+    polybots_extra = resolve_polybots_extra() if polybots_extra is None else bool(polybots_extra)
+    extra_planes, extra_scalars, _ = polybots_extra_sizes() if polybots_extra else (0, 0, 0)
     width = int(width)
     height = int(height)
     if width <= 0 or height <= 0:
@@ -707,6 +762,10 @@ def observation_layout(width: int, height: int, rules_version: str | None = None
         cur += len(UNIT_STATUS_CHANNELS) * n_tiles
     unit_status_end = cur
 
+    polybots_extra_start = cur
+    cur += extra_planes * n_tiles
+    polybots_extra_end = cur
+
     legacy_scalar_start = cur
     cur += LEGACY_SCALAR_DIM
     legacy_scalar_end = cur
@@ -732,6 +791,10 @@ def observation_layout(width: int, height: int, rules_version: str | None = None
     if fog_memory:
         cur += FOG_MEMORY_SCALAR_DIM
     fog_scalar_end = cur
+
+    polybots_extra_scalar_start = cur
+    cur += extra_scalars
+    polybots_extra_scalar_end = cur
 
     expected_obs_dim = cur
 
@@ -774,6 +837,10 @@ def observation_layout(width: int, height: int, rules_version: str | None = None
         unit_status_end=unit_status_end,
         fog_scalar_start=fog_scalar_start,
         fog_scalar_end=fog_scalar_end,
+        polybots_extra_start=polybots_extra_start,
+        polybots_extra_end=polybots_extra_end,
+        polybots_extra_scalar_start=polybots_extra_scalar_start,
+        polybots_extra_scalar_end=polybots_extra_scalar_end,
     )
 
 

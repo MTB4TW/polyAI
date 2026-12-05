@@ -14,6 +14,14 @@ Used by `tools/search_polybots.py --worlds N` (`tools/world_sampler.py`), which 
 and imports it. The search never calls `export_state` on the real game. It only exports dummy games, which are fresh
 resets that serve as the checkpoint's frame.
 
+## Second patch: explorer walks in real game states
+
+`polybots-engine-0.2.0-scout-wire.patch` (apply after the export/import patch) teaches the multiplayer state reader
+(`src/wire.rs`) the queued action of wire kind 30, an explorer's walk waiting behind a pending choice. Without it
+`Batch.load` refuses such a state ("queued action of kind 30") and the real-game bot (`tools/real_game_bot.py`) freezes
+on that turn. See CHANGELOG 119. Apply both in the builds below:
+`git apply .../polybots-engine-0.2.0-export-import.patch .../polybots-engine-0.2.0-scout-wire.patch`.
+
 ## Build (Mac), without touching the shared `.venv`
 
 ```bash

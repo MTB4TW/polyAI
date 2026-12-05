@@ -1,11 +1,12 @@
 #!/usr/bin/env python
 """Combat evaluation on polybots-engine (the real Polytopia rules): fixed engine seeds, paired and repeatable.
 
-    export ENGINE_FAST_RULES=$PWD/local/polybots/rules.json
-    python tools/evaluate_polybots.py --model-path runs/.../NAME.cleanrl_model
+    python tools/evaluate_polybots.py --model-path runs/.../NAME.cleanrl_model [--seed-start 5001 --seeds 200]
 
-Plays map seeds 1..--seeds (training uses seeds from 1,000,000 up, so these games are never trained on) on 11x11
-Drylands, each seed in both seats, against every opponent in --opponents: `rush` (the scripted attacker),
+No rule file is needed: engine_fast 0.2.0 carries the game's rules version 124 (ENGINE_FAST_RULES may name another
+rule file). Plays map seeds --seed-start..--seed-start + --seeds - 1 (default 1..100; training uses seeds from
+1,000,000 up, so these games are never trained on; seeds 20000-29999 are held out and refused) on 11x11 Drylands,
+each seed in both seats, against every opponent in --opponents: `rush` (the scripted attacker),
 `heuristic` (the arena adapter's fallback), `random`, `snapshot:PATH` (a fixed checkpoint, highest-logit action), or
 `champion_polybots` (kevinz917's champion, raw argmax policy, ported onto this engine: tools/kevinz_bot/champion.py).
 The learner is Bardur unless --learner-tribe says otherwise; the opponent's tribe cycles Imperius, Xin-xi, Oumaji
@@ -47,6 +48,8 @@ if str(REPO_ROOT) not in sys.path:
 from pol_env.Tribes.py import polybots_env as pe  # noqa: E402
 
 SCHEMA_VERSION = "polybots_eval_v1"
+# Map seeds kept out of every development evaluation (never evaluate them): refused by `schedule`.
+HELD_OUT_SEEDS = range(20000, 30000)
 OPPONENT_TRIBES = (pe.TRIBE_IMPERIUS, pe.TRIBE_XIN_XI, pe.TRIBE_OUMAJI)
 LEARNER_TRIBES = {"bardur": pe.TRIBE_BARDUR, "imperius": pe.TRIBE_IMPERIUS, "xinxi": pe.TRIBE_XIN_XI,
                   "oumaji": pe.TRIBE_OUMAJI}
@@ -76,6 +79,11 @@ def schedule(opponents, seeds, seats=(1, 2), map_preset=1, learner_tribe=pe.TRIB
             for seat in seats:
                 if seed >= pe.TRAINING_SEED_BASE:
                     raise ValueError(f"seed {seed} is a training seed (>= {pe.TRAINING_SEED_BASE})")
+                if seed in HELD_OUT_SEEDS:
+                    raise ValueError(f"seed {seed} is held out ({HELD_OUT_SEEDS.start}-{HELD_OUT_SEEDS.stop - 1}): "
+                                     "never evaluate it")
+                if seed < 1:
+                    raise ValueError(f"seed {seed}: map seeds start at 1")
                 tribe = (pe.TRIBE_BARDUR if pe.is_champion_spec(opp)  # the ported champion plays Bardur only
                          else int(opponent_tribes[(int(seed) - 1) % len(opponent_tribes)]))
                 games.append(Game(opp, int(seed), int(seat), int(map_preset), int(learner_tribe), tribe, len(games)))
@@ -223,8 +231,10 @@ def parse_args(argv=None):
     p.add_argument("--max-turns", type=int, default=None,
                    help="each side's turn limit (default: the checkpoint's training horizon, 20; kevinz learner: 30)")
     p.add_argument("--max-rounds", type=int, default=200, help="--engine kevinz: their engine's own round cap")
-    p.add_argument("--seeds", type=int, default=100, help="map seeds first-seed .. first-seed + N - 1")
-    p.add_argument("--first-seed", type=int, default=1, help="first map seed (default 1)")
+    p.add_argument("--seeds", type=int, default=100, help="number of map seeds: --seed-start .. --seed-start + N - 1")
+    p.add_argument("--seed-start", "--first-seed", dest="seed_start", type=int, default=1,
+                   help="first map seed (default 1; seeds 20000-29999 are held out and refused); --first-seed is "
+                        "the same flag under the name tools/search_polybots.py uses")
     p.add_argument("--seats", type=int, nargs="+", default=[1, 2], choices=[1, 2])
     p.add_argument("--learner-tribe", choices=sorted(LEARNER_TRIBES), default="bardur",
                    help="the tribe our checkpoint plays (polybots engine only; their engine is Bardur only)")
@@ -253,7 +263,23 @@ def parse_args(argv=None):
                 "on their engine use kevinz:champion")
     if args.model_path is not None and args.size != 11:
         p.error("our checkpoints are 11x11")
+    if args.seeds < 1 or args.seed_start < 1:
+        p.error("--seeds and --seed-start must be >= 1")
+    seeds = seed_range(args)
+    held = [s for s in seeds if s in HELD_OUT_SEEDS]
+    if held:
+        p.error(f"seeds {held[0]}..{held[-1]} are held out ({HELD_OUT_SEEDS.start}-{HELD_OUT_SEEDS.stop - 1}): "
+                "never evaluate them; development seeds are e.g. 1-100 and 5001-5200")
+    if seeds[-1] >= pe.TRAINING_SEED_BASE:
+        p.error(f"seeds from {pe.TRAINING_SEED_BASE} up are training seeds")
+    if args.engine == "kevinz" and args.learner_tribe != "bardur":
+        p.error("--engine kevinz plays Bardur only (--learner-tribe bardur)")
     return args
+
+
+def seed_range(args) -> range:
+    """The map seeds an evaluation plays: --seed-start .. --seed-start + --seeds - 1."""
+    return range(int(args.seed_start), int(args.seed_start) + int(args.seeds))
 
 
 def main(argv=None):
@@ -296,12 +322,10 @@ def main(argv=None):
         learner_snap, origin = None, "kevinz"
         learner = make_kevinz_seat(args.learner, args.size, args.max_rounds)
     game = pe.EngineGame(pe.make_batch(ef, args.size, rules=rules_path), ef)
-    if kevinz and args.learner_tribe != "bardur":
-        p.error("--engine kevinz plays Bardur only (--learner-tribe bardur)")
     tribes = (dict(learner_tribe=4, opponent_tribes=(4,)) if kevinz  # their engine: Bardur only
               else dict(learner_tribe=LEARNER_TRIBES[args.learner_tribe]))
-    games = schedule(args.opponents, range(args.first_seed, args.first_seed + args.seeds), tuple(args.seats), args.map,
-                     **tribes)
+    seeds = seed_range(args)
+    games = schedule(args.opponents, seeds, tuple(args.seats), args.map, **tribes)
     stem = model.stem if model else args.learner.replace(":", "_").replace("+", "_")
     eval_id = args.eval_id or f"{args.engine}_{stem}_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     out_dir = args.output_root / eval_id
@@ -313,7 +337,7 @@ def main(argv=None):
               "environment_version": encoder.metadata()["phase1_environment_version"] if encoder else None,
               "engine_rules_version": ef.RULES if kevinz else pe.ENGINE_RULES_VERSION,
               "adapter_version": pe.ab.ADAPTER_VERSION,
-              "opponents": args.opponents, "seeds": [args.first_seed, args.first_seed + args.seeds - 1], "seats": args.seats, "map": args.map,
+              "opponents": args.opponents, "seeds": [seeds[0], seeds[-1]], "seats": args.seats, "map": args.map,
               "policy": args.policy, "seed": args.seed, "max_turns": max_turns, "encoder_horizon": horizon, "ids": args.ids,
               "id_changes_from_rule_data": id_changes, "interface": pe.checkpoint_interface(meta) if meta else {}, "removed_training_settings": removed,
               "started": datetime.now(timezone.utc).isoformat()}
