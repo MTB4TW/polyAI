@@ -459,6 +459,87 @@ def play_end_turns(env, seed=1):
             return steps, info, trunc
 
 
+class BlankingEncoder(FakeEncoder):
+    """A FakeEncoder that offers the policy nothing (all slots invalid) at the learner turns in `blank`: the
+    state the real adapter gives for a turn with only unmapped moves (e.g. a level-up reward it does not map)."""
+
+    def __init__(self, blank=(), **kw):
+        super().__init__(**kw)
+        self.blank = set(blank)
+
+    def encode(self, obs, legal, turns_ended):
+        e = super().encode(obs, legal, turns_ended)
+        if turns_ended in self.blank:
+            return pe.Encoded(e.vec, np.zeros_like(e.ids), np.zeros_like(e.valid), e.feats, {}, set())
+        return e
+
+    def copy(self):
+        return BlankingEncoder(self.blank, max_legal=self.max_legal, queue_villages=self.queue_villages)
+
+
+class NoLegalActionTest(unittest.TestCase):
+    """Run B's crash (CHANGELOG 127): the env must never hand the trainer a decision with no valid legal action."""
+
+    def setUp(self):
+        pe.PolybotsCombatEnv._no_legal_count = 0
+
+    def test_reset_ends_a_first_turn_with_nothing_to_express(self):
+        for seat_prob in (0.0, 1.0):
+            enc = BlankingEncoder(blank={0})
+            env = make_env(batch=FakeBatch(capture_seat=0), encoder=enc, max_turns=5, swap_prob=seat_prob)
+            _, info = env.reset(seed=1)
+            self.assertTrue(info["legal_action_valid_mask"].any())  # before the fix: all False
+            self.assertEqual(info["turn_count"], 1)
+            self.assertEqual(env.counts["auto_end_turn"], 1)
+            self.assertEqual(env.game.mover(), env.learner_seat)
+            self.assertEqual(info["polybots_reset_attempts"], 1)
+
+    def test_reset_retries_another_map_when_the_learner_never_has_a_move(self):
+        enc = BlankingEncoder(blank=set(range(10)))
+        env = make_env(batch=FakeBatch(capture_seat=0), encoder=enc, max_turns=3)
+        with self.assertRaisesRegex(RuntimeError, "no legal action at the learner's first decision"):
+            env.reset(seed=1)
+        self.assertEqual(len(env.batch.resets), pe.PolybotsCombatEnv.RESET_ATTEMPTS)
+
+    def test_step_ends_a_later_turn_with_nothing_to_express(self):
+        enc = BlankingEncoder(blank={1})
+        env = make_env(batch=FakeBatch(capture_seat=0), encoder=enc, max_turns=5)
+        env.reset(seed=1)
+        _, _, term, trunc, info = env.step(gid_of(env, "END_TURN"))
+        self.assertFalse(term or trunc)
+        self.assertTrue(info["legal_action_valid_mask"].any())
+        self.assertEqual((info["turn_count"], env.counts["auto_end_turn"]), (2, 1))
+
+    def test_step_that_would_leave_the_learner_without_a_decision_ends_as_no_legal(self):
+        """The opponent's seat stops at its turn limit while the learner's turns remain (the stale return): the
+        game ends as a timeout, reported, instead of returning a decision the learner cannot take."""
+        env = make_env(batch=FakeBatch(capture_seat=0), max_turns=5)
+        env.reset(seed=1)
+        env.game.turns_ended[env.opponent_seat] = env.config.turn_limit  # an anomaly no known path produces
+        with unittest.mock.patch("builtins.print") as printed:
+            _, _, term, trunc, info = env.step(gid_of(env, "END_TURN"))
+        self.assertFalse(term)
+        self.assertTrue(trunc)
+        self.assertEqual((info["combat_outcome"], info["polybots_truncation"]), ("timeout", "no_legal"))
+        self.assertTrue(any("no legal action for the learner" in str(c) for c in printed.call_args_list))
+
+    def test_empty_decision_at_the_turn_limit_still_truncates(self):
+        enc = BlankingEncoder(blank={3})
+        env = make_env(batch=FakeBatch(capture_seat=0), encoder=enc, max_turns=3)
+        steps, info, trunc = play_end_turns(env)
+        self.assertEqual((steps, trunc, info["combat_outcome"]), (3, True, "timeout"))
+        self.assertNotIn("polybots_truncation", info)  # the ordinary turn limit, unchanged
+
+    def test_policy_seat_plays_the_game_move_on_an_empty_decision(self):
+        b = FakeBatch(capture_seat=0)
+        game = pe.EngineGame(b, FakeEngine)
+        game.reset(0, [4, 7])
+        calls = []
+        seat = pe.PolicySeat(BlankingEncoder(blank={0}), lambda *a: calls.append(a) or 0)
+        self.assertEqual(game.play(seat.move(game.turn(), 0)), "EndTurn")
+        self.assertEqual((calls, seat.counts["heuristic"]), ([], 1))
+
+
 class GameTurnsTest(unittest.TestCase):
     """POLYVISION_POLYBOTS_GAME_TURNS: the game's turn limit apart from the encoder's horizon (max_turns)."""
 

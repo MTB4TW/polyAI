@@ -2,6 +2,32 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Polybots_No_Legal_Guard-127] - (2026-12-11)
+
+- **Fix for run B's crash** (`ValueError: Each policy decision requires at least one valid legal action` after
+  1,162,240 steps, `DEVICE=mps --async-update`). It was not reproduced: about 4,200 probe games and 180k env steps on
+  run B's settings delivered no empty mask. The likeliest cause is the trainer. On MPS the `--async-update` learner
+  thread trained on the GPU while the rollout thread ran its forwards and mask copies there, and PyTorch's MPS backend
+  is not thread-safe. The same update's `[PRIVILEGED_CRITIC]` line is also missing from the log. The env had two
+  unguarded paths, both now closed.
+- `ppo.py`: with `--async-update` on MPS the update now runs in the main thread when it is submitted
+  (`_InlineExecutor`). The policy lag of 1 is unchanged; the overlap is lost on MPS only. CUDA and the CPU keep the
+  thread. A failed learner job prints its traceback at once (`_report_learner_failure`). Rollout and reset legal
+  masks are built and checked on the CPU before they move to the device (`_extract_policy_legal_tensors`, same
+  tensors). An empty row now raises a RuntimeError that names the env index and its info. If the device-side check
+  fails anyway, the error says the CPU masks were valid.
+- `polybots_env.py`: `reset()` now sends the learner's first decision through the same handling as `step()`
+  (`_advance_to_learner_decision`). A turn the policy cannot express is ended for the learner, and if none remains a
+  new map is drawn. Safety net in `step()`: if a running game under the turn limit would return without the learner
+  to move with a legal action (the stale return after the opponent's early stop), the game ends as a timeout with
+  `polybots_truncation: "no_legal"`, and a warning with the details is printed (at the 1st, 10th, 100th, 1000th, then every 10000th occurrence in a process). It does not end with an
+  empty mask.
+- `PolicySeat` (league snapshots, `tools/evaluate_polybots.py`, `tools/real_game_bot.py`) already played the
+  heuristic on an empty decision; a test now covers it. Games that never hit these paths are byte-identical: 36
+  fixed games (rush, heuristic and champion_polybots opponents, both seats, run B's settings, 2,395 steps) gave
+  identical obs, reward and info hashes against HEAD. No contract change. Tests: `NoLegalActionTest` in
+  `tools/tests/test_polybots_env.py`, `tools/tests/test_trainer_no_legal_action.py`.
+
 ## [Phase2-Polybots_Game_Turns-126] - (2026-12-11)
 
 - **Opt-in game length apart from the encoder horizon** (`POLYVISION_POLYBOTS_GAME_TURNS`, default unset = today's

@@ -1636,13 +1636,19 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         for attempt in range(1 if "map_seed" in options else self.RESET_ATTEMPTS):
             map_seed = int(options.get("map_seed", TRAINING_SEED_BASE + int(self._rng.integers(0, 2**30))))
             if self._start_game(map_seed, learner_seat, options):
-                break
+                # The first decision goes through the same handling as step's: a turn with nothing the policy can
+                # express is ended for the learner (a normal game's first decision always has a legal action, so
+                # this observes once, as before).
+                self._advance_to_learner_decision(self._observe_ok)
+                if self._learner_decision_ready():
+                    break
+                self.stop_reason = (self.game.reason() or f"status {self.game.status}" if not self.game.playing()
+                                    else "no legal action at the learner's first decision")
             print(f"[POLYBOTS] game refused at the start ({self.stop_reason}); seed {map_seed}, attempt {attempt + 1}")
         else:
             raise RuntimeError(f"polybots game did not start for the learner: {self.stop_reason} "
                                f"({self.episode_info})")
         self.episode_info["polybots_reset_attempts"] = attempt + 1
-        self._observe()
         self.game.snapshot_ids()
         self._state = self._combat_state()
         self.reward.reset(self._state)
@@ -1725,23 +1731,24 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             self.counts["auto_end_turn"] += 1
             self.decisions_this_turn = 0
         self._play_opponent()
-        overflow = False
-        while self.game.playing() and self.game.mover() == self.learner_seat:
-            overflow = not self._observe_or_overflow()
-            if overflow or self._enc.valid.any() or self._turn_limit_reached():
-                break
-            self.game.play(end_turn_index(self.game.turn()))  # nothing the policy can express: end the turn
-            self.counts["auto_end_turn"] += 1
-            self._play_opponent()
+        overflow = not self._advance_to_learner_decision(self._observe_or_overflow)
+        # Safety net: a game still running under the turn limit must hand the policy a decision it can take. If it
+        # does not (no path known to do it; see CHANGELOG 127), the game ends here as a timeout with
+        # polybots_truncation "no_legal" instead of giving the trainer an empty legal mask.
+        no_legal = (not overflow and self.game.playing() and not self._turn_limit_reached()
+                    and not self._learner_decision_ready())
+        if no_legal:
+            self._warn_no_legal()
 
         status = self.game.status
         terminated = status == STATUS_ENDED
         truncated = not terminated and (status != STATUS_PLAYING or self._turn_limit_reached()
-                                        or self.decisions >= self.config.max_decisions or overflow)
+                                        or self.decisions >= self.config.max_decisions or overflow or no_legal)
         if status in (STATUS_REFUSED, STATUS_FAILED):
             self.stop_reason = self.game.reason() or f"status {status}"
         if truncated:
-            self.truncation_reason = "legal_overflow" if overflow else self._truncation_reason(status)
+            self.truncation_reason = ("legal_overflow" if overflow else "no_legal" if no_legal
+                                      else self._truncation_reason(status))
         outcome = self._outcome(terminated)
         post = self._state  # an ended game has no views: the last state stands
         if self.game.playing():  # also on a legal overflow: the game's end reward reads the real last state
@@ -1760,7 +1767,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
                      "combat_win": int(outcome == "win"), "combat_loss": int(outcome == "loss")})
         if terminated or truncated:
             info.update(self._end_info(outcome))
-            if self.config.game_turns is not None:  # only then, so default games' info stays as it was
+            if self.config.game_turns is not None or no_legal:  # so default games' info stays as it was
                 info["polybots_truncation"] = self.truncation_reason
         return self._obs_vec, float(r["reward"]), bool(terminated), bool(truncated), info
 
@@ -1768,6 +1775,45 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
 
     def _turn_limit_reached(self) -> bool:
         return self.game.turns_ended.get(self.learner_seat, 0) >= self.config.turn_limit
+
+    def _observe_ok(self) -> bool:
+        self._observe()
+        return True
+
+    def _advance_to_learner_decision(self, observe: Callable[[], bool]) -> bool:
+        """Observe the learner's decision. While it has nothing the policy can express (only unmapped moves, e.g.
+        a level-up reward the adapter does not map, or Resign) and the turn limit is not reached, its turn is
+        ended as the game lets it (EndTurn, else the move the game requires: ab.heuristic_move) and the opponent
+        plays. False when `observe` returned False (a legal overflow, the last observation kept)."""
+        while self.game.playing() and self.game.mover() == self.learner_seat:
+            if not observe():
+                return False
+            if self._enc.valid.any() or self._turn_limit_reached():
+                break
+            self.game.play(end_turn_index(self.game.turn()))  # nothing the policy can express: end the turn
+            self.counts["auto_end_turn"] += 1
+            self._play_opponent()
+        return True
+
+    def _learner_decision_ready(self) -> bool:
+        """The learner is to move in a running game and the current observation has a legal action."""
+        return bool(self.game.playing() and self.game.mover() == self.learner_seat and self._enc.valid.any())
+
+    _no_legal_count = 0  # per process
+
+    def _warn_no_legal(self):
+        PolybotsCombatEnv._no_legal_count += 1
+        n = PolybotsCombatEnv._no_legal_count
+        if n not in (1, 10, 100, 1000) and n % 10000:
+            return  # the details of the 1st, 10th, 100th, ... occurrence: a repeating fault stays visible in the log
+        mover = self.game.mover()
+        kinds = move_kinds(self.game.turn()) if self.game.playing() else []
+        print(f"[POLYBOTS] WARNING: no legal action for the learner (game ended as a timeout, polybots_truncation="
+              f"no_legal; occurrence {n} in this process): mover={mover} learner_seat={self.learner_seat} "
+              f"turns_ended={dict(self.game.turns_ended)} turn_limit={self.config.turn_limit} "
+              f"decisions={self.decisions} mover_moves={sorted(set(kinds))} unmapped={self.unmapped} "
+              f"opponent={type(self.opponent_seat_policy).__name__ if self.opponent_seat_policy is not None else self.config.opponent} "
+              f"episode={self.episode_info}", flush=True)
 
     def _truncation_reason(self, status: int) -> str:
         """Why a game that nobody won stopped: the engine's action limit, an engine stop, the turn limit, or the

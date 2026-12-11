@@ -1060,6 +1060,72 @@ def round_legal_width(width, multiple, cap) -> int:
     return min(int(cap), ((max(1, int(width)) + m - 1) // m) * m)
 
 
+class _InlineExecutor:
+    """A ThreadPoolExecutor stand-in that runs each job when it is submitted, in the calling thread (the
+    --async-update learner on MPS). The returned Future holds the result or the exception, as a thread's would."""
+
+    def submit(self, fn, *args, **kwargs):
+        from concurrent.futures import Future
+
+        fut = Future()
+        try:
+            fut.set_result(fn(*args, **kwargs))
+        except BaseException as err:  # noqa: BLE001 - re-raised by fut.result(), as from a thread
+            fut.set_exception(err)
+        return fut
+
+    def shutdown(self, wait=True):
+        pass
+
+
+def _report_learner_failure(fut):
+    """Print a failed --async-update job's traceback at once (fut.result() only raises it at the next wait, and
+    not at all if the main thread dies first)."""
+    err = fut.exception()
+    if err is not None:
+        import traceback
+
+        print("[LEARNER] the PPO update failed:\n" + "".join(traceback.format_exception(type(err), err, err.__traceback__)),
+              flush=True)
+
+
+_ROW_INFO_KEYS = ("engine", "turn_count", "legal_action_count", "polybots_map_seed", "polybots_learner_seat",
+                  "polybots_opponent", "combat_outcome", "polybots_truncation")
+
+
+def _vector_info_row(infos, i, keys=_ROW_INFO_KEYS) -> dict:
+    """A few scalar fields of env i's info from a vector-env info dict (for error messages)."""
+    out = {}
+    for k in keys:
+        try:
+            v = infos.get(k) if hasattr(infos, "get") else None
+            if v is None:
+                continue
+            present = infos.get(f"_{k}")
+            if present is not None and not bool(np.asarray(present).reshape(-1)[i]):
+                continue
+            v = np.asarray(v, dtype=object).reshape(-1)[i]
+            out[k] = v.item() if hasattr(v, "item") else v
+        except Exception:  # noqa: BLE001 - only for the message
+            continue
+    return out
+
+
+def _extract_policy_legal_tensors(infos, num_envs, max_legal_actions, action_dim, device, trim=0):
+    """_extract_vector_legal_tensors for a policy decision: built on the CPU, every row checked to have a valid
+    slot there (an env bug, named with its env index and info, instead of the network's bare ValueError later),
+    then moved to `device`. Same values as building on `device` directly."""
+    ids_t, valid_t = _extract_vector_legal_tensors(infos, num_envs, max_legal_actions, action_dim, "cpu", trim=trim)
+    empty = np.flatnonzero(~valid_t.numpy().any(axis=1))
+    if empty.size:
+        rows = {int(i): _vector_info_row(infos, int(i)) for i in empty[:4]}
+        raise RuntimeError(f"env(s) {empty.tolist()} sent a policy decision with no valid legal action "
+                           f"(legal_action_valid_mask all False on the CPU, before the device): {rows}")
+    if torch.device(device).type == "cpu":
+        return ids_t, valid_t
+    return ids_t.to(device), valid_t.to(device)
+
+
 def _extract_vector_legal_tensors(infos, num_envs, max_legal_actions, action_dim, device, trim=0, _width=None):
     """[num_envs, max_legal_actions] legal ids and valid mask. trim=m > 0 (--trim-legal-padding): only the first
     columns, up to the last valid slot of any row rounded up to a multiple of m (the rest is padding everywhere)."""
@@ -1422,7 +1488,7 @@ def _make_overlap_stepper(args, envs, agent, device, profiler, values, actions, 
         if args.actor_mode == "dense_debug":
             return _overlap_policy_inputs(obs_t, None, None, None,
                                           _extract_vector_action_mask(infos, n, action_n, device))
-        ids, valid = _extract_vector_legal_tensors(infos, n, int(args.max_legal_actions), action_n, device)
+        ids, valid = _extract_policy_legal_tensors(infos, n, int(args.max_legal_actions), action_n, device)
         feats = None
         if args.actor_mode == "legal_features":
             feats = _extract_vector_legal_feature_tensors(
@@ -2218,7 +2284,7 @@ if __name__ == "__main__":
             )
     else:
         t0_extract_legal = time.perf_counter()
-        next_legal_global_ids, next_legal_action_valid_mask = _extract_vector_legal_tensors(
+        next_legal_global_ids, next_legal_action_valid_mask = _extract_policy_legal_tensors(
             reset_infos,
             args.num_envs,
             int(args.max_legal_actions),
@@ -2408,7 +2474,17 @@ if __name__ == "__main__":
         policy_net, behaviour_net = copy.deepcopy(agent), copy.deepcopy(agent)
         for _net in (policy_net, behaviour_net):
             _net.requires_grad_(False)
-        learner_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ppo-learner")
+        if device.type == "mps":
+            # PyTorch's MPS backend is not safe to drive from two threads at once: a learner thread updating on MPS
+            # while the rollout runs its forwards and mask copies there can corrupt either (the suspected cause of
+            # run B's "no valid legal action" crash, CHANGELOG 127). On MPS the update therefore runs in the main
+            # thread when it is submitted; the policy lag (rollout k+1 acts with the parameters from before update
+            # k) and so the training stay exactly as with the thread, only the overlap is lost.
+            learner_pool = _InlineExecutor()
+            print("[LEARNER] --async-update on MPS: the update runs in the main thread (MPS is not thread-safe); "
+                  "same policy lag, no overlap")
+        else:
+            learner_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ppo-learner")
         if device.type == "cuda":
             learner_stream = torch.cuda.Stream()
         # Informational (training only): rollout k+1 is collected with the parameters from before update k.
@@ -2845,12 +2921,20 @@ if __name__ == "__main__":
                             action_mask=next_action_mask,
                         )
                     else:
-                        action, action_slot, logprob, _, value = policy_net.get_action_and_value(
-                            next_obs,
-                            legal_global_ids=next_legal_global_ids,
-                            legal_action_valid_mask=next_legal_action_valid_mask,
-                            legal_action_features=next_legal_action_features if args.actor_mode == "legal_features" else None,
-                        )
+                        try:
+                            action, action_slot, logprob, _, value = policy_net.get_action_and_value(
+                                next_obs,
+                                legal_global_ids=next_legal_global_ids,
+                                legal_action_valid_mask=next_legal_action_valid_mask,
+                                legal_action_features=next_legal_action_features if args.actor_mode == "legal_features" else None,
+                            )
+                        except ValueError as err:
+                            # every row had a valid slot on the CPU (_extract_policy_legal_tensors checked)
+                            if "valid legal action" not in str(err):
+                                raise
+                            raise RuntimeError(f"{err} on device {device}, although every env's legal mask had a "
+                                               "valid action on the CPU: the device copy or reduction is wrong, "
+                                               "not the env") from err
                         slot_valid = next_legal_action_valid_mask.gather(1, action_slot.unsqueeze(1)).squeeze(1)
                         if not bool(torch.all(slot_valid)):
                             raise RuntimeError("Illegal selected_slot sampled in rollout (invalid/padded slot).")
@@ -3000,7 +3084,7 @@ if __name__ == "__main__":
                 profiler.add("trainer/step_info_extract", time.perf_counter() - t0_extract_mask)
             else:
                 t0_extract_legal = time.perf_counter()
-                next_legal_global_ids, next_legal_action_valid_mask = _extract_vector_legal_tensors(
+                next_legal_global_ids, next_legal_action_valid_mask = _extract_policy_legal_tensors(
                     infos,
                     args.num_envs,
                     int(args.max_legal_actions),
@@ -3540,6 +3624,7 @@ if __name__ == "__main__":
                 fut = learner_pool.submit(_run_ppo_update_on_learner_stream, *job, rollout_done)
             else:
                 fut = learner_pool.submit(_run_ppo_update, *job)
+            fut.add_done_callback(_report_learner_failure)
             pending_update.update(future=fut, iteration=iteration, global_step=global_step)
         else:
             update_logs, (teacher_ce_sum, teacher_ce_n, teacher_argmax_agree, teacher_argmax_n) = _run_ppo_update(
