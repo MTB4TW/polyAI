@@ -105,6 +105,30 @@ class GameMetricsTest(unittest.TestCase):
         self.assertEqual((out["pbm/converts"], out["pbm/attack/mind_bender_vs_warrior_n"]), (1, 1))
         self.assertNotIn("pbm/dmg_dealt", out)
 
+    def test_economy_by_game_stage(self):
+        # 7 learner turns, income 3 a turn, 1 star spent on turns 6 and 7: held at END_TURN 5, 8, 11, 14, 17, 19, 21
+        stars = 2
+        for k in range(1, 8):
+            stars += 3  # income
+            spend = 1 if k >= 6 else 0
+            first = move("Research", option=1, price=spend) if spend else move("Move", 0, 1)
+            self.m.before_move(make_turn(1, stars, moves=[first]), 0)
+            stars -= spend
+            self.m.before_move(make_turn(1, stars), 0)  # END_TURN
+            self.m.before_move(make_turn(2, 0), 0)  # the opponent ends its turn
+        out = self.m.finish({"combat_outcome": "timeout", "turn_count": 7}, truncation="turn_limit")
+        g = lambda k: out.get("pbm/" + k)  # noqa: E731
+        self.assertEqual(g("stage/stars_end_t01_05"), 11.0)  # mean of 5, 8, 11, 14, 17
+        self.assertEqual(g("stage/stars_end_t06_10"), 20.0)  # mean of 19, 21
+        self.assertEqual((g("stage/spent_t01_05"), g("stage/spent_t06_10")), (0.0, 1.0))
+        self.assertAlmostEqual(g("stage/spend_share_t06_10"), (1 / 20 + 1 / 22) / 2)
+        self.assertEqual(g("stage/income_t06_10"), 3.0)
+        self.assertEqual(g("stage/income_t01_05"), 3.0)  # from turn 2
+        self.assertEqual((g("reached_t01_05"), g("reached_t06_10"), g("reached_t11_15")), (1.0, 1.0, None))
+        self.assertIsNone(g("stage/stars_end_t11_15"))  # not reached: missing, not 0
+        self.assertEqual((g("opp_turns"), g("trunc/turn_limit")), (7.0, 1.0))
+        self.assertFalse(any(k.startswith("pbm/opp_stage") for k in out))  # stages: the learner only
+
     def test_failed_game_reports_only_the_flag(self):
         self.m.failed = True
         self.assertEqual(self.m.finish({}), {"pbm/failed": 1.0})
@@ -130,7 +154,23 @@ class IntervalMeansTest(unittest.TestCase):
         acc.add({"pbm/failed": 1.0})
         out = acc.flush()
         self.assertEqual(out, {"metrics/failed": 0.5, "metrics/attack/a_vs_b_n": 0.0, "metrics/turns": 10.0,
-                               "metrics/games": 2.0})
+                               "metrics/turns_max": 10.0, "metrics/games": 2.0})
+
+    def test_stage_keys_average_over_the_games_that_reached_the_stage(self):
+        acc = pm.IntervalMeans()
+        acc.add({"pbm/failed": 0.0, "pbm/turns": 25.0, "pbm/opp_turns": 25.0, "pbm/reached_t21_30": 1.0,
+                 "pbm/stage/stars_end_t21_30": 12.0, "pbm/stage/stars_end_t01_05": 2.0})
+        acc.add({"pbm/failed": 0.0, "pbm/turns": 8.0, "pbm/opp_turns": 9.0, "pbm/stage/stars_end_t01_05": 4.0})
+        out = acc.flush()
+        self.assertEqual(out["metrics/stage/stars_end_t21_30"], 12.0)  # only the long game, not (12 + 0) / 2
+        self.assertEqual(out["metrics/stage/stars_end_t01_05"], 3.0)
+        self.assertEqual(out["metrics/reached_t21_30"], 0.5)  # the share of games that got there
+        self.assertEqual((out["metrics/turns"], out["metrics/turns_max"], out["metrics/opp_turns_max"]),
+                         (16.5, 25.0, 25.0))
+        acc.add({"pbm/failed": 0.0, "pbm/turns": 5.0, "pbm/stage/stars_end_t01_05": 1.0})
+        out = acc.flush()
+        self.assertNotIn("metrics/stage/stars_end_t21_30", out)  # no game reached it: left out, not 0
+        self.assertEqual((out["metrics/reached_t21_30"], out["metrics/turns_max"]), (0.0, 5.0))
 
 
 def make_env():

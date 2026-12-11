@@ -571,6 +571,10 @@ class CombatLeague:
 
 # --- league statistics across env workers (trainer side) ------------------------------------------------------
 
+# polybots game tribe ids (polybots_env TRIBE_*) -> names for the W&B keys
+TRIBE_LABELS = {4: "bardur", 7: "imperius", 13: "xinxi", 10: "oumaji"}
+
+
 class LeagueStatsTracker:
     """Per-opponent picks and learner results, aggregated over every env worker from end-of-game infos.
 
@@ -583,7 +587,7 @@ class LeagueStatsTracker:
         from collections import deque
 
         self.total: Dict[str, List[int]] = {}        # label -> [games, learner wins]
-        self.recent = deque(maxlen=int(window))      # (label, seat, won)
+        self.recent = deque(maxlen=int(window))      # (label, seat, won, outcome, opponent tribe)
         self.power = float(power)
 
     def add(self, row: dict) -> bool:
@@ -592,10 +596,16 @@ class LeagueStatsTracker:
         label = str(row["combat_league_opponent"])
         won = int(float(row.get("combat_league_learner_won", 0.0)) > 0.5)
         seat = int(float(row.get("combat_end_raw_learner_seat", 0.0)))
+        # win / loss / timeout (the env's combat_outcome on the last step; a truncated game is a timeout)
+        outcome = str(row.get("combat_outcome") or ("win" if won else "loss"))
+        if outcome not in ("win", "loss"):
+            outcome = "timeout"
+        tribe = row.get("polybots_opponent_tribe")
+        tribe = TRIBE_LABELS.get(int(tribe), f"tribe{int(tribe)}") if tribe is not None else None
         cell = self.total.setdefault(label, [0, 0])
         cell[0] += 1
         cell[1] += won
-        self.recent.append((label, seat, won))
+        self.recent.append((label, seat, won, outcome, tribe))
         return True
 
     def scalars(self) -> Dict[str, float]:
@@ -608,13 +618,22 @@ class LeagueStatsTracker:
             return out
         games: Dict[str, List[int]] = {}
         seats: Dict[int, List[int]] = {}
-        for label, seat, won in self.recent:
+        ends: Dict[str, Dict[str, int]] = {}      # label -> {"loss": n, "timeout": n}
+        tribes: Dict[str, Dict[str, int]] = {}    # opponent tribe -> {"games", "win", "loss", "timeout"}
+        for label, seat, won, outcome, tribe in self.recent:
             g = games.setdefault(label, [0, 0])
             g[0] += 1
             g[1] += won
             s = seats.setdefault(seat, [0, 0])
             s[0] += 1
             s[1] += won
+            e = ends.setdefault(label, {"loss": 0, "timeout": 0})
+            if outcome in e:
+                e[outcome] += 1
+            if tribe is not None:
+                t = tribes.setdefault(tribe, {"games": 0, "win": 0, "loss": 0, "timeout": 0})
+                t["games"] += 1
+                t[outcome] += 1
         snap_games = sum(g for lab, (g, _) in games.items() if lab not in FIXED_LABELS)
         weights = {lab: (1.0 - (w + 1.0) / (g + 2.0)) ** self.power for lab, (g, w) in games.items()
                    if lab not in FIXED_LABELS}
@@ -623,6 +642,8 @@ class LeagueStatsTracker:
             key = label.replace(" ", "_")
             out[f"league/pick_share/{key}"] = g / n
             out[f"league/win_rate/{key}"] = w / g
+            out[f"league/loss_rate/{key}"] = ends[label]["loss"] / g
+            out[f"league/timeout_rate/{key}"] = ends[label]["timeout"] / g
             if label not in FIXED_LABELS and snap_games:
                 out[f"league/snapshot_pick_share/{key}"] = g / snap_games
                 if wsum > 0:
@@ -632,6 +653,11 @@ class LeagueStatsTracker:
         for seat, (g, w) in seats.items():
             out[f"league/win_rate_seat{seat}"] = w / g
             out[f"league/seat{seat}_share"] = g / n
+        # by the opponent's tribe (all league opponents together): share of games and results
+        for tribe, t in tribes.items():
+            out[f"league/tribe_share/{tribe}"] = t["games"] / n
+            for k in ("win", "loss", "timeout"):
+                out[f"league/tribe_{k}_rate/{tribe}"] = t[k] / t["games"]
         out["league/opponents_seen"] = float(len(self.total))
         return out
 

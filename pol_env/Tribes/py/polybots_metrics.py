@@ -17,6 +17,17 @@ averages them over the games that finished in each iteration and logs them as "m
 
 A metrics error never stops training: it is printed once, and that game's metrics are dropped ("pbm/failed").
 
+Economy by game stage: for each turn bucket (TURN_BUCKETS: turns 1-5, 6-10, 11-15, 16-20, 21-30, 31+) the learner's
+mean over its turns in that bucket of the stars held at END_TURN ("stage/stars_end_<b>"), the stars spent in the
+turn ("stage/spent_<b>"), the share of the turn's stars it spent ("stage/spend_share_<b>": spent / (spent + held at
+the end)) and its income ("stage/income_<b>": stars at the turn's first move minus stars at the last END_TURN; from
+turn 2). A game only has the buckets it reached, and ppo.py's IntervalMeans averages "stage/" keys over the games
+that have them (not counting a missing bucket as 0), so a late bucket is the mean over the long games only and is
+left out of an iteration where no game reached it. "reached_<b>" (1 in every game that reached the bucket, missing
+counts as 0) is the share of games that got there. "turns_max" / "opp_turns_max" are the longest game of the
+iteration; "opp_turns" are the opponent's turns ended. With a timeout, "trunc/<reason>" is 1 (the env's
+truncation_reason: turn_limit, max_decisions, action_limit, engine_stopped).
+
 Damage is in shown health (a full warrior has 10). Splash, explosions and poison are not attacks and are not
 counted. Conversions (a mind bender's attack) count as attacks with no damage, and in "converts".
 """
@@ -45,6 +56,11 @@ UNIT_GIANT, UNIT_MIND_BENDER = 12, ab.UNIT_MIND_BENDER
 REWARD_NAMES = {k: v.lower() for k, v in ab.REWARD_TO_OURS.items()}
 REWARD_EXPLORER, REWARD_GIANT = 4, 6
 SPEND_CATEGORIES = ("tech", "unit", "build", "road", "monument", "upgrade", "other")
+# turn buckets for the economy-by-stage metrics: (name, first turn, last turn), turns counted from 1
+TURN_BUCKETS = (("t01_05", 1, 5), ("t06_10", 6, 10), ("t11_15", 11, 15), ("t16_20", 16, 20), ("t21_30", 21, 30),
+                ("t31p", 31, 10 ** 9))
+STAGE_PREFIX = "stage/"  # IntervalMeans averages these over the games that have them
+MAX_KEYS = ("turns", "opp_turns")  # IntervalMeans also logs their largest value of the iteration as <key>_max
 
 _warned = False
 
@@ -72,6 +88,8 @@ class _Side:
     def __init__(self):
         self.n: Dict[str, float] = defaultdict(float)
         self.stars_start, self.stars_end = [], []
+        self.spent_by_turn = []  # stars spent in each ended turn (lines up with stars_end)
+        self.spent_now = 0
         self.turn_start = True
 
 
@@ -117,6 +135,7 @@ class GameMetrics:
             side.turn_start = False
         price = int(row[pc]) if pc >= 0 else 0
         if price > 0:
+            side.spent_now += price
             n["stars_spent"] += price
             n["stars_spent/" + self._category(kind, option)] += price
         if kind == "EndTurn":
@@ -173,6 +192,8 @@ class GameMetrics:
     def _end_turn(self, turn, side: _Side, mover: int, mine: bool, stars: int):
         n = side.n
         side.stars_end.append(stars)
+        side.spent_by_turn.append(side.spent_now)
+        side.spent_now = 0
         side.turn_start = True
         p = ab.planes(turn)
         levels = own_cities(turn, mover)
@@ -223,8 +244,29 @@ class GameMetrics:
                 if ours == "giant":
                     n["giant_dmg"] += given
 
-    def finish(self, info: dict) -> dict:
-        """The game's "pbm/..." fields (all floats)."""
+    @staticmethod
+    def _stages(side: _Side) -> Dict[str, float]:
+        """The economy-by-stage means of one side (only the buckets with an ended turn)."""
+        out = {}
+        ends, spent, starts = side.stars_end, side.spent_by_turn, side.stars_start
+        for name, lo, hi in TURN_BUCKETS:
+            turns = range(lo - 1, min(hi, len(ends)))  # 0-based indexes of the ended turns in the bucket
+            if not len(turns):
+                continue
+            out["reached_" + name] = 1.0
+            e = [float(ends[i]) for i in turns]
+            sp = [float(spent[i]) for i in turns]
+            out[STAGE_PREFIX + "stars_end_" + name] = float(np.mean(e))
+            out[STAGE_PREFIX + "spent_" + name] = float(np.mean(sp))
+            out[STAGE_PREFIX + "spend_share_" + name] = float(np.mean([s / (s + h) if s + h > 0 else 0.0
+                                                                        for s, h in zip(sp, e)]))
+            inc = [float(starts[i] - ends[i - 1]) for i in turns if i >= 1 and i < len(starts)]
+            if inc:
+                out[STAGE_PREFIX + "income_" + name] = float(np.mean(inc))
+        return out
+
+    def finish(self, info: dict, truncation: str = "") -> dict:
+        """The game's "pbm/..." fields (all floats). `truncation`: the env's reason for a timeout."""
         if self.failed or not self.sides:
             return {INFO_PREFIX + "failed": 1.0}
         out = {}
@@ -236,11 +278,16 @@ class GameMetrics:
                 n[name + "_max"] = float(max(values, default=0))
             if key == "opp":  # totals only for the opponent
                 n = {k: v for k, v in n.items() if "/" not in k}
+                n["turns"] = float(len(side.stars_end))
+            else:
+                n.update(self._stages(side))
             out.update({pre + k: float(v) for k, v in n.items()})
         outcome = str(info.get("combat_outcome", ""))
         out.update({INFO_PREFIX + "turns": float(info.get("turn_count", 0)), INFO_PREFIX + "failed": 0.0,
                     INFO_PREFIX + "win": float(outcome == "win"), INFO_PREFIX + "loss": float(outcome == "loss"),
                     INFO_PREFIX + "timeout": float(outcome == "timeout")})
+        if outcome == "timeout" and truncation:
+            out[INFO_PREFIX + "trunc/" + str(truncation)] = 1.0
         return out
 
 
@@ -273,7 +320,7 @@ def install(env, environ=None) -> Optional[GameMetrics]:
         obs, reward, terminated, truncated, info = step(action)
         if terminated or truncated:
             try:
-                info.update(m.finish(info))
+                info.update(m.finish(info, getattr(env, "truncation_reason", "")))
             except Exception as err:
                 _warn(err)
                 info[INFO_PREFIX + "failed"] = 1.0
@@ -288,10 +335,15 @@ class IntervalMeans:
     """ppo.py side: the mean of each "pbm/" field over the games added since the last `flush` (a field a game
     lacks counts as 0 for it, so attack counts are per game). A key seen in an earlier iteration is still logged
     (as 0) when no game had it, so a sparse key is not averaged only over the iterations where it happened.
-    Failed games count only in "failed"; the other means are over the games that did not fail."""
+    Failed games count only in "failed"; the other means are over the games that did not fail.
+    "stage/" keys are the exception: each is the mean over the games that have it (a game that never reached a
+    turn bucket is not counted as 0 there), and it is not logged in an iteration where no game had it. MAX_KEYS
+    are also logged as "<key>_max", their largest value in the iteration."""
 
     def __init__(self):
         self.sums: Dict[str, float] = defaultdict(float)
+        self.counts: Dict[str, int] = defaultdict(int)  # games that had each "stage/" key
+        self.maxes: Dict[str, float] = {}
         self.games = 0
         self.failed = 0
         self.known = set()
@@ -310,15 +362,21 @@ class IntervalMeans:
             return True
         for k, v in values.items():
             self.sums[k] += v
+            if k.startswith(STAGE_PREFIX):
+                self.counts[k] += 1
+            if k in MAX_KEYS:
+                self.maxes[k] = max(self.maxes.get(k, v), v)
         return True
 
     def flush(self) -> Dict[str, float]:
         if self.games == 0:
             return {}
         ok = self.games - self.failed
-        self.known.update(self.sums)
+        self.known.update(k for k in self.sums if not k.startswith(STAGE_PREFIX))
         out = {LOG_PREFIX + k: self.sums.get(k, 0.0) / ok for k in self.known} if ok else {}
+        out.update({LOG_PREFIX + k: self.sums[k] / c for k, c in self.counts.items() if c})
+        out.update({LOG_PREFIX + k + "_max": v for k, v in self.maxes.items()})
         out[LOG_PREFIX + "failed"] = self.failed / self.games
         out[LOG_PREFIX + "games"] = float(self.games)
-        self.sums, self.games, self.failed = defaultdict(float), 0, 0
+        self.sums, self.counts, self.maxes, self.games, self.failed = defaultdict(float), defaultdict(int), {}, 0, 0
         return out

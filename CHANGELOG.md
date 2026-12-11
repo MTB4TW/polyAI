@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Polybots_Game_Turns-126] - (2026-12-11)
+
+- **Opt-in game length apart from the encoder horizon** (`POLYVISION_POLYBOTS_GAME_TURNS`, default unset = today's
+  behaviour, byte-identical in a 12-game parity check against HEAD). A number gives that many turns per side; `off`
+  or `0` gives the 200-turn safety stop. `POLYVISION_MAX_TURNS` stays the encoder horizon, so the version string and
+  observation are unchanged and `--init-from` s11 works (no contract bump). In a long game the policy sees the turn
+  as at most horizon-1, as the live bot already does (`PolybotsConfig.encoder_turn`); the reward keeps the real turn.
+  Decision limits scale with the game length unless set (engine cap 10000, which engine_fast enforces). Long games
+  only: a turn with more legal moves than the network's slots ends the game as a timeout (`legal_overflow`) and
+  policy seats play the heuristic for it; the last step's info carries `polybots_truncation`.
+- `tools/evaluate_polybots.py`: `--max-turns 0` and `--action-limit`; long games scale the action limit and record
+  `timeout_reason`.
+- Metrics (`POLYVISION_POLYBOTS_METRICS=1`): game turns (`turns_max`, `opp_turns`), truncation reasons
+  (`trunc/<reason>`), and learner economy by stage (turns 1-5 ... 31+: stars held, spent, spend share, income),
+  each averaged only over games that reached the stage.
+- League stats (`combat_selfplay.LeagueStatsTracker`, logging only): `league/loss_rate/<opp>`,
+  `league/timeout_rate/<opp>`, and by opponent tribe `league/tribe_share/<tribe>` and
+  `league/tribe_{win,loss,timeout}_rate/<tribe>`.
+- New diagnostic tool `tools/star_usage.py` (`docs/winter/star-usage.md`).
+
 ## [Phase2-Polybots_Training_Metrics-125] - (2026-12-11)
 
 - **New opt-in per-game metrics** (`POLYVISION_POLYBOTS_METRICS=1`, default off; logging only, no contract change):

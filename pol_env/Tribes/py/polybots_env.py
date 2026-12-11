@@ -43,11 +43,23 @@ Settings (environment variables; defaults in brackets):
   POLYVISION_COMBAT_LEAGUE_SCRIPTED_PROB [0.25]  of the games (an exploiter's mix of league and frozen champion)
   POLYVISION_POLYBOTS_SWAP_PROB [0]        share of games where the learner is seat 2 (without the league; with
                                            it, POLYVISION_COMBAT_LEAGUE_SWAP_PROB decides)
-  POLYVISION_POLYBOTS_ACTION_LIMIT [3000]  engine decisions (both seats) before a game is truncated
-  POLYVISION_POLYBOTS_MAX_DECISIONS [1000] learner decisions per game before it is truncated (Tribes: 1000)
+  POLYVISION_POLYBOTS_ACTION_LIMIT [3000]  engine decisions (both seats) before a game is truncated (with
+                                           POLYVISION_POLYBOTS_GAME_TURNS set: 250 x game turns, 3000 to 10000,
+                                           the engine's largest)
+  POLYVISION_POLYBOTS_MAX_DECISIONS [1000] learner decisions per game before it is truncated (Tribes: 1000; with
+                                           POLYVISION_POLYBOTS_GAME_TURNS set: max(1000, 100 x game turns))
   POLYVISION_POLYBOTS_IDS [rules]          rules: derive unit/tech/resource/tribe ids from the rule data's names
                                            (fixes the adapter's assumed ids); adapter: keep the adapter's tables
-  POLYVISION_MAX_TURNS [20]                learner turns per game (each side plays at most this many)
+  POLYVISION_MAX_TURNS [20]                the encoder's turn horizon (in the environment version and the turn
+                                           features) and, unless POLYVISION_POLYBOTS_GAME_TURNS is set, the game's
+                                           turn limit (each side plays at most this many)
+  POLYVISION_POLYBOTS_GAME_TURNS []        the game's turn limit per side, apart from the horizon (unset: the
+                                           horizon, as before). 0 / off: no turn limit, only a safety stop at
+                                           200 turns per side. The observation, the version and the reward (early
+                                           win, late-game scales) stay on the horizon. Set: the last step's info
+                                           also has polybots_truncation (turn_limit, max_decisions, action_limit,
+                                           legal_overflow: more legal moves than the network's slots, which
+                                           raises when unset), and the safety stop is the limit
   POLYVISION_POLYBOTS_MONUMENTS [0]        1: monument Build moves are legal BUILD actions and built monuments are
                                            shown (version +monuments_v1; set from the checkpoint; CHANGELOG 123)
   POLYVISION_POLYBOTS_ENGINE_MODULE [engine_fast]  the engine module (tools.tests.polybots_fakes: a scripted fake
@@ -606,8 +618,10 @@ class PolicySeat:
     is played as before, so the filter changes nothing until it vetoes. END_TURN and non-MOVE rows are never
     flagged, so a safe choice always remains."""
 
-    def __init__(self, encoder, act: Callable, needs_extra: bool = True, unit_safety=None):
+    def __init__(self, encoder, act: Callable, needs_extra: bool = True, unit_safety=None,
+                 overflow_heuristic: bool = False):
         self.encoder, self.act = encoder, act
+        self.overflow_heuristic = bool(overflow_heuristic)  # True (long games): the heuristic plays a turn with too many moves
         self.needs_extra = bool(needs_extra)  # False: the snapshot drops the extra inputs, so they are not computed
         self.pending: Optional[set] = None
         self.counts = {"policy": 0, "deferred_capture": 0, "heuristic": 0}
@@ -620,7 +634,12 @@ class PolicySeat:
         self.memory = {}
 
     def move(self, turn, turns_ended: int) -> int:
-        index, source = self._move(turn, turns_ended)
+        try:
+            index, source = self._move(turn, turns_ended)
+        except LegalOverflowError:  # more moves than the network's slots: off by default (it raises, as before)
+            if not self.overflow_heuristic:
+                raise
+            index, source = ab.heuristic_move(turn), "legal_overflow"
         self.counts[source] = self.counts.get(source, 0) + 1
         return index
 
@@ -1044,13 +1063,17 @@ def use_rule_ids(engine_rules: Optional[str] = None) -> Dict[str, List[str]]:
 
 # --- the encoder ------------------------------------------------------------------------------------------------
 
+class LegalOverflowError(RuntimeError):
+    """More legal actions than the checkpoint's max_legal_actions (big late-game armies in long games)."""
+
+
 def legal_slot_tensors(id_to_raw: dict, action_n: int, max_legal: int):
     """`TribesGymWrapper._build_legal_slot_tensors(mask)` from the mask's own source, the legal ids (`id_to_raw`
     keys): the ids in ascending order, padded to `max_legal`, and the valid mask. Same arrays, without scanning the
     93,454-entry mask (tools/tests/test_polybots_speed.py checks they agree)."""
     legal_ids = np.array(sorted(g for g in map(int, id_to_raw) if 0 <= g < action_n), dtype=np.int32)
     if legal_ids.size > max_legal:
-        raise RuntimeError(f"legal_action_count={int(legal_ids.size)} exceeded max_legal_actions={max_legal}")
+        raise LegalOverflowError(f"legal_action_count={int(legal_ids.size)} exceeded max_legal_actions={max_legal}")
     padded = np.zeros((max_legal,), dtype=np.int32)
     valid = np.zeros((max_legal,), dtype=np.bool_)
     padded[:legal_ids.size] = legal_ids
@@ -1360,6 +1383,33 @@ def _ints(raw, default):
     return tuple(int(x) for x in raw.split(",") if x.strip()) if raw else tuple(default)
 
 
+GAME_TURNS_ENV_VAR = "POLYVISION_POLYBOTS_GAME_TURNS"
+GAME_TURNS_SAFETY_STOP = 200  # turns per side when the turn limit is off: a hard stop so no game runs forever
+DEFAULT_ACTION_LIMIT, DEFAULT_MAX_DECISIONS = 3000, 1000
+ACTION_LIMIT_PER_TURN, MAX_DECISIONS_PER_GAME_TURN = 250, 100  # the scaled limits for long games (see from_environ)
+ENGINE_MAX_ACTION_LIMIT = 10000  # engine_fast 0.2.0 refuses a game with a larger action limit (measured)
+
+
+def long_game_action_limit(turns: int) -> int:
+    """The engine action limit (both seats) for a game of `turns` turns per side: 250 a turn, at least 3000, at
+    most what the engine takes (10000, so games past about 40 turns may stop on it: see polybots_truncation)."""
+    return min(ENGINE_MAX_ACTION_LIMIT, max(DEFAULT_ACTION_LIMIT, ACTION_LIMIT_PER_TURN * int(turns)))
+
+
+def parse_game_turns(raw) -> Optional[int]:
+    """POLYVISION_POLYBOTS_GAME_TURNS: unset or "" -> None (the horizon decides, as before); 0 / off / none -> the
+    safety stop; else a positive number of turns per side."""
+    text = str(raw if raw is not None else "").strip().lower()
+    if not text:
+        return None
+    if text in ("0", "off", "none", "no"):
+        return GAME_TURNS_SAFETY_STOP
+    n = int(text)
+    if n < 0:
+        raise ValueError(f"{GAME_TURNS_ENV_VAR}={raw!r}: expected a positive number of turns, 0 or off")
+    return n
+
+
 @dataclass
 class PolybotsConfig:
     size: int = 11
@@ -1369,9 +1419,10 @@ class PolybotsConfig:
     opponent_tribes: tuple = (TRIBE_IMPERIUS, TRIBE_XIN_XI, TRIBE_OUMAJI)
     opponent: str = "rush"
     swap_prob: float = 0.0
-    max_turns: int = 20
+    max_turns: int = 20             # the encoder's horizon (and the game's turn limit when game_turns is None)
     action_limit: int = 3000
     max_decisions: int = 1000
+    game_turns: Optional[int] = None  # the game's own turn limit per side (POLYVISION_POLYBOTS_GAME_TURNS)
     max_decisions_per_turn: int = ab.MAX_DECISIONS_PER_TURN
     ids: str = "rules"
     rules_path: Optional[str] = None
@@ -1380,15 +1431,37 @@ class PolybotsConfig:
     def from_environ(cls, environ=None) -> "PolybotsConfig":
         e = os.environ if environ is None else environ
         g = lambda k, d=None: e.get(f"POLYVISION_POLYBOTS_{k}", d)  # noqa: E731
+        game_turns = parse_game_turns(e.get(GAME_TURNS_ENV_VAR))
+        action_limit, max_decisions = DEFAULT_ACTION_LIMIT, DEFAULT_MAX_DECISIONS
+        if game_turns is not None:  # long games: raise the decision limits with the game (unless set)
+            action_limit = long_game_action_limit(game_turns)
+            max_decisions = max(DEFAULT_MAX_DECISIONS, MAX_DECISIONS_PER_GAME_TURN * game_turns)
         c = cls(size=int(g("SIZE", 11)), maps=_ints(g("MAP"), (1,)), mode=int(g("MODE", MODE_MIGHT)),
                 learner_tribes=_ints(g("LEARNER_TRIBES"), cls.learner_tribes),
                 opponent_tribes=_ints(g("OPPONENT_TRIBES"), cls.opponent_tribes),
                 opponent=str(g("OPPONENT", "rush")).strip().lower(), swap_prob=float(g("SWAP_PROB", 0.0)),
-                max_turns=int(e.get("POLYVISION_MAX_TURNS", 20)), action_limit=int(g("ACTION_LIMIT", 3000)),
-                max_decisions=int(g("MAX_DECISIONS", 1000)), ids=str(g("IDS", "rules")).strip().lower(),
+                max_turns=int(e.get("POLYVISION_MAX_TURNS", 20)), action_limit=int(g("ACTION_LIMIT") or action_limit),
+                max_decisions=int(g("MAX_DECISIONS") or max_decisions), game_turns=game_turns, ids=str(g("IDS", "rules")).strip().lower(),
                 rules_path=e.get(RULES_ENV_VAR) or None)
         c.validate()
+        if game_turns is not None and (c.action_limit < min(ENGINE_MAX_ACTION_LIMIT, ACTION_LIMIT_PER_TURN * c.turn_limit // 2)
+                                       or c.max_decisions < MAX_DECISIONS_PER_GAME_TURN * c.turn_limit // 2):
+            print(f"[POLYBOTS] WARNING: {GAME_TURNS_ENV_VAR}={c.turn_limit} with action limit {c.action_limit} and "
+                  f"max decisions {c.max_decisions}: long games may stop on those limits first "
+                  "(see polybots_truncation)")
         return c
+
+    @property
+    def turn_limit(self) -> int:
+        """Turns per side before the game stops: game_turns, else the horizon (the old behaviour)."""
+        return int(self.game_turns) if self.game_turns is not None else int(self.max_turns)
+
+    def encoder_turn(self, turns_ended: int) -> int:
+        """The turn the policy sees: past the horizon in a long game it stays at horizon-1, as in the live bot
+        (tools/real_game_bot.py), so turn inputs stay in the range the checkpoint was trained on. The reward
+        still uses the real turn. Unset GAME_TURNS: the real turn, as before."""
+        t = int(turns_ended)
+        return min(t, int(self.max_turns) - 1) if self.game_turns is not None else t
 
     def validate(self):
         if not (self.size == 8 or 11 <= self.size <= 30):
@@ -1407,6 +1480,11 @@ class PolybotsConfig:
             raise ValueError("POLYVISION_POLYBOTS_IDS must be rules or adapter")
         if self.max_turns <= 0 or self.max_decisions <= 0:
             raise ValueError("POLYVISION_MAX_TURNS and POLYVISION_POLYBOTS_MAX_DECISIONS must be positive")
+        if not 0 < self.action_limit <= ENGINE_MAX_ACTION_LIMIT:
+            raise ValueError(f"POLYVISION_POLYBOTS_ACTION_LIMIT={self.action_limit}: the engine takes 1 to "
+                             f"{ENGINE_MAX_ACTION_LIMIT}")
+        if self.game_turns is not None and self.game_turns <= 0:
+            raise ValueError(f"{GAME_TURNS_ENV_VAR} must be positive (0 / off means the safety stop)")
 
 
 # --- kevinz917's bots as opponents (tools/kevinz_bot) -------------------------------------------------------------
@@ -1502,6 +1580,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         self.batch = batch or make_batch(self.ef, self.config.size, rules=self.config.rules_path)
         self.game = EngineGame(self.batch, self.ef)
         weights = reward_weights or load_combat_reward_weights()
+        # the reward's turn scales (early win, late-game terms) stay on the horizon, as the checkpoints trained
         self.reward = CombatReward(weights, self.config.max_turns)
         if privileged_obs is None:
             privileged_obs = str(os.environ.get(PRIVILEGED_OBS_ENV_VAR, "0")).strip() not in ("", "0")
@@ -1588,7 +1667,8 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         if self.snapshot is not None:
             self.snapshot.reseed(map_seed * 31 + 7)
             self.opponent_seat_policy = PolicySeat(self.opponent_encoder, self.snapshot.act,
-                                                   needs_extra=snapshot_reads_extra(self.snapshot))
+                                                   needs_extra=snapshot_reads_extra(self.snapshot),
+                                                   overflow_heuristic=cfg.game_turns is not None)
         elif self.kevinz_game:
             if self._kevinz is None:
                 self._kevinz = make_kevinz_seat(self.kevinz_spec, self.ef, cfg.size,
@@ -1605,6 +1685,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         self.counts = {"auto_end_turn": 0, "deferred_capture": 0, "opponent_moves": 0}
         self.unmapped: Dict[str, int] = {}
         self.stop_reason = ""
+        self.truncation_reason = ""
         self._first_contact = -1
         self._pbx_memory = {}  # the learner's memory of this game for the extra polybots inputs
         self._play_opponent()
@@ -1644,9 +1725,10 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             self.counts["auto_end_turn"] += 1
             self.decisions_this_turn = 0
         self._play_opponent()
+        overflow = False
         while self.game.playing() and self.game.mover() == self.learner_seat:
-            self._observe()
-            if self._enc.valid.any() or self._turn_limit_reached():
+            overflow = not self._observe_or_overflow()
+            if overflow or self._enc.valid.any() or self._turn_limit_reached():
                 break
             self.game.play(end_turn_index(self.game.turn()))  # nothing the policy can express: end the turn
             self.counts["auto_end_turn"] += 1
@@ -1655,12 +1737,14 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         status = self.game.status
         terminated = status == STATUS_ENDED
         truncated = not terminated and (status != STATUS_PLAYING or self._turn_limit_reached()
-                                        or self.decisions >= self.config.max_decisions)
+                                        or self.decisions >= self.config.max_decisions or overflow)
         if status in (STATUS_REFUSED, STATUS_FAILED):
             self.stop_reason = self.game.reason() or f"status {status}"
+        if truncated:
+            self.truncation_reason = "legal_overflow" if overflow else self._truncation_reason(status)
         outcome = self._outcome(terminated)
         post = self._state  # an ended game has no views: the last state stands
-        if self.game.playing():
+        if self.game.playing():  # also on a legal overflow: the game's end reward reads the real last state
             # unit ids followed since the decision, and tile ids (what the next decision's actions refer to)
             post, self._state = self._combat_states(self.game.unit_id, None)
             self.game.snapshot_ids()
@@ -1676,12 +1760,25 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
                      "combat_win": int(outcome == "win"), "combat_loss": int(outcome == "loss")})
         if terminated or truncated:
             info.update(self._end_info(outcome))
+            if self.config.game_turns is not None:  # only then, so default games' info stays as it was
+                info["polybots_truncation"] = self.truncation_reason
         return self._obs_vec, float(r["reward"]), bool(terminated), bool(truncated), info
 
     # -- internals -------------------------------------------------------------------------------------------
 
     def _turn_limit_reached(self) -> bool:
-        return self.game.turns_ended.get(self.learner_seat, 0) >= self.config.max_turns
+        return self.game.turns_ended.get(self.learner_seat, 0) >= self.config.turn_limit
+
+    def _truncation_reason(self, status: int) -> str:
+        """Why a game that nobody won stopped: the engine's action limit, an engine stop, the turn limit, or the
+        learner's decision limit."""
+        if status == STATUS_TRUNCATED:
+            return "action_limit"
+        if status != STATUS_PLAYING:
+            return "engine_stopped"
+        if self._turn_limit_reached():
+            return "turn_limit"
+        return "max_decisions" if self.decisions >= self.config.max_decisions else "other"
 
     def _outcome(self, terminated: bool) -> str:
         if not terminated:
@@ -1695,24 +1792,40 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         decisions_this_turn = 0
         while self.game.playing() and self.game.mover() != self.learner_seat:
             seat = self.game.mover()
-            if self.game.turns_ended.get(seat, 0) >= self.config.max_turns:
-                return  # each side plays at most max_turns turns; the learner's turn limit ends the game
+            if self.game.turns_ended.get(seat, 0) >= self.config.turn_limit:
+                return  # each side plays at most turn_limit turns; the learner's turn limit ends the game
             turn = self.game.turn()
             if decisions_this_turn >= self.config.max_decisions_per_turn:
                 index = end_turn_index(turn)
             elif hasattr(self.opponent_seat_policy, "move_game"):  # kevinz917's bot: plays the engine's own actions
                 index = self.opponent_seat_policy.move_game(self.game)
             elif self.opponent_seat_policy is not None:
-                index = self.opponent_seat_policy.move(turn, self.game.turns_ended.get(seat, 0))
+                index = self.opponent_seat_policy.move(turn, self.config.encoder_turn(self.game.turns_ended.get(seat, 0)))
             else:
                 index = SCRIPTED[self.config.opponent](turn, self._opp_rng)
             kind = self.game.play(index)
             self.counts["opponent_moves"] += 1
             decisions_this_turn = 0 if kind == "EndTurn" else decisions_this_turn + 1
 
+    def _observe_or_overflow(self) -> bool:
+        """`_observe`; with POLYVISION_POLYBOTS_GAME_TURNS set, False (the last observation kept) when the turn has
+        more legal actions than the network's slots, so a long game ends as a timeout instead of stopping
+        training. Unset: it raises, as before."""
+        if self.config.game_turns is None:
+            self._observe()
+            return True
+        saved = (self._turn, self._tr, self._enc, self._obs_vec)
+        try:
+            self._observe()
+            return True
+        except LegalOverflowError as err:
+            self._turn, self._tr, self._enc, self._obs_vec = saved
+            print(f"[POLYBOTS] long game ended as a timeout: {err}", flush=True)
+            return False
+
     def _observe(self):
         """Translate and encode the learner's turn (the learner is to move)."""
-        turns = self.game.turns_ended[self.learner_seat]
+        turns = self.config.encoder_turn(self.game.turns_ended[self.learner_seat])
         self._turn = self.game.turn()
         self._tr = ab.translate(self._turn, turns)
         attach_extra(self.encoder, self._tr, self._turn, turns, self._pbx_memory)
