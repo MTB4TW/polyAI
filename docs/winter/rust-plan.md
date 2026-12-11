@@ -19,6 +19,15 @@ real move.
 So the honest summary: Rust is a few weeks of work (estimate 6 to 12 weeks for everything) that pays off for cloud
 GPU training at thousands of steps per second and for faster search; it buys nothing for a CPU learner on this Mac.
 
+**Update, 03:30 the same night (measured, diagnostic): the Mac GPU changes this.** Moving the PPO update to the
+Mac's GPU (`DEVICE=mps`, about 10 s per 1,024 samples against 26-50 s on CPU) made run A go from about 40 to about 70
+steps per second, and after that the rollout (env workers plus one policy forward per step on the GPU) is the
+longer half: rollout 15 s vs update 7 s per 1,024 samples with one run alone. With two runs sharing the GPU each
+drops to about 40 steps per second and the rollout grows to 25 s, while the CPU sits half idle (load about 7 of 16
+threads), and 16 envs per run was slower, not faster. So on this Mac the limit is now per-step GPU latency in the
+rollout plus env time, and a faster env does matter again, though batching the policy forward across more games
+per call (what "one process stepping many games" gives) matters as much as the encoder itself.
+
 ## Where the time goes today
 
 ### One env step (measured)
