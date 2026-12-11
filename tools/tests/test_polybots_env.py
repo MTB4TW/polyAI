@@ -413,7 +413,9 @@ class CheckpointInterfaceTest(unittest.TestCase):
     def test_default_interface(self):
         meta = {"phase1_environment_version": VersionTest.BASE}
         self.assertEqual(pe.checkpoint_interface(meta), {"POLYVISION_UNIT_STATUS": "0", "POLYVISION_COMBAT_RULES_OFF": "",
-                                                         "POLYVISION_COMBAT_EXTRA_ACTIONS": ""})
+                                                         "POLYVISION_COMBAT_EXTRA_ACTIONS": "",
+                                                         "POLYVISION_POLYBOTS_EXTRA": "0",
+                                                         "POLYVISION_POLYBOTS_MONUMENTS": "0"})
         env = {}
         pe.use_checkpoint_interface(meta, env)
         self.assertEqual(env["POLYVISION_UNIT_STATUS"], "0")

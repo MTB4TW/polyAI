@@ -536,8 +536,8 @@ def _polybots_interface_from_init(args):
     if str(os.environ.get("POLYVISION_ENGINE", "") or "").strip().lower() != "polybots":
         return None
     from pol_env.Tribes.py.environment_contract import (
-        COMBAT_EXTRA_ACTIONS_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR, POLYBOTS_EXTRA_ENV_VAR, UNIT_STATUS_ENV_VAR,
-        read_checkpoint_metadata,
+        COMBAT_EXTRA_ACTIONS_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR, MONUMENTS_ENV_VAR, POLYBOTS_EXTRA_ENV_VAR,
+        UNIT_STATUS_ENV_VAR, read_checkpoint_metadata,
     )
     from pol_env.Tribes.py.polybots_env import use_checkpoint_interface
 
@@ -549,7 +549,7 @@ def _polybots_interface_from_init(args):
     # POLYVISION_UNIT_STATUS=1 may be added to a checkpoint without it (CHANGELOG 115: zero-weight inputs).
     return use_checkpoint_interface(read_checkpoint_metadata(args.init_from), source="--init-from checkpoint",
                                     growable=(UNIT_STATUS_ENV_VAR, POLYBOTS_EXTRA_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR,
-                                              COMBAT_EXTRA_ACTIONS_ENV_VAR))
+                                              COMBAT_EXTRA_ACTIONS_ENV_VAR, MONUMENTS_ENV_VAR))  # CHANGELOG 123
 
 
 def _configure_polybots_engine(args):
@@ -1858,6 +1858,17 @@ if __name__ == "__main__":
             wandb_run.log({"global_step": int(step), name: float(value)})
         profiler.add("trainer/logging_scalar", time.perf_counter() - t0_log)
 
+    def log_scalars(values, step):
+        """Many scalars at one step, in one W&B row (the polybots metrics: up to a few hundred keys)."""
+        if not values:
+            return
+        t0_log = time.perf_counter()
+        for name, value in values.items():
+            writer.add_scalar(name, value, step)
+        if wandb_run is not None:
+            wandb_run.log({"global_step": int(step), **{k: float(v) for k, v in values.items()}})
+        profiler.add("trainer/logging_scalar", time.perf_counter() - t0_log)
+
     writer.add_text(
         "hyperparameters",
         "|param|value|\n|-|-|\n%s" % ("\n".join([f"|{key}|{value}|" for key, value in vars(args).items()])),
@@ -2177,6 +2188,12 @@ if __name__ == "__main__":
         from pol_env.Tribes.py.combat_selfplay import LeagueStatsTracker
         league_stats = LeagueStatsTracker(power=float(os.environ.get("POLYVISION_COMBAT_LEAGUE_PFSP_POWER", "2")))
     league_games_since_log = 0
+    # POLYVISION_POLYBOTS_METRICS=1: per-game polybots metrics (pol_env/Tribes/py/polybots_metrics.py), logged once
+    # per iteration as "metrics/<name>", the mean over the games that finished in it.
+    polybots_metric_means = None
+    if _env_flag_bool("POLYVISION_POLYBOTS_METRICS", default=False):
+        from pol_env.Tribes.py.polybots_metrics import IntervalMeans
+        polybots_metric_means = IntervalMeans()
 
     def combat_track(key, value):
         combat_breakdown_windows.setdefault(key, deque(maxlen=100)).append(float(value))
@@ -2870,6 +2887,9 @@ if __name__ == "__main__":
             for env_idx in range(args.num_envs):
                 if env_idx < len(final_infos) and isinstance(final_infos[env_idx], dict):
                     combat_outcomes[env_idx] = final_infos[env_idx].get("combat_outcome", combat_outcomes[env_idx])
+            if polybots_metric_means is not None:
+                for row in final_infos:
+                    polybots_metric_means.add(row)
             completed_combat = [v for v in combat_outcomes if v in ("win", "loss", "timeout")]
             if completed_combat:
                 for outcome in ("win", "loss", "timeout"):
@@ -3630,6 +3650,8 @@ if __name__ == "__main__":
         for _k in ("rollout_s", "rollout_main_cpu_s", "wait_s"):
             log_scalar(f"perf/{_k}", speed[_k], global_step)
         log_scalar("charts/SPS", int(average_sps), global_step)
+        if polybots_metric_means is not None:
+            log_scalars(polybots_metric_means.flush(), global_step)
         profiler.add("trainer/update_and_logging_iteration", time.perf_counter() - t0_update_iter)
         profiler.maybe_report(global_step, args.num_envs)
         if not args.async_update:

@@ -21,6 +21,9 @@ export POLYVISION_COMBAT_REWARD_GIANT="${POLYVISION_COMBAT_REWARD_GIANT:-5}"
 export RECIPE=cluster/combat_coach_v1.env
 export EXP_NAME="${EXP_NAME:-kevin_winter_longA}"
 export TOTAL_TIMESTEPS="${TOTAL_TIMESTEPS:-20000000}"
-export NUM_ENVS="${NUM_ENVS:-6}" TORCH_THREADS="${TORCH_THREADS:-2}" MINIBATCH_SIZE="${MINIBATCH_SIZE:-256}"
+export NUM_ENVS="${NUM_ENVS:-8}" TORCH_THREADS="${TORCH_THREADS:-3}" MINIBATCH_SIZE="${MINIBATCH_SIZE:-256}"
+# Mac GPU (MPS): the PPO update takes ~10 s per 1024 steps there vs 30-50 s on CPU; GPU maths needs the looser
+# old-logprob recompute tolerance (coach v1 handback: >= 0.05).
+export DEVICE="${DEVICE:-mps}" RECOMPUTE_TOL="${RECOMPUTE_TOL:-0.05}"
 export SAVE_EVERY="${SAVE_EVERY:-250000}" TRACK="${TRACK:-1}"
 exec caffeinate -i -s bash cluster/cloud/train.sh

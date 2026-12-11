@@ -166,6 +166,13 @@ version for the 4M checkpoint's settings is `combat_v5_scaled_scalars_horizon_20
   refused. The riders 8M checkpoint thus gets 7,300 observations, 51 legal-action features, its 9 extra action
   families (the arena adapter maps them, docs/arena.md) and every wrapper rule off, including the village rules,
   so the env's deferred village captures do not happen for it.
+- **Monuments (opt-in, CHANGELOG 123).** `POLYVISION_POLYBOTS_MONUMENTS=1` offers the game's monument Build moves
+  (improvements 23-29) as BUILD actions on the catalog's existing monument ids and shows built monuments in the
+  building channels (`tools/arena_bot.MONUMENT_TO_BUILDING`). The catalog and observation size stay the same; the
+  version gains `+monuments_v1` right after the engine marker, and `use_checkpoint_interface` sets the variable from
+  it, so a checkpoint without monuments is never offered them. `--init-from` may add it (the monument ids start
+  untrained; the critic is kept). In a monuments run, a league or evaluation snapshot trained without them is loaded
+  with monument builds taken out of its choices (`load_snapshot`, `hide_monument_builds`).
 
 ## Settings
 
@@ -182,6 +189,7 @@ version for the 4M checkpoint's settings is `combat_v5_scaled_scalars_horizon_20
 | `POLYVISION_POLYBOTS_SWAP_PROB` | 0 | share of games with the learner in seat 2 (the cluster job sets 0.5) |
 | `POLYVISION_POLYBOTS_ACTION_LIMIT` | 3000 | engine decisions (both seats) before the engine truncates a game |
 | `POLYVISION_POLYBOTS_MAX_DECISIONS` | 1000 | learner decisions per game before truncation |
+| `POLYVISION_POLYBOTS_MONUMENTS` | 0 | 1: monuments are legal BUILD actions and shown (version `+monuments_v1`; set from the checkpoint when one is loaded) |
 | `POLYVISION_POLYBOTS_IDS` | rules | ids from the rule file's names when there is one, or `adapter` for the adapter's tables |
 | `POLYVISION_POLYBOTS_ENGINE_MODULE` | engine_fast | another engine module; `tools.tests.polybots_fakes` runs the trainer on the fake game (smoke tests only) |
 
