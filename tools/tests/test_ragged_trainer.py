@@ -16,6 +16,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+import numpy as np
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -112,10 +114,137 @@ class RaggedTrainerTest(unittest.TestCase):
             a = json.load(open(ck + ".action_interface.json"))
             self.assertEqual(a["training_batched_scheduler"]["minibatch"], "fixed")
 
+    def test_ragged_two_shards_vec_kernels_padded_update(self):
+        # --shards 2 (ShardedRaggedScheduler), --kernels all=vec (observations through each shard's vec pipeline),
+        # --ragged-update-rows -1 (every update padded to rows_per_rollout + slots masked rows)
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = ["--scheduler", "ragged", "--slots", "8", "--rows-per-rollout", "128", "--shards", "2",
+                    "--kernels", "all=vec", "--ragged-update-rows", "-1"]
+            out, ck = self._train(argv, 30612, "m3_ragged_shards", tmp)
+            its = re.findall(r"\[RAGGED\] it=(\d+) global_step=(\d+) rows=(\d+) .*games=(\d+) "
+                             r".*recompute_max=([0-9.e+-]+)", out)
+            self.assertEqual(len(its), 4, out[-2000:])
+            self.assertTrue(all(128 <= int(r) <= 136 for _, _, r, _, _ in its), its)
+            self.assertGreater(int(its[-1][3]), 0)
+            self.assertTrue(all(float(r) == 0.0 for *_, r in its), its)
+            self.assertIn("2 shard(s)", out)
+            a = json.load(open(ck + ".action_interface.json"))
+            self.assertEqual(a["training_batched_scheduler"]["shards"], 2)
+            self.assertEqual(a["training_batched_scheduler"]["update_rows"], 136)
+
+    def test_ragged_resume(self):
+        # a run stopped after 2 iterations resumes to 4: step and iteration continue, every slot's episode counter
+        # moves past the saved one (no sampler key reused), and a different structural setting is refused
+        import torch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = ["--scheduler", "ragged", "--slots", "8", "--rows-per-rollout", "128"]
+            saved = list(ARGS)
+            try:
+                ARGS[ARGS.index("--total-timesteps") + 1] = "256"
+                out1, ck1 = self._train(argv, 30613, "m3_ragged_resume", tmp)
+            finally:
+                ARGS[:] = saved
+            run_dir = os.path.dirname(ck1)
+            b1 = torch.load(ck1 + ".resume.pt", map_location="cpu", weights_only=False)
+            self.assertEqual(b1["extras"]["batched"]["scheduler"], "ragged")
+            ep1 = np.asarray(b1["extras"]["scheduler"]["episode"])
+            step1 = int(b1["global_step"])
+            self.assertEqual(int(b1["iteration"]), 2)
+            # resume: init-from must go (the bundle restores the weights)
+            res = [x for x in ARGS]
+            i = res.index("--init-from")
+            del res[i:i + 2]
+            cmd = [sys.executable, "-W", "ignore", str(REPO / "py_rl/cleanrl/cleanrl/ppo_batched.py"), *argv, *res,
+                   "--seed", "30613", "--exp-name", "m3_ragged_resume", "--resume", run_dir]
+            p = subprocess.run(cmd, cwd=tmp, env=_env(), capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stdout[-3000:] + p.stderr[-3000:])
+            self.assertIn("[RESUME]", p.stdout)
+            its = re.findall(r"\[RAGGED\] it=(\d+) global_step=(\d+)", p.stdout)
+            self.assertEqual(int(its[0][0]), 3, its)
+            self.assertGreater(int(its[0][1]), step1)
+            self.assertGreaterEqual(int(its[-1][1]), 512)
+            ck2 = sorted(glob.glob(os.path.join(run_dir, "model_checkpoint_*.cleanrl_model")),
+                         key=lambda s: int(re.search(r"_(\d+)\.cleanrl_model$", s).group(1)))[-1]
+            b2 = torch.load(ck2 + ".resume.pt", map_location="cpu", weights_only=False)
+            # load_state was applied (this holds by construction: it is not a proof that no key is reused)
+            self.assertTrue((np.asarray(b2["extras"]["scheduler"]["episode"]) > ep1).all())
+            # a structural difference (rows per rollout keys the rollout) is refused
+            bad = [("256" if x == "128" else x) for x in cmd]
+            p = subprocess.run(bad, cwd=tmp, env=_env(), capture_output=True, text=True)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("rows_per_rollout", p.stdout + p.stderr)
+
+    def test_ragged_sigterm_save_with_shards_and_resume(self):
+        # SIGTERM while two shards are mid-collect (tick replies in flight): the save must use the scheduler
+        # counters cached at the end of the last collect (never ask the shards), write weights + bundle with the
+        # same step, exit 143 without orphan shards; the bundle then resumes under --shards 2
+        # (ShardedRaggedScheduler.load_state, per-shard episode bases)
+        import signal
+        import time
+
+        import torch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = ["--scheduler", "ragged", "--slots", "8", "--rows-per-rollout", "128", "--shards", "2"]
+            args = list(ARGS)
+            args[args.index("--total-timesteps") + 1] = "100000"
+            cmd = [sys.executable, "-W", "ignore", "-u", str(REPO / "py_rl/cleanrl/cleanrl/ppo_batched.py"), *argv,
+                   *args, "--seed", "30614", "--exp-name", "m3_ragged_sigterm"]
+            p = subprocess.Popen(cmd, cwd=tmp, env=_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 text=True)
+            lines = []
+            try:
+                for line in p.stdout:
+                    lines.append(line)
+                    if line.startswith("[RAGGED] it=3 "):
+                        break
+                time.sleep(1.0)  # past the save bookkeeping, into the next collect
+                p.send_signal(signal.SIGTERM)
+                rest, _ = p.communicate(timeout=300)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+            out = "".join(lines) + rest
+            self.assertEqual(p.returncode, 143, out[-3000:])
+            self.assertIn("SIGTERM received", out)
+            self.assertNotIn("Traceback", out, out[-3000:])
+            ckpts = sorted(glob.glob(os.path.join(tmp, "runs", "*__m3_ragged_sigterm__*",
+                                                  "model_checkpoint_*.cleanrl_model")),
+                           key=lambda s: int(re.search(r"_(\d+)\.cleanrl_model$", s).group(1)))
+            ck = ckpts[-1]
+            step = int(re.search(r"_(\d+)\.cleanrl_model$", ck).group(1))
+            self.assertIn(f"checkpoint_saved={os.path.relpath(ck, tmp)}", out)
+            b = torch.load(ck + ".resume.pt", map_location="cpu", weights_only=False)
+            self.assertEqual(b.get("reason"), "SIGTERM", {k: b[k] for k in b if k != "optimizer"}.keys())
+            self.assertEqual(int(b["global_step"]), step)
+            self.assertGreaterEqual(int(b["iteration"]), 3)
+            ep = np.asarray(b["extras"]["scheduler"]["episode"])
+            self.assertEqual(ep.shape, (8,))
+            self.assertEqual(b["extras"]["batched"]["rows_per_rollout"], 128)
+            # resume under two shards for two more iterations
+            res = list(args)
+            res[res.index("--total-timesteps") + 1] = str(step + 256)
+            i = res.index("--init-from")
+            del res[i:i + 2]
+            run_dir = os.path.dirname(ck)
+            cmd = [sys.executable, "-W", "ignore", str(REPO / "py_rl/cleanrl/cleanrl/ppo_batched.py"), *argv, *res,
+                   "--seed", "30614", "--exp-name", "m3_ragged_sigterm", "--resume", run_dir]
+            q = subprocess.run(cmd, cwd=tmp, env=_env(), capture_output=True, text=True)
+            self.assertEqual(q.returncode, 0, q.stdout[-3000:] + q.stderr[-3000:])
+            its = re.findall(r"\[RAGGED\] it=(\d+) global_step=(\d+)", q.stdout)
+            self.assertEqual(int(its[0][0]), int(b["iteration"]) + 1, its)
+            self.assertIn("2 shard(s)", q.stdout)
+            ck2 = sorted(glob.glob(os.path.join(run_dir, "model_checkpoint_*.cleanrl_model")),
+                         key=lambda s: int(re.search(r"_(\d+)\.cleanrl_model$", s).group(1)))[-1]
+            b2 = torch.load(ck2 + ".resume.pt", map_location="cpu", weights_only=False)
+            # load_state was applied per shard: every slot's counter is past the saved one
+            self.assertTrue((np.asarray(b2["extras"]["scheduler"]["episode"]) > ep).all())
+
 
 class RaggedFlagTest(unittest.TestCase):
-    """Fast, always on: the ragged scheduler does not serve the ObservePipeline's observe requests, so
-    ppo_batched.prepare must refuse ragged + any vec encode kernel (it used to crash in RaggedScheduler.settle)."""
+    """Fast, always on: the ragged scheduler serves the ObservePipeline's observe requests (H3), so
+    ppo_batched.prepare accepts ragged with vec encode kernels as well as legacy."""
 
     def _prepare(self, kernels):
         saved = dict(os.environ)
@@ -128,11 +257,10 @@ class RaggedFlagTest(unittest.TestCase):
             os.environ.clear()
             os.environ.update(saved)
 
-    def test_ragged_refuses_vec_encode_kernels(self):
+    def test_ragged_accepts_vec_encode_kernels(self):
         for flag in ("all=vec", "pbx.threat=vec", "all=legacy,catalog=vec"):
-            with self.assertRaises(SystemExit) as cm:
-                self._prepare(flag)
-            self.assertIn("ragged", str(cm.exception), flag)
+            _, opts = self._prepare(flag)
+            self.assertEqual(opts["scheduler"], "ragged", flag)
 
     def test_ragged_accepts_legacy_kernels(self):
         _, opts = self._prepare("all=legacy")

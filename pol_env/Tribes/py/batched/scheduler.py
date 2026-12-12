@@ -105,13 +105,235 @@ class RaggedBatch:
         self.final_infos = final_infos    # [(slot, info)] of the games that ended in this rollout
 
 
-class RaggedScheduler:
+class _RaggedSlots:
+    """The slot side of the ragged scheduler over one SlotMachine (in process, or inside a shard process).
+
+    Per slot, a driver coroutine chains the slot env's own `reset_gen` and `step_gen` (the generators the lockstep
+    machine runs) with SAME_STEP-style autoreset (seed None). Requests: "decide" (opponent decisions, batched by
+    kind through the machine's deciders), "observe" (kernel wiring: answered for every waiting slot with ONE
+    ObservePipeline call), "play" (one engine move; every slot's move goes into one `EngineBatch.step`) and
+    "learner" (the slot waits for a learner action, served by the scheduler). A learner step closes when the slot's
+    `step_gen` returns: (slot, reward, done_next) goes to `closed`, games that ended go to `final`.
+
+    `observe_min` (fraction of the slots, default 0): observe requests are answered once at least that many slots
+    wait for one, or when no slot has an engine move left (a wider pipeline batch for a tick of delay). Waiting
+    changes nothing per slot (an observation reads only the slot's own game)."""
+
+    def __init__(self, machine, observe_min: float = 0.0):
+        self.machine = machine
+        self.G = machine.G
+        self.observe_min = int(np.ceil(float(observe_min) * self.G)) if observe_min and observe_min > 0 else 0
+        self.gens: Dict[int, Any] = {}
+        self.pending: Dict[int, tuple] = {}
+        self.cur: List[Any] = [None] * self.G
+        self.episode = np.zeros(self.G, dtype=np.int64)
+        self.decision = np.zeros(self.G, dtype=np.int64)
+        self.closed: List[tuple] = []
+        self.final: List[tuple] = []
+        self.stats = {"ticks": 0, "engine_steps": 0, "plays": 0, "drain_ticks": 0, "decide_calls": 0,
+                      "observe_calls": 0, "observes": 0, "seconds_engine": 0.0, "seconds_observe": 0.0,
+                      "seconds_decide": 0.0, "episodes": 0}
+
+    def _driver(self, i: int, seed, options):
+        env = self.machine.slots[i]
+        o, info = yield from env.reset_gen(seed=seed, options=options)
+        self.cur[i] = (o, info, False)  # ppo.py: next_done starts at zeros after envs.reset
+        while True:
+            action = yield ("learner",)
+            res = yield from env.step_gen(int(action))
+            o, r, te, tr, info = res
+            self.closed.append((i, float(r), bool(te or tr)))
+            if te or tr:
+                self.episode[i] += 1
+                self.decision[i] = 0
+                self.stats["episodes"] += 1
+                self.final.append((i, info))
+                ro, rinfo = yield from env.reset_gen()
+                self.cur[i] = (ro, rinfo, True)
+            else:
+                self.decision[i] += 1
+                self.cur[i] = (o, info, False)
+
+    def _advance(self, i: int, value) -> None:
+        try:
+            self.pending[i] = self.gens[i].send(value)
+        except StopIteration:  # pragma: no cover - drivers never return
+            raise RuntimeError(f"slot {i}: driver returned")
+
+    def reset(self, seeds: Sequence[Optional[int]], options=None, episode_base=None) -> None:
+        """Start every slot's first game (seeds[i]); the resets run inside the following ticks. `episode_base`
+        (resume): each slot's first episode counter (the sampler key), so a resumed run does not reuse keys."""
+        if episode_base is not None:
+            self.episode[:] = np.asarray(episode_base, dtype=np.int64).reshape(self.G)
+        self.decision[:] = 0
+        self.closed, self.final = [], []
+        self.gens = {i: self._driver(i, seeds[i], options) for i in range(self.G)}
+        self.pending = {}
+        for i in range(self.G):
+            self._advance(i, None)
+
+    def resolve(self) -> None:
+        """Answer decide and observe requests until every slot waits at a learner decision or an engine move
+        (observe requests may stay pending under observe_min while engine moves are left)."""
+        machine = self.machine
+        while True:
+            decide = [i for i, r in self.pending.items() if r[0] == "decide"]
+            if decide:
+                by_kind: Dict[str, List[int]] = {}
+                for i in decide:
+                    by_kind.setdefault(self.pending[i][1], []).append(i)
+                td = time.perf_counter()
+                for kind, idx in by_kind.items():
+                    self.stats["decide_calls"] += 1
+                    rows = machine._decide(kind, [(i, self.pending[i][2]) for i in idx])
+                    for i, row in zip(idx, rows):
+                        self._advance(i, int(row))
+                self.stats["seconds_decide"] += time.perf_counter() - td
+                continue
+            waiting = [i for i, r in self.pending.items() if r[0] == "observe"]
+            if waiting and (len(waiting) >= self.observe_min or not self.plays()):
+                if machine.observer is None:
+                    raise RuntimeError("ragged scheduler: an observe request without an observer (kernel wiring)")
+                waiting.sort()
+                to = time.perf_counter()
+                answers = machine.observer([(i, self.pending[i][1]) for i in waiting])
+                dt = time.perf_counter() - to
+                self.stats["seconds_observe"] += dt
+                self.stats["observe_calls"] += 1
+                self.stats["observes"] += len(waiting)
+                machine.stats["seconds_observe"] += dt
+                machine.stats["observe_calls"] += 1
+                machine.stats["observes"] += len(waiting)
+                self.stats["kernels"] = machine.stats["kernels"] = machine.observer.report()
+                for i, ans in zip(waiting, answers):
+                    self._advance(i, ans)
+                continue
+            for i, r in self.pending.items():
+                if r[0] not in ("learner", "play", "observe"):
+                    raise RuntimeError(f"slot {i}: unknown request {r[0]!r}")
+            return
+
+    def ready(self) -> List[int]:
+        return sorted(i for i, r in self.pending.items() if r[0] == "learner")
+
+    def plays(self) -> List[int]:
+        return [i for i, r in self.pending.items() if r[0] == "play"]
+
+    def act(self, slots: Sequence[int], actions) -> None:
+        for i, a in zip(slots, np.asarray(actions).reshape(-1)):
+            if self.pending.get(int(i), ("",))[0] != "learner":
+                raise RuntimeError(f"slot {i}: an action without a pending learner decision")
+            self._advance(int(i), int(a))
+
+    def step(self, draining: bool = False) -> int:
+        """One EngineBatch.step over every slot with an engine move pending; returns the number of moves."""
+        from pol_env.Tribes.py.batched import engine_batch as EB
+
+        plays = self.plays()
+        if not plays:
+            return 0
+        rows = np.full(self.G, EB.SKIP, dtype=np.int64)
+        for i in plays:
+            rows[i] = int(self.pending[i][1])
+        te = time.perf_counter()
+        applied = self.machine.eb.step(rows)
+        self.stats["seconds_engine"] += time.perf_counter() - te
+        self.stats["engine_steps"] += 1
+        self.stats["plays"] += len(plays)
+        self.stats["ticks"] += 1
+        if draining:
+            self.stats["drain_ticks"] += 1
+        for i in plays:
+            self._advance(i, int(applied[i]))
+        return len(plays)
+
+    def take_events(self):
+        closed, final = self.closed, self.final
+        self.closed, self.final = [], []
+        return closed, final
+
+    def state(self) -> dict:
+        return {"episode": self.episode.copy(), "decision": self.decision.copy()}
+
+
+class _RaggedRows:
+    """The learner side shared by RaggedScheduler and ShardedRaggedScheduler: the RolloutStore, one forward per
+    group of ready slots, open rows per slot, and closing them."""
+
+    def _init_rows(self, G: int, obs_dim: int, legal_trim: int, max_legal: int, priv: bool, feat_dim, store):
+        from py_rl.cleanrl.cleanrl.rollout_store import RolloutStore
+
+        self.G = int(G)
+        self.obs_dim = int(obs_dim)
+        self.legal_trim, self.max_legal = int(legal_trim), int(max_legal)
+        self.priv = bool(priv)
+        self.feat_dim = feat_dim
+        self.store = store
+        self._store_cls = RolloutStore
+        self.open_row = np.full(self.G, -1, dtype=np.int64)
+        self.group = 0
+        self.rstats = {"learner_plays": 0, "forwards": 0, "seconds_policy": 0.0, "seconds_total": 0.0}
+
+    def _new_store(self):
+        if self.store is None:
+            self.store = self._store_cls(self.obs_dim, self.feat_dim, priv=self.priv, capacity=1024)
+        self.store.clear()
+        return self.store
+
+    def _close_rows(self, closed) -> None:
+        """closed: [(global slot, reward, done_next)] in close order."""
+        for i, r, d in closed:
+            row = int(self.open_row[i])
+            if row < 0:
+                raise RuntimeError(f"slot {i}: a step closed without an open learner row")
+            self.store.set_reward([row], [r], [d])
+            self.open_row[i] = -1
+
+    def _act_rows(self, policy, slots, obs, priv, legal, done, turn_count, episode, decision) -> np.ndarray:
+        """One forward group: slots int64 [L] (global), obs float32 [L, D], priv [L, D] or None, legal [(n, ids,
+        feats)], done / turn_count / episode / decision [L]. Appends the L open rows; returns the actions."""
+        from py_rl.cleanrl.cleanrl.rollout_store import LearnerRows, pad_csr
+
+        if self.feat_dim is None and legal and legal[0][2] is not None:
+            self.feat_dim = int(legal[0][2].shape[1])
+            self.store = None
+            self._new_store()
+        cnt = np.array([l[0] for l in legal], dtype=np.int64)
+        width = round_legal_width(int(cnt.max()), self.legal_trim, self.max_legal) if self.legal_trim else self.max_legal
+        offsets = np.zeros(len(slots) + 1, dtype=np.int64)
+        np.cumsum(cnt, out=offsets[1:])
+        gid = np.concatenate([l[1] for l in legal]).astype(np.int32)
+        feats = None if self.feat_dim is None else np.concatenate([l[2] for l in legal])
+        ids_w, valid_w, feats_w = pad_csr(offsets[:-1], cnt, gid, feats, width)
+        idx = np.asarray(slots, dtype=np.int64)
+        keys = (idx, np.asarray(episode, dtype=np.int64).copy(), np.asarray(decision, dtype=np.int64).copy())
+        t0 = time.perf_counter()
+        sel, act, logp, value = policy(obs, (ids_w, valid_w, feats_w), keys)
+        self.rstats["seconds_policy"] += time.perf_counter() - t0
+        self.rstats["forwards"] += 1
+        self.rstats["learner_plays"] += len(idx)
+        act = np.asarray(act, dtype=np.int64).reshape(-1)
+        L = len(idx)
+        rows = LearnerRows(obs=obs, legal_offsets=offsets, legal_gid=gid, legal_feats=feats,
+                           selected_slot=np.asarray(sel).reshape(-1), action=act, logprob=np.asarray(logp).reshape(-1),
+                           value=np.asarray(value).reshape(-1), done=np.asarray(done, dtype=bool),
+                           turn_count=np.asarray(turn_count), slot=idx, episode=keys[1], decision=keys[2],
+                           forward_group_id=np.full(L, self.group, dtype=np.int32),
+                           group_width=np.full(L, width, dtype=np.int16), priv_obs=priv)
+        self.group += 1
+        self.open_row[idx] = self.store.append(rows)
+        return act
+
+
+class RaggedScheduler(_RaggedRows):
     """Ragged scheduling over one slot machine (plan M3).
 
     Every tick, each slot plays exactly one engine decision, whoever is to move: slots whose learner is to move get
     their action from ONE policy forward over all such slots (a forward group), the others answer their opponent's
     decision (batched "decide" requests, as in the lockstep machine), and then one `EngineBatch.step` plays every
-    slot's move. No slot waits for the others' opponent turns (the lockstep inner-loop barrier).
+    slot's move. No slot waits for the others' opponent turns (the lockstep inner-loop barrier). With kernel wiring
+    (`--kernels ...=vec`, batched/wiring.py) the observations every slot needs are computed by one ObservePipeline
+    call per tick over all of them (see _RaggedSlots).
 
     A learner row opens when the learner acts (its observation, legal rows, sampled action, logprob and value go
     into the RolloutStore) and closes when that slot is next asked for a learner decision or its game ends: the row
@@ -135,120 +357,67 @@ class RaggedScheduler:
     (ppo.py's --trim-legal-padding rule; legal_trim=0 keeps max_legal)."""
 
     def __init__(self, machine, legal_trim: int = 32, max_legal: int = 512, priv: Optional[bool] = None,
-                 feat_dim: Optional[int] = None, store=None):
-        from py_rl.cleanrl.cleanrl.rollout_store import RolloutStore
-
+                 feat_dim: Optional[int] = None, store=None, observe_min: float = 0.0):
         self.machine = machine
-        self.G = machine.G
-        self.legal_trim, self.max_legal = int(legal_trim), int(max_legal)
         first = machine.slots[0]
-        self.obs_dim = int(np.prod(first.observation_space.shape))
-        self.priv = bool(getattr(first, "privileged_obs", False)) if priv is None else bool(priv)
-        self.feat_dim = feat_dim
-        self.store = store
-        self._store_cls = RolloutStore
-        self.gens: Dict[int, Any] = {}
-        self.pending: Dict[int, tuple] = {}
-        self.cur: List[Any] = [None] * self.G
-        self.episode = np.zeros(self.G, dtype=np.int64)
-        self.decision = np.zeros(self.G, dtype=np.int64)
-        self.open_row = np.full(self.G, -1, dtype=np.int64)
-        self.group = 0
+        priv = bool(getattr(first, "privileged_obs", False)) if priv is None else bool(priv)
+        self._init_rows(machine.G, int(np.prod(first.observation_space.shape)), legal_trim, max_legal, priv,
+                        feat_dim, store)
+        self.core = _RaggedSlots(machine, observe_min=observe_min)
+        self.observation_space, self.action_space = first.observation_space, first.action_space
         self._final: List[tuple] = []
-        self.stats = {"ticks": 0, "engine_steps": 0, "plays": 0, "learner_plays": 0, "forwards": 0, "drain_ticks": 0,
-                      "decide_calls": 0, "seconds_policy": 0.0, "seconds_engine": 0.0, "seconds_total": 0.0,
-                      "episodes": 0}
+        self._episode_base = None
+        self._state_cache = None
 
-    # -- per-slot driver ----------------------------------------------------------------------------------------------
-    def _driver(self, i: int, seed, options):
-        env = self.machine.slots[i]
-        o, info = yield from env.reset_gen(seed=seed, options=options)
-        self.cur[i] = (o, info, False)  # ppo.py: next_done starts at zeros after envs.reset
-        while True:
-            action = yield ("learner",)
-            res = yield from env.step_gen(int(action))
-            o, r, te, tr, info = res
-            self._close(i, res)
-            if te or tr:
-                self.episode[i] += 1
-                self.decision[i] = 0
-                self.stats["episodes"] += 1
-                self._final.append((i, info))
-                ro, rinfo = yield from env.reset_gen()
-                self.cur[i] = (ro, rinfo, True)
-            else:
-                self.decision[i] += 1
-                self.cur[i] = (o, info, False)
+    # read-only views kept from the M3 API
+    @property
+    def cur(self):
+        return self.core.cur
 
-    def _close(self, i: int, res) -> None:
-        row = int(self.open_row[i])
-        if row < 0:
-            raise RuntimeError(f"slot {i}: a step closed without an open learner row")
-        self.store.set_reward([row], [res[1]], [bool(res[2] or res[3])])
-        self.open_row[i] = -1
+    @property
+    def episode(self):
+        return self.core.episode
 
-    def _advance(self, i: int, value) -> None:
-        try:
-            self.pending[i] = self.gens[i].send(value)
-        except StopIteration:  # pragma: no cover - drivers never return
-            raise RuntimeError(f"slot {i}: driver returned")
+    @property
+    def decision(self):
+        return self.core.decision
 
-    # -- public API ---------------------------------------------------------------------------------------------------
+    @property
+    def stats(self) -> dict:
+        return {**self.core.stats, **self.rstats}
+
     def reset(self, seed: Optional[int] = None, options: Optional[dict] = None) -> None:
         """Start every slot's first game (seeds seed + i, as gymnasium's vector reset(seed)); the resets run inside
         the first collect's ticks (batched like any other engine decision)."""
-        self.gens = {i: self._driver(i, None if seed is None else int(seed) + i, options) for i in range(self.G)}
-        self.pending = {}
-        for i in range(self.G):
-            self._advance(i, None)
+        seeds = [None if seed is None else int(seed) + i for i in range(self.G)]
+        self.core.reset(seeds, options, episode_base=self._episode_base)
+        self._episode_base = None
+        self.open_row[:] = -1
+        self._state_cache = self.core.state()
 
-    def _new_store(self):
-        if self.store is None:
-            self.store = self._store_cls(self.obs_dim, self.feat_dim, priv=self.priv, capacity=1024)
-        self.store.clear()
-        return self.store
+    def load_state(self, state: dict) -> None:
+        """Resume (call before reset()): games in progress when the run stopped are not continued, so each slot's
+        next game takes the episode counter after the saved one (no sampler key is reused)."""
+        self._episode_base = np.asarray(state["episode"], dtype=np.int64).reshape(self.G) + 1
 
     def _act(self, ready: List[int], policy) -> None:
-        legal = [slot_legal(self.cur[i][1]) for i in ready]
-        if self.feat_dim is None and legal and legal[0][2] is not None:
-            self.feat_dim = int(legal[0][2].shape[1])
-            self.store = None
-            self._new_store()
-        cnt = np.array([l[0] for l in legal], dtype=np.int64)
-        width = round_legal_width(int(cnt.max()), self.legal_trim, self.max_legal) if self.legal_trim else self.max_legal
-        offsets = np.zeros(len(ready) + 1, dtype=np.int64)
-        np.cumsum(cnt, out=offsets[1:])
-        gid = np.concatenate([l[1] for l in legal]).astype(np.int32)
-        feats = None if self.feat_dim is None else np.concatenate([l[2] for l in legal])
-        from py_rl.cleanrl.cleanrl.rollout_store import LearnerRows, pad_csr
-
-        ids_w, valid_w, feats_w = pad_csr(offsets[:-1], cnt, gid, feats, width)
-        obs = np.stack([self.cur[i][0] for i in ready]).astype(np.float32, copy=False)
+        cur = self.core.cur
+        legal = [slot_legal(cur[i][1]) for i in ready]
+        obs = np.stack([cur[i][0] for i in ready]).astype(np.float32, copy=False)
         priv = None
         if self.priv:
             from pol_env.Tribes.py.environment_contract import PRIVILEGED_OBS_INFO_KEY
-            priv = np.stack([np.asarray(self.cur[i][1][PRIVILEGED_OBS_INFO_KEY], dtype=np.float32) for i in ready])
+            priv = np.stack([np.asarray(cur[i][1][PRIVILEGED_OBS_INFO_KEY], dtype=np.float32) for i in ready])
         idx = np.asarray(ready, dtype=np.int64)
-        keys = (idx, self.episode[idx].copy(), self.decision[idx].copy())
-        t0 = time.perf_counter()
-        sel, act, logp, value = policy(obs, (ids_w, valid_w, feats_w), keys)
-        self.stats["seconds_policy"] += time.perf_counter() - t0
-        self.stats["forwards"] += 1
-        act = np.asarray(act, dtype=np.int64).reshape(-1)
-        L = len(ready)
-        rows = LearnerRows(obs=obs, legal_offsets=offsets, legal_gid=gid, legal_feats=feats,
-                           selected_slot=np.asarray(sel).reshape(-1), action=act, logprob=np.asarray(logp).reshape(-1),
-                           value=np.asarray(value).reshape(-1),
-                           done=np.array([self.cur[i][2] for i in ready], dtype=bool),
-                           turn_count=np.array([int(self.cur[i][1].get("turn_count", 0)) for i in ready]),
-                           slot=idx, episode=keys[1], decision=keys[2],
-                           forward_group_id=np.full(L, self.group, dtype=np.int32),
-                           group_width=np.full(L, width, dtype=np.int16), priv_obs=priv)
-        self.group += 1
-        rows_idx = self.store.append(rows)
-        self.open_row[idx] = rows_idx
-        for i, a in zip(ready, act):
-            self._advance(i, int(a))
+        act = self._act_rows(policy, idx, obs, priv, legal, [cur[i][2] for i in ready],
+                             [int(cur[i][1].get("turn_count", 0)) for i in ready], self.core.episode[idx],
+                             self.core.decision[idx])
+        self.core.act(ready, act)
+
+    def _flush(self) -> None:
+        closed, final = self.core.take_events()
+        self._close_rows(closed)
+        self._final += final
 
     def settle(self) -> List[dict]:
         """After reset(): play the opening opponent moves (learner in seat 2) until every slot waits at its first
@@ -257,11 +426,11 @@ class RaggedScheduler:
         if self.store is None:
             self._new_store()
         self._loop(None, 0, draining=True)
-        return [self.cur[i][1] for i in range(self.G)]
+        return [self.core.cur[i][1] for i in range(self.G)]
 
     def collect(self, policy, budget_rows: int) -> RaggedBatch:
         """Run ticks until `budget_rows` rows are closed, then drain (see the class docstring)."""
-        if not self.gens:
+        if not self.core.gens:
             raise RuntimeError("RaggedScheduler.collect before reset()")
         t_start = time.perf_counter()
         self._new_store()
@@ -270,64 +439,418 @@ class RaggedScheduler:
         self._loop(policy, int(budget_rows), draining=False)
         if (self.open_row >= 0).any():  # pragma: no cover - guaranteed by the drain
             raise RuntimeError("ragged scheduler: rows still open after the drain")
-        boot_obs = np.stack([self.cur[i][0] for i in range(self.G)]).astype(np.float32, copy=False)
+        cur = self.core.cur
+        boot_obs = np.stack([cur[i][0] for i in range(self.G)]).astype(np.float32, copy=False)
         boot_priv = None
         if self.priv:
             from pol_env.Tribes.py.environment_contract import PRIVILEGED_OBS_INFO_KEY
-            boot_priv = np.stack([np.asarray(self.cur[i][1][PRIVILEGED_OBS_INFO_KEY], dtype=np.float32)
+            boot_priv = np.stack([np.asarray(cur[i][1][PRIVILEGED_OBS_INFO_KEY], dtype=np.float32)
                                   for i in range(self.G)])
-        boot_done = np.array([self.cur[i][2] for i in range(self.G)], dtype=bool)
-        self.stats["seconds_total"] += time.perf_counter() - t_start
+        boot_done = np.array([cur[i][2] for i in range(self.G)], dtype=bool)
+        self._state_cache = self.core.state()
+        self.rstats["seconds_total"] += time.perf_counter() - t_start
         return RaggedBatch(self.store, boot_obs, boot_priv, boot_done, dict(self.stats), list(self._final))
 
     def _loop(self, policy, budget_rows: int, draining: bool) -> None:
-        from pol_env.Tribes.py.batched import engine_batch as EB
-
-        machine = self.machine
+        core = self.core
         while True:
-            while True:  # answer decides; serve learner decisions (one forward per tick)
-                decide = [i for i, r in self.pending.items() if r[0] == "decide"]
-                if decide:
-                    by_kind: Dict[str, List[int]] = {}
-                    for i in decide:
-                        by_kind.setdefault(self.pending[i][1], []).append(i)
-                    for kind, idx in by_kind.items():
-                        self.stats["decide_calls"] += 1
-                        rows = machine._decide(kind, [(i, self.pending[i][2]) for i in idx])
-                        for i, row in zip(idx, rows):
-                            self._advance(i, int(row))
+            core.resolve()
+            self._flush()
+            if not draining and self.store.closed_count >= int(budget_rows):
+                draining = True
+            if not draining:
+                ready = core.ready()
+                if ready:
+                    self._act(ready, policy)
                     continue
-                if not draining:
-                    ready = sorted(i for i, r in self.pending.items() if r[0] == "learner")
-                    if ready:
-                        self._act(ready, policy)
-                        self.stats["learner_plays"] += len(ready)
-                        continue
-                break
-            plays = [i for i, r in self.pending.items() if r[0] == "play"]
-            if not plays:
+            if not core.plays():
                 if draining:
                     break
                 raise RuntimeError("ragged scheduler: no slot can move")
-            rows = np.full(self.G, EB.SKIP, dtype=np.int64)
-            for i in plays:
-                rows[i] = int(self.pending[i][1])
-            te = time.perf_counter()
-            applied = machine.eb.step(rows)
-            self.stats["seconds_engine"] += time.perf_counter() - te
-            self.stats["engine_steps"] += 1
-            self.stats["plays"] += len(plays)
-            self.stats["ticks"] += 1
-            if draining:
-                self.stats["drain_ticks"] += 1
-            for i in plays:
-                self._advance(i, int(applied[i]))
-            if not draining and self.store.closed_count >= int(budget_rows):
-                draining = True
+            core.step(draining=draining)
 
     def state(self) -> dict:
-        """The per-slot counters a resume needs with CounterRng (the games themselves are not resumable)."""
-        return {"episode": self.episode.copy(), "decision": self.decision.copy()}
+        """The per-slot counters a resume needs with CounterRng (the games themselves are not resumable), as of the
+        end of the last reset() or collect(): safe to call from a signal handler mid-collect (see
+        ShardedRaggedScheduler.state)."""
+        cache = getattr(self, "_state_cache", None)
+        if cache is None:
+            return self.core.state()
+        return {k: v.copy() for k, v in cache.items()}
+
+    def close(self) -> None:
+        pass
+
+
+# --- multi-shard ragged scheduling ----------------------------------------------------------------------------------
+
+def build_ragged_machine(G: int, offset: int = 0, spec: Optional[dict] = None):
+    """A slot-machine shard of G slots for the ragged scheduler (in process, or in a shard process). spec: the
+    ppo_batched options (champion_batch, snapshot_batch, snapshot_pool, engine_workers), `privileged` (bool),
+    `kernels` (default: POLYVISION_BATCHED_KERNELS) and `league_seed` (seed slot offset + k's CombatLeague with
+    LegacyRng(league_seed).league_rng(offset + k); default: unseeded, as the legacy env). Returns (machine,
+    encoder)."""
+    from pol_env.Tribes.py.batched import slot_machine as SM
+    from pol_env.Tribes.py.batched.vector_env import isolated_global_rngs
+
+    spec = dict(spec or {})
+    modes = {"champion": spec.get("champion_batch", "exact"), "snapshot": spec.get("snapshot_batch", "batch1")}
+    deciders = None
+    if modes["champion"] != "exact" or modes["snapshot"] != "batch1":
+        from pol_env.Tribes.py.batched.opponents import deciders as make_deciders
+        deciders = make_deciders(modes)
+    leagues = None
+    if SM.league_enabled():
+        if spec.get("league_seed") is not None:
+            from pol_env.Tribes.py.batched.rng import LegacyRng
+            lr = LegacyRng(int(spec["league_seed"]), 1)
+            leagues = [("auto", lr.league_rng(int(offset) + k)) for k in range(int(G))]
+        else:
+            leagues = "auto"
+    with isolated_global_rngs():
+        machine, encoder = SM.build_shard(int(G), workers=int(spec.get("engine_workers", 1)), leagues=leagues,
+                                          privileged_obs=spec.get("privileged"), modes=modes, deciders=deciders,
+                                          snapshot_pool=bool(spec.get("snapshot_pool")),
+                                          kernels=spec.get("kernels"))
+    return machine, encoder
+
+
+def _small_info(info: dict) -> dict:
+    """The scalar entries of a final info (outcome, opponent, counters) for the main process."""
+    out = {}
+    for k, v in info.items():
+        if isinstance(v, (str, bool, int, float, np.integer, np.floating)) or v is None:
+            out[k] = v
+    return out
+
+
+def _ragged_shard_main(pipe, shard: int, G: int, offset: int, obs_name: str, priv_name: Optional[str],
+                       n_total: int, obs_dim: int, spec: dict):
+    """Shard process of ShardedRaggedScheduler: G slots (global offset + k), one engine Batch, its own drivers.
+    Observations (and privileged observations) of slots that become ready are written to shared memory; their legal
+    rows, keys and flags, the closed steps and the finished games go through the pipe."""
+    import signal
+    import traceback
+    from multiprocessing import shared_memory
+
+    # The trainer process owns stop/terminate signals (SLURM signals the whole process group): a shard keeps serving
+    # until the trainer has saved and sends "close", and exits on EOF if the trainer is gone.
+    for _sig in (signal.SIGTERM, getattr(signal, "SIGUSR1", None)):
+        if _sig is not None:
+            try:
+                signal.signal(_sig, signal.SIG_IGN)
+            except (ValueError, OSError):  # pragma: no cover
+                pass
+    try:
+        machine, _encoder = build_ragged_machine(G, offset, spec)
+        core = _RaggedSlots(machine, observe_min=float(spec.get("observe_min", 0.0)))
+        shm_o = shared_memory.SharedMemory(name=obs_name)
+        mine = np.ndarray((n_total, obs_dim), dtype=np.float32, buffer=shm_o.buf)[offset:offset + G]
+        shm_p, mine_p = None, None
+        if priv_name:
+            from pol_env.Tribes.py.environment_contract import PRIVILEGED_OBS_INFO_KEY
+            shm_p = shared_memory.SharedMemory(name=priv_name)
+            mine_p = np.ndarray((n_total, obs_dim), dtype=np.float32, buffer=shm_p.buf)[offset:offset + G]
+        first = machine.slots[0]
+        if int(np.prod(first.observation_space.shape)) != int(obs_dim):
+            raise RuntimeError(f"observation shape {first.observation_space.shape} != ({obs_dim},)")
+        pipe.send(("ready", (first.observation_space, first.action_space)))
+        announced = np.zeros(G, dtype=bool)
+
+        def payload():
+            out = []
+            for i in core.ready():
+                if announced[i]:
+                    continue
+                announced[i] = True
+                o, info, done = core.cur[i]
+                mine[i] = o
+                if mine_p is not None:
+                    mine_p[i] = np.asarray(info[PRIVILEGED_OBS_INFO_KEY], dtype=np.float32)
+                n, ids, feats = slot_legal(info)
+                out.append((i, n, ids, feats, bool(done), int(info.get("turn_count", 0)), int(core.episode[i]),
+                            int(core.decision[i])))
+            return out
+
+        def run(drain: bool):
+            while True:
+                core.resolve()
+                if drain:
+                    if not core.plays():
+                        return
+                else:
+                    if any(not announced[i] for i in core.ready()) or not core.plays():
+                        return
+                core.step(draining=drain)
+
+        def events():
+            closed, final = core.take_events()
+            return ([(offset + i, r, d) for i, r, d in closed], [(offset + i, _small_info(inf)) for i, inf in final])
+
+        while True:
+            cmd, data = pipe.recv()
+            if cmd == "reset":
+                seeds, options, base = data
+                core.reset(seeds, options, episode_base=base)
+                announced[:] = False
+                run(True)
+                closed, final = events()
+                pipe.send(("ok", (closed, final, payload(), core.cur[0][1])))
+            elif cmd == "tick":
+                slots, actions, drain = data
+                core.act(slots, actions)
+                announced[np.asarray(slots, dtype=np.int64)] = False
+                run(bool(drain))
+                closed, final = events()
+                pipe.send(("ok", (closed, final, payload(), None)))
+            elif cmd == "state":
+                pipe.send(("ok", core.state()))
+            elif cmd == "stats":
+                pipe.send(("ok", {**dict(core.stats), "machine": dict(machine.stats)}))
+            elif cmd == "close":
+                del mine, mine_p
+                shm_o.close()
+                if shm_p is not None:
+                    shm_p.close()
+                pipe.send(("ok", None))
+                break
+    except BaseException:
+        try:
+            pipe.send(("error", traceback.format_exc()))
+        except Exception:
+            pass
+
+
+class ShardedRaggedScheduler(_RaggedRows):
+    """The ragged scheduler over S shard processes of G / S slots each (global slot = s * G / S + k).
+
+    Each shard runs its slots' drivers as RaggedScheduler does (decides, one observation pipeline call per tick,
+    one engine step per tick) and reports back as soon as any of its slots waits at a learner decision. The main
+    process runs the policy over the ready slots of every shard that has reported (one forward group) and sends
+    each shard its actions; shards that are still working are not waited for, so there is no barrier across shards
+    either. The drain is the same as in one process: once `budget_rows` rows are closed, every shard plays on
+    without new learner actions until all its slots wait at a learner decision.
+
+    Per slot the rows are what the in-process scheduler (and lockstep) gives: the slot's sequence depends only on its
+    own game and its (slot, episode, decision) sampler keys (gate T3 with --shards > 1). Seeds: slot i gets seed + i,
+    as gymnasium's vector reset. Observations travel through shared memory float32 [G, D] (and privileged ones
+    through a second block)."""
+
+    def __init__(self, num_slots: int, shards: int, spec: Optional[dict] = None, legal_trim: int = 32,
+                 max_legal: int = 512, priv: bool = False, feat_dim: Optional[int] = None, store=None,
+                 context: str = "spawn"):
+        import multiprocessing as mp
+        from multiprocessing import shared_memory
+
+        from pol_env.Tribes.py.batched import spec as SP
+
+        if shards < 1 or num_slots % shards:
+            raise ValueError(f"{shards} shards must divide {num_slots} slots")
+        self.S = int(shards)
+        self.Gs = int(num_slots) // self.S
+        self._init_rows(num_slots, SP.OBS_DIM, legal_trim, max_legal, priv, feat_dim, store)
+        spec = dict(spec or {}, privileged=bool(priv))
+        self._shm_o = shared_memory.SharedMemory(create=True, size=self.G * self.obs_dim * 4)
+        self._obs = np.ndarray((self.G, self.obs_dim), dtype=np.float32, buffer=self._shm_o.buf)
+        self._shm_p, self._priv = None, None
+        if self.priv:
+            self._shm_p = shared_memory.SharedMemory(create=True, size=self.G * self.obs_dim * 4)
+            self._priv = np.ndarray((self.G, self.obs_dim), dtype=np.float32, buffer=self._shm_p.buf)
+        ctx = mp.get_context(context)
+        self._pipes, self._procs = [], []
+        self.closed = False
+        for s in range(self.S):
+            a, b = ctx.Pipe()
+            p = ctx.Process(target=_ragged_shard_main,
+                            args=(b, s, self.Gs, s * self.Gs, self._shm_o.name,
+                                  self._shm_p.name if self._shm_p is not None else None, self.G, self.obs_dim, spec),
+                            daemon=True)
+            p.start()
+            b.close()
+            self._pipes.append(a)
+            self._procs.append(p)
+        # Shards ignore SIGTERM (the trainer owns it), so multiprocessing's exit handler (terminate + join of daemon
+        # children) would wait on them forever if the trainer exits without close(): kill them at exit instead
+        # (registered after multiprocessing's handler, so it runs first).
+        import atexit
+        import weakref
+        _ref = weakref.ref(self)
+        atexit.register(lambda: _ref() is not None and _ref().close(terminate=True))
+        spaces = [self._recv(s) for s in range(self.S)]
+        self.observation_space, self.action_space = spaces[0]
+        self.waiting: List[list] = [[] for _ in range(self.S)]  # per shard: ready-slot payloads not yet served
+        self.cur_done = np.zeros(self.G, dtype=bool)
+        self._episode_base = None
+        self._state_cache = None
+        self._final: List[tuple] = []
+        self._reset_infos: List[dict] = []
+        self.mstats = {"shard_replies": 0, "seconds_wait": 0.0, "max_ready_shards": 0}
+
+    def _recv(self, s: int):
+        tag, data = self._pipes[s].recv()
+        if tag == "error":
+            self.close(terminate=True)
+            raise RuntimeError(f"ragged shard {s} failed:\n{data}")
+        return data
+
+    @property
+    def stats(self) -> dict:
+        return {**self.rstats, **self.mstats}
+
+    def shard_stats(self) -> List[dict]:
+        for p in self._pipes:
+            p.send(("stats", None))
+        return [self._recv(s) for s in range(self.S)]
+
+    def _ingest(self, s: int, reply) -> None:
+        closed, final, payload, _info = reply
+        self._close_rows(closed)
+        self._final += final
+        for item in payload:
+            self.cur_done[s * self.Gs + item[0]] = item[4]
+        self.waiting[s] += payload
+
+    def load_state(self, state: dict) -> None:
+        """Resume (before reset()): see RaggedScheduler.load_state."""
+        self._episode_base = np.asarray(state["episode"], dtype=np.int64).reshape(self.G) + 1
+
+    def reset(self, seed: Optional[int] = None, options: Optional[dict] = None) -> None:
+        if self.store is None:
+            self._new_store()
+        self.open_row[:] = -1
+        base = self._episode_base
+        for s, p in enumerate(self._pipes):
+            seeds = [None if seed is None else int(seed) + s * self.Gs + k for k in range(self.Gs)]
+            b = None if base is None else base[s * self.Gs:(s + 1) * self.Gs]
+            p.send(("reset", (seeds, options, b)))
+        self._episode_base = None
+        self.waiting = [[] for _ in range(self.S)]
+        self._reset_infos = []
+        for s in range(self.S):
+            reply = self._recv(s)
+            self._ingest(s, reply)
+            self._reset_infos.append(reply[3])
+        self._state_cache = self._fetch_state()
+
+    def settle(self) -> List[dict]:
+        """The shards settle inside reset(); returns slot 0's reset info of every shard (interface checks)."""
+        return list(self._reset_infos)
+
+    def _serve(self, shards: List[int], policy) -> None:
+        items = [(s, it) for s in shards for it in self.waiting[s]]
+        acts = np.zeros(0, dtype=np.int64)
+        if items:
+            g = np.array([s * self.Gs + it[0] for s, it in items], dtype=np.int64)
+            obs = self._obs[g]
+            priv = self._priv[g] if self.priv else None
+            acts = self._act_rows(policy, g, obs, priv, [(it[1], it[2], it[3]) for _s, it in items],
+                                  [it[4] for _s, it in items], [it[5] for _s, it in items],
+                                  [it[6] for _s, it in items], [it[7] for _s, it in items])
+        k = 0
+        for s in shards:
+            n = len(self.waiting[s])
+            self._pipes[s].send(("tick", ([it[0] for it in self.waiting[s]], acts[k:k + n], False)))
+            k += n
+            self.waiting[s] = []
+
+    def collect(self, policy, budget_rows: int) -> RaggedBatch:
+        from multiprocessing.connection import wait
+
+        t_start = time.perf_counter()
+        self._new_store()
+        self.group = 0
+        self._final = []
+        draining = self.store.closed_count >= int(budget_rows)
+        inflight, drained = set(), set()
+        if not draining:
+            first = [s for s in range(self.S) if self.waiting[s]]
+            self._serve(first, policy)
+            inflight.update(first)
+        by_conn = {id(p): s for s, p in enumerate(self._pipes)}
+        while True:
+            if draining:
+                for s in range(self.S):
+                    if s not in inflight and s not in drained:
+                        self._pipes[s].send(("tick", ([], np.zeros(0, dtype=np.int64), True)))
+                        inflight.add(s)
+                        drained.add(s)  # its reply is the drained state
+                if not inflight:
+                    break
+            elif not inflight:  # pragma: no cover - every shard with a slot in a game reports back
+                raise RuntimeError("ragged scheduler: no shard can move")
+            tw = time.perf_counter()
+            conns = wait([self._pipes[s] for s in inflight])
+            self.mstats["seconds_wait"] += time.perf_counter() - tw
+            got = []
+            for c in conns:
+                s = by_conn[id(c)]
+                self._ingest(s, self._recv(s))
+                inflight.discard(s)
+                self.mstats["shard_replies"] += 1
+                got.append(s)
+            self.mstats["max_ready_shards"] = max(self.mstats["max_ready_shards"], len(got))
+            if not draining and self.store.closed_count >= int(budget_rows):
+                draining = True
+            if not draining:
+                got.sort()
+                self._serve(got, policy)
+                inflight.update(got)
+        if (self.open_row >= 0).any():  # pragma: no cover - guaranteed by the drain
+            raise RuntimeError("ragged scheduler: rows still open after the drain")
+        boot_obs = self._obs.copy()
+        boot_priv = self._priv.copy() if self.priv else None
+        self.rstats["seconds_total"] += time.perf_counter() - t_start
+        self._state_cache = self._fetch_state()
+        stats = dict(self.stats)
+        for st in self.shard_stats():  # the shards' tick counters, summed (one round trip per rollout)
+            for k, v in st.items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    stats[k] = stats.get(k, 0) + v
+        return RaggedBatch(self.store, boot_obs, boot_priv, self.cur_done.copy(), stats, list(self._final))
+
+    def _fetch_state(self) -> dict:
+        """Ask every shard for its counters. Only valid when no shard has a reply in flight (end of reset/collect)."""
+        for p in self._pipes:
+            p.send(("state", None))
+        st = [self._recv(s) for s in range(self.S)]
+        return {"episode": np.concatenate([x["episode"] for x in st]),
+                "decision": np.concatenate([x["decision"] for x in st])}
+
+    def state(self) -> dict:
+        """The counters cached at the end of the last reset() or collect(). Never talks to the shards: a SIGTERM
+        save calls this from a signal handler, possibly while shards still owe a tick reply (asking them then would
+        read that reply as the state) or after SLURM has signalled them too. Rows of a collect cut short by the
+        signal are never trained on, so restarting from these (older) counters + 1 reuses no key of a trained row."""
+        cache = getattr(self, "_state_cache", None)
+        if cache is None:
+            raise RuntimeError("ShardedRaggedScheduler.state before reset()")
+        return {k: v.copy() for k, v in cache.items()}
+
+    def close(self, terminate: bool = False) -> None:
+        if getattr(self, "closed", True) and (not terminate or not any(p.is_alive() for p in self._procs)):
+            return
+        self.closed = True
+        for p in self._pipes:
+            try:
+                if not terminate:
+                    p.send(("close", None))
+                    p.recv()
+            except Exception:
+                pass
+        for p in self._procs:
+            p.join(timeout=0.5 if terminate else 10)
+            if p.is_alive():
+                p.kill()  # shards ignore SIGTERM (the trainer owns it), so terminate() would not stop them
+                p.join(timeout=5)
+        for shm in (self._shm_o, self._shm_p):
+            if shm is None:
+                continue
+            try:
+                shm.close()
+                shm.unlink()
+            except Exception:
+                pass
+        self._obs = self._priv = None
 
 
 def lockstep_rows(sched: LockstepScheduler, policy, steps: int, seed: int, legal_trim: int = 32,

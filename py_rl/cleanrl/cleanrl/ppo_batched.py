@@ -19,7 +19,8 @@ Batched flags (all optional):
   --slots G                 slots of the lockstep vector env; must equal --num-envs (default: --num-envs)
   --shards S                1 (default): one in-process shard. S > 1: S shard processes (pol_env/Tribes/py/batched/
                             shards.py), G must divide by S
-  --scheduler lockstep      lockstep (default; ppo.py's loop) | ragged (ppo_ragged.py, one shard)
+  --scheduler lockstep      lockstep (default; ppo.py's loop) | ragged (ppo_ragged.py; --shards S > 1 runs
+                            ShardedRaggedScheduler over S shard processes)
   --rng legacy              lockstep: legacy = each slot reproduces the legacy env's random streams (rng.py).
                             ragged: counter (the default there) = learner actions by Gumbel-max keyed by
                             (slot, episode, decision) from CounterRng(--seed)
@@ -27,9 +28,12 @@ Batched flags (all optional):
   --per-row-forward         ragged: one policy forward per row (batch-invariant logits; for parity runs, slow)
   --ragged-minibatch ceil   ragged: ceil (every row once per epoch, minibatch ceil(rows / num_minibatches)) |
                             fixed (num_minibatches x B // num_minibatches rows per epoch; constant shapes for MPS)
-  --kernels all=legacy      kernels/__init__.py flag syntax; all=legacy (default) runs the oracle's per-slot code,
-                            all=vec every encode vec kernel (batched/wiring.py, per-slot legacy fallback;
-                            lockstep only: refused with --scheduler ragged)
+  --ragged-update-rows N    ragged: pad every update to a constant N rows (masked rows; constant shapes for MPS).
+                            0 = off (default); -1 = rows_per_rollout + slots (the largest rollout the drain can give)
+  --ragged-observe-min F    ragged: answer observation requests once a fraction F of a shard's slots wait for one
+                            (wider vec-kernel batches; default 0 = every tick)
+  --kernels all=legacy      kernels/__init__.py flag syntax (batched/wiring.py): all=legacy runs the oracle's per-slot
+                            code; all=vec runs every available vec kernel through the shard's observation pipeline
   --champion-batch exact    exact | batched | pairsafe (opponents/champion_slots.py; exact for evaluation and parity)
   --snapshot-batch batch1   batch1 | stacked (exact, M5h) | grouped (opponents/snapshot_pool.py)
   --snapshot-pool           one model per league snapshot shared by every slot (a Generator per slot)
@@ -67,6 +71,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--rows-per-rollout", type=int, default=None)
     p.add_argument("--per-row-forward", action="store_true")
     p.add_argument("--ragged-minibatch", default=None, choices=("ceil", "fixed"))
+    p.add_argument("--ragged-update-rows", type=int, default=None)
+    p.add_argument("--ragged-observe-min", type=float, default=None)
     p.add_argument("--kernels", default="all=legacy")
     p.add_argument("--champion-batch", default="exact", choices=("exact", "batched", "pairsafe"))
     p.add_argument("--snapshot-batch", default="batch1", choices=("batch1", "stacked", "grouped"))
@@ -101,28 +107,22 @@ def prepare(argv):
         raise SystemExit(f"--rng {ns.rng}: the lockstep scheduler runs ppo.py's own sampler (legacy only)")
     if ragged and ns.rng != "counter":
         raise SystemExit(f"--rng {ns.rng}: the ragged scheduler samples with the counter rng")
-    if not ragged and (ns.rows_per_rollout is not None or ns.per_row_forward or ns.ragged_minibatch):
-        raise SystemExit("--rows-per-rollout / --per-row-forward / --ragged-minibatch need --scheduler ragged")
+    if not ragged and (ns.rows_per_rollout is not None or ns.per_row_forward or ns.ragged_minibatch
+                       or ns.ragged_update_rows is not None or ns.ragged_observe_min is not None):
+        raise SystemExit("--rows-per-rollout / --per-row-forward / --ragged-minibatch / --ragged-update-rows / "
+                         "--ragged-observe-min need --scheduler ragged")
     from pol_env.Tribes.py.batched.kernels import parse_flag  # noqa: E402  (also checks combat on polybots)
 
-    choice = parse_flag(ns.kernels)   # validates the flag; vec encode kernels run through batched/wiring.py
-    if ragged:
-        from pol_env.Tribes.py.batched.wiring import ENCODE_COMPONENTS  # noqa: E402
+    parse_flag(ns.kernels)
+    from pol_env.Tribes.py.batched.wiring import resolve as _resolve_kernels  # noqa: E402
 
-        vec = [c for c in ENCODE_COMPONENTS if choice.get(c) == "vec"]
-        if vec:
-            # the ObservePipeline makes slots yield ("observe", ...) requests; RaggedScheduler serves only
-            # decide / learner / play, so the run would stall and crash. Refuse instead.
-            raise SystemExit(f"--kernels {ns.kernels}: vec encode kernels ({', '.join(vec)}) run only under "
-                             "--scheduler lockstep; the ragged scheduler does not serve observe requests yet")
+    _resolve_kernels(ns.kernels)  # validates the flag; vec components without a vec kernel run legacy
     n = _num_envs(rest)
     slots = n if ns.slots is None else int(ns.slots)
     if slots != n and not ragged:
         raise SystemExit(f"--slots {slots} must equal --num-envs {n} under the lockstep scheduler")
     if ns.shards < 1 or slots % ns.shards:
         raise SystemExit(f"--shards {ns.shards} must divide --slots {slots}")
-    if ragged and ns.shards != 1:
-        raise SystemExit("--scheduler ragged runs one in-process shard (M3); --shards > 1 is not implemented for it")
     opts = {"champion_batch": ns.champion_batch, "snapshot_batch": ns.snapshot_batch,
             "snapshot_pool": "1" if ns.snapshot_pool else "0", "engine_workers": str(int(ns.engine_workers)),
             "shards": str(int(ns.shards)), "kernels": ns.kernels, "rng": ns.rng}
@@ -132,7 +132,9 @@ def prepare(argv):
         ropts = {"slots": slots, "champion_batch": ns.champion_batch, "snapshot_batch": ns.snapshot_batch,
                  "snapshot_pool": bool(ns.snapshot_pool), "engine_workers": int(ns.engine_workers),
                  "rows_per_rollout": ns.rows_per_rollout, "per_row": bool(ns.per_row_forward),
-                 "minibatch": ns.ragged_minibatch or "ceil",
+                 "minibatch": ns.ragged_minibatch or "ceil", "shards": int(ns.shards), "kernels": ns.kernels,
+                 "update_rows": int(ns.ragged_update_rows or 0),
+                 "observe_min": float(ns.ragged_observe_min or 0.0),
                  "scheduler": "ragged", "rng": ns.rng}
         return list(rest), ropts
     return list(rest) + ["--env-backend", "batched"], opts
