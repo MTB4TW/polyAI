@@ -169,15 +169,20 @@ def choose_actions(infos: dict, n: int, rng: np.random.Generator) -> np.ndarray:
 
 
 def run(config: str, n: int = 8, steps: int = 200, seed: int = 30400, league_seed: int = 30401,
-        verbose: bool = True) -> dict:
+        verbose: bool = True, shards: int = 1) -> dict:
+    """shards > 1: the batched side is shards.ShardedVecEnv (S shard processes, obs through shared memory)."""
     setup(config)
     t0 = time.perf_counter()
     legacy = make_legacy(n, league_seed)
     t_leg = time.perf_counter() - t0
     t0 = time.perf_counter()
-    batched = make_batched(n, league_seed)
+    if shards > 1:
+        from pol_env.Tribes.py.batched.shards import ShardedVecEnv
+        batched = ShardedVecEnv(n, shards=shards, league_seed=league_seed)
+    else:
+        batched = make_batched(n, league_seed)
     t_bat = time.perf_counter() - t0
-    out = {"config": config, "num_envs": n, "steps": 0, "episodes": 0, "mismatch": None, "kinds": {},
+    out = {"config": config, "num_envs": n, "shards": shards, "steps": 0, "episodes": 0, "mismatch": None, "kinds": {},
            "seats": {}, "startup_s": {"legacy": round(t_leg, 1), "batched": round(t_bat, 1)},
            "step_s": {"legacy": 0.0, "batched": 0.0}}
     try:
@@ -226,11 +231,15 @@ def run(config: str, n: int = 8, steps: int = 200, seed: int = 30400, league_see
                     out["seats"][seat] = out["seats"].get(seat, 0) + 1
         return out
     finally:
+        try:
+            stats = [batched.machine.stats] if shards <= 1 else batched.stats()
+        except Exception:
+            stats = []
         legacy.close()
         batched.close()
         out["step_s"] = {k: round(v, 2) for k, v in out["step_s"].items()}
-        out["batched_stats"] = {k: (round(v, 3) if isinstance(v, float) else v)
-                                for k, v in batched.machine.stats.items()}
+        out["batched_stats"] = [{k: (round(v, 3) if isinstance(v, float) else v) for k, v in st.items()}
+                                for st in stats]
         if verbose:
             print(out, flush=True)
 
@@ -241,11 +250,12 @@ def main(argv=None):
     p.add_argument("--num-envs", type=int, default=8)
     p.add_argument("--steps", type=int, default=200)
     p.add_argument("--seed", type=int, default=30400)
+    p.add_argument("--shards", type=int, default=1, help="batched side in S shard processes (shards.py)")
     a = p.parse_args(argv)
     saved = dict(os.environ)
     bad = 0
     for c in a.config:
-        r = run(c, a.num_envs, a.steps, a.seed)
+        r = run(c, a.num_envs, a.steps, a.seed, shards=a.shards)
         bad += r["mismatch"] is not None
         os.environ.clear()
         os.environ.update(saved)
