@@ -52,8 +52,8 @@ All notable changes to this project are documented in this file.
 - Bitwise equal to legacy: L1, L3 (1 and 2 shards), forced-fallback L3, T0/T1 (incl. 2 shards and champion
   pairsafe), P7 DEV episodes (allfeat 1M and s11 1.5M, 80/80 rows each), with 0 fallbacks on every coach-v1 gate.
 - The learner still translates per slot (its step and reward read the translated dicts). Speed numbers in
-  `docs/batched-pipeline/wiring.md` are diagnostic (vec ahead of legacy in every pair, about 2x at N=512, inside
-  ~2x machine noise for the small ratios).
+  `docs/batched-pipeline/wiring.md` are diagnostic (vec ahead of legacy in every pair; 1.82x at N=512 from one run
+  of 6 vector steps, inside the ~2x machine noise, so not established).
 - No change to the environment, observation, action space, reward or network; no contract bump.
 
 ## [Batched-Wiring-Vec_Kernels_In_Slot_Machine-137] - (2026-12-12)

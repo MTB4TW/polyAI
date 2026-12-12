@@ -160,13 +160,15 @@ on the base branch (`test_polybots_env.py::...test_league_snapshot_plays_the_opp
 Do not export `POLYVISION_COMBAT_MODE=1` for the whole test run: Phase 1 tests such as
 `test_vectorized_legal_features.py` then build a combat wrapper on a Phase 1 map pool and fail ("Combat training
 requires a two-player map pool"), on this branch and on `claude/coach-v1` alike. The script runs them in a separate
-process with the combat variables cleared.
+process with the combat variables cleared. A plain `pytest pol_env/Tribes/py/tests tools/tests` without those
+variables runs the Phase 1 tests correctly (combat-only tests then skip or need the combat group).
 
 Test modules must not change `os.environ` at import time: pytest imports every module of `tools/tests` at
 collection, even ones that `-k` deselects, so such a change holds for the whole session.
 `test_v3_turn_economy_and_fishing_mask.py` used to set `POLYVISION_INFO_MODE=debug` that way, which turned the fast
-encoder off and failed `test_fast_encoder.py::test_games_on_data_seeds` in full-suite runs only; it now sets its
-variables in `setUpModule` and restores them in `tearDownModule`.
+encoder off and failed `test_fast_encoder.py::test_games_on_data_seeds` in full-suite runs only, and
+`test_batched_wiring.py` set `POLYVISION_COMBAT_MODE=1` / `POLYVISION_ENGINE=polybots`, which put every session
+into combat mode. Both now set their variables in `setUpModule` and restore the environment in `tearDownModule`.
 
 Opt-in test switches: `POLYVISION_RUN_JAVA_TESTS=1` (JVM / engine tests), `POLYVISION_RUN_BATCHED_EQUIV=1` (T0/T1,
 M5h T1, ragged trainer; minutes), `KEVINZ_CHAMPION_WEIGHTS` (champion tests), `POLYVISION_BATCHED_TRACES=dir,...`
@@ -208,7 +210,8 @@ milestone docs.
   within noise). The Mac is learner-bound; ragged should pay off with many cores per learner (the L4), which is not
   measured.
 - **Speed numbers are diagnostic.** All were measured on a shared MacBook with other jobs running (noise up to 2x).
-  Vec was ahead of legacy in every pair (about 2x at N=512), but the plan's 1.3x gates are not firmly established.
+  Vec was ahead of legacy in every pair (1.82x at N=512: 739 vs 405 env steps/s, one run of 6 vector steps, inside
+  the ~2x noise band), so the plan's 1.3x gates are not established.
 - **Not run:** M3-AB (the 1M-step A/B that must pass before ragged can be a default), M4, M6, M7 (L7 acceptance
   replay and the default switch). Not gated: `stacked` / `pairsafe` with `--shards > 1` or with ragged; `grouped`
   + vec kernels.

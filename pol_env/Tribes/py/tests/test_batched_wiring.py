@@ -13,8 +13,25 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[4]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
-os.environ.setdefault("POLYVISION_COMBAT_MODE", "1")
-os.environ.setdefault("POLYVISION_ENGINE", "polybots")
+# The JVM tests below play combat games on the polybots engine. These defaults used to be set at import time, which
+# put every pytest session that collected this file (even with -k deselecting it) into combat mode and broke the
+# Phase 1 tests. Set them for this module's tests only and restore the environment afterwards.
+_MODULE_ENV_DEFAULTS = {"POLYVISION_COMBAT_MODE": "1", "POLYVISION_ENGINE": "polybots"}
+_SAVED_ENV = None
+
+
+def setUpModule():
+    global _SAVED_ENV
+    _SAVED_ENV = dict(os.environ)
+    for k, v in _MODULE_ENV_DEFAULTS.items():
+        os.environ.setdefault(k, v)
+
+
+def tearDownModule():
+    if _SAVED_ENV is not None:
+        os.environ.clear()
+        os.environ.update(_SAVED_ENV)
+
 
 RUN_JAVA = os.environ.get("POLYVISION_RUN_JAVA_TESTS") == "1"
 

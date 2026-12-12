@@ -82,7 +82,7 @@ run_combat() {
        "RUN_JAVA_TESTS=$JAVA_FLAG RUN_BATCHED_EQUIV=$EQUIV_FLAG, champion weights: ${KEVINZ_CHAMPION_WEIGHTS:-unset})"
   POLYVISION_COMBAT_MODE=1 POLYVISION_ENGINE=polybots \
   POLYVISION_RUN_JAVA_TESTS=$JAVA_FLAG POLYVISION_RUN_BATCHED_EQUIV=$EQUIV_FLAG \
-    "$PYTHON" -m pytest -q pol_env/Tribes/py/tests tools/tests -k "$SELECT" \
+    "$PYTHON" -m pytest -q -rs pol_env/Tribes/py/tests tools/tests -k "$SELECT" \
       "${KNOWN_FAILURES[@]}" "${PHASE1_IGNORES[@]}" "$@" || status=1
 }
 
@@ -91,7 +91,7 @@ run_phase1() {
   local unset_args=()
   for v in "${COMBAT_VARS[@]}"; do unset_args+=(-u "$v"); done
   env "${unset_args[@]}" POLYVISION_RUN_JAVA_TESTS=$JAVA_FLAG \
-    "$PYTHON" -m pytest -q "${PHASE1_FILES[@]}" "$@" || status=1
+    "$PYTHON" -m pytest -q -rs "${PHASE1_FILES[@]}" "$@" || status=1
 }
 
 case "$GROUP" in
