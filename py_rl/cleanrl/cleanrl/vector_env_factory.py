@@ -31,7 +31,13 @@ def _build_async(args, env_fns):
     return make_async_vector_env(env_fns, overlap_rollout=bool(getattr(args, "overlap_rollout", False)))
 
 
-_BACKENDS: Dict[str, Callable] = {DEFAULT_BACKEND: _build_async}
+def _build_batched(args, env_fns):
+    """Batched-pipeline M2: one in-process slot-machine shard (combat on polybots only; opt-in)."""
+    from pol_env.Tribes.py.batched.vector_env import build_from_args
+    return build_from_args(args, env_fns)
+
+
+_BACKENDS: Dict[str, Callable] = {DEFAULT_BACKEND: _build_async, "batched": _build_batched}
 
 
 def register_backend(name: str, builder: Callable, *, replace: bool = False) -> None:

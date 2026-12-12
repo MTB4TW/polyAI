@@ -352,6 +352,11 @@ def make_slot_env(eb: EB.EngineBatch, slot: int, encoder, config=None, league=No
     pe = _pe()
     cls = slot_env_class()
     env = cls.__new__(cls)
+    if isinstance(league, str) or (isinstance(league, tuple) and league and league[0] == "auto"):
+        # what the legacy env's __init__ builds when POLYVISION_COMBAT_LEAGUE=1 (and engine is None): a
+        # CombatLeague whose loader reads snapshots with this slot's encoder. ("auto", rng) seeds its stream (the
+        # legacy league is unseeded; LegacyRng.league_rng gives parity runs a seeded one on both sides).
+        league = _auto_league(env, None if isinstance(league, str) else league[1])
     saved_kevinz = None
     if champion is not None:
         # PolybotsCombatEnv.__init__ loads the champion with make_kevinz_seat; share one parameter load instead
@@ -374,6 +379,21 @@ def make_slot_env(eb: EB.EngineBatch, slot: int, encoder, config=None, league=No
     env.machine_modes = dict(modes or {})
     env.opp_dtt = 0
     return env
+
+
+def league_enabled(environ=None) -> bool:
+    e = os.environ if environ is None else environ
+    return str(e.get("POLYVISION_COMBAT_LEAGUE", "0")).strip() in ("1", "true")
+
+
+def _auto_league(env, rng=None):
+    if not league_enabled():
+        return None
+    pe = _pe()
+    from pol_env.Tribes.py.combat_selfplay import CombatLeague
+
+    return CombatLeague(environ=pe.league_environ(), rng=rng,
+                        loader=lambda path, _w: pe.load_snapshot(path, env.encoder, memo=False))
 
 
 # --- the machine -----------------------------------------------------------------------------------------------------
@@ -475,9 +495,12 @@ def base_encoder(max_turns: Optional[int] = None):
 
 
 def build_shard(G: int, workers: int = 1, encoder=None, leagues=None, privileged_obs=None, modes=None,
-                config_factory=None, reward_weights=None, share_champion: bool = True, deciders=None):
+                config_factory=None, reward_weights=None, share_champion: bool = True, deciders=None,
+                share_encoder: bool = False):
     """An in-process shard: one EngineBatch(G), one base encoder, G SlotEnvs (each with its own encoder copy and,
-    optionally, its own league), and the SlotMachine over them."""
+    optionally, its own league), and the SlotMachine over them. `leagues`: None, "auto" (what the legacy env
+    builds from POLYVISION_COMBAT_LEAGUE), a list or a callable(i). `share_encoder=True` gives every slot the same
+    learner encoder object (only for test_batched_encoder_interleaving; the default keeps one copy per slot)."""
     pe = _pe()
     cfg0 = pe.PolybotsConfig.from_environ()
     if cfg0.ids == "rules":
@@ -486,10 +509,14 @@ def build_shard(G: int, workers: int = 1, encoder=None, leagues=None, privileged
     if encoder is None:
         encoder = base_encoder(cfg0.max_turns)
     champion = SharedChampion() if share_champion else None
+    shared = encoder.copy() if share_encoder else None  # one learner encoder for every slot (interleaving test)
     slots = []
     for i in range(G):
-        league = leagues(i) if callable(leagues) else (leagues[i] if leagues is not None else None)
+        if leagues == "auto":
+            league = "auto"
+        else:
+            league = leagues(i) if callable(leagues) else (leagues[i] if leagues is not None else None)
         cfg = config_factory(i) if config_factory is not None else pe.PolybotsConfig.from_environ()
-        slots.append(make_slot_env(eb, i, encoder.copy(), config=cfg, league=league, reward_weights=reward_weights,
+        slots.append(make_slot_env(eb, i, shared if shared is not None else encoder.copy(), config=cfg, league=league, reward_weights=reward_weights,
                                    privileged_obs=privileged_obs, champion=champion, modes=modes))
     return SlotMachine(eb, slots, deciders=deciders), encoder

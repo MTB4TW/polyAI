@@ -61,7 +61,8 @@ def setup_coach_process() -> bool:
 class SlotReplay:
     """A shard of G slots set up like record_traces.Session, one GameSpec per slot."""
 
-    def __init__(self, G: int, workers: int = 1, modes: Optional[dict] = None, encoder=None):
+    def __init__(self, G: int, workers: int = 1, modes: Optional[dict] = None, encoder=None,
+                 share_encoder: bool = False, deciders=None):
         from tools.batched import record_traces as RT
         from pol_env.Tribes.py.batched import slot_machine as SM
         from pol_env.Tribes.py.batched.scheduler import LockstepScheduler
@@ -69,7 +70,8 @@ class SlotReplay:
         self.RT = RT
         self.leagues = [RT.ForcedLeague() for _ in range(G)]
         self.machine, self.encoder = SM.build_shard(G, workers=workers, encoder=encoder, leagues=self.leagues,
-                                                    privileged_obs=True, modes=modes)
+                                                    privileged_obs=True, modes=modes, deciders=deciders,
+                                                    share_encoder=share_encoder)
         self.sched = LockstepScheduler(self.machine)
         self.G = G
         c = self.machine.slots[0].config
