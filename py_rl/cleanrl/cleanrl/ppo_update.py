@@ -1,0 +1,578 @@
+"""The PPO update, lifted out of ppo.py's main() (M0a of the batched pipeline, docs/batched-pipeline/).
+
+run_ppo_update() is the former `_run_ppo_update` closure of ppo.py, moved here unchanged: the names it used to
+read from main()'s scope come from an UpdateState (long-lived trainer objects) and an UpdateBatch (one rollout).
+tools/batched/train_equivalence.py (T0) checks that ppo.py with this module trains bitwise identically to the
+pre-extraction ppo.py.
+
+The old-logprob check has two modes (--old-logprob-recompute-mode):
+  legacy  (default) one forward over the whole batch at the batch's widest legal width; fails if the maximum
+          |recomputed - stored| exceeds --old-logprob-recompute-tol. Exactly the old behaviour.
+  grouped recompute in the rollout's own shapes: each forward group (one rollout step, or one half of a step with
+          --overlap-rollout) is recomputed with exactly its rows, in rollout order, at the legal width the rollout
+          used, with TF32 off (the rollout forwards run with TF32 off too in this mode). Fails if the p99.9 of
+          |diff| exceeds tol or the maximum exceeds 10 x tol. On the CPU the difference is exactly 0.
+In both modes the PPO ratio uses the stored logprobs, and an invalid selected slot or a slot whose id is not the
+action stays a hard error.
+"""
+from __future__ import annotations
+
+import contextlib
+import time
+from dataclasses import dataclass
+from typing import Any, NamedTuple, Optional
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+from py_rl.cleanrl.cleanrl.anchor_kl import anchor_kl
+from py_rl.cleanrl.cleanrl.gae import compute_gae, per_turn_discounts
+from py_rl.cleanrl.cleanrl.precision import no_tf32
+from py_rl.cleanrl.cleanrl.teacher_kickstart import kickstart_cross_entropy
+
+RECOMPUTE_MODES = ("legacy", "grouped")
+
+
+def legal_widths_per_row(valid_mask: torch.Tensor) -> np.ndarray:
+    """Per row: index of the last valid slot + 1 (0 for a row without one), as a numpy array on the CPU."""
+    k = valid_mask.shape[1]
+    pos = torch.arange(1, k + 1, device=valid_mask.device).expand_as(valid_mask)
+    return (pos * valid_mask.bool()).max(dim=1).values.cpu().numpy()
+
+
+def round_legal_width(width, multiple, cap) -> int:
+    """width rounded up to a multiple of `multiple`, at most `cap`: a few distinct shapes instead of one per count
+    (the MPS backend compiles kernels per shape; CUDA and the CPU do not care)."""
+    m = max(1, int(multiple))
+    return min(int(cap), ((max(1, int(width)) + m - 1) // m) * m)
+
+
+class PaddedLegal(NamedTuple):
+    ids: torch.Tensor
+    valid: torch.Tensor
+    features: Optional[torch.Tensor]
+
+
+@dataclass
+class LegalBatch:
+    """The flattened legal tensors of one rollout ([B, max_legal(, F)]) and, with --trim-legal-padding, the
+    per-row widths (legal_widths_per_row) that legal_batch trims to."""
+    ids: torch.Tensor
+    valid: torch.Tensor
+    features: Optional[torch.Tensor]
+    widths: Optional[np.ndarray]
+    max_legal: int
+
+
+def legal_batch(batch: LegalBatch, inds, width_rule: int) -> PaddedLegal:
+    """(ids, valid, features) for sample indices inds (None = the whole batch), trimmed if batch.widths is set:
+    to the widest selected row rounded up to a multiple of width_rule (the old `_legal_batch` of ppo.py)."""
+    k = int(batch.max_legal)
+    if batch.widths is not None:
+        k = round_legal_width(batch.widths.max() if inds is None else batch.widths[inds].max(), width_rule, k)
+    sel = slice(None) if inds is None else inds
+    feats = None
+    if batch.features is not None:
+        feats = batch.features[sel, :k] if k < int(batch.max_legal) else batch.features[sel]
+    if k < int(batch.max_legal):
+        return PaddedLegal(batch.ids[sel, :k], batch.valid[sel, :k], feats)
+    return PaddedLegal(batch.ids[sel], batch.valid[sel], feats)
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# Old-logprob recompute in the rollout's shapes (grouped mode).
+
+def rollout_forward_groups(num_steps: int, num_envs: int, step_widths, env_slices=None):
+    """Per flattened sample (row = step * num_envs + env): the forward group id and the legal width the rollout
+    used for it. Without env_slices a group is one rollout step (all envs in one forward); with env_slices (the
+    --overlap-rollout halves) a group is one slice of one step. Group ids increase in rollout order."""
+    slices = list(env_slices) if env_slices else [slice(0, num_envs)]
+    groups = np.empty((num_steps, num_envs), dtype=np.int64)
+    widths = np.empty((num_steps, num_envs), dtype=np.int64)
+    for t in range(num_steps):
+        for h, sl in enumerate(slices):
+            groups[t, sl] = t * len(slices) + h
+        widths[t, :] = int(step_widths[t])
+    return groups.reshape(-1), widths.reshape(-1)
+
+
+def group_rows(groups: np.ndarray, group_ids=None):
+    """[(group id, row indices in ascending order)] for the given group ids (default: all), in group-id order."""
+    groups = np.asarray(groups)
+    ids = np.unique(groups) if group_ids is None else np.asarray(sorted(set(int(g) for g in group_ids)))
+    order = np.argsort(groups, kind="stable")
+    sorted_groups = groups[order]
+    out = []
+    for g in ids:
+        lo, hi = np.searchsorted(sorted_groups, g, "left"), np.searchsorted(sorted_groups, g, "right")
+        out.append((int(g), np.sort(order[lo:hi])))
+    return out
+
+
+def recompute_old_logprobs(behaviour_net, batch, groups: np.ndarray, widths: np.ndarray, *,
+                           group_ids=None) -> torch.Tensor:
+    """Logprobs of the stored selected slots, recomputed group by group in the rollout's own shapes (plan 3.8).
+
+    batch: dict with obs [B, ...], legal_ids / legal_valid [B, K], legal_features [B, K, F] or None,
+    selected_slots [B] (flattened rollout order). groups / widths [B]: each row's forward group id and the legal
+    width the rollout used for it (rollout_forward_groups). Each group runs as one forward over exactly its rows
+    (ascending, i.e. env order), with legal tensors cut to the group's width, under no_tf32().
+
+    Returns a float tensor [B] in row order. group_ids (an extension of the frozen signature; default all groups)
+    restricts the recompute to those groups; rows of other groups are NaN (recomputed_rows() lists the others)."""
+    B = int(np.asarray(groups).shape[0])
+    out = None
+    with torch.no_grad(), no_tf32():
+        for g, rows in group_rows(groups, group_ids):
+            w = np.unique(np.asarray(widths)[rows])
+            if w.shape[0] != 1:
+                raise RuntimeError(f"recompute: forward group {g} has rows with different widths {w.tolist()}")
+            k = int(w[0])
+            idx = torch.as_tensor(rows, dtype=torch.long, device=batch["obs"].device)
+            feats = batch.get("legal_features")
+            _, _, logp, _, _ = behaviour_net.get_action_and_value(
+                batch["obs"][idx],
+                legal_global_ids=batch["legal_ids"][idx, :k],
+                legal_action_valid_mask=batch["legal_valid"][idx, :k],
+                legal_action_features=feats[idx, :k] if feats is not None else None,
+                selected_slot=batch["selected_slots"][idx],
+            )
+            if out is None:
+                out = torch.full((B,), float("nan"), dtype=logp.dtype, device=logp.device)
+            out[idx.to(logp.device)] = logp
+    if out is None:
+        out = torch.full((B,), float("nan"), device=batch["obs"].device)
+    return out
+
+
+def recomputed_rows(groups: np.ndarray, group_ids=None) -> np.ndarray:
+    """Row indices (ascending) that recompute_old_logprobs(..., group_ids=group_ids) fills."""
+    groups = np.asarray(groups)
+    if group_ids is None:
+        return np.arange(groups.shape[0])
+    return np.flatnonzero(np.isin(groups, np.asarray(list(group_ids), dtype=groups.dtype)))
+
+
+@dataclass
+class RecomputeReport:
+    max_abs_diff: float
+    p999_abs_diff: float
+    n: int
+    tol: float
+    quantile: float
+    ok: bool
+
+    def message(self) -> str:
+        return (f"old_logprob recompute: max_abs_diff={self.max_abs_diff:.8f} p{self.quantile * 100:g}="
+                f"{self.p999_abs_diff:.8f} over {self.n} samples (tol={self.tol:.8f}: fails if the quantile > tol "
+                f"or the max > 10 x tol)")
+
+
+def check_old_logprobs(stored, recomputed, tol, *, quantile=0.999) -> RecomputeReport:
+    """Fails (ok=False) when the `quantile` of |recomputed - stored| exceeds tol or the maximum exceeds 10 x tol."""
+    diff = (recomputed.detach().double() - stored.detach().double()).abs().cpu().numpy()
+    if diff.size == 0:
+        return RecomputeReport(0.0, 0.0, 0, float(tol), float(quantile), True)
+    mx = float(diff.max())
+    q = float(np.quantile(diff, quantile))
+    ok = bool(np.isfinite(mx)) and q <= float(tol) and mx <= 10.0 * float(tol)
+    return RecomputeReport(mx, q, int(diff.size), float(tol), float(quantile), ok)
+
+
+def sampled_group_ids(num_groups: int, every: int, offset: int = 0):
+    """Every `every`-th forward group (1 = all of them), starting at offset % every."""
+    every = max(1, int(every))
+    return list(range(int(offset) % every, int(num_groups), every))
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# The update.
+
+@dataclass
+class UpdateState:
+    """Long-lived trainer objects the update reads (and, for the optimizer, networks and critic counters, changes)."""
+    agent: Any
+    optimizer: Any
+    device: torch.device
+    obs_shape: tuple
+    action_shape: tuple
+    action_n: int
+    legal_trim: int
+    grad_scaler: Any
+    update_autocast_dtype: Optional[torch.dtype]
+    non_critic_params: list
+    profiler: Any
+    privileged_critic: Any = None
+    privileged_critic_guard: Any = None
+    privileged_critic_reinits: int = 0
+    anchor_agent: Any = None
+    wandb_run: Any = None
+    learner_stream: Any = None
+
+
+@dataclass
+class UpdateBatch:
+    """One rollout: buffers R and bootstrap tensors boot (as ppo.py builds them), the iteration, the global step
+    of the rollout, the teacher coefficient, the parameters that collected R (behaviour_net), and for the grouped
+    recompute the env slices of the forward groups (None: one forward over all envs per step)."""
+    R: dict
+    boot: dict
+    it: int
+    rollout_step: int
+    teacher_coef_now: float
+    behaviour_net: Any
+    env_slices: Any = None
+
+
+class UpdateStats(NamedTuple):
+    logs: list
+    teacher_stats: tuple
+
+
+def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
+    """The PPO update on one rollout (buffers R, bootstrap tensors boot) for iteration `it`. Runs in the main
+    thread, or with --async-update in the learner thread while the next rollout is collected. Returns the
+    scalars to log (at the rollout's step) and the teacher statistics; the main thread does the logging.
+    behaviour_net holds the parameters that collected R (the old-logprob check recomputes with it)."""
+    agent, optimizer, device = state.agent, state.optimizer, state.device
+    obs_shape, action_shape, action_n, legal_trim = state.obs_shape, state.action_shape, state.action_n, state.legal_trim
+    grad_scaler, update_autocast_dtype = state.grad_scaler, state.update_autocast_dtype
+    non_critic_params, profiler = state.non_critic_params, state.profiler
+    privileged_critic, privileged_critic_guard = state.privileged_critic, state.privileged_critic_guard
+    anchor_agent, wandb_run, learner_stream = state.anchor_agent, state.wandb_run, state.learner_stream
+    R, boot, it, rollout_step = batch.R, batch.boot, batch.it, batch.rollout_step
+    teacher_coef_now, behaviour_net = batch.teacher_coef_now, batch.behaviour_net
+    recompute_mode = str(getattr(args, "old_logprob_recompute_mode", "legacy"))
+    if recompute_mode not in RECOMPUTE_MODES:
+        raise ValueError(f"--old-logprob-recompute-mode must be one of {RECOMPUTE_MODES}, got {recompute_mode!r}")
+    t0_update = time.perf_counter()
+    out = []
+    # Annealing the rate if instructed to do so.
+    if args.anneal_lr:
+        frac = 1.0 - (it - 1.0) / args.num_iterations
+        optimizer.param_groups[0]["lr"] = frac * args.learning_rate
+    obs, actions, logprobs, rewards = R["obs"], R["actions"], R["logprobs"], R["rewards"]
+    dones, values, priv_obs, selected_slots = R["dones"], R["values"], R["priv_obs"], R["selected_slots"]
+    teacher_slots_buf = R["teacher_slots"]
+    next_obs, next_done, next_priv_obs = boot["next_obs"], boot["next_done"], boot["next_priv_obs"]
+
+    # bootstrap value if not done (rollout buffers R)
+    with torch.no_grad():
+        if privileged_critic is not None:
+            # The rollout's value estimates (from the policy's own head) are replaced by the privileged critic's.
+            # copy_ keeps the buffer object the overlap stepper writes into.
+            values.copy_(privileged_critic.values(priv_obs.reshape(-1, priv_obs.shape[-1])).view(args.num_steps, args.num_envs))
+            next_value = privileged_critic.values(next_priv_obs).reshape(1, -1)
+        else:
+            next_value = agent.get_value(next_obs).reshape(1, -1)
+        step_discounts = None
+        if args.gamma_per_turn:
+            step_discounts = per_turn_discounts(actions.long(), args.gamma).to(rewards.dtype)
+        advantages, returns = compute_gae(
+            rewards, values, dones, next_value, next_done, args.gamma, args.gae_lambda, step_discounts
+        )
+        if privileged_critic is not None:
+            # Value normalisation: move the return statistics to this rollout (outputs preserved) before training.
+            privileged_critic.update_return_stats(returns)
+
+    # flatten the batch
+    b_obs = obs.reshape((-1,) + obs_shape)
+    b_logprobs = logprobs.reshape(-1)
+    b_actions = actions.reshape((-1,) + action_shape)
+    b_advantages = advantages.reshape(-1)
+    b_returns = returns.reshape(-1)
+    b_values = values.reshape(-1)
+    b_priv_obs = priv_obs.reshape(-1, priv_obs.shape[-1]) if priv_obs is not None else None
+    b_action_masks = None
+    b_selected_slots = selected_slots.reshape(-1)
+    b_teacher_slots = teacher_slots_buf.reshape(-1) if teacher_slots_buf is not None else None
+    critic_warmup_now = rollout_step <= int(args.critic_warmup_steps)
+    use_teacher_loss = (not critic_warmup_now and b_teacher_slots is not None and teacher_coef_now > 0.0
+                        and bool((b_teacher_slots >= 0).any()))
+    use_anchor_loss = anchor_agent is not None and not critic_warmup_now and teacher_coef_now > 0.0
+    # Both losses go through teacher_ce: the modes are exclusive (an anchor run has no teacher_mode / labels).
+    assert not (use_anchor_loss and use_teacher_loss), "--teacher checkpoint: and a kickstart teacher are exclusive"
+    teacher_ce_sum, teacher_ce_n, teacher_argmax_agree, teacher_argmax_n = 0.0, 0, 0, 0
+    b_legal_global_ids = R["legal_global_ids"].reshape((-1, int(args.max_legal_actions)))
+    b_legal_action_valid_mask = R["legal_action_valid_mask"].reshape((-1, int(args.max_legal_actions)))
+    b_legal_action_features = None
+    if args.actor_mode == "legal_features":
+        b_legal_action_features = R["legal_action_features"].reshape(
+            (-1, int(args.max_legal_actions), int(args.legal_action_feature_dim))
+        )
+    if args.actor_mode == "dense_debug":
+        b_action_masks = R["action_masks"].reshape((-1, action_n))
+    # --trim-legal-padding: each forward pass sees the slots up to its batch's last valid one.
+    b_widths = None
+    if args.trim_legal_padding and args.actor_mode in ("legal_only", "legal_features"):
+        b_widths = legal_widths_per_row(b_legal_action_valid_mask)
+        out.append(("charts/update_legal_width_max", float(b_widths.max())))
+
+    legal_source = LegalBatch(b_legal_global_ids, b_legal_action_valid_mask, b_legal_action_features, b_widths,
+                              int(args.max_legal_actions))
+
+    def _legal_batch(inds):
+        """(ids, valid, features) for sample indices inds (None = the whole batch), trimmed if requested."""
+        return legal_batch(legal_source, inds, legal_trim)
+
+    if args.actor_mode in ("legal_only", "legal_features"):
+        with torch.no_grad():
+            slot_valid = b_legal_action_valid_mask.gather(1, b_selected_slots.unsqueeze(1)).squeeze(1)
+            if not bool(torch.all(slot_valid)):
+                raise RuntimeError("Pre-update invariant failed: selected_slot points to invalid slot.")
+            slot_global_ids = b_legal_global_ids.gather(1, b_selected_slots.unsqueeze(1)).squeeze(1)
+            if not bool(torch.equal(slot_global_ids.long(), b_actions.long().view(-1))):
+                raise RuntimeError("Pre-update invariant failed: selected_slot does not map to selected_global_id.")
+            if recompute_mode == "legacy":
+                all_ids, all_valid, all_feats = _legal_batch(None)
+                _, _, recomputed_old_logprob, _, _ = behaviour_net.get_action_and_value(
+                    b_obs,
+                    legal_global_ids=all_ids,
+                    legal_action_valid_mask=all_valid,
+                    legal_action_features=all_feats if args.actor_mode == "legal_features" else None,
+                    selected_slot=b_selected_slots,
+                )
+                max_abs_diff = float(torch.max(torch.abs(recomputed_old_logprob - b_logprobs)).item())
+                out.append(("losses/old_logprob_recompute_max_abs_diff", max_abs_diff))
+                if max_abs_diff > float(args.old_logprob_recompute_tol):
+                    raise RuntimeError(
+                        f"Pre-update old_logprob invariant failed: max_abs_diff={max_abs_diff:.8f} "
+                        f"> tol={float(args.old_logprob_recompute_tol):.8f}"
+                    )
+            else:
+                groups, widths = rollout_forward_groups(
+                    args.num_steps, args.num_envs, R["legal_width"], batch.env_slices)
+                every = int(getattr(args, "recompute_sample_every", 1))
+                n_groups = int(groups.max()) + 1
+                sampled = sampled_group_ids(n_groups, every, offset=it)
+                recomputed = recompute_old_logprobs(
+                    behaviour_net,
+                    {"obs": b_obs, "legal_ids": b_legal_global_ids, "legal_valid": b_legal_action_valid_mask,
+                     "legal_features": b_legal_action_features if args.actor_mode == "legal_features" else None,
+                     "selected_slots": b_selected_slots},
+                    groups, widths, group_ids=sampled)
+                rows_t = torch.as_tensor(recomputed_rows(groups, sampled), dtype=torch.long,
+                                         device=b_logprobs.device)
+                report = check_old_logprobs(b_logprobs[rows_t], recomputed[rows_t.to(recomputed.device)],
+                                            float(args.old_logprob_recompute_tol))
+                out.append(("losses/old_logprob_recompute_max_abs_diff", report.max_abs_diff))
+                out.append(("losses/old_logprob_recompute_max", report.max_abs_diff))
+                out.append(("losses/old_logprob_recompute_p999", report.p999_abs_diff))
+                if not report.ok:
+                    raise RuntimeError("Pre-update old_logprob invariant failed: " + report.message())
+
+    # Optimizing the policy and value network
+    t0_ppo_update = time.perf_counter()
+    b_inds = np.arange(args.batch_size)
+    clipfracs = []
+    pcritic_grad_norms = []
+    epochs_completed = 0
+    teacher_ce = None
+    first_mb_abs_logratio = None
+    amp_on = update_autocast_dtype is not None
+    for epoch in range(args.update_epochs):
+        epochs_completed = epoch + 1
+        np.random.shuffle(b_inds)
+        for start in range(0, args.batch_size, args.minibatch_size):
+            end = start + args.minibatch_size
+            mb_inds = b_inds[start:end]
+
+            with (torch.autocast(device_type=device.type, dtype=update_autocast_dtype) if amp_on else contextlib.nullcontext()):
+                if args.actor_mode == "dense_debug":
+                    _, _, newlogprob, entropy, newvalue = agent.get_action_and_value(
+                        b_obs[mb_inds],
+                        action=b_actions.long()[mb_inds],
+                        action_mask=b_action_masks[mb_inds],
+                    )
+                else:
+                    mb_slots = b_selected_slots[mb_inds]
+                    mb_legal_ids, mb_legal_valid, mb_legal_features = _legal_batch(mb_inds)
+                    if args.actor_mode != "legal_features":
+                        mb_legal_features = None
+                    slot_global_ids = mb_legal_ids.gather(1, mb_slots.unsqueeze(1)).squeeze(1)
+                    if not bool(torch.equal(slot_global_ids.long(), b_actions.long().view(-1)[mb_inds])):
+                        raise RuntimeError("Minibatch invariant failed: legal_global_ids_padded[selected_slot] != selected_global_id.")
+                    _, _, newlogprob, entropy, newvalue, *mb_dist = agent.get_action_and_value(
+                        b_obs[mb_inds],
+                        legal_global_ids=mb_legal_ids,
+                        legal_action_valid_mask=mb_legal_valid,
+                        legal_action_features=mb_legal_features,
+                        selected_slot=mb_slots,
+                        return_distribution=use_teacher_loss or use_anchor_loss,
+                    )
+                if privileged_critic is not None and privileged_critic.value_norm:
+                    pc_newvalue = privileged_critic.normalized(b_priv_obs[mb_inds])
+                elif privileged_critic is not None:
+                    pc_newvalue = privileged_critic(b_priv_obs[mb_inds])
+            if amp_on:
+                # Losses in float32 (the network ran under autocast).
+                newlogprob, entropy, newvalue = newlogprob.float(), entropy.float(), newvalue.float()
+                if privileged_critic is not None:
+                    pc_newvalue = pc_newvalue.float()
+            if args.actor_mode != "dense_debug" and use_anchor_loss:
+                # KL(anchor || policy) over the same (possibly trimmed) legal slots, in float32 (anchor_kl.py)
+                teacher_ce = anchor_kl(anchor_agent, mb_dist[0], b_obs[mb_inds], mb_legal_ids, mb_legal_valid,
+                                       mb_legal_features)
+                teacher_ce_sum += float(teacher_ce.item()) * len(mb_inds)
+                teacher_ce_n += len(mb_inds)
+            if args.actor_mode != "dense_debug" and use_teacher_loss:
+                mb_teacher = b_teacher_slots[mb_inds]
+                teacher_ce, n_lab = kickstart_cross_entropy(mb_dist[0], mb_teacher)
+                if n_lab > 0:
+                    teacher_ce_sum += float(teacher_ce.item()) * n_lab
+                    teacher_ce_n += n_lab
+                    with torch.no_grad():
+                        lab = mb_teacher >= 0
+                        greedy = mb_dist[0].logits.argmax(dim=-1)
+                        teacher_argmax_agree += int((greedy[lab] == mb_teacher[lab]).sum().item())
+                        teacher_argmax_n += n_lab
+            logratio = newlogprob - b_logprobs[mb_inds]
+            ratio = logratio.exp()
+            if first_mb_abs_logratio is None:
+                # Before any step this measures only numerical noise (precision, trimming) or, with
+                # --async-update, the one-update policy lag.
+                first_mb_abs_logratio = float(logratio.detach().abs().mean().item())
+
+            with torch.no_grad():
+                # calculate approx_kl http://joschu.net/blog/kl-approx.html
+                old_approx_kl = (-logratio).mean()
+                approx_kl = ((ratio - 1) - logratio).mean()
+                clipfracs += [((ratio - 1.0).abs() > args.clip_coef).float().mean().item()]
+
+            mb_advantages = b_advantages[mb_inds]
+            if args.norm_adv:
+                mb_advantages = (mb_advantages - mb_advantages.mean()) / (mb_advantages.std() + 1e-8)
+
+            # Policy loss
+            pg_loss1 = -mb_advantages * ratio
+            pg_loss2 = -mb_advantages * torch.clamp(ratio, 1 - args.clip_coef, 1 + args.clip_coef)
+            pg_loss = torch.max(pg_loss1, pg_loss2).mean()
+
+            # Value loss
+            if privileged_critic is not None and privileged_critic.value_norm:
+                # Standardised targets (PopArt value normalisation); --clip-vloss's range applies in those units.
+                newvalue = pc_newvalue.view(-1)
+                v_target = privileged_critic.normalize_returns(b_returns[mb_inds])
+                v_old = privileged_critic.normalize_returns(b_values[mb_inds])
+            else:
+                if privileged_critic is not None:
+                    newvalue = pc_newvalue
+                newvalue = newvalue.view(-1)
+                v_target = b_returns[mb_inds]
+                v_old = b_values[mb_inds]
+            if args.clip_vloss:
+                v_loss_unclipped = (newvalue - v_target) ** 2
+                v_clipped = v_old + torch.clamp(
+                    newvalue - v_old,
+                    -args.clip_coef,
+                    args.clip_coef,
+                )
+                v_loss_clipped = (v_clipped - v_target) ** 2
+                v_loss_max = torch.max(v_loss_unclipped, v_loss_clipped)
+                v_loss = 0.5 * v_loss_max.mean()
+            else:
+                v_loss = 0.5 * ((newvalue - v_target) ** 2).mean()
+
+            entropy_loss = entropy.mean()
+            if critic_warmup_now:
+                # Critic warm-up: value loss only, and only the critic head moves (gradients elsewhere dropped,
+                # so Adam leaves those parameters exactly as they are).
+                loss = v_loss * args.vf_coef
+            else:
+                loss = pg_loss - args.ent_coef * entropy_loss + v_loss * args.vf_coef
+                if teacher_ce is not None:
+                    # Kickstarting: cross-entropy to the teacher's legal slot, weighted by the decaying coefficient.
+                    loss = loss + teacher_coef_now * teacher_ce
+
+            optimizer.zero_grad()
+            grad_scaler.scale(loss).backward()
+            if critic_warmup_now:
+                for p in non_critic_params:
+                    p.grad = None
+            grad_scaler.unscale_(optimizer)
+            nn.utils.clip_grad_norm_(agent.parameters(), args.max_grad_norm)
+            if privileged_critic is not None:
+                pcritic_grad_norms.append(float(nn.utils.clip_grad_norm_(privileged_critic.parameters(), args.max_grad_norm)))
+            grad_scaler.step(optimizer)
+            grad_scaler.update()
+
+        if args.target_kl is not None and approx_kl > args.target_kl:
+            break
+    profiler.add("trainer/ppo_update", time.perf_counter() - t0_ppo_update)
+
+    # Observation statistics change only here, after the update, so each rollout and its PPO
+    # update (including the old-logprob recompute check) see one fixed normalisation.
+    if args.norm_obs:
+        agent.obs_normalizer.update(b_obs)
+        if privileged_critic is not None:
+            privileged_critic.update_normalizer(b_priv_obs)
+
+    y_pred, y_true = b_values.cpu().numpy(), b_returns.cpu().numpy()
+    var_y = np.var(y_true)
+    explained_var = np.nan if var_y == 0 else 1 - np.var(y_true - y_pred) / var_y
+
+    # TRY NOT TO MODIFY: record rewards for plotting purposes
+    out.append(("charts/learning_rate", optimizer.param_groups[0]["lr"]))
+    if int(args.critic_warmup_steps) > 0:
+        out.append(("charts/critic_warmup", float(critic_warmup_now)))
+    if privileged_critic is not None and privileged_critic.value_norm:
+        # Trained in standardised units; logged in return units so the curve stays comparable with older runs.
+        out.append(("privileged_critic/value_loss_normalized", v_loss.item()))
+        out.append(("losses/value_loss", v_loss.item() * float(privileged_critic.return_std()) ** 2))
+    else:
+        out.append(("losses/value_loss", v_loss.item()))
+    out.append(("losses/policy_loss", pg_loss.item()))
+    out.append(("losses/entropy", entropy_loss.item()))
+    out.append(("losses/old_approx_kl", old_approx_kl.item()))
+    out.append(("losses/approx_kl", approx_kl.item()))
+    out.append(("losses/clipfrac", np.mean(clipfracs)))
+    out.append(("losses/explained_variance", explained_var))
+    out.append(("losses/first_minibatch_abs_logratio", first_mb_abs_logratio))
+    # A collapsed critic shows up as value_std ~ 0 (explained_variance then sits at exactly 0).
+    out.append(("losses/value_mean", float(np.mean(y_pred))))
+    out.append(("losses/value_std", float(np.std(y_pred))))
+    out.append(("losses/return_std", float(np.std(y_true))))
+    if privileged_critic is not None:
+        # Critic health (CHANGELOG 080): feature spread, tanh saturation, grad norm, return statistics.
+        pc_diag = privileged_critic.diagnostics(b_priv_obs[: min(4096, b_priv_obs.shape[0])])
+        for k, v in pc_diag.items():
+            out.append((f"privileged_critic/{k}", v))
+        if pcritic_grad_norms:
+            out.append(("privileged_critic/grad_norm", float(np.mean(pcritic_grad_norms))))
+        if privileged_critic.value_norm:
+            out.append(("privileged_critic/return_mean", float(privileged_critic.return_mean)))
+            out.append(("privileged_critic/return_scale", float(privileged_critic.return_std())))
+        # Flat-critic guard: predictions with no spread while the returns have some.
+        pc_value_std, pc_return_std = float(np.std(y_pred)), float(np.std(y_true))
+        if privileged_critic_guard.observe(pc_value_std, pc_return_std):
+            msg = (f"[PRIVILEGED_CRITIC] FLAT CRITIC at step {rollout_step}: value_std={pc_value_std:.3g} "
+                   f"return_std={pc_return_std:.3g} for {privileged_critic_guard.patience} updates "
+                   f"(tanh saturation {pc_diag['tanh1_sat_frac']:.2f}/{pc_diag['tanh2_sat_frac']:.2f})")
+            if (args.privileged_critic_flat_action == "stop"
+                    or state.privileged_critic_reinits >= int(args.privileged_critic_max_reinits)):
+                if wandb_run is not None:
+                    try:
+                        wandb_run.alert(title="Privileged critic collapsed", text=msg)
+                    except Exception as e:  # alerts are best-effort; the stop below is what matters
+                        print(f"warning: W&B alert failed: {e}")
+                raise SystemExit(msg + "; stopping (--privileged-critic-flat-action / max reinits)")
+            state.privileged_critic_reinits += 1
+            from py_rl.cleanrl.cleanrl.privileged_critic import reinitialize_critic
+
+            reinitialize_critic(privileged_critic, optimizer)
+            print(msg + f"; reinitialising the critic ({state.privileged_critic_reinits}/{int(args.privileged_critic_max_reinits)})",
+                  flush=True)
+        print(f"[PRIVILEGED_CRITIC] step={rollout_step} value_std={pc_value_std:.3g} return_std={pc_return_std:.3g} "
+              + " ".join(f"{k}={v:.3g}" for k, v in pc_diag.items() if k != "value_std"), flush=True)
+        out.append(("privileged_critic/flat_updates", privileged_critic_guard.flat_updates))
+        out.append(("privileged_critic/reinits", state.privileged_critic_reinits))
+    out.append(("losses/epochs_completed", epochs_completed))
+    if learner_stream is not None:
+        learner_stream.synchronize()
+    profiler.add("trainer/update_total", time.perf_counter() - t0_update)
+    out.append(("perf/update_s", time.perf_counter() - t0_update))
+    if use_anchor_loss and teacher_ce_n > 0:  # logged with the update's scalars (also under --async-update)
+        out.append(("losses/anchor_kl", teacher_ce_sum / teacher_ce_n))
+    teacher_stats = (teacher_ce_sum, teacher_ce_n, teacher_argmax_agree, teacher_argmax_n)
+    return UpdateStats(out, teacher_stats)
