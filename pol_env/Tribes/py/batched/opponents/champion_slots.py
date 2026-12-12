@@ -10,7 +10,10 @@
   state's numbers may depend on the batch it is in. Production may use it only after
   test_batched_champion.py::test_act_batch_equals_move_game passes.
 - `pairsafe`: the same, but only the trunk is batched (`_trunk_fast` is per state by construction: one GEMM per
-  (state, row)); pooled/global/critic run per state exactly as a batch of one does (`act_batch_pairsafe`).
+  (state, row)); pooled/global/critic run per state exactly as a batch of one does (`act_batch_pairsafe`). M5h:
+  pooled/global/critic and the three heads run as stacked matmuls with the per-state core shapes
+  (`champion_fast`, bitwise equal to the per-state code, selftested per network); the M2 per-state loops remain
+  the fallback (and `POLYVISION_BATCHED_CHAMPION_STACKED=0`).
 
 Weights come only from KEVINZ_CHAMPION_WEIGHTS (hash-checked by champion.load_params); nothing here reads or stores
 them. champion.py is imported, never edited.
@@ -18,12 +21,60 @@ them. champion.py is imported, never edited.
 
 from __future__ import annotations
 
+import os
 from typing import Callable, List, Literal, Sequence, Tuple
 
 import numpy as np
 
 Mode = Literal["exact", "batched", "pairsafe"]
-STATS = {"calls": 0, "states": 0, "fallback_rows": 0}
+STATS = {"calls": 0, "states": 0, "fallback_rows": 0, "stacked_heads": 0}
+# M5h (opponents/champion_fast.py): pairsafe runs the per-state arithmetic as stacked matmuls and both modes run the
+# heads stacked, bitwise equal to the per-state code (selftest per network; else the loops below). Set
+# POLYVISION_BATCHED_CHAMPION_STACKED=0 for the M2 loops (A/B).
+STACKED = [str(os.environ.get("POLYVISION_BATCHED_CHAMPION_STACKED", "1")).strip().lower()
+           not in ("0", "false", "no", "off")]
+
+
+# M5h: every slot's EngineGame carries its own engine-names dict (equal contents), and ChampionSeat.prepare_many takes
+# its batched fast path only when all turns share ONE names object (else it runs `prepare` per item: ~10x slower per
+# state). act_many hands prepare_many shallow copies of the turns whose `names` is one canonical dict with the same
+# contents (the champion reads names by value; the slot's own turn objects are not touched).
+# POLYVISION_BATCHED_CHAMPION_SHARE_NAMES=0 turns it off (A/B).
+SHARE_NAMES = [str(os.environ.get("POLYVISION_BATCHED_CHAMPION_SHARE_NAMES", "1")).strip().lower()
+               not in ("0", "false", "no", "off")]
+_NAMES: dict = {}          # id(names) -> (names, canonical): the slot games' names objects live as long as the games
+_CANON: list = []          # the canonical names dicts (one per distinct contents)
+
+
+def _canonical_names(names):
+    hit = _NAMES.get(id(names))
+    if hit is not None and hit[0] is names:
+        return hit[1]
+    canon = next((c for c in _CANON if c == names), None)
+    if canon is None:
+        canon = names
+        _CANON.append(names)
+    if len(_NAMES) > 65536:
+        _NAMES.clear()
+    _NAMES[id(names)] = (names, canon)
+    return canon
+
+
+def _shared_names(turn):
+    if turn is None or not isinstance(getattr(turn, "names", None), dict):
+        return turn
+    canon = _canonical_names(turn.names)
+    if canon is turn.names:
+        return turn
+    from types import SimpleNamespace
+    t = SimpleNamespace(**vars(turn))
+    t.names = canon
+    return t
+
+
+def _CF():
+    from pol_env.Tribes.py.batched.opponents import champion_fast
+    return champion_fast
 
 
 def _C():
@@ -79,12 +130,18 @@ def act_prepared(policies: Sequence, boards, globs, cats, size: int, mode: Mode)
         return []
     net = policies[0].net
     B, Gl = np.stack(boards), np.stack(globs)
-    if mode == "batched":
-        tiles, g, _ = encode_batched(net, B, Gl)
-    elif mode == "pairsafe":
-        tiles, g, _ = encode_pairsafe(net, B, Gl)
-    else:
+    if mode not in ("batched", "pairsafe"):
         raise ValueError(f"act_prepared mode {mode!r}")
+    stacked = STACKED[0] and _CF().fast_ok(net, B, Gl)
+    if mode == "pairsafe" and stacked:  # M5h: the per-state arithmetic as stacked matmuls (bitwise; champion_fast)
+        tiles, g, _ = _CF().encode_stacked(net, B, Gl)
+    elif mode == "batched":
+        tiles, g, _ = encode_batched(net, B, Gl)
+    else:
+        tiles, g, _ = encode_pairsafe(net, B, Gl)
+    if stacked:  # heads: exact on any (tiles, g), so the batched mode uses them too
+        STATS["stacked_heads"] += len(policies)
+        return _CF().heads_stacked(policies, net, tiles, g, cats, size)
     return [heads(pol, net, tiles[k], g[k], cats[k], size) for k, pol in enumerate(policies)]
 
 
@@ -112,6 +169,8 @@ def act_many(seats: Sequence, games: Sequence, mode: Mode = "exact") -> np.ndarr
     for s, g in zip(seats, games):
         turn = g.turn()
         other = g.other_turn() if hasattr(g, "other_turn") else None
+        if SHARE_NAMES[0]:
+            turn, other = _shared_names(turn), _shared_names(other)
         items.append((s, turn, other, C.progression_row(g), C._output_row(g, "city_work")))
     prepared = C.ChampionSeat.prepare_many(items)
     rows = np.full(len(seats), -1, dtype=np.int32)

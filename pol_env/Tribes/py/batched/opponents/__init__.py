@@ -2,10 +2,13 @@
 
 - `champion_slots`: the numpy champion for many slots: `exact` (move_game per slot, the parity and evaluation
   mode), `batched` (one trunk + pooled/global pass over the batch, plan E1: not bit-exact by design) and
-  `pairsafe` (trunk batched, pooled/global/critic per state).
+  `pairsafe` (bitwise equal to `exact`; M5h: `champion_fast` runs the trunk as one GEMM per conv over blocks of
+  states and pooled/global/critic/heads as stacked matmuls, each selftested per network).
 - `snapshot_pool`: league snapshots with one model per checkpoint shared by all slots and a torch Generator per
-  slot: `batch1` (one forward per decision, exact) and `grouped` (one forward per snapshot per round, padded to a
-  common width; agreement with batch1 is measured, divergence D-4).
+  slot: `batch1` (one forward per decision, exact), `stacked` (M5h, `snapshot_exact`: one batched forward per
+  snapshot per round, bitwise equal to batch 1, ~3x cheaper per decision) and `grouped` (one forward per snapshot
+  per round, padded to a common width; not bitwise, agreement with batch1 is measured, divergence D-4; slower than
+  `stacked` on the Mac).
 - rush stays the legacy per-slot `rush_move` (M6 ports it).
 
 `deciders(modes)` returns the SlotMachine deciders for the non-exact modes.
