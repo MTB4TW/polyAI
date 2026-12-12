@@ -437,6 +437,8 @@ class LiveFuzzer:
         done = False
         while not done:
             valid = np.flatnonzero(info["legal_action_valid_mask"])
+            if len(valid) == 0:      # nothing valid and not done (the env leaves the game to its caller): stop it
+                break
             ids = info["legal_global_ids_padded"]
             gid = int(ids[rng.choice(valid)])
             if gid == 0 and len(valid) > 1 and rng.random() < 0.7:   # end the turn less often: longer games
