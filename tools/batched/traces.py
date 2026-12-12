@@ -285,12 +285,17 @@ LIVE_FIELDS = (("tiles", np.int16), ("scalars", np.int32), ("players", np.int64)
 
 def live_digest(live: dict) -> bytes:
     """Digest of one slot's raw engine arrays (a dict as replay_parity._slot_live builds it: tiles, scalars,
-    players, tech, moves, previews, status, winner and, when present, other_*, progression, city_work)."""
+    players, tech, moves, previews, status, winner and, when present, other_*, progression, city_work).
+    The arrays must already have the trace's dtypes (LIVE_FIELDS): a dtype change is refused, not cast away, so a
+    digest-only comparison still catches it."""
     h = hashlib.blake2b(digest_size=16)
     for name, dt in LIVE_FIELDS:
         if name in live:
+            arr = np.asarray(live[name])
+            if arr.dtype != np.dtype(dt):
+                raise TypeError(f"live_digest: {name} has dtype {arr.dtype}, the trace format has {np.dtype(dt)}")
             h.update(name.encode())
-            h.update(np.ascontiguousarray(np.asarray(live[name], dtype=dt)).tobytes())
+            h.update(np.ascontiguousarray(arr).tobytes())
     h.update(bytes([int(live["status"])]))
     h.update(np.int32(live["winner"]).tobytes())
     return h.digest()

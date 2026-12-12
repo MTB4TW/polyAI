@@ -24,11 +24,13 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parents[4]
 BATCHED_ENV = {"POLYVISION_COMBAT_MODE": "1", "POLYVISION_ENGINE": "polybots"}
 ALLFEAT_SIDECAR = REPO_ROOT / "runs/init/allfeat_1m/model_checkpoint_1000000.cleanrl_model.action_interface.json"
+# the coach-v1 s11 1.5M sidecar: POLYVISION_BATCHED_S11_SIDECAR, else the polyAI-coach checkout next to this
+# repository (read-only; the test skips when neither sidecar is present)
 S11_SIDECAR = Path(os.environ.get(
     "POLYVISION_BATCHED_S11_SIDECAR",
-    "/Users/devin/repos/polyAI-coach/runs/modal/devin_coach_v1_modal_s11/"
-    "PolybotsCombat-v0__devin_coach_v1_modal_s11__11__1796389101/"
-    "model_checkpoint_1500000.cleanrl_model.action_interface.json"))
+    REPO_ROOT.parent / ("polyAI-coach/runs/modal/devin_coach_v1_modal_s11/"
+                        "PolybotsCombat-v0__devin_coach_v1_modal_s11__11__1796389101/"
+                        "model_checkpoint_1500000.cleanrl_model.action_interface.json")))
 
 
 def import_batched(name: str):

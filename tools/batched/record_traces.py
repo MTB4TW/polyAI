@@ -16,10 +16,32 @@ Trace sets (data seeds >= 30000 only; 20000-29999 and the test pool are never us
          argmax / s11 sampled learners), about 3-5k decisions
   full   200 games: learners s11 sampled, allfeat 1M argmax, random, attack-biased; opponents rush, champion,
          champion:sample, snapshot (generated on demand; about an hour on one core)
-  edge   targeted games: the per-turn decision cap (a learner that avoids END_TURN, cap lowered to 3 and 7 so it
-         fires), decisions-limit and turn-limit truncation for both seats, economy-biased learner (resource-gather
-         filter), games the opponent ends. Not reachable with these policies (left to live fuzzing): 512-row legal
-         lists and refused resets.
+  edge   targeted games: the per-turn decision cap (a learner that avoids END_TURN, cap lowered to 3 so it
+         fires), decisions-limit and turn-limit truncation for both seats, an economy-biased learner (Build rows),
+         games the opponent ends, and the two nothing-expressible branches of step (E8) by fault injection (below).
+         Every edge tag has a predicate in EDGE_CASES; `record` checks that each tagged game reached its case and
+         fails loudly when one did not (test_batched_traces checks it again on the recorded set).
+
+Nothing-expressible states (polybots_env.step, the `while ... _observe()` loop). In natural coach-v1 play the
+encoder leaves nothing valid only on the EndMatch/Resign state after an elimination, so the forced "EndTurn" there
+always ends the game and the E8 carry-over of decisions_this_turn is never visible. The edge set therefore injects
+the condition: GameSpec.blank_valid_steps / blank_valid_dtt / blank_valid_at_turn_limit make the recorder replace
+the env's encoded `valid` mask by all-False at one learner observation (a copy; the encoder's own buffers are not
+touched). The env then runs its real branch: the auto EndTurn without resetting decisions_this_turn (E8 carry-over,
+seen as an early cap EndTurn on the next turn), or the `:1585` break when the turn limit is reached (seat 1 only: a
+seat-2 learner never observes at its turn limit). The injection is part of the spec (meta["spec"]; the injected
+observation indices are in meta["injected_obs"]), so replays and later batched ports apply the same fault.
+
+Not reachable under the coach-v1 interface (left to live fuzzing or later synthetic tests):
+  - 512-row legal lists (the widest learner list in `full` is 240 rows) and refused resets;
+  - the learner deferred-capture path (step's END_TURN with `_enc.queued`, deferred_capture_index): `queued` is
+    filled only when a village rule is on, and the coach-v1 interface switches all three off
+    (POLYVISION_COMBAT_RULES_OFF has village_capture_freeze, village_forced_moves, village_progress_moves, and the
+    rules-off set is part of the checkpoint's environment version). test_batched_traces asserts that the
+    interface keeps them off and that no trace has a deferred capture; a port must keep the path (or refuse a
+    checkpoint whose interface turns a village rule on) rather than rely on these traces;
+  - _resource_gather_upgrade_filter: POLYVISION_RESOURCE_GATHER_UPGRADE_FILTER_ENABLED defaults to off and the
+    coach-v1 settings do not set it.
 
 Output: runs/positions/batched/<set>/<set>_<index>_<seed>.npz (never committed). Champion games need
 KEVINZ_CHAMPION_WEIGHTS (hash-checked by champion.load_params; the weights never enter a trace); without it they
@@ -49,8 +71,11 @@ if str(REPO_ROOT) not in sys.path:
 from tools.batched import traces as T  # noqa: E402
 
 ALLFEAT_1M = REPO_ROOT / "runs/init/allfeat_1m/model_checkpoint_1000000.cleanrl_model"
-S11_DEFAULT = Path("/Users/devin/repos/polyAI-coach/runs/modal/devin_coach_v1_modal_s11/"
-                   "PolybotsCombat-v0__devin_coach_v1_modal_s11__11__1796389101/model_checkpoint_1500000.cleanrl_model")
+# The coach-v1 s11 1.5M checkpoint (read-only, never committed): POLYVISION_BATCHED_S11, else the polyAI-coach
+# checkout next to this repository (no machine-specific absolute path in committed code).
+S11_RELATIVE = ("polyAI-coach/runs/modal/devin_coach_v1_modal_s11/"
+                "PolybotsCombat-v0__devin_coach_v1_modal_s11__11__1796389101/model_checkpoint_1500000.cleanrl_model")
+S11_DEFAULT = Path(os.environ.get("POLYVISION_BATCHED_S11") or (REPO_ROOT.parent / S11_RELATIVE))
 
 # The coach-v1 run's settings (cluster/combat_coach_v1.env and the files it sources), minus the league's pool
 # (the recorder forces each game's opponent itself).
@@ -102,6 +127,11 @@ class GameSpec:
     max_decisions: Optional[int] = None
     max_decisions_per_turn: Optional[int] = None
     tag: str = ""
+    # fault injection (edge set, see the module docstring): nothing valid at the first learner observation of these
+    # steps / of the first step with decisions_this_turn >= blank_valid_dtt (once per game) / at the turn limit
+    blank_valid_steps: tuple = ()
+    blank_valid_dtt: int = 0
+    blank_valid_at_turn_limit: bool = False
 
 
 def smoke_specs(s11: str, allfeat: str) -> List[GameSpec]:
@@ -143,10 +173,107 @@ def edge_specs(s11: str, allfeat: str) -> List[GameSpec]:
         GameSpec(b + 9, 2, "champion", "economy", tag="economy_seat2"),
         GameSpec(b + 10, 1, "champion", "random", tag="opponent_ends_seat1"),
         GameSpec(b + 11, 2, "champion:sample", "attack", tag="opponent_ends_seat2"),
-        GameSpec(b + 12, 1, "rush", "noend", max_decisions_per_turn=7, tag="small_cap_carry_seat1"),
-        GameSpec(b + 13, 2, "snapshot", "noend", max_decisions_per_turn=7, snapshot=allfeat,
+        # E8 carry-over: a nothing-expressible auto EndTurn mid-turn leaves decisions_this_turn where it was, so the
+        # next turn's cap fires early (seat 1: injected once dtt >= 3 with cap 5; seat 2: at steps 2 and 9, cap 7)
+        GameSpec(b + 12, 1, "rush", "noend", max_decisions_per_turn=5, blank_valid_dtt=3,
+                 tag="small_cap_carry_seat1"),
+        GameSpec(b + 13, 2, "snapshot", "noend", max_decisions_per_turn=7, snapshot=allfeat, blank_valid_steps=(2, 9),
                  tag="small_cap_carry_seat2"),
+        # the `:1585` break: nothing valid at the turn limit -> no forced EndTurn, the step truncates. Seat 1 only:
+        # a seat-2 learner reaches its turn limit on its own EndTurn, and then _play_opponent returns at once (the
+        # seat-1 opponent is at its limit too), so the learner never observes at the limit.
+        GameSpec(b + 14, 1, "rush", "random", max_turns=3, blank_valid_at_turn_limit=True, tag="turn_limit_break_seat1"),
+        GameSpec(b + 15, 1, "snapshot", "attack", max_turns=4, snapshot=allfeat, blank_valid_at_turn_limit=True,
+                 tag="turn_limit_break_snapshot_seat1"),
     ]
+
+
+# --- what each edge tag must reach (checked by `record` and by test_batched_traces) ------------------------------
+
+def _learner_rows_of_play(t) -> np.ndarray:
+    """For each play d, the learner row k whose env.step made it (-1 for plays before the first step)."""
+    out = np.full(t.n_plays, -1, np.int64)
+    for k, (a, b) in enumerate(t["k_play_range"]):
+        out[a:b] = k
+    return out
+
+
+def _cap_fired(t) -> bool:
+    return bool((t["d_source"] == T.SOURCE["learner_cap_end_turn"]).any())
+
+
+def _truncated_at(t, turn_limit: bool) -> bool:
+    if not len(t["k_truncated"]) or not t["k_truncated"][-1]:
+        return False
+    seat = int(t.meta["learner_seat"])
+    reached = int(t["s_turns_ended"][-1][seat]) >= int(t.meta["config"]["max_turns"])
+    return reached if turn_limit else (len(t["k_gid"]) >= int(t.meta["config"]["max_decisions"]) and not reached)
+
+
+def _e8_carry(t) -> bool:
+    """A nothing-expressible auto EndTurn in a row that is not the game's last, with decisions_this_turn carried
+    (k_dtt > 0 after it), followed by a cap EndTurn that fires after fewer than the cap's decisions of its turn."""
+    auto, cap = T.SOURCE["learner_auto_end_turn"], T.SOURCE["learner_cap_end_turn"]
+    K, limit = len(t["k_gid"]), int(t.meta["config"]["max_decisions_per_turn"])
+    rows = _learner_rows_of_play(t)
+    for d in np.flatnonzero(t["d_source"] == auto):
+        k = int(rows[d])
+        if k < 0 or k >= K - 1 or int(t["k_dtt"][k]) <= 0:
+            continue
+        # decisions of the next learner turn until its cap EndTurn
+        n = 0
+        for j in range(k + 1, K):
+            a, b = t["k_play_range"][j]
+            src = t["d_source"][a:b]
+            n += 1
+            if (src == cap).any():
+                return n < limit
+            if (src == auto).any() or int(t["k_dtt"][j]) == 0:
+                break
+    return False
+
+
+def _break_1585(t) -> bool:
+    """The last row truncated at the turn limit with its returned observation having nothing valid."""
+    if not _truncated_at(t, True):
+        return False
+    o = int(np.flatnonzero(t["o_returned"])[-1])
+    return not bool(t["o_valid_any"][o])
+
+
+def _opponent_ended(t) -> bool:
+    if not len(t["k_terminated"]) or not t["k_terminated"][-1]:
+        return False
+    return int(t["d_seat"][-1]) != int(t.meta["learner_seat"])
+
+
+def _economy(t) -> bool:
+    """The learner's own policy built (engine Build: resource gathering and buildings) at least three times.
+    (_resource_gather_upgrade_filter is off under coach-v1: POLYVISION_RESOURCE_GATHER_UPGRADE_FILTER_ENABLED
+    defaults to off and COACH_ENV does not set it, so these games exercise the economy rows, not that filter.)"""
+    build = int(t.meta["engine_names"]["kinds"]["Build"])
+    own = (t["d_source"] == T.SOURCE["learner_policy"]) & (t["d_kind"] == build)
+    return int(own.sum()) >= 3
+
+
+EDGE_CASES = {
+    "decision_cap_seat1": _cap_fired, "decision_cap_seat2": _cap_fired,
+    "decisions_limit_seat1": lambda t: _truncated_at(t, False),
+    "decisions_limit_seat2": lambda t: _truncated_at(t, False),
+    "turn_limit_seat1": lambda t: _truncated_at(t, True), "turn_limit_seat2": lambda t: _truncated_at(t, True),
+    "turn_limit_snapshot_seat1": lambda t: _truncated_at(t, True),
+    "turn_limit_snapshot_seat2": lambda t: _truncated_at(t, True),
+    "economy_seat1": _economy, "economy_seat2": _economy,
+    "opponent_ends_seat1": _opponent_ended, "opponent_ends_seat2": _opponent_ended,
+    "small_cap_carry_seat1": _e8_carry, "small_cap_carry_seat2": _e8_carry,
+    "turn_limit_break_seat1": _break_1585, "turn_limit_break_snapshot_seat1": _break_1585,
+}
+
+
+def edge_case_reached(t) -> Optional[bool]:
+    """Whether a trace reached the case its tag names (None: the trace has no tag with a predicate)."""
+    fn = EDGE_CASES.get(str(t.meta.get("tag", "")))
+    return None if fn is None else bool(fn(t))
 
 
 # --- learner policies ---------------------------------------------------------------------------------------------
@@ -252,8 +379,22 @@ class Recorder:
         self.env, self.pe = env, pe
         self.game = None
         self.active = False  # the module-level taps record only while a game is being recorded
+        self.spec: Optional[GameSpec] = None
+        self.step_index = -1
+        self._module_originals: List[tuple] = []  # (module, name, original): undone by uninstall()
         self.new_game()
         self._install()
+
+    def _patch_module(self, module, name, value):
+        self._module_originals.append((module, name, getattr(module, name)))
+        setattr(module, name, value)
+
+    def uninstall(self):
+        """Put back every module-level function or class the recorder replaced (the env instance's taps go with
+        the env)."""
+        while self._module_originals:
+            module, name, orig = self._module_originals.pop()
+            setattr(module, name, orig)
 
     # -- buffers -------------------------------------------------------------------------------------------------
     def new_game(self):
@@ -268,6 +409,9 @@ class Recorder:
         self.opp_extra: dict = {}
         self.in_step = False
         self.policy_play_pending = False
+        self.next_learner_source: Optional[str] = None
+        self.blank_done = False
+        self.injected: List[int] = []
         self.last_reward_parts: Optional[dict] = None
         self.reward_check_failures = 0
         self._state_gen = None
@@ -314,7 +458,10 @@ class Recorder:
             row = int(index)
             kind_id = int(game.turn().moves[row][0])
             if mover == env.learner_seat:
-                if rec.in_step and rec.policy_play_pending:
+                if rec.next_learner_source:
+                    src = rec.next_learner_source
+                    rec.next_learner_source = None
+                elif rec.in_step and rec.policy_play_pending:
                     src = "learner_policy"
                     rec.policy_play_pending = False
                 else:
@@ -338,6 +485,16 @@ class Recorder:
 
         def observe():
             orig_observe()
+            sp = rec.spec
+            if rec.active and rec.in_step and sp is not None and not rec.blank_done and (
+                    rec.step_index in tuple(sp.blank_valid_steps)
+                    or (sp.blank_valid_dtt > 0 and not rec.injected
+                        and env.decisions_this_turn >= sp.blank_valid_dtt)
+                    or (sp.blank_valid_at_turn_limit and env._turn_limit_reached())):
+                # fault injection (edge set): nothing the policy can express at this observation
+                env._enc = env._enc._replace(valid=np.zeros_like(env._enc.valid))
+                rec.blank_done = True
+                rec.injected.append(len(rec.obs))
             s = rec.state_index()
             enc, tr = env._enc, env._tr
             n = int(enc.valid.sum())
@@ -366,7 +523,17 @@ class Recorder:
                 return fn(turn, rng)
             return wrapped
 
-        pe.SCRIPTED = {k: tag_scripted(k, v) for k, v in scripted.items()}
+        self._patch_module(pe, "SCRIPTED", {k: tag_scripted(k, v) for k, v in scripted.items()})
+
+        orig_deferred = pe.deferred_capture_index
+
+        def deferred_capture_index(turn, turns_ended, pending):
+            i = orig_deferred(turn, turns_ended, pending)
+            if i is not None and rec.in_step:
+                rec.next_learner_source = "learner_deferred_capture"
+            return i
+
+        self._patch_module(pe, "deferred_capture_index", deferred_capture_index)
         base_seat = pe.PolicySeat
 
         class RecordingPolicySeat(base_seat):
@@ -388,7 +555,7 @@ class Recorder:
                     rec.opp_source = "opp_snapshot"
                 return index
 
-        pe.PolicySeat = RecordingPolicySeat
+        self._patch_module(pe, "PolicySeat", RecordingPolicySeat)
         self.original_policy_seat = base_seat
 
         from pol_env.Tribes.py import polybots_extra
@@ -406,7 +573,7 @@ class Recorder:
                                      planes=np.array(out["planes"]), scalars=np.array(out["scalars"]),
                                      legal=np.array(out["legal"]), digest=dg, groups=groups))
 
-        polybots_extra.attach = attach
+        self._patch_module(polybots_extra, "attach", attach)
 
         # reward: capture each step's phi terms and events, rebuild the parts exactly as CombatReward.step does
         reward = env.reward
@@ -507,6 +674,7 @@ class Recorder:
     def play_game(self, spec: GameSpec, learner: LearnerPolicy, max_steps: int = 5000) -> dict:
         env = self.env
         self.new_game()
+        self.spec = spec
         self.after_opponent = False
         options = {"map_seed": T.check_seed(spec.seed), "learner_seat": spec.learner_seat, "map": 1,
                    "learner_tribe": LEARNER_TRIBE}
@@ -528,9 +696,11 @@ class Recorder:
             row = int(env._tr.arena_index[raw])
             counts0 = len(self.plays)
             self.in_step, self.policy_play_pending, self.after_opponent = True, True, False
+            self.step_index, self.blank_done = steps, False
             self.last_reward_parts = None
             obs, r, term, trunc, info = env.step(gid)
             self.in_step = False
+            self.step_index = -1
             self.mark_returned(info)
             rp = self.last_reward_parts
             self.rows.append(dict(obs=o_idx, gid=int(gid), slot=int(slot), row=row,
@@ -548,7 +718,8 @@ class Recorder:
                             and isinstance(v, (int, float, str, bool))}
                 break
         self.state_index()  # the final state (after the last decision), unless an observation captured it already
-        return dict(steps=steps, end_info=end_info, refused=refused)
+        self.spec = None
+        return dict(steps=steps, end_info=end_info, refused=refused, injected=list(self.injected))
 
     def pack(self) -> Dict[str, np.ndarray]:
         A: Dict[str, np.ndarray] = {}
@@ -668,9 +839,19 @@ class Session:
     def __init__(self):
         import torch
 
+        # setup_env changes the process (environment variables, cwd) and the Recorder replaces module-level
+        # functions: close() undoes all of it, so a test process can go on with other tests afterwards.
+        self._saved_environ = dict(os.environ)
+        self._saved_cwd = os.getcwd()
+        self._saved_threads = torch.get_num_threads()
+        self.env = self.rec = None
         torch.set_num_threads(1)
-        self.pe, self.env, self.league, self.have_champion = setup_env()
-        self.rec = Recorder(self.env, self.pe)
+        try:
+            self.pe, self.env, self.league, self.have_champion = setup_env()
+            self.rec = Recorder(self.env, self.pe)
+        except BaseException:
+            self.close()
+            raise
         self.champions: Dict[str, object] = {}
         self.snapshots: Dict[str, object] = {}
         c = self.env.config
@@ -727,13 +908,26 @@ class Session:
                     reward_weights=env.reward.weights, reward_terms=rec.term_names,
                     reward_check_failures=rec.reward_check_failures,
                     priv_rereturn_mismatch=rec.priv_rereturn_mismatch, steps=result["steps"],
-                    end_info=result["end_info"], refused=result["refused"], sources=list(T.SOURCES),
+                    end_info=result["end_info"], refused=result["refused"], injected_obs=result["injected"], sources=list(T.SOURCES),
                     outcomes=list(T.OUTCOMES), count_keys=list(T.COUNT_KEYS), memory_groups=list(T.MEMORY_GROUPS),
                     spec=dict(asdict(spec), learner=spec.learner.split(":")[0], snapshot=short(spec.snapshot)))
         return arrays, meta, result
 
     def close(self):
-        self.env.close()
+        """Close the env and restore what setup_env and the recorder changed (idempotent)."""
+        import torch
+
+        try:
+            if self.env is not None:
+                self.env.close()
+        finally:
+            self.env = None
+            if self.rec is not None:
+                self.rec.uninstall()
+            os.environ.clear()
+            os.environ.update(self._saved_environ)
+            os.chdir(self._saved_cwd)
+            torch.set_num_threads(self._saved_threads)
 
 
 def _repo_relative(path) -> str:
@@ -777,8 +971,17 @@ class ForcedLearner:
 
 
 def record(specs: List[GameSpec], out_dir: Path, prefix: str, limit_steps: int = 5000, verbose: bool = True,
-           skip_existing: bool = False, first_index: int = 0) -> List[Path]:
+           skip_existing: bool = False, first_index: int = 0, missed: Optional[List[str]] = None) -> List[Path]:
+    """Record each spec; a tagged edge game that did not reach its case (EDGE_CASES) is named in `missed`."""
     sess = Session()
+    try:
+        return _record(sess, specs, out_dir, prefix, limit_steps, verbose, skip_existing, first_index,
+                       missed if missed is not None else [])
+    finally:
+        sess.close()
+
+
+def _record(sess, specs, out_dir, prefix, limit_steps, verbose, skip_existing, first_index, missed):
     written = []
     for i, spec in enumerate(specs):
         path = out_dir / f"{prefix}_{first_index + i:03d}_{spec.seed}.npz"
@@ -799,7 +1002,11 @@ def record(specs: List[GameSpec], out_dir: Path, prefix: str, limit_steps: int =
                   f"outcome {result['end_info'].get('combat_outcome', '?')}, reward check failures "
                   f"{rec.reward_check_failures}, {path.stat().st_size / 1e6:.2f} MB, "
                   f"{time.perf_counter() - t0:.1f} s", flush=True)
-    sess.close()
+        if spec.tag in EDGE_CASES:
+            ok = edge_case_reached(T.load_trace(path))
+            print(f"[record] {path.name}: edge case {spec.tag} {'reached' if ok else 'NOT REACHED'}", flush=True)
+            if not ok:
+                missed.append(f"{path.name} ({spec.tag})")
     return written
 
 
@@ -819,9 +1026,12 @@ def main(argv=None):
     if args.games is not None:
         specs = specs[:args.games]
     out = Path(args.out) if args.out else T.TRACE_ROOT / args.set
+    missed: List[str] = []
     paths = record(specs, out, args.set, limit_steps=args.max_steps, skip_existing=args.skip_existing,
-                   first_index=args.start)
-    print(json.dumps({"set": args.set, "written": [str(p) for p in paths]}, indent=1))
+                   first_index=args.start, missed=missed)
+    print(json.dumps({"set": args.set, "written": [str(p) for p in paths], "edge_cases_missed": missed}, indent=1))
+    if missed:
+        raise SystemExit(f"{len(missed)} edge game(s) did not reach their case: {missed}")
 
 
 if __name__ == "__main__":

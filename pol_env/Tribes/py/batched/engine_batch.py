@@ -213,7 +213,7 @@ class _CachedBatch:
     def step(self, moves):
         return self._o.step(np.asarray(moves))
 
-    def reset(self, slots, seeds, tribes, map=1, mode=4, action_limit=1000):
+    def reset(self, slots, seeds, tribes, map=1, mode=4, action_limit=3000):
         self._o.reset(np.asarray(slots), np.asarray(seeds), list(tribes), map=map, mode=mode, action_limit=action_limit)
 
 

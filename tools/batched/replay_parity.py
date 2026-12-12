@@ -57,6 +57,7 @@ class Report:
     seconds: float = 0.0
     extra: Dict[str, object] = field(default_factory=dict)
     max_report: int = 20
+    bitwise_diffs: List[str] = field(default_factory=list)  # equal by value, not by bits (signed zeros): info only
 
     @property
     def ok(self) -> bool:
@@ -64,6 +65,10 @@ class Report:
 
     def add(self, rep: DiffReport):
         self.checked += 1
+        if rep.ok and rep.bitwise_equal is False:
+            if len(self.bitwise_diffs) < self.max_report:
+                self.bitwise_diffs.append(str(rep))
+            self.extra["bitwise_only_diffs"] = int(self.extra.get("bitwise_only_diffs", 0)) + 1
         if not rep.ok and len(self.mismatches) < self.max_report:
             self.mismatches.append(str(rep))
         elif not rep.ok:
@@ -84,6 +89,8 @@ class Report:
             lines.extend(self.mismatches[1:5])
         for s in self.skipped[:5]:
             lines.append(f"skipped: {s}")
+        if self.bitwise_diffs:
+            lines.append("equal by value but not bitwise (signed zeros; info):\n" + self.bitwise_diffs[0])
         for k, v in self.extra.items():
             lines.append(f"{k}: {v}")
         return "\n".join(lines)
@@ -220,7 +227,12 @@ def replay_in_batch(traces: Sequence[T.Trace], rep: Report, G: int = 1024, worke
                 if digests_only:
                     want = bytes(tr["s_digest"][k]) if "s_digest" in tr else T.state_digest(tr, k)
                     rep.checked += 1
-                    if want != T.live_digest(live):
+                    try:
+                        got = T.live_digest(live)
+                    except TypeError as exc:  # a dtype change: the digest refuses to cast it away
+                        rep.fail(f"{exc} at {where}")
+                        got = None
+                    if got is not None and want != got:
                         rep.fail(f"state digest differs at {where}")
                 else:
                     compare_state(rep, tr, k, live, where)
@@ -420,13 +432,23 @@ _SESSION = None
 
 
 def legacy_session():
-    """One recorder Session per process (the coach env, its encoder, the recorder taps)."""
+    """One recorder Session per process (the coach env, its encoder, the recorder taps); close_legacy_session()
+    closes it and restores the process (environment variables, cwd, module functions)."""
     global _SESSION
     if _SESSION is None:
         from tools.batched.record_traces import Session
 
         _SESSION = Session()
     return _SESSION
+
+
+def close_legacy_session():
+    global _SESSION
+    if _SESSION is not None:
+        try:
+            _SESSION.close()
+        finally:
+            _SESSION = None
 
 
 @register("encode", "legacy")
@@ -440,6 +462,7 @@ def _encode(traces, rep: Report, component="encode", **kw):
     for tr in traces:
         mem: dict = {}
         cache = TurnCache(tr)
+        injected = set(int(i) for i in tr.meta.get("injected_obs", []))
         from tools import arena_bot as ab
 
         for o in range(len(tr["o_state"])):
@@ -451,6 +474,8 @@ def _encode(traces, rep: Report, component="encode", **kw):
                 translation.obs[pbx.PBX_OBS_KEY] = pbx.compute_all(pbx.Ctx(turn=turn, tr=translation,
                                                                            turns_ended=te, memory=mem))
             e = enc.encode(translation.obs, translation.legal, te)
+            if o in injected:  # the edge set's fault injection (record_traces docstring): nothing valid here
+                e = e._replace(valid=np.zeros_like(e.valid))
             n = int(e.valid.sum())
             where = tr.where(obs=o, state=s)
             rep.add(diff_report("obs", tr.sparse_vec("o_obs", o, len(e.vec)), e.vec, kind="obs", where=where))
@@ -475,18 +500,20 @@ def _privileged(traces, rep: Report, component="privileged", **kw):
     enc = sess.env.encoder
     for tr in traces:
         cache = TurnCache(tr)
-        last = None
+        last_vec = None
         for o in np.flatnonzero(tr["o_returned"]):
             s, te = int(tr["o_state"][o]), int(tr["o_turns"][o])
-            if not tr["o_priv_fresh"][o]:  # the env returned the previous privileged obs again (game over)
-                if last is not None:
-                    rep.add(diff_report("priv_obs(stale)", tr.sparse_vec("o_priv", int(last), 22423),
-                                        tr.sparse_vec("o_priv", int(o), 22423), where=tr.where(obs=int(o))))
+            if not tr["o_priv_fresh"][o]:
+                # the env returned the previous privileged obs again (game over): the trace's must equal the
+                # vector this replay computed at the last fresh point (none before it: nothing to compare)
+                if last_vec is not None:
+                    rep.add(diff_report("priv_obs(stale)", tr.sparse_vec("o_priv", int(o), len(last_vec)), last_vec,
+                                        kind="obs", where=tr.where(obs=int(o))))
                 continue
-            last = o
             merged = pe.merge_views(cache.turn(s), cache.other(s))
             full = ab.translate(merged, te, with_moves=False)
             vec = enc.array(full.obs, te)
+            last_vec = vec
             rep.add(diff_report("priv_obs", tr.sparse_vec("o_priv", int(o), len(vec)), vec, kind="obs",
                                 where=tr.where(obs=int(o), state=s)))
 
@@ -593,7 +620,10 @@ def main(argv=None):
     kw = {}
     if args.component == "engine" and args.impl == "vec":
         kw = dict(G=args.G, workers=args.workers, use_table=args.table)
-    rep = replay(args.component, args.impl, args.trace_set, **kw)
+    try:
+        rep = replay(args.component, args.impl, args.trace_set, **kw)
+    finally:
+        close_legacy_session()
     print(rep)
     sys.exit(0 if rep.ok else 1)
 

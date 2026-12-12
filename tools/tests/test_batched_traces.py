@@ -8,7 +8,9 @@ committed smoke traces (pol_env/Tribes/py/tests/data/batched/smoke, 8 games reco
   KEVINZ_CHAMPION_WEIGHTS is set.
 - POLYVISION_RUN_JAVA_TESTS=1 (starts the Tribes wrapper's JVM; needs runs/init/allfeat_1m): the encoder,
   privileged obs, snapshot opponent and the whole legacy env re-run with the traces' learner actions -- every
-  recorded array equal (the M0b gate).
+  recorded array equal (the M0b gate). The session is closed afterwards and restores the process (environment
+  variables, cwd, module functions), so other tests can run in the same process.
+- When recorded (runs/positions/batched/edge, not committed): every tagged edge game reached its case.
 
     .venv/bin/python -m unittest -v tools.tests.test_batched_traces
 """
@@ -122,6 +124,63 @@ class TraceFormatTest(unittest.TestCase):
         self.assertEqual(T.check_seed(30000), 30000)
 
 
+class UnreachableCasesTest(unittest.TestCase):
+    """The learner deferred-capture path (polybots_env.step, END_TURN with _enc.queued) needs a village rule on;
+    the coach-v1 interface switches all three off, so no trace can reach it (record_traces docstring)."""
+
+    VILLAGE_RULES = {"village_capture_freeze", "village_forced_moves", "village_progress_moves"}
+
+    def test_coach_interface_keeps_village_rules_off(self):
+        from pol_env.Tribes.py.environment_contract import rules_off_of_version
+        from tools.batched.record_traces import COACH_ENV
+
+        self.assertLessEqual(self.VILLAGE_RULES, set(COACH_ENV["POLYVISION_COMBAT_RULES_OFF"].split(",")))
+        import json
+
+        sidecar = REPO_ROOT / "runs/init/allfeat_1m/model_checkpoint_1000000.cleanrl_model.action_interface.json"
+        if sidecar.exists():
+            version = json.loads(sidecar.read_text())["phase1_environment_version"]
+            self.assertLessEqual(self.VILLAGE_RULES, set(rules_off_of_version(version)))
+
+    @unittest.skipIf(EF is None, "engine_fast (rules 124) is not installed")
+    def test_no_trace_has_a_deferred_capture(self):
+        for t in T.iter_traces(SMOKE):
+            self.assertFalse((t["d_source"] == T.SOURCE["learner_deferred_capture"]).any(), t.path.name)
+            self.assertEqual(int(t["k_counts"][:, T.COUNT_KEYS.index("deferred_capture")].max(initial=0)), 0)
+
+
+EDGE = T.TRACE_ROOT / "edge"
+
+
+@unittest.skipIf(EF is None, "engine_fast (rules 124) is not installed")
+class EdgeCasesTest(unittest.TestCase):
+    def test_every_edge_tag_reached_its_case(self):
+        from tools.batched.record_traces import EDGE_CASES, edge_case_reached
+
+        traces = list(T.iter_traces(EDGE)) if EDGE.exists() else []
+        if not traces:
+            self.skipTest(f"no edge traces in {EDGE} (tools/batched/record_traces.py --set edge)")
+        seen = {}
+        for t in traces:
+            tag = str(t.meta.get("tag", ""))
+            self.assertIn(tag, EDGE_CASES, t.path.name)
+            seen[tag] = edge_case_reached(t)
+        missing = sorted(set(EDGE_CASES) - set(seen))
+        champion_tags = {"decisions_limit_seat2", "economy_seat2", "opponent_ends_seat1", "opponent_ends_seat2"}
+        if not os.environ.get("KEVINZ_CHAMPION_WEIGHTS"):
+            missing = [m for m in missing if m not in champion_tags]
+        self.assertEqual(missing, [], "edge tags with no trace")
+        self.assertEqual(sorted(k for k, v in seen.items() if not v), [], "edge tags that did not reach their case")
+
+    def test_predicates_reject_the_smoke_games(self):
+        """The E8 and :1585 predicates are not vacuous: no natural smoke game satisfies them."""
+        from tools.batched import record_traces as R
+
+        for t in T.iter_traces(SMOKE):
+            self.assertFalse(R._e8_carry(t), t.path.name)
+            self.assertFalse(R._break_1585(t), t.path.name)
+
+
 @unittest.skipIf(EF is None, "engine_fast (rules 124) is not installed")
 class SmokeReplayTest(unittest.TestCase):
     @classmethod
@@ -201,7 +260,8 @@ class SmokeReplayTest(unittest.TestCase):
 
     def test_champion(self):
         if not os.environ.get("KEVINZ_CHAMPION_WEIGHTS"):
-            self.skipTest("KEVINZ_CHAMPION_WEIGHTS is not set")
+            self.skipTest("KEVINZ_CHAMPION_WEIGHTS is not set: the champion decisions of the smoke games are not "
+                          "replayed")
         rep = self._replay("champion")
         self.assertTrue(rep.ok, str(rep))
         self.assertGreater(rep.checked, 100)
@@ -213,10 +273,17 @@ class SmokeLegacyEnvTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        from tools.batched import replay_parity
+        from tools.batched import record_traces, replay_parity
 
+        if not record_traces.ALLFEAT_1M.exists():
+            raise unittest.SkipTest(f"{record_traces.ALLFEAT_1M} is missing (the interface and snapshot checkpoint)")
         cls.R = replay_parity
         cls.traces = list(T.iter_traces(SMOKE))
+        cls.champion_games = {t.path.name for t in cls.traces if t.meta["opponent"].startswith("champion")}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.R.close_legacy_session()  # restores os.environ, cwd and the module functions the recorder replaced
 
     def _replay(self, component):
         rep = self.R.Report(component, "legacy", traces=len(self.traces))
@@ -232,12 +299,29 @@ class SmokeLegacyEnvTest(unittest.TestCase):
         self._replay("privileged")
 
     def test_snapshot(self):
-        self._replay("snapshot")
+        rep = self._replay("snapshot")
+        self.assertEqual(rep.skipped, [])  # the snapshot checkpoint (allfeat 1M) is present: nothing may be skipped
 
     def test_legacy_env_gate(self):
+        """Every non-champion smoke game replays; champion games are skipped only without the weights, and then
+        test_legacy_env_champion_games reports itself as skipped (coverage never disappears silently)."""
         rep = self._replay("legacy_env")
+        skipped = {s.split(":")[0] for s in rep.skipped}
         if os.environ.get("KEVINZ_CHAMPION_WEIGHTS"):
             self.assertEqual(rep.skipped, [])
+        else:
+            self.assertEqual(skipped, self.champion_games)
+        self.assertGreaterEqual(len(self.traces) - len(skipped), 5)
+
+    def test_legacy_env_champion_games(self):
+        if not os.environ.get("KEVINZ_CHAMPION_WEIGHTS"):
+            self.skipTest(f"KEVINZ_CHAMPION_WEIGHTS is not set: {len(self.champion_games)} champion smoke games "
+                          f"({', '.join(sorted(self.champion_games))}) are not replayed")
+        champ = [t for t in self.traces if t.path.name in self.champion_games]
+        rep = self.R.Report("legacy_env", "legacy", traces=len(champ))
+        self.R._IMPLS[("legacy_env", "legacy")](champ, rep, component="legacy_env")
+        self.assertTrue(rep.ok, str(rep))
+        self.assertEqual(rep.skipped, [])
 
 
 if __name__ == "__main__":

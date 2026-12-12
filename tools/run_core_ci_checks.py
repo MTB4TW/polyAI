@@ -20,6 +20,14 @@ TEST_FILES = (
     "pol_env/Tribes/py/tests/test_parity_002_human_information_parity.py",
     "pol_env/Tribes/py/tests/test_rules_version.py",
 )
+# The batched-pipeline parity harness (combat only, opt-in code paths): the comparator, trace format and spec run
+# everywhere; the engine replays skip when engine_fast is not installed (as on CI), the JVM replays without
+# POLYVISION_RUN_JAVA_TESTS=1.
+BATCHED_TEST_FILES = (
+    "pol_env/Tribes/py/tests/test_batched_spec.py",
+    "pol_env/Tribes/py/tests/test_batched_engine_determinism.py",
+    "tools/tests/test_batched_traces.py",
+)
 
 
 def run_stage(name: str, command: list[str]) -> None:
@@ -59,6 +67,7 @@ def main() -> int:
     try:
         run_stage("Compiling Tribes Java engine", compile_command)
         run_stage("Running Phase 1 environment and parity tests", [sys.executable, "-m", "unittest", *TEST_FILES])
+        run_stage("Running batched-pipeline harness tests", [sys.executable, "-m", "unittest", *BATCHED_TEST_FILES])
     except subprocess.CalledProcessError as error:
         print(f"ERROR: {error.cmd[0]} exited with status {error.returncode}.", file=sys.stderr)
         return error.returncode or 1

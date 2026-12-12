@@ -159,7 +159,8 @@ class EngineBatchTest(unittest.TestCase):
             t.other()
 
     def test_slot_game_matches_engine_game(self):
-        """The legacy EngineGame on its own batch and SlotGame on slot 5 of a shared batch play the same game."""
+        """The legacy EngineGame on its own batch and SlotGame on slot 5 of a shared batch play the same game, while
+        the other 15 slots of the shared batch move too (a random legal row each, between slot 5's plays)."""
         from pol_env.Tribes.py import polybots_env as pe
 
         eb = self.EB.EngineBatch(16, 4)
@@ -168,7 +169,9 @@ class EngineBatchTest(unittest.TestCase):
         sg.reset(31200, [10, 7], 1, pe.MODE_MIGHT, 3000)
         ref = pe.EngineGame(pe.make_batch(EF, 11), EF)
         ref.reset(31200, [10, 7], 1, pe.MODE_MIGHT, 3000)
-        rng = np.random.default_rng(0)
+        rng, other_rng, moved = np.random.default_rng(0), np.random.default_rng(1), 0
+        kinds = pe.engine_names(EF)["kinds"]
+        never = [int(kinds["Resign"]), int(kinds["EndMatch"])]
         for _ in range(150):
             if not ref.playing():
                 break
@@ -179,10 +182,22 @@ class EngineBatchTest(unittest.TestCase):
             self.assertTrue(np.array_equal(np.asarray(ref.batch.progression())[0], sg.progression_row()))
             i = pe.random_move(a, rng)
             self.assertEqual(ref.play(i), sg.play(i))
+            tick = eb.fetch()  # the neighbours move: slot 5 skips, every other playing slot takes a random row
+            rows = np.full(16, -1, np.int64)
+            for j in range(16):
+                lo, hi = int(tick.moves_off[j]), int(tick.moves_off[j + 1])
+                ok = np.flatnonzero(~np.isin(tick.moves[lo:hi, 0], never))  # not Resign / EndMatch
+                if j != 5 and len(ok) and int(tick.status[j]) == 1:
+                    rows[j] = int(other_rng.choice(ok))
+            moved += int((rows >= 0).sum())
+            applied = eb.step(rows)
+            self.assertEqual(int(applied[5]), 0)
+            self.assertTrue(np.all(applied[rows >= 0] == 1))
             self.assertEqual(ref.kills, sg.kills)
             self.assertEqual(ref.turns_ended, sg.turns_ended)
             self.assertEqual(ref._ids, sg._ids)
         self.assertEqual(ref.status, sg.status)
+        self.assertGreater(moved, 1000)
 
 
 if __name__ == "__main__":

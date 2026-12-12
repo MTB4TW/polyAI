@@ -6,6 +6,13 @@
                   status + winner through the cache), pick (the benchmark's own numpy policy, not engine cost),
                   reset, and the optional outputs (other_views, progression, city_work) measured on some ticks.
 
+                  Read `decisions_per_s_with_legacy_outputs` against the plan's ~124k decisions/s: the legacy path
+                  reads other_views, progression and city_work at every state (privileged obs, reward, champion),
+                  which roughly doubles the per-tick engine cost; `engine_decisions_per_s` leaves them out. The
+                  random policy keeps games short and early (about 32 legal rows per slot, few games finish in a
+                  few hundred ticks); mid-game states in the traces have 100-240 legal rows, so these numbers are an
+                  upper bound for the mid-game, not a measurement of it.
+
 Later milestones add --mode component (us per learner row, legacy vs vec, on the full traces) and --mode trainer.
 
     POLYVISION_COMBAT_MODE=1 POLYVISION_ENGINE=polybots .venv/bin/python tools/batched/bench_batched.py --mode engine
@@ -85,6 +92,9 @@ def bench_engine(G: int, workers: int, ticks: int, warmup: int, seed: int = 0, o
         "engine_ticks_per_s": ticks / engine_s,
         "engine_decisions_per_s": decisions / engine_s,
         "decisions_per_s_with_pick": decisions / (engine_s + tot["pick"]),
+        # every tick paying the optional outputs too, as the legacy path does at every state
+        "decisions_per_s_with_legacy_outputs": decisions / (
+            engine_s + ticks * (tot["other_views"] + tot["progression+city_work"]) / max(n_opt, 1)),
         "step_only_decisions_per_s": decisions / tot["step"],
     }
 
