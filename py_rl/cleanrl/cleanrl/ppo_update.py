@@ -110,14 +110,19 @@ def group_rows(groups: np.ndarray, group_ids=None):
     return out
 
 
-def recompute_old_logprobs(behaviour_net, batch, groups: np.ndarray, widths: np.ndarray, *, group_ids=None):
-    """Logprobs of the stored selected slots, recomputed group by group in the rollout's own shapes.
+def recompute_old_logprobs(behaviour_net, batch, groups: np.ndarray, widths: np.ndarray, *,
+                           group_ids=None) -> torch.Tensor:
+    """Logprobs of the stored selected slots, recomputed group by group in the rollout's own shapes (plan 3.8).
 
     batch: dict with obs [B, ...], legal_ids / legal_valid [B, K], legal_features [B, K, F] or None,
-    selected_slots [B] (flattened rollout order). Each group runs as one forward over exactly its rows (ascending,
-    i.e. env order), with legal tensors cut to the group's width, under no_tf32(). Returns (rows, logprobs):
-    the concatenated row indices of the recomputed groups and their recomputed logprobs, in that order."""
-    rows_all, out = [], []
+    selected_slots [B] (flattened rollout order). groups / widths [B]: each row's forward group id and the legal
+    width the rollout used for it (rollout_forward_groups). Each group runs as one forward over exactly its rows
+    (ascending, i.e. env order), with legal tensors cut to the group's width, under no_tf32().
+
+    Returns a float tensor [B] in row order. group_ids (an extension of the frozen signature; default all groups)
+    restricts the recompute to those groups; rows of other groups are NaN (recomputed_rows() lists the others)."""
+    B = int(np.asarray(groups).shape[0])
+    out = None
     with torch.no_grad(), no_tf32():
         for g, rows in group_rows(groups, group_ids):
             w = np.unique(np.asarray(widths)[rows])
@@ -133,11 +138,20 @@ def recompute_old_logprobs(behaviour_net, batch, groups: np.ndarray, widths: np.
                 legal_action_features=feats[idx, :k] if feats is not None else None,
                 selected_slot=batch["selected_slots"][idx],
             )
-            rows_all.append(rows)
-            out.append(logp)
-    if not out:
-        return np.zeros(0, dtype=np.int64), torch.zeros(0)
-    return np.concatenate(rows_all), torch.cat(out)
+            if out is None:
+                out = torch.full((B,), float("nan"), dtype=logp.dtype, device=logp.device)
+            out[idx.to(logp.device)] = logp
+    if out is None:
+        out = torch.full((B,), float("nan"), device=batch["obs"].device)
+    return out
+
+
+def recomputed_rows(groups: np.ndarray, group_ids=None) -> np.ndarray:
+    """Row indices (ascending) that recompute_old_logprobs(..., group_ids=group_ids) fills."""
+    groups = np.asarray(groups)
+    if group_ids is None:
+        return np.arange(groups.shape[0])
+    return np.flatnonzero(np.isin(groups, np.asarray(list(group_ids), dtype=groups.dtype)))
 
 
 @dataclass
@@ -331,14 +345,17 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
                     args.num_steps, args.num_envs, R["legal_width"], batch.env_slices)
                 every = int(getattr(args, "recompute_sample_every", 1))
                 n_groups = int(groups.max()) + 1
-                rows, recomputed = recompute_old_logprobs(
+                sampled = sampled_group_ids(n_groups, every, offset=it)
+                recomputed = recompute_old_logprobs(
                     behaviour_net,
                     {"obs": b_obs, "legal_ids": b_legal_global_ids, "legal_valid": b_legal_action_valid_mask,
                      "legal_features": b_legal_action_features if args.actor_mode == "legal_features" else None,
                      "selected_slots": b_selected_slots},
-                    groups, widths, group_ids=sampled_group_ids(n_groups, every, offset=it))
-                rows_t = torch.as_tensor(rows, dtype=torch.long, device=b_logprobs.device)
-                report = check_old_logprobs(b_logprobs[rows_t], recomputed, float(args.old_logprob_recompute_tol))
+                    groups, widths, group_ids=sampled)
+                rows_t = torch.as_tensor(recomputed_rows(groups, sampled), dtype=torch.long,
+                                         device=b_logprobs.device)
+                report = check_old_logprobs(b_logprobs[rows_t], recomputed[rows_t.to(recomputed.device)],
+                                            float(args.old_logprob_recompute_tol))
                 out.append(("losses/old_logprob_recompute_max_abs_diff", report.max_abs_diff))
                 out.append(("losses/old_logprob_recompute_max", report.max_abs_diff))
                 out.append(("losses/old_logprob_recompute_p999", report.p999_abs_diff))

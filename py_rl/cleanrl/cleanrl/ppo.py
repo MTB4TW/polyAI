@@ -1,7 +1,6 @@
 # docs and experiment results can be found at https://docs.cleanrl.dev/rl-algorithms/ppo/#ppopy
 import os
 import json
-import contextlib
 import hashlib
 import random
 import time
@@ -37,7 +36,7 @@ except Exception:
     spec.loader.exec_module(register_env)
 
 from pol_env.Tribes.py.register_env import TribesGymWrapper  # adjust if folder name differs
-from py_rl.cleanrl.cleanrl.gae import compute_gae, per_turn_discounts
+from py_rl.cleanrl.cleanrl.gae import per_turn_discounts
 from py_rl.cleanrl.cleanrl.ppo_update import (
     RECOMPUTE_MODES, UpdateBatch, UpdateState, legal_widths_per_row, round_legal_width, run_ppo_update,
 )
@@ -48,9 +47,9 @@ from py_rl.cleanrl.cleanrl.obs_normalization import OBS_NORMALIZATION_VERSION, O
 from py_rl.cleanrl.cleanrl.privileged_critic import privileged_critic_path
 from py_rl.cleanrl.cleanrl import resume as resume_lib
 from py_rl.cleanrl.cleanrl.return_normalization import ReturnNormalizer
-from py_rl.cleanrl.cleanrl.anchor_kl import anchor_kl, anchor_path, load_anchor
+from py_rl.cleanrl.cleanrl.anchor_kl import anchor_path, load_anchor
 from py_rl.cleanrl.cleanrl.teacher_kickstart import (
-    TEACHER_ENV_VAR, TEACHER_SLOT_INFO_KEY, extract_teacher_slots, kickstart_cross_entropy, teacher_coef_at,
+    TEACHER_ENV_VAR, TEACHER_SLOT_INFO_KEY, extract_teacher_slots, teacher_coef_at,
     validate_teacher_args,
 )
 from pol_env.Tribes.py.environment_contract import (

@@ -31,7 +31,7 @@ import torch  # noqa: E402
 
 from py_rl.cleanrl.cleanrl.ppo_update import (  # noqa: E402
     LegalBatch, UpdateBatch, UpdateState, check_old_logprobs, group_rows, legal_batch, recompute_old_logprobs,
-    round_legal_width, rollout_forward_groups, run_ppo_update, sampled_group_ids,
+    recomputed_rows, round_legal_width, rollout_forward_groups, run_ppo_update, sampled_group_ids,
 )
 
 
@@ -204,15 +204,107 @@ class RecomputeShapesTest(unittest.TestCase):
                  "legal_valid": R["legal_action_valid_mask"].reshape(T * N, K),
                  "legal_features": R["legal_action_features"].reshape(T * N, K, F),
                  "selected_slots": R["selected_slots"].reshape(-1)}
-        rows, rec = recompute_old_logprobs(agent, batch, groups, widths)
-        self.assertEqual(rows.tolist(), list(range(T * N)))
+        rec = recompute_old_logprobs(agent, batch, groups, widths)
+        self.assertEqual(rec.shape, (T * N,))
         self.assertTrue(torch.equal(rec, R["logprobs"].reshape(-1)))
         rep = check_old_logprobs(R["logprobs"].reshape(-1), rec, 1e-5)
         self.assertEqual((rep.max_abs_diff, rep.p999_abs_diff), (0.0, 0.0))
-        # Sampled groups: only those rows, still exact.
-        rows, rec = recompute_old_logprobs(agent, batch, groups, widths, group_ids=sampled_group_ids(T, 4, 1))
+        # Sampled groups: only those rows are filled (the rest are NaN), still exact.
+        sampled = sampled_group_ids(T, 4, 1)
+        rows = recomputed_rows(groups, sampled)
         self.assertEqual(sorted(set((rows // N).tolist())), [1, 5, 9])
-        self.assertTrue(torch.equal(rec, R["logprobs"].reshape(-1)[torch.as_tensor(rows)]))
+        rec = recompute_old_logprobs(agent, batch, groups, widths, group_ids=sampled)
+        rows_t = torch.as_tensor(rows)
+        self.assertTrue(torch.equal(rec[rows_t], R["logprobs"].reshape(-1)[rows_t]))
+        other = torch.ones(T * N, dtype=torch.bool)
+        other[rows_t] = False
+        self.assertTrue(torch.isnan(rec[other]).all())
+
+
+def _real_composed_rollout(agent, T, N, K, trim, env_slices=None, seed=0):
+    """A rollout through the real spatial_resnet_composed network, shaped as ppo.py runs it: one forward per step
+    (or per --overlap-rollout slice) over those envs at the step's trimmed width. Returns flattened batch tensors."""
+    from py_rl.cleanrl.cleanrl.spatial_agent import observation_sizes
+    C, S = observation_sizes()
+    D = C * 11 * 11 + S
+    F = 47
+    g = torch.Generator().manual_seed(seed)
+    n_ids = int(agent.action_type_starts[-1].item()) + 50
+    obs = torch.zeros(T, N, D)
+    ids = torch.zeros(T, N, K, dtype=torch.long)
+    valid = torch.zeros(T, N, K, dtype=torch.bool)
+    feats = torch.zeros(T, N, K, F)
+    slots = torch.zeros(T, N, dtype=torch.long)
+    logps = torch.zeros(T, N)
+    widths = []
+    slices = list(env_slices) if env_slices else [slice(0, N)]
+    with torch.no_grad():
+        for t in range(T):
+            counts = torch.randint(1, K + 1, (N,), generator=g)
+            w = round_legal_width(int(counts.max()), trim, K)
+            widths.append(w)
+            obs[t] = (torch.rand(N, D, generator=g) < 0.1).float() * torch.rand(N, D, generator=g)
+            for n in range(N):
+                c = int(counts[n])
+                ids[t, n, :c] = torch.randint(0, n_ids, (c,), generator=g)
+                valid[t, n, :c] = True
+            feats[t] = torch.rand(N, K, F, generator=g) * valid[t].unsqueeze(-1)
+            for sl in slices:
+                _, slot, logp, _, _ = agent.get_action_and_value(
+                    obs[t, sl], legal_global_ids=ids[t, sl, :w], legal_action_valid_mask=valid[t, sl, :w],
+                    legal_action_features=feats[t, sl, :w])
+                slots[t, sl], logps[t, sl] = slot, logp
+    batch = {"obs": obs.reshape(T * N, D), "legal_ids": ids.reshape(T * N, K),
+             "legal_valid": valid.reshape(T * N, K), "legal_features": feats.reshape(T * N, K, F),
+             "selected_slots": slots.reshape(-1)}
+    return batch, logps.reshape(-1), widths
+
+
+class RecomputeRealNetworkTest(unittest.TestCase):
+    """Grouped recompute through the real spatial_resnet_composed trunk (convolutions, fusion MLP, scorer), whose
+    numbers do depend on the batch size and padded width. The grouped recompute must be bitwise exact; a recompute
+    in other shapes (the legacy one big forward at full width) is shown not to be, so this test can fail."""
+
+    def _agent(self, K):
+        from py_rl.cleanrl.cleanrl.spatial_agent import SpatialResNetAgent
+        torch.manual_seed(0)
+        return SpatialResNetAgent(composed_actions=True, max_legal_actions=K).eval()
+
+    def setUp(self):
+        # Other test modules leave POLYVISION_* variables set (they change the observation and action catalog
+        # sizes); this test uses the default Phase 1 contract.
+        from unittest import mock
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("POLYVISION_")}
+        patcher = mock.patch.dict(os.environ, clean, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _check(self, env_slices):
+        T, N, K = 6, 6, 128
+        agent = self._agent(K)
+        threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        try:
+            batch, stored, step_w = _real_composed_rollout(agent, T, N, K, trim=32, env_slices=env_slices)
+            groups, widths = rollout_forward_groups(T, N, step_w, env_slices)
+            rec = recompute_old_logprobs(agent, batch, groups, widths)
+            rep = check_old_logprobs(stored, rec, 1e-5)
+            self.assertEqual((rep.max_abs_diff, rep.p999_abs_diff), (0.0, 0.0), rep.message())
+            self.assertTrue(torch.equal(rec, stored))
+            # Wrong shapes: every row in one group at the full width (what the legacy check does).
+            one = np.zeros(T * N, dtype=np.int64)
+            legacy = recompute_old_logprobs(agent, batch, one, np.full(T * N, K))
+            return float((legacy - stored).abs().max())
+        finally:
+            torch.set_num_threads(threads)
+
+    def test_grouped_exact_per_step(self):
+        legacy_diff = self._check(None)
+        if legacy_diff == 0.0:
+            self.skipTest("grouped recompute exact; legacy shapes also exact on this BLAS, so not discriminating")
+
+    def test_grouped_exact_overlap_slices(self):
+        self._check((slice(0, 3), slice(3, 6)))
 
 
 class UpdateModesTest(unittest.TestCase):
@@ -256,6 +348,67 @@ class UpdateModesTest(unittest.TestCase):
             self._update("fast", R, boot, T, N, K, F, D)
 
 
+class NoTF32ThreadSafetyTest(unittest.TestCase):
+    def test_overlapping_blocks_from_two_threads(self):
+        import threading
+        from py_rl.cleanrl.cleanrl.precision import no_tf32, tf32_off_depth
+        mm, cd = torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        try:
+            a_in, b_in, a_out = threading.Event(), threading.Event(), threading.Event()
+            seen = []
+
+            def learner():  # enters first, leaves while the main thread is still inside
+                with no_tf32():
+                    a_in.set()
+                    b_in.wait(5)
+                a_out.set()
+
+            th = threading.Thread(target=learner)
+            th.start()
+            a_in.wait(5)
+            with no_tf32():
+                b_in.set()
+                a_out.wait(5)
+                # The learner's block closed; the main thread's block must still see TF32 off.
+                seen.append((torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32))
+                self.assertEqual(tf32_off_depth(), 1)
+            th.join(5)
+            self.assertEqual(seen, [(False, False)])
+            # Last block out restores the original settings (not "off" forever).
+            self.assertEqual((torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32), (True, True))
+            self.assertEqual(tf32_off_depth(), 0)
+            with no_tf32(False):
+                self.assertTrue(torch.backends.cudnn.allow_tf32)
+        finally:
+            torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = mm, cd
+
+    def test_many_threads_hammering(self):
+        import threading
+        from py_rl.cleanrl.cleanrl.precision import no_tf32, tf32_off_depth
+        cd = torch.backends.cudnn.allow_tf32
+        torch.backends.cudnn.allow_tf32 = True
+        bad = []
+
+        def worker():
+            for _ in range(2000):
+                with no_tf32():
+                    if torch.backends.cudnn.allow_tf32:
+                        bad.append(1)
+        try:
+            ts = [threading.Thread(target=worker) for _ in range(4)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            self.assertEqual(bad, [])
+            self.assertTrue(torch.backends.cudnn.allow_tf32)
+            self.assertEqual(tf32_off_depth(), 0)
+        finally:
+            torch.backends.cudnn.allow_tf32 = cd
+
+
 class VectorEnvFactoryTest(unittest.TestCase):
     def test_async_backend_is_the_old_builder(self):
         from py_rl.cleanrl.cleanrl import vector_env_factory as vf
@@ -282,21 +435,43 @@ class VectorEnvFactoryTest(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("POLYVISION_RUN_BATCHED_EQUIV") == "1",
                      "T0-extract starts env workers; set POLYVISION_RUN_BATCHED_EQUIV=1 (and the coach env)")
 class TrainerEquivalenceT0(unittest.TestCase):
-    def test_t0_extract_bitwise(self):
+    PPO_ARGS = ["--total-timesteps", "384", "--num-envs", "4", "--num-steps", "32", "--num-minibatches", "2",
+                "--seed", "1", "--gamma", "0.99", "--gamma-per-turn", "--no-clip-vloss", "--update-epochs", "8",
+                "--save-model", "--save-frequency", "128", "--network-arch", "spatial_resnet_composed",
+                "--actor-mode", "legal_features", "--max-legal-actions", "512", "--privileged-critic",
+                "--old-logprob-recompute-tol", "1e-3", "--no-cuda", "--torch-threads", "1",
+                "--learning-rate", "2.5e-4", "--target-kl", "0.02", "--ent-coef", "0.01",
+                "--critic-warmup-steps", "0", "--trim-legal-padding"]
+
+    def _run(self, harness_args=(), extra_ppo_args=()):
         init = REPO_ROOT / "runs/init/allfeat_1m/model_checkpoint_1000000.cleanrl_model"
         if not init.exists():
             self.skipTest(f"{init} missing")
-        cmd = [sys.executable, str(REPO_ROOT / "tools/batched/train_equivalence.py"), "--",
-               "--total-timesteps", "384", "--num-envs", "4", "--num-steps", "32", "--num-minibatches", "2",
-               "--seed", "1", "--gamma", "0.99", "--gamma-per-turn", "--no-clip-vloss", "--update-epochs", "8",
-               "--save-model", "--save-frequency", "128", "--network-arch", "spatial_resnet_composed",
-               "--actor-mode", "legal_features", "--max-legal-actions", "512", "--privileged-critic",
-               "--old-logprob-recompute-tol", "1e-3", "--no-cuda", "--torch-threads", "1",
-               "--learning-rate", "2.5e-4", "--target-kl", "0.02", "--ent-coef", "0.01",
-               "--init-from", str(init), "--critic-warmup-steps", "0", "--trim-legal-padding"]
+        cmd = [sys.executable, str(REPO_ROOT / "tools/batched/train_equivalence.py"), *harness_args, "--",
+               *self.PPO_ARGS, *extra_ppo_args, "--init-from", str(init)]
         res = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, timeout=1800)
         self.assertEqual(res.returncode, 0, res.stdout[-4000:] + res.stderr[-4000:])
         self.assertIn("[EQUIV] PASS", res.stdout)
+        return res.stdout
+
+    def test_t0_extract_bitwise(self):
+        self._run()
+
+    def test_t0_grouped_async_bitwise_except_recompute_tags(self):
+        """--old-logprob-recompute-mode grouped with --async-update through the real network and env: weights,
+        Adam state and every other scalar identical to the reference's legacy-mode run; only the recompute
+        diagnostics differ (they are excluded), and the grouped recompute diff is 0.0."""
+        out = self._run(["--candidate-args=--old-logprob-recompute-mode grouped",
+                         "--ignore-tags", "^losses/old_logprob_recompute_"], ["--async-update"])
+        self.assertIn("losses/old_logprob_recompute_p999", out)
+        sys.path.insert(0, str(REPO_ROOT / "tools" / "batched"))
+        from train_equivalence import _scalars
+        line = [ln for ln in out.splitlines() if ln.startswith("[EQUIV] candidate HEAD: ")][-1]
+        run_dir = line.split(": ", 1)[1].strip()
+        scal = _scalars(run_dir)
+        for tag in ("losses/old_logprob_recompute_max", "losses/old_logprob_recompute_p999"):
+            self.assertTrue(scal.get(tag), tag)
+            self.assertEqual([v for _, v in scal[tag]], [0.0] * len(scal[tag]), tag)
 
 
 if __name__ == "__main__":

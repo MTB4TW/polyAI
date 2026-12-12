@@ -18,15 +18,21 @@ Milestone M0a of the batched training pipeline (`docs/batched-pipeline/m0a.md`).
   half) with exactly its rows and the legal width the rollout used, under `precision.no_tf32()` (the rollout forwards
   run with TF32 off too in this mode). It fails when the p99.9 of |diff| exceeds `--old-logprob-recompute-tol` or the
   maximum exceeds 10 x tol, and logs `losses/old_logprob_recompute_{max,p999}`. `--recompute-sample-every k` checks
-  every k-th group only. The PPO ratio still uses the stored log-probabilities, and an invalid slot or a slot whose id
+  every k-th group only. `recompute_old_logprobs(behaviour_net, batch, groups, widths)` returns a [B] tensor in row
+  order (plan section 3.8); the optional `group_ids=` leaves other rows NaN (`recomputed_rows` lists the filled
+  rows). The PPO ratio still uses the stored log-probabilities, and an invalid slot or a slot whose id
   is not the action stays a hard error.
 - `--env-backend async` (default and only backend) through the new `vector_env_factory.py`: the `async` branch is the
   old `make_training_vector_env` code (AsyncVectorEnv, or OverlappedVectorEnv with `--overlap-rollout`). Later
   backends call `register_backend` without editing `ppo.py`.
-- `precision.py` (new): `no_tf32()`.
+- `precision.py` (new): `no_tf32()`, thread-safe. Blocks from the rollout thread and the `--async-update` learner
+  thread share a lock-protected reference count (first in turns TF32 off, last out restores), so concurrent blocks
+  never see TF32 on and the flags are never left off after the last block.
 - `tools/batched/train_equivalence.py` (new): runs `ppo.py` at a git commit and the working tree with identical
   arguments and compares every checkpoint (policy, privileged critic with PopArt buffers, Adam moments and steps, RNG
-  states, return normaliser, sidecar) and every logged scalar except wall-clock timings.
+  states, return normaliser, sidecar) and every logged scalar except wall-clock timings (and `--ignore-tags`).
+- `tools/run_core_ci_checks.py --skip-java-build` (or `POLYVISION_SKIP_JAVA_BUILD=1`): run the tests against the
+  existing `pol_env/Tribes/out` without recompiling it. The default (CI) still compiles.
 - `tools/batched/bench_update.py` (new): update samples/s for the coach network, and epochs completed under
   `target_kl` read from real runs' logs. Mac numbers: `docs/batched-pipeline/m0a-benchmark.md` (diagnostic).
 
@@ -35,10 +41,14 @@ Milestone M0a of the batched training pipeline (`docs/batched-pipeline/m0a.md`).
   3 iterations, init from allfeat 1M, privileged critic, gamma per turn): **bitwise identical** (every tensor and
   scalar) with `--trim-legal-padding`, with `--trim-legal-padding --async-update`, with full width, and with
   `--overlap-rollout`. A changed `--ent-coef` is detected (negative control).
-- `--old-logprob-recompute-mode grouped` in the same runs: recompute difference exactly 0.0 on the CPU (legacy: 1.5e-5
-  to 3.4e-5, above the 1e-5 default tolerance), and weights, optimizer state and every other scalar identical to the
+- `--old-logprob-recompute-mode grouped` in the same runs: recompute difference exactly 0.0 on the CPU (legacy: 8.8e-6
+  to 3.4e-5, mostly above the 1e-5 default tolerance), and weights, optimizer state and every other scalar identical to the
   legacy run.
 - `tools/tests/test_ppo_update_extraction.py` (fast tests always; T0 opt-in with `POLYVISION_RUN_BATCHED_EQUIV=1`).
+  The fast tests include the grouped recompute through the real `spatial_resnet_composed` network (bitwise exact;
+  the legacy shape differs by 4.8e-7, so the test can fail) and the two-thread `no_tf32()` interleavings.
+- Not yet verified on CUDA: the L4 run of the recompute test and the L4 update benchmark are still open
+  (`docs/batched-pipeline/m0a.md`, "Still open"). The default stays `legacy`.
 
 ## [Phase2-Coach_Level_Up_Reward-122] - (2026-12-04)
 

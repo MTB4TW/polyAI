@@ -14,6 +14,10 @@ run and removed afterwards, so it imports exactly the same sibling modules):
 
     python tools/batched/train_equivalence.py --compare-only runs/A runs/B
 
+--ignore-tags REGEX leaves matching scalar tags out of the comparison (they are listed in the summary). Use it for
+diagnostics that a candidate flag is expected to change or add, e.g. for --old-logprob-recompute-mode grouped:
+    --candidate-args "--old-logprob-recompute-mode grouped" --ignore-tags "^losses/old_logprob_recompute_"
+
 Exit status 0 when every compared tensor and scalar is bitwise equal, 1 otherwise.
 """
 from __future__ import annotations
@@ -96,8 +100,9 @@ def _scalars(run_dir):
     return {tag: [(e.step, e.value) for e in acc.Scalars(tag)] for tag in acc.Tags().get("scalars", [])}
 
 
-def compare_runs(dir_a, dir_b, verbose=True):
-    """Returns (number of compared items, list of differences)."""
+def compare_runs(dir_a, dir_b, verbose=True, ignore_tags=None):
+    """Returns (number of compared items, list of differences). ignore_tags: a regex of scalar tags to skip."""
+    ignore = re.compile(ignore_tags) if ignore_tags else None
     torch = _torch()
     diffs, n = [], 0
     ca, cb = _checkpoints(dir_a), _checkpoints(dir_b)
@@ -126,7 +131,8 @@ def compare_runs(dir_a, dir_b, verbose=True):
                 _equal(json.load(fa), json.load(fb), f"{name}:action_interface", diffs)
             n += 1
     sa, sb = _scalars(dir_a), _scalars(dir_b)
-    tags = sorted(t for t in set(sa) | set(sb) if not TIMING_TAG.search(t))
+    ignored = sorted(t for t in set(sa) | set(sb) if ignore is not None and ignore.search(t))
+    tags = sorted(t for t in set(sa) | set(sb) if not TIMING_TAG.search(t) and t not in ignored)
     for tag in tags:
         if tag not in sa or tag not in sb:
             diffs.append(f"scalar {tag}: logged by only one run")
@@ -136,6 +142,8 @@ def compare_runs(dir_a, dir_b, verbose=True):
     if verbose:
         print(f"[EQUIV] compared {len(set(ca) & set(cb))} checkpoints and {len(tags)} scalar tags "
               f"({n} items); skipped timing tags: {sorted(t for t in set(sa) | set(sb) if TIMING_TAG.search(t))}")
+        if ignored:
+            print(f"[EQUIV] ignored by --ignore-tags: {ignored}")
     return n, diffs
 
 
@@ -156,6 +164,8 @@ def main(argv=None):
     ap.add_argument("--reference-ref", default=DEFAULT_REFERENCE_REF,
                     help="git ref whose ppo.py is the reference (default: the pre-extraction commit)")
     ap.add_argument("--candidate-args", default="", help="extra arguments for the candidate run only (quoted)")
+    ap.add_argument("--ignore-tags", default=None,
+                    help="regex of scalar tags to leave out (expected candidate-only or changed diagnostics)")
     ap.add_argument("--compare-only", nargs=2, metavar=("RUN_A", "RUN_B"))
     ap.add_argument("--log-dir", default=os.path.join(REPO, "runs", "equivalence_logs"))
     ap.add_argument("ppo_args", nargs=argparse.REMAINDER, help="-- then the ppo.py arguments (without --exp-name)")
@@ -177,7 +187,7 @@ def main(argv=None):
         extra = ns.candidate_args.split() if ns.candidate_args else []
         dir_b = _run(PPO_REL, f"equiv_new_{tag}", ppo_args + extra, os.path.join(ns.log_dir, f"new_{tag}.log"))
         print(f"[EQUIV] reference {ns.reference_ref}: {dir_a}\n[EQUIV] candidate HEAD: {dir_b}")
-    n, diffs = compare_runs(dir_a, dir_b)
+    n, diffs = compare_runs(dir_a, dir_b, ignore_tags=ns.ignore_tags)
     if diffs:
         print(f"[EQUIV] FAIL: {len(diffs)} differences")
         for d in diffs[:50]:
