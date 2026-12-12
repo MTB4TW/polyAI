@@ -93,6 +93,25 @@ class RaggedTrainerTest(unittest.TestCase):
                 os.environ.clear()
                 os.environ.update(saved)
 
+    def test_ragged_fixed_minibatches_legacy_recompute(self):
+        # --ragged-minibatch fixed (constant minibatch shapes) and the legacy recompute, chunked over the CSR rows
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = ["--scheduler", "ragged", "--slots", "8", "--rows-per-rollout", "128", "--ragged-minibatch",
+                    "fixed"]
+            saved = list(ARGS)
+            try:
+                i = ARGS.index("grouped")
+                ARGS[i] = "legacy"
+                out, ck = self._train(argv, 30611, "m3_ragged_fixed", tmp)
+            finally:
+                ARGS[:] = saved
+            its = re.findall(r"\[RAGGED\] it=(\d+) global_step=(\d+) .*recompute_max=([0-9.e+-]+)", out)
+            self.assertEqual(len(its), 4, out[-2000:])
+            self.assertGreaterEqual(int(its[-1][1]), 512)
+            self.assertTrue(all(float(r) < 1e-3 for _, _, r in its), its)
+            a = json.load(open(ck + ".action_interface.json"))
+            self.assertEqual(a["training_batched_scheduler"]["minibatch"], "fixed")
+
 
 if __name__ == "__main__":
     unittest.main()

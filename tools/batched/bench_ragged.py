@@ -63,8 +63,10 @@ def run_one(scheduler: str, config: str, G: int, T: int, iterations: int, extra,
             champion_batch: str) -> dict:
     B = G * T
     flags = ["--slots", str(G), "--champion-batch", champion_batch]
-    if scheduler == "ragged":
+    if scheduler.startswith("ragged"):  # ragged | ragged-fixed (--ragged-minibatch fixed)
         flags += ["--scheduler", "ragged", "--rows-per-rollout", str(B)]
+        if scheduler == "ragged-fixed":
+            flags += ["--ragged-minibatch", "fixed"]
     args = [*flags, *BASE, "--num-envs", str(G), "--num-steps", str(T), "--total-timesteps", str(B * iterations),
             "--num-minibatches", str(minibatches), "--update-epochs", str(epochs), "--seed", "30800",
             "--exp-name", f"bench_{scheduler}", *extra]
@@ -75,7 +77,7 @@ def run_one(scheduler: str, config: str, G: int, T: int, iterations: int, extra,
         raise RuntimeError(f"{scheduler} failed:\n{p.stdout[-3000:]}\n{p.stderr[-3000:]}")
     its = []
     for line in p.stdout.splitlines():
-        if scheduler == "ragged":
+        if scheduler.startswith("ragged"):
             m = RAG_RE.search(line)
             if m:
                 its.append({"rows": int(m.group(1)), "sps": float(m.group(2)), "rollout_s": float(m.group(3)),

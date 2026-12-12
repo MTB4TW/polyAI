@@ -25,6 +25,8 @@ Batched flags (all optional):
                             (slot, episode, decision) from CounterRng(--seed)
   --rows-per-rollout B      ragged: closed learner rows per rollout before the drain (default num_envs x num_steps)
   --per-row-forward         ragged: one policy forward per row (batch-invariant logits; for parity runs, slow)
+  --ragged-minibatch ceil   ragged: ceil (every row once per epoch, minibatch ceil(rows / num_minibatches)) |
+                            fixed (num_minibatches x B // num_minibatches rows per epoch; constant shapes for MPS)
   --kernels all=legacy      kernels/__init__.py flag syntax; M2 runs the oracle's per-slot code, so only all=legacy
   --champion-batch exact    exact | batched | pairsafe (opponents/champion_slots.py; exact for evaluation and parity)
   --snapshot-batch batch1   batch1 | grouped (opponents/snapshot_pool.py)
@@ -62,6 +64,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--rng", default=None)
     p.add_argument("--rows-per-rollout", type=int, default=None)
     p.add_argument("--per-row-forward", action="store_true")
+    p.add_argument("--ragged-minibatch", default=None, choices=("ceil", "fixed"))
     p.add_argument("--kernels", default="all=legacy")
     p.add_argument("--champion-batch", default="exact", choices=("exact", "batched", "pairsafe"))
     p.add_argument("--snapshot-batch", default="batch1", choices=("batch1", "grouped"))
@@ -96,8 +99,8 @@ def prepare(argv):
         raise SystemExit(f"--rng {ns.rng}: the lockstep scheduler runs ppo.py's own sampler (legacy only)")
     if ragged and ns.rng != "counter":
         raise SystemExit(f"--rng {ns.rng}: the ragged scheduler samples with the counter rng")
-    if not ragged and (ns.rows_per_rollout is not None or ns.per_row_forward):
-        raise SystemExit("--rows-per-rollout / --per-row-forward need --scheduler ragged")
+    if not ragged and (ns.rows_per_rollout is not None or ns.per_row_forward or ns.ragged_minibatch):
+        raise SystemExit("--rows-per-rollout / --per-row-forward / --ragged-minibatch need --scheduler ragged")
     from pol_env.Tribes.py.batched.kernels import parse_flag  # noqa: E402  (also checks combat on polybots)
 
     choice = parse_flag(ns.kernels)
@@ -120,6 +123,7 @@ def prepare(argv):
         ropts = {"slots": slots, "champion_batch": ns.champion_batch, "snapshot_batch": ns.snapshot_batch,
                  "snapshot_pool": bool(ns.snapshot_pool), "engine_workers": int(ns.engine_workers),
                  "rows_per_rollout": ns.rows_per_rollout, "per_row": bool(ns.per_row_forward),
+                 "minibatch": ns.ragged_minibatch or "ceil",
                  "scheduler": "ragged", "rng": ns.rng}
         return list(rest), ropts
     return list(rest) + ["--env-backend", "batched"], opts

@@ -10,9 +10,10 @@ closed rows, then a drain". That needs its own loop, which is this module. Every
   critic and its init, Adam, and the update itself: `ppo_update.run_ppo_update`, unchanged, fed through two
   optional UpdateBatch fields (`gae_fn`: compute_gae_ragged with gamma per turn over per-slot segments and
   per-slot bootstraps; `forward_groups`: each row's rollout forward group and legal width for the grouped
-  old-logprob recompute). Rows are passed in segment order as [B, 1] buffers with args.num_steps = B,
-  args.num_envs = 1, and max_legal_actions = the rollout's widest legal width rounded to the trim multiple (so
-  every minibatch trims to exactly what the padded path would give).
+  old-logprob recompute; `legal_csr`: the rollout's CSR legal rows, uploaded once in their compact form and
+  densified on the device per minibatch / recompute chunk / forward group at the width the padded path would
+  trim that forward to; `minibatch_indices` under --ragged-minibatch fixed). Rows are passed in segment order as
+  [B, 1] buffers with args.num_steps = B and args.num_envs = 1; no [B, width] legal tensor is ever built.
 - The checkpoint is the same two files with the same sidecar keys and strings as ppo.py writes for this
   configuration (plus the informational `training_batched_scheduler`), and the privileged critic's weights.
 
@@ -21,8 +22,14 @@ Learner actions are sampled by Gumbel-max keyed by (slot, episode, decision) fro
 
 Not supported here (refused): --resume (the slot games are not resumable yet), --async-update, --overlap-rollout,
 --teacher, --norm-returns, --track, actor mode dense_debug. A rollout holds B to B + G rows (the drain closes the
-open ones), so the update's batch size varies by up to G rows; the minibatch size is ceil(rows / num_minibatches)
-(minibatch_size_for), so the last minibatch may be smaller (never a single row).
+open ones), so the update's batch size varies by up to G rows. Minibatches (--ragged-minibatch):
+- ceil (default): size ceil(rows / num_minibatches) (minibatch_size_for), every row once per epoch; the last
+  minibatch may be smaller (never a single row), and the shapes change with every rollout's row count.
+- fixed: num_minibatches minibatches of exactly B_target // num_minibatches rows per epoch, drawn from a fresh
+  permutation of all rows; the surplus (at most G + num_minibatches - 1 rows) sits out that epoch (other rows
+  each epoch). Constant minibatch shapes, so MPS does not recompile in steady state.
+Training stops once global_step reaches --total-timesteps; with --anneal-lr the rate is annealed by step
+(1 - rows so far / total), which is ppo.py's per-iteration schedule when every rollout has B rows.
 """
 from __future__ import annotations
 
@@ -116,6 +123,66 @@ def minibatch_size_for(B: int, num_minibatches: int) -> int:
     return min(mb, int(B))
 
 
+class CSRLegalOnDevice:
+    """UpdateBatch.legal_csr for a RolloutStore: the rollout's CSR legal rows (gid, features) uploaded once in
+    compact form; `padded(rows, k)` densifies batch rows `rows` (positions in `order`) on the device to exactly
+    what RolloutStore.legal_padded / pad_csr give (ids int64, valid bool, features float32, zero past each row's
+    count)."""
+
+    def __init__(self, store, order, device, cap: int, features: bool):
+        order = np.asarray(order, dtype=np.int64)
+        start = store.legal_offsets[order]
+        self.counts = (store.legal_offsets[order + 1] - start).astype(np.int64)
+        self.cap = int(cap)
+        if self.counts.size and int(self.counts.max()) > self.cap:
+            raise ValueError(f"a row has {int(self.counts.max())} legal actions > cap {self.cap}")
+        self._gid_np = store.legal_gid[: store.r]
+        self._start_np = start
+        self.device = device
+        self._start = torch.as_tensor(start, device=device)
+        self._cnt = torch.as_tensor(self.counts, device=device)
+        self._gid = torch.as_tensor(np.ascontiguousarray(self._gid_np), device=device).long()
+        self._feats = None
+        if features and store.legal_feats is not None:
+            self._feats = torch.as_tensor(np.ascontiguousarray(store.legal_feats[: store.r]), device=device)
+
+    def nbytes(self) -> int:
+        return int(self._gid.numel() * 8 + (self._feats.numel() * 4 if self._feats is not None else 0))
+
+    def slot_gid(self, slots):
+        """The gid at each row's `slots[i]` (caller checks slot < count)."""
+        return self._gid_np[self._start_np + np.asarray(slots, dtype=np.int64)]
+
+    def padded(self, rows, k: int):
+        r = torch.as_tensor(np.asarray(rows, dtype=np.int64), device=self.device)
+        start, cnt = self._start[r], self._cnt[r]
+        col = torch.arange(int(k), device=self.device)
+        valid = col.unsqueeze(0) < cnt.unsqueeze(1)
+        src = torch.where(valid, start.unsqueeze(1) + col.unsqueeze(0), torch.zeros_like(start).unsqueeze(1))
+        if self._gid.numel() == 0:
+            return torch.zeros_like(src), valid, None
+        ids = torch.where(valid, self._gid[src], torch.zeros((), dtype=torch.long, device=self.device))
+        feats = None
+        if self._feats is not None:
+            feats = torch.where(valid.unsqueeze(-1), self._feats[src],
+                                torch.zeros((), dtype=self._feats.dtype, device=self.device))
+        return ids, valid, feats
+
+
+def fixed_minibatches(B: int, mb: int, num_minibatches: int):
+    """minibatch_indices for --ragged-minibatch fixed: each epoch, num_minibatches disjoint minibatches of mb rows
+    from np.random.permutation(B) (the global numpy stream, as ppo.py's shuffle)."""
+    mb = int(mb)
+    n = int(num_minibatches)
+    if mb * n > int(B):
+        raise ValueError(f"fixed minibatches: {n} x {mb} > {B} rows")
+
+    def fn(_epoch):
+        perm = np.random.permutation(int(B))
+        return [perm[i * mb:(i + 1) * mb] for i in range(n)]
+    return fn
+
+
 def build_shard(args, opts):
     from pol_env.Tribes.py.batched import slot_machine as SM
     from pol_env.Tribes.py.batched.vector_env import isolated_global_rngs
@@ -133,9 +200,11 @@ def build_shard(args, opts):
     return machine, encoder
 
 
-def ragged_update_inputs(batch, device, args, legal_trim: int):
-    """(R, boot, gae_fn, forward_groups, B, width) for run_ppo_update from a RaggedBatch: rows in segment order
-    (one time-ordered segment per slot) as [B, 1] buffers, legal rows densified at the rollout's widest width."""
+def ragged_update_inputs(batch, device, args, legal_trim: int, dense_legal: bool = False):
+    """(R, boot, gae_fn, forward_groups, B, width, legal_csr) for run_ppo_update from a RaggedBatch: rows in
+    segment order (one time-ordered segment per slot) as [B, 1] buffers. Legal rows stay CSR (legal_csr, R holds
+    no legal tensors); `width` is the rollout's widest trimmed width (logged only). dense_legal=True (tests and
+    diagnostics) also puts the rows densified at `width` into R and returns legal_csr=None (the pre-fix path)."""
     from py_rl.cleanrl.cleanrl.gae import compute_gae_ragged
     from py_rl.cleanrl.cleanrl.rollout_store import round_legal_width
 
@@ -144,7 +213,6 @@ def ragged_update_inputs(batch, device, args, legal_trim: int):
     B = int(order.shape[0])
     cap = int(args.max_legal_actions)
     width = st.width(order, legal_trim, cap) if legal_trim else cap
-    ids, valid, feats = st.legal_padded(order, width)
     t = lambda a, dt=None: torch.as_tensor(np.ascontiguousarray(a), dtype=dt).to(device)  # noqa: E731
     R = {
         "obs": t(st.obs[order]).view(B, 1, -1),
@@ -156,15 +224,22 @@ def ragged_update_inputs(batch, device, args, legal_trim: int):
         "priv_obs": t(st.priv_obs[order]).view(B, 1, -1) if st.priv else None,
         "selected_slots": t(st.col("selected_slot")[order].astype(np.int64)).view(B, 1),
         "teacher_slots": None,
-        "legal_global_ids": t(ids).view(B, 1, width),
-        "legal_action_valid_mask": t(valid).view(B, 1, width),
-        "legal_action_features": (t(feats).view(B, 1, width, -1) if args.actor_mode == "legal_features" else None),
+        "legal_global_ids": None, "legal_action_valid_mask": None, "legal_action_features": None,
         "action_masks": None,
         "legal_width": [width],
     }
+    legal_csr = None
+    if dense_legal:
+        ids, valid, feats = st.legal_padded(order, width)
+        R["legal_global_ids"] = t(ids).view(B, 1, width)
+        R["legal_action_valid_mask"] = t(valid).view(B, 1, width)
+        if args.actor_mode == "legal_features":
+            R["legal_action_features"] = t(feats).view(B, 1, width, -1)
+    else:
+        legal_csr = CSRLegalOnDevice(st, order, device, cap, features=args.actor_mode == "legal_features")
     boot = {"next_obs": t(batch.boot_obs), "next_done": t(batch.boot_done.astype(np.float32)),
             "next_priv_obs": t(batch.boot_priv) if batch.boot_priv is not None else None}
-    ended = (st.col("action")[order] == 0)
+    ended = st.col("ended_turn")[order].copy()  # action == END_TURN_GLOBAL_ID, set by RolloutStore.append
     seg_slots_t = torch.as_tensor(seg_slots, dtype=torch.long, device=device)
 
     def gae_fn(rewards, values, dones, actions, next_value, next_done):
@@ -177,7 +252,7 @@ def ragged_update_inputs(batch, device, args, legal_trim: int):
 
     groups = st.col("forward_group_id")[order].astype(np.int64)
     widths = np.minimum(st.col("group_width")[order].astype(np.int64), width)
-    return R, boot, gae_fn, (groups, widths), B, width
+    return R, boot, gae_fn, (groups, widths), B, width, legal_csr
 
 
 def main(ppo_argv, opts):
@@ -197,7 +272,11 @@ def main(ppo_argv, opts):
     check_args(args)
     G = int(opts["slots"])
     B_target = int(opts.get("rows_per_rollout") or (args.num_envs * args.num_steps))
-    args.num_iterations = max(1, int(args.total_timesteps) // B_target)
+    args.num_iterations = max(1, int(args.total_timesteps) // B_target)  # an estimate; the loop runs by step
+    mb_mode = str(opts.get("minibatch", "ceil"))
+    if mb_mode not in ("ceil", "fixed"):
+        raise SystemExit("--ragged-minibatch must be ceil or fixed")
+    mb_fixed = max(2, B_target // max(1, int(args.num_minibatches)))
     if args.old_logprob_recompute_mode not in RECOMPUTE_MODES:
         raise SystemExit(f"--old-logprob-recompute-mode must be one of {RECOMPUTE_MODES}")
     if args.update_precision not in ("fp32", "bf16", "fp16"):
@@ -279,7 +358,7 @@ def main(ppo_argv, opts):
     if args.update_precision != "fp32":
         meta["training_update_precision"] = args.update_precision
     meta["training_batched_scheduler"] = {"version": "ragged_v1", "sampler": "gumbel_counter_philox4x32_v1",
-                                          "slots": G, "rows_per_rollout": B_target}
+                                          "slots": G, "rows_per_rollout": B_target, "minibatch": mb_mode}
     writer.add_text("meta/action_interface", json.dumps(meta, sort_keys=True, default=str))
 
     class _NoGradScaler:
@@ -328,20 +407,31 @@ def main(ppo_argv, opts):
     t_start = time.perf_counter()
     last_saved = -1
     prev_ticks = 0
-    for it in range(1, args.num_iterations + 1):
+    it = 0
+    lr0 = float(args.learning_rate)
+    while global_step < int(args.total_timesteps):
+        it += 1
         t_it = time.perf_counter()
         batch = sched.collect(policy, B_target)
         t_roll = time.perf_counter() - t_it
-        R, boot, gae_fn, groups, B, width = ragged_update_inputs(batch, device, args, legal_trim)
+        R, boot, gae_fn, groups, B, width, legal_csr = ragged_update_inputs(batch, device, args, legal_trim)
         rollout_step = global_step + B
         a = copy.copy(args)
         a.num_steps, a.num_envs, a.batch_size = B, 1, B
-        a.minibatch_size = minibatch_size_for(B, args.num_minibatches)
-        a.max_legal_actions = width
+        mb_fn = None
+        if mb_mode == "fixed":
+            a.minibatch_size = mb_fixed
+            mb_fn = fixed_minibatches(B, mb_fixed, args.num_minibatches)
+        else:
+            a.minibatch_size = minibatch_size_for(B, args.num_minibatches)
+        if args.anneal_lr:  # by step (ppo.py's schedule when every rollout has B_target rows)
+            a.anneal_lr = False
+            optimizer.param_groups[0]["lr"] = (1.0 - global_step / float(args.total_timesteps)) * lr0
         t_up = time.perf_counter()
         stats = run_ppo_update(state, UpdateBatch(R=R, boot=boot, it=it, rollout_step=rollout_step,
                                                   teacher_coef_now=0.0, behaviour_net=agent, gae_fn=gae_fn,
-                                                  forward_groups=groups), a)
+                                                  forward_groups=groups, legal_csr=legal_csr,
+                                                  minibatch_indices=mb_fn), a)
         t_up = time.perf_counter() - t_up
         global_step = rollout_step
         for name, value in stats.logs:
@@ -369,6 +459,7 @@ def main(ppo_argv, opts):
         writer.add_scalar("perf/update_s", t_up, global_step)
         writer.add_scalar("charts/rollout_rows", B, global_step)
         writer.add_scalar("charts/rollout_legal_width", width, global_step)
+        writer.add_scalar("perf/legal_csr_device_mb", legal_csr.nbytes() / 2**20, global_step)
         if returns:
             writer.add_scalar("charts/episodic_return_last100", float(np.mean(returns)), global_step)
         if outcomes:

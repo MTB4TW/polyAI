@@ -6,9 +6,10 @@ CombatReward can produce (outcome, early_win, every phi term, every event in COM
 Live (POLYVISION_RUN_JAVA_TESTS=1): tools/batched/reward_term_classes.py records 1,800 learner reward calls from
 slot games with every term switched on in a shadow reward, recomputes each with post / next_pre swapped, synthetic
 post edits (a unit on the enemy capital, a giant) and the outcome flipped. Every observed component must be in the
-class the perturbations give it, capital_hold must be close-time (E3), act + close must equal the legacy reward
-(float32), and the only components allowed to stay unobserved are the rare research / embassy events, which read
-the action alone.
+class the perturbations give it, capital_hold must be close-time (E3), and the only components allowed to stay
+unobserved are the five rare research / embassy events, which read the action alone. The "act + close == legacy
+reward" check is a consistency check only: both halves are selected from the same legacy CombatReward.step call, so
+it can fail only for an unclassified component or through float summation order; it does not validate the split.
 """
 import os
 import sys
@@ -20,8 +21,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 RUN_JAVA = os.environ.get("POLYVISION_RUN_JAVA_TESTS") == "1"
-RARE = {"avoid_fishing", "avoid_whaling", "embassy", "riding_tech", "tech_order", "avoid_philosophy_meditation",
-        "regional_attack", "rider_attack", "star_hoard", "exposed_loss", "phi_road", "phi_kill"}
+# The only components allowed to stay unobserved: the five the recorded run (n=6, steps=300, seed 30700) never
+# produces, all act-time by reading the code (they read the action alone). Every other term must be observed.
+RARE = {"avoid_fishing", "avoid_whaling", "embassy", "riding_tech", "tech_order"}
 
 
 def _engine_ok():

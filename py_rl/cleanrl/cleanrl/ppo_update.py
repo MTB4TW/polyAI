@@ -130,12 +130,18 @@ def recompute_old_logprobs(behaviour_net, batch, groups: np.ndarray, widths: np.
                 raise RuntimeError(f"recompute: forward group {g} has rows with different widths {w.tolist()}")
             k = int(w[0])
             idx = torch.as_tensor(rows, dtype=torch.long, device=batch["obs"].device)
-            feats = batch.get("legal_features")
+            if batch.get("legal_fn") is not None:
+                # CSR-backed rollouts (ragged trainer): the group's rows densified at exactly width k.
+                ids_k, valid_k, feats_k = batch["legal_fn"](rows, k)
+            else:
+                feats = batch.get("legal_features")
+                ids_k, valid_k = batch["legal_ids"][idx, :k], batch["legal_valid"][idx, :k]
+                feats_k = feats[idx, :k] if feats is not None else None
             _, _, logp, _, _ = behaviour_net.get_action_and_value(
                 batch["obs"][idx],
-                legal_global_ids=batch["legal_ids"][idx, :k],
-                legal_action_valid_mask=batch["legal_valid"][idx, :k],
-                legal_action_features=feats[idx, :k] if feats is not None else None,
+                legal_global_ids=ids_k,
+                legal_action_valid_mask=valid_k,
+                legal_action_features=feats_k,
                 selected_slot=batch["selected_slots"][idx],
             )
             if out is None:
@@ -228,6 +234,14 @@ class UpdateBatch:
     # forward_groups = (groups, widths) per row replaces rollout_forward_groups for the grouped recompute.
     gae_fn: Any = None
     forward_groups: Any = None
+    # legal_csr: an object with `counts` (np int [B], each row's legal count, valid slots first), `cap` (int) and
+    # `padded(inds, width) -> (ids, valid, feats or None)` torch tensors on the device. When set, R's legal tensors
+    # are not read: every forward densifies only its own rows (per minibatch / per recompute chunk or group), at
+    # round_legal_width(max count, legal_trim, cap) with --trim-legal-padding and at cap otherwise (the widths
+    # legal_batch gives on the padded path).
+    legal_csr: Any = None
+    # minibatch_indices(epoch) -> list of np index arrays replaces the shuffle-and-slice of range(batch_size).
+    minibatch_indices: Any = None
 
 
 class UpdateStats(NamedTuple):
@@ -302,45 +316,78 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
     # Both losses go through teacher_ce: the modes are exclusive (an anchor run has no teacher_mode / labels).
     assert not (use_anchor_loss and use_teacher_loss), "--teacher checkpoint: and a kickstart teacher are exclusive"
     teacher_ce_sum, teacher_ce_n, teacher_argmax_agree, teacher_argmax_n = 0.0, 0, 0, 0
-    b_legal_global_ids = R["legal_global_ids"].reshape((-1, int(args.max_legal_actions)))
-    b_legal_action_valid_mask = R["legal_action_valid_mask"].reshape((-1, int(args.max_legal_actions)))
-    b_legal_action_features = None
-    if args.actor_mode == "legal_features":
-        b_legal_action_features = R["legal_action_features"].reshape(
-            (-1, int(args.max_legal_actions), int(args.legal_action_feature_dim))
-        )
+    csr = batch.legal_csr
+    b_legal_global_ids = b_legal_action_valid_mask = b_legal_action_features = None
+    if csr is None:
+        b_legal_global_ids = R["legal_global_ids"].reshape((-1, int(args.max_legal_actions)))
+        b_legal_action_valid_mask = R["legal_action_valid_mask"].reshape((-1, int(args.max_legal_actions)))
+        if args.actor_mode == "legal_features":
+            b_legal_action_features = R["legal_action_features"].reshape(
+                (-1, int(args.max_legal_actions), int(args.legal_action_feature_dim))
+            )
     if args.actor_mode == "dense_debug":
         b_action_masks = R["action_masks"].reshape((-1, action_n))
     # --trim-legal-padding: each forward pass sees the slots up to its batch's last valid one.
     b_widths = None
     if args.trim_legal_padding and args.actor_mode in ("legal_only", "legal_features"):
-        b_widths = legal_widths_per_row(b_legal_action_valid_mask)
+        b_widths = (np.asarray(csr.counts, dtype=np.int64) if csr is not None
+                    else legal_widths_per_row(b_legal_action_valid_mask))
         out.append(("charts/update_legal_width_max", float(b_widths.max())))
 
-    legal_source = LegalBatch(b_legal_global_ids, b_legal_action_valid_mask, b_legal_action_features, b_widths,
-                              int(args.max_legal_actions))
+    if csr is None:
+        legal_source = LegalBatch(b_legal_global_ids, b_legal_action_valid_mask, b_legal_action_features, b_widths,
+                                  int(args.max_legal_actions))
 
     def _legal_batch(inds):
         """(ids, valid, features) for sample indices inds (None = the whole batch), trimmed if requested."""
-        return legal_batch(legal_source, inds, legal_trim)
+        if csr is None:
+            return legal_batch(legal_source, inds, legal_trim)
+        rows = np.arange(len(csr.counts)) if inds is None else np.asarray(inds)
+        k = int(csr.cap)
+        if b_widths is not None:
+            k = round_legal_width(b_widths[rows].max(), legal_trim, k)
+        ids, valid, feats = csr.padded(rows, k)
+        return PaddedLegal(ids, valid, feats if args.actor_mode == "legal_features" else None)
 
     if args.actor_mode in ("legal_only", "legal_features"):
         with torch.no_grad():
-            slot_valid = b_legal_action_valid_mask.gather(1, b_selected_slots.unsqueeze(1)).squeeze(1)
-            if not bool(torch.all(slot_valid)):
-                raise RuntimeError("Pre-update invariant failed: selected_slot points to invalid slot.")
-            slot_global_ids = b_legal_global_ids.gather(1, b_selected_slots.unsqueeze(1)).squeeze(1)
-            if not bool(torch.equal(slot_global_ids.long(), b_actions.long().view(-1))):
-                raise RuntimeError("Pre-update invariant failed: selected_slot does not map to selected_global_id.")
+            if csr is not None:
+                # The same two invariants, on the CSR rows (valid slots first, so "valid" is slot < count).
+                sl = b_selected_slots.detach().cpu().numpy().astype(np.int64)
+                if not bool((sl >= 0).all() and (sl < np.asarray(csr.counts)).all()):
+                    raise RuntimeError("Pre-update invariant failed: selected_slot points to invalid slot.")
+                if not np.array_equal(np.asarray(csr.slot_gid(sl), dtype=np.int64),
+                                      b_actions.detach().long().view(-1).cpu().numpy()):
+                    raise RuntimeError("Pre-update invariant failed: selected_slot does not map to selected_global_id.")
+            else:
+                slot_valid = b_legal_action_valid_mask.gather(1, b_selected_slots.unsqueeze(1)).squeeze(1)
+                if not bool(torch.all(slot_valid)):
+                    raise RuntimeError("Pre-update invariant failed: selected_slot points to invalid slot.")
+                slot_global_ids = b_legal_global_ids.gather(1, b_selected_slots.unsqueeze(1)).squeeze(1)
+                if not bool(torch.equal(slot_global_ids.long(), b_actions.long().view(-1))):
+                    raise RuntimeError("Pre-update invariant failed: selected_slot does not map to selected_global_id.")
             if recompute_mode == "legacy":
-                all_ids, all_valid, all_feats = _legal_batch(None)
-                _, _, recomputed_old_logprob, _, _ = behaviour_net.get_action_and_value(
-                    b_obs,
-                    legal_global_ids=all_ids,
-                    legal_action_valid_mask=all_valid,
-                    legal_action_features=all_feats if args.actor_mode == "legal_features" else None,
-                    selected_slot=b_selected_slots,
-                )
+                if csr is None:
+                    all_ids, all_valid, all_feats = _legal_batch(None)
+                    _, _, recomputed_old_logprob, _, _ = behaviour_net.get_action_and_value(
+                        b_obs,
+                        legal_global_ids=all_ids,
+                        legal_action_valid_mask=all_valid,
+                        legal_action_features=all_feats if args.actor_mode == "legal_features" else None,
+                        selected_slot=b_selected_slots,
+                    )
+                else:
+                    # CSR rollouts: the whole-batch forward in minibatch-sized chunks, each densified on its own.
+                    parts = []
+                    step = max(1, int(args.minibatch_size))
+                    for lo in range(0, int(b_obs.shape[0]), step):
+                        ci = np.arange(lo, min(lo + step, int(b_obs.shape[0])))
+                        c_ids, c_valid, c_feats = _legal_batch(ci)
+                        _, _, lp, _, _ = behaviour_net.get_action_and_value(
+                            b_obs[lo:lo + len(ci)], legal_global_ids=c_ids, legal_action_valid_mask=c_valid,
+                            legal_action_features=c_feats, selected_slot=b_selected_slots[lo:lo + len(ci)])
+                        parts.append(lp)
+                    recomputed_old_logprob = torch.cat(parts)
                 max_abs_diff = float(torch.max(torch.abs(recomputed_old_logprob - b_logprobs)).item())
                 out.append(("losses/old_logprob_recompute_max_abs_diff", max_abs_diff))
                 if max_abs_diff > float(args.old_logprob_recompute_tol):
@@ -361,7 +408,10 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
                     behaviour_net,
                     {"obs": b_obs, "legal_ids": b_legal_global_ids, "legal_valid": b_legal_action_valid_mask,
                      "legal_features": b_legal_action_features if args.actor_mode == "legal_features" else None,
-                     "selected_slots": b_selected_slots},
+                     "selected_slots": b_selected_slots,
+                     "legal_fn": None if csr is None else (
+                         lambda rows, k: (lambda p: (p[0], p[1], p[2] if args.actor_mode == "legal_features"
+                                                     else None))(csr.padded(np.asarray(rows), k)))},
                     groups, widths, group_ids=sampled)
                 rows_t = torch.as_tensor(recomputed_rows(groups, sampled), dtype=torch.long,
                                          device=b_logprobs.device)
@@ -384,10 +434,13 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
     amp_on = update_autocast_dtype is not None
     for epoch in range(args.update_epochs):
         epochs_completed = epoch + 1
-        np.random.shuffle(b_inds)
-        for start in range(0, args.batch_size, args.minibatch_size):
-            end = start + args.minibatch_size
-            mb_inds = b_inds[start:end]
+        if batch.minibatch_indices is not None:
+            mb_list = batch.minibatch_indices(epoch)
+        else:
+            np.random.shuffle(b_inds)
+            mb_list = [b_inds[start:start + args.minibatch_size]
+                       for start in range(0, args.batch_size, args.minibatch_size)]
+        for mb_inds in mb_list:
 
             with (torch.autocast(device_type=device.type, dtype=update_autocast_dtype) if amp_on else contextlib.nullcontext()):
                 if args.actor_mode == "dense_debug":
