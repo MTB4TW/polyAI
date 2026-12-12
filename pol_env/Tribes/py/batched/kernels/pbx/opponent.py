@@ -6,13 +6,13 @@ territory: a uint64 OR-reduction per slot), the own tech count, the inferred ene
 `research_enemy_has` legal column.
 
 The sticky state (`memory["opponent"]`: first contact and its turn, the last listed tribe, the accumulated
-evidence, the tiles that were ever ours, roads seen off enemy land) stays the legacy bookkeeping, run per slot on
-the slot's own memory dict with the legacy code's exact steps (M5g replaces it with a memory bank). The tree
+evidence, the tiles that were ever ours, roads seen off enemy land) lives in the memory bank
+(`memory_bank.MemoryBank`, M5g), which updates it with this module's `parts` / `evidence` as array code. The tree
 closure is the legacy `close_bits` (memoised by (evidence, tribe)); scores go through `math.log1p` / `math.tanh`
 (memoised) exactly as the legacy code calls them, so no numpy transcendental can differ by an ulp.
 
-A slot whose memory holds an `ours` grid of another shape (a dict reused across board sizes) is `ok=False`: the
-legacy code clears and recomputes it.
+A memory dict holding an `ours` grid of another shape (a dict reused across board sizes) imports as absent, which
+is what the legacy code's clear-and-recompute gives.
 """
 
 from __future__ import annotations
@@ -59,9 +59,64 @@ def _lead(own: int, enemy: int) -> float:
     return math.tanh((own - enemy) / O.SCORE_LEAD_SCALE)
 
 
-def _fresh_mem():
-    return {"contact": False, "contact_turn": -1, "tribe": -1, "evidence": 0,
-            "ours": np.zeros((SIZE, SIZE), dtype=bool), "road_other": np.zeros((SIZE, SIZE), dtype=bool)}
+class _Parts:
+    pass
+
+
+def parts(inp: C.PbxInputs) -> _Parts:
+    """What does not depend on memory (cached on the inputs): the players-table reads, contact, the evidence of
+    visible enemy units, and the xy planes the sticky masks and the territory evidence read."""
+    p = inp.cache.get("opponent_parts")
+    if p is not None:
+        return p
+    p = inp.cache["opponent_parts"] = _Parts()
+    g = inp.g
+    ar = np.arange(g)
+    me = inp.me
+    pf = inp.tb.pf
+    pl = inp.players.astype(np.int64)
+    seat, tribe_col = pl[:, :, pf["seat"]], pl[:, :, pf["tribe"]]
+    p.pl, p.tribe_col = pl, tribe_col
+    p.has_own, p.own_i = _first_row(seat == me[:, None])
+    p.has_enemy, p.en_i = _first_row((seat > 0) & (seat != me[:, None]))
+    p.enemy_seat = np.where(p.has_enemy, seat[ar, p.en_i], 3 - me)
+    p.tribe_now = np.where(p.has_enemy, tribe_col[ar, p.en_i], -1)
+
+    def P(name):  # planes in [x][y] flat order (the memory grids' layout)
+        return inp.plane(name)[:, _TRANSPOSE].astype(np.int64)
+
+    explored = inp.plane("explored")[:, _TRANSPOSE] == 1
+    owner, kind, uo = P("owner"), P("unit_kind"), P("unit_owner")
+    p.contact_now = p.has_enemy | (explored & (((owner > 0) & (owner != me[:, None]))
+                                               | ((kind > 0) & (uo > 0) & (uo != me[:, None])))).any(axis=1)
+    es = p.enemy_seat[:, None]
+    road = P("road")
+    p.imp = P("improvement")
+    units = explored & (kind > 0) & (uo == es)
+    ub = (O.UNIT_BITS[np.clip(kind, 0, O._TABLE - 1)] | O.UNIT_BITS[np.clip(P("unit_passenger"), 0, O._TABLE - 1)]
+          | O.TERRAIN_BITS[np.clip(P("terrain"), 0, O._TABLE - 1)])
+    p.unit_bits = np.bitwise_or.reduce(np.where(units, ub, _U64(0)), axis=1)
+    p.ours_now = explored & (owner == me[:, None])
+    p.road_now = explored & (road > 0) & (owner != es)
+    p.owned = explored & (owner == es)
+    p.road_pos = road > 0
+    return p
+
+
+def evidence(p: _Parts, rows: np.ndarray, excl, rexcl) -> np.ndarray:
+    """uint64 evidence bits of `rows` (opponent.evidence_bits) with the tiles in excl / rexcl left out (None: none)."""
+    owned = p.owned[rows]
+    if excl is not None:
+        owned = owned & ~excl
+    imp = p.imp[rows]
+    imp_bits = np.bitwise_or.reduce(np.where(owned, O.IMPROVEMENT_BITS[np.clip(imp, 0, O._TABLE - 1)], _U64(0)),
+                                    axis=1)
+    roads = owned & p.road_pos[rows] & (imp != O.ab.IMPROVEMENT_CITY)
+    if rexcl is not None:
+        roads = roads & ~rexcl
+    roads = roads.any(axis=1)
+    p.cover_roads = getattr(p, "cover_roads", 0) + int(roads.sum())
+    return p.unit_bits[rows] | imp_bits | np.where(roads, _ROADS_BIT, _U64(0))
 
 
 def _first_row(mask: np.ndarray):
@@ -74,82 +129,37 @@ def compute_batch(inp: C.PbxInputs):
     ok = inp.ok.copy()
     ar = np.arange(g)
     me = inp.me
+    p = parts(inp)
     pf = inp.tb.pf
-    pl = inp.players.astype(np.int64)
-    seat, tribe_col = pl[:, :, pf["seat"]], pl[:, :, pf["tribe"]]
-    has_own, own_i = _first_row(seat == me[:, None])
-    has_enemy, en_i = _first_row((seat > 0) & (seat != me[:, None]))
-    enemy_seat = np.where(has_enemy, seat[ar, en_i], 3 - me)
-    tribe_now = np.where(has_enemy, tribe_col[ar, en_i], -1)
+    pl, tribe_col = p.pl, p.tribe_col
+    has_own, own_i, has_enemy, en_i = p.has_own, p.own_i, p.has_enemy, p.en_i
 
-    # planes in [x][y] flat order (the memory grids' layout)
-    def P(name):
-        return inp.plane(name)[:, _TRANSPOSE].astype(np.int64)
-
-    explored = inp.plane("explored")[:, _TRANSPOSE] == 1
-    owner, kind, uo = P("owner"), P("unit_kind"), P("unit_owner")
-    contact_now = has_enemy | (explored & (((owner > 0) & (owner != me[:, None]))
-                                           | ((kind > 0) & (uo > 0) & (uo != me[:, None])))).any(axis=1)
-    es = enemy_seat[:, None]
-    road = P("road")
-    imp = P("improvement")
-
-    # evidence that does not depend on memory: enemy units, passengers, the terrain they stand on
-    units = explored & (kind > 0) & (uo == es)
-    ub = (O.UNIT_BITS[np.clip(kind, 0, O._TABLE - 1)] | O.UNIT_BITS[np.clip(P("unit_passenger"), 0, O._TABLE - 1)]
-          | O.TERRAIN_BITS[np.clip(P("terrain"), 0, O._TABLE - 1)])
-    unit_bits = np.bitwise_or.reduce(np.where(units, ub, _U64(0)), axis=1)
-
-    # sticky memory: ours / road_other updated in place (legacy order), then read back as exclusion masks
-    ours_now = explored & (owner == me[:, None])
-    road_now = explored & (road > 0) & (owner != es)
-    has_mem = np.array([isinstance(m, dict) for m in inp.memory], bool) & ok
-    excl = np.zeros((g, N), bool)
-    rexcl = np.zeros((g, N), bool)
-    mems = [None] * g
-    for i in np.flatnonzero(has_mem).tolist():
-        root = inp.memory[i]
-        mem = root.get("opponent")
-        if mem is None:
-            mem = root.setdefault("opponent", _fresh_mem())
-        elif mem["ours"].shape != (SIZE, SIZE):
-            ok[i] = False
-            has_mem[i] = False
-            continue
-        mem["ours"] |= ours_now[i].reshape(SIZE, SIZE)
-        mem["road_other"] |= road_now[i].reshape(SIZE, SIZE)
-        excl[i] = mem["ours"].reshape(-1)
-        rexcl[i] = mem["road_other"].reshape(-1)
-        mems[i] = mem
-    owned = explored & (owner == es) & ~excl
-    imp_bits = np.bitwise_or.reduce(np.where(owned, O.IMPROVEMENT_BITS[np.clip(imp, 0, O._TABLE - 1)], _U64(0)),
-                                    axis=1)
-    roads = (owned & (road > 0) & (imp != O.ab.IMPROVEMENT_CITY) & ~rexcl).any(axis=1)
-    evidence_now = unit_bits | imp_bits | np.where(roads, _ROADS_BIT, _U64(0))
-
+    # sticky memory from the bank (M5g); slots without memory use the current view only
     sc = np.zeros((g, _S), np.float64)
-    met = contact_now.copy()
-    tribe = tribe_now.copy()
+    met = p.contact_now.copy()
+    tribe = p.tribe_now.copy()
+    ev = np.zeros(g, _U64)
+    bank = inp.bank
+    has_mem = np.zeros(g, bool)
+    if bank is not None:
+        bank.observe_inputs(inp, inp.bank_role, inp.bank_slot, inp.tick, ("opponent",))
+        has_mem = (inp.bank_role >= 0) & ok
+    m = np.flatnonzero(has_mem)
+    if len(m):
+        rr, ss = inp.bank_role[m], inp.bank_slot[m]
+        met[m] = bank.o_contact[rr, ss]
+        tribe[m] = bank.o_tribe[rr, ss]
+        ev[m] = bank.o_evidence[rr, ss]
+        age = np.minimum(2.0, np.maximum(0, inp.turns_ended[m] - bank.o_contact_turn[rr, ss]) / O.AGE_SCALE)
+        sc[m, _SI["contact_age"]] = np.where(met[m], age, 0.0)
+    nm = np.flatnonzero(~has_mem)
+    if len(nm):
+        ev[nm] = evidence(p, nm, None, None)
     known = np.zeros(g, _U64)
-    ev_list = evidence_now.tolist()
-    te = inp.turns_ended
-    for i in range(g):
-        if not ok[i]:
-            continue
-        mem = mems[i]
-        if mem is not None:
-            if contact_now[i] and not mem["contact"]:
-                mem["contact"], mem["contact_turn"] = True, int(te[i])
-            if tribe_now[i] >= 0:
-                mem["tribe"] = int(tribe_now[i])
-            mem["evidence"] = int(mem["evidence"]) | int(ev_list[i])
-            met[i], tribe[i], ev = bool(mem["contact"]), int(mem["tribe"]), int(mem["evidence"])
-            if met[i]:
-                sc[i, _SI["contact_age"]] = min(2.0, max(0, int(te[i]) - int(mem["contact_turn"])) / O.AGE_SCALE)
-        else:
-            ev = int(ev_list[i])
-        if met[i]:
-            known[i] = _U64(_close(ev, int(tribe[i])))
+    ev_list, tribe_list = ev.tolist(), tribe.tolist()
+    for i in np.flatnonzero(met & ok).tolist():
+        known[i] = _U64(_close(int(ev_list[i]), int(tribe_list[i])))
+    roads = getattr(p, "cover_roads", 0)
 
     sc[:, _SI["seat_first"]] = me == 1
     sc[:, _SI["seat_second"]] = me == 2
@@ -205,7 +215,7 @@ def compute_batch(inp: C.PbxInputs):
     COVER["met"] += int(met.sum())
     COVER["listed"] += int(has_enemy.sum())
     COVER["special_enemy_tribe"] += int((met & np.isin(tribe, (3, 5, 16, 17))).sum())
-    COVER["road_evidence"] += int(roads.sum())
+    COVER["road_evidence"] += roads
     COVER["known_nonzero"] += int((known != 0).sum())
     COVER["research_hits"] += int(lg[:, 0].sum()) if inp.R else 0
     COVER["memory"] += int(has_mem.sum())
