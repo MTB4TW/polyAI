@@ -39,6 +39,10 @@ CONFIGS = {
     # rush, padded legal tensors (compact off)
     "rush_padded": {"POLYVISION_COMBAT_LEAGUE": "0", "POLYVISION_POLYBOTS_OPPONENT": "rush",
                     "POLYVISION_COMPACT_LEGAL_INFO": "0", "POLYVISION_MAX_TURNS": "4"},
+    # the wrapper's village rules and the unit-2 backtrack rule ON (coach v1 has them off): exercises the queued
+    # village captures (deferred captures at END_TURN) and the catalog's per-slot refusals (kernel wiring)
+    "rush_villages": {"POLYVISION_COMBAT_LEAGUE": "0", "POLYVISION_POLYBOTS_OPPONENT": "rush",
+                      "POLYVISION_MAX_TURNS": "8", "POLYVISION_COMBAT_RULES_OFF": "city_wall_mask"},
 }
 
 

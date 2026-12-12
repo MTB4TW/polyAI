@@ -65,8 +65,10 @@ def play_game_gen(wired: bool = False):
     ns = dict(vars(EP))
     ns["_machine_play"] = _machine_play
     if wired:
-        from pol_env.Tribes.py.batched.wiring import policy_seat_move_gen
-        ns["_wired_move"] = policy_seat_move_gen
+        import functools
+
+        from pol_env.Tribes.py.batched.wiring import ROLE_LEARNER, policy_seat_move_gen
+        ns["_wired_move"] = functools.partial(policy_seat_move_gen, role=ROLE_LEARNER)  # memory bank row 0
     exec(compile(src, f"<slot {EP.__file__}:play_game>", "exec"), ns)
     return ns["play_game_gen"]
 

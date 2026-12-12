@@ -27,7 +27,8 @@ Batched flags (all optional):
   --per-row-forward         ragged: one policy forward per row (batch-invariant logits; for parity runs, slow)
   --ragged-minibatch ceil   ragged: ceil (every row once per epoch, minibatch ceil(rows / num_minibatches)) |
                             fixed (num_minibatches x B // num_minibatches rows per epoch; constant shapes for MPS)
-  --kernels all=legacy      kernels/__init__.py flag syntax; M2 runs the oracle's per-slot code, so only all=legacy
+  --kernels all=legacy      kernels/__init__.py flag syntax; all=legacy (default) runs the oracle's per-slot code,
+                            all=vec every encode vec kernel (batched/wiring.py, per-slot legacy fallback)
   --champion-batch exact    exact | batched | pairsafe (opponents/champion_slots.py; exact for evaluation and parity)
   --snapshot-batch batch1   batch1 | grouped (opponents/snapshot_pool.py)
   --snapshot-pool           one model per league snapshot shared by every slot (a Generator per slot)
@@ -103,9 +104,7 @@ def prepare(argv):
         raise SystemExit("--rows-per-rollout / --per-row-forward / --ragged-minibatch need --scheduler ragged")
     from pol_env.Tribes.py.batched.kernels import parse_flag  # noqa: E402  (also checks combat on polybots)
 
-    choice = parse_flag(ns.kernels)
-    if any(v != "legacy" for v in choice.values()):
-        raise SystemExit(f"--kernels {ns.kernels}: M2 runs the legacy per-slot code; vec kernels plug in with M5")
+    parse_flag(ns.kernels)   # validates the flag; vec encode kernels run through batched/wiring.py in every shard
     n = _num_envs(rest)
     slots = n if ns.slots is None else int(ns.slots)
     if slots != n and not ragged:

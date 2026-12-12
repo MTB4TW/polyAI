@@ -1,4 +1,8 @@
 #!/usr/bin/env python
+"""Thin alias of ppo_batched.py (kept for older commands and the trainer benchmark). ppo_batched.py now accepts
+vec `--kernels` itself; this launcher only prints the resolved vec components and runs ppo_batched.main.
+
+    python tools/batched/ppo_batched_kernels.py --kernels all=vec [ppo_batched flags] <ppo.py args>
 """ppo_batched.py with `--kernels` vec kernels allowed (batched-pipeline kernel wiring, docs/batched-pipeline/wiring.md).
 
 ppo_batched.py (owned by the scheduler work running in parallel) still refuses any non-legacy `--kernels`. Until
@@ -42,12 +46,8 @@ def main(argv=None):
     from pol_env.Tribes.py.batched.wiring import resolve
 
     r = resolve(flag)  # validates the flag
-    ppo_argv, opts = PB.prepare(rest)
-    os.environ["POLYVISION_BATCHED_KERNELS"] = flag
-    opts["kernels"] = flag
-    print(f"[BATCHED] lockstep slot machine: {opts}; vec kernels: {list(r.vec_components())}", flush=True)
-    sys.argv = [PB.PPO_PATH] + ppo_argv
-    runpy.run_path(PB.PPO_PATH, run_name="__main__")
+    print(f"[BATCHED] vec kernels: {list(r.vec_components())}", flush=True)
+    PB.main(["--kernels", flag] + rest)
 
 
 if __name__ == "__main__":

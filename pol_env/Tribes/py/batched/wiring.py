@@ -48,6 +48,7 @@ ENCODE_COMPONENTS = ("catalog", "base_obs", "legal_features", *PBX_COMPONENTS, "
 VEC_MODULES = {
     "catalog": "pol_env.Tribes.py.batched.kernels.catalog",
     "base_obs": "pol_env.Tribes.py.batched.kernels.base_obs",
+    "legal_features": "pol_env.Tribes.py.batched.kernels.legal_features",
     "privileged": "pol_env.Tribes.py.batched.kernels.privileged",
     "pbx.units": "pol_env.Tribes.py.batched.kernels.pbx.units",
     "pbx.cities": "pol_env.Tribes.py.batched.kernels.pbx.cities",
@@ -55,21 +56,27 @@ VEC_MODULES = {
     "pbx.terrain": "pol_env.Tribes.py.batched.kernels.pbx.terrain",
     "pbx.territory": "pol_env.Tribes.py.batched.kernels.pbx.territory",
     "pbx.opponent": "pol_env.Tribes.py.batched.kernels.pbx.opponent",
+    "pbx.threat": "pol_env.Tribes.py.batched.kernels.pbx.threat",
+    "pbx.memory": "pol_env.Tribes.py.batched.kernels.pbx.memory",
 }
+# the polybots_extra groups that keep per-seat memory (M5g: in bank mode their state lives in a MemoryBank)
+STATEFUL_GROUPS = ("memory", "territory", "opponent", "terrain")
+# MemoryBank roles: 0 the learner (SlotEnv, the evaluator's learner seat), 1 the league snapshot seat, -1 no memory
+ROLE_LEARNER, ROLE_OPPONENT, ROLE_NONE = 0, 1, -1
 BASE_PLANES = slice(0, spec.PBX_OBS.start)
 BASE_SCALARS = spec.BASE_SCALARS
 LEGAL_BASE51 = slice(0, spec.LEGAL_PBX.start)
 
 
 def load_vec_kernels() -> None:
-    # kernels/legacy.py first: each vec module registers its own stand-in legacy kernel when none is registered,
-    # and M2's legacy kernels must keep owning the registry's legacy entries (the pipeline uses WIRED_LEGACY anyway)
-    legacy = importlib.import_module("pol_env.Tribes.py.batched.kernels.legacy")
-    legacy.register_all()
+    """Import the vec modules (they register on import; kernels/__init__.py has no autoload hook), then
+    kernels/legacy.py's order-independent legacy kernels (`AutoLegacy`). The pipeline itself uses WIRED_LEGACY."""
     for comp, mod in VEC_MODULES.items():
         m = importlib.import_module(mod)
         if not K.registered(comp, "vec"):   # the registry was cleared after the import (tests): register again
             importlib.reload(m)
+    legacy = importlib.import_module("pol_env.Tribes.py.batched.kernels.legacy")
+    legacy.register_all()
 
 
 # --- the flag ----------------------------------------------------------------------------------------------------
@@ -86,8 +93,8 @@ class Resolved:
 
 
 def resolve(flag: Optional[str]) -> Resolved:
-    """parse_flag, with `vec` downgraded to `legacy` for components that have no vec kernel yet (legal features,
-    threat, memory, and everything outside the observation). `all=vec` therefore means every available vec kernel."""
+    """parse_flag, with `vec` downgraded to `legacy` for components that have no vec kernel (everything outside the
+    observation: reward, unit ids, rush, champion, snapshot). `all=vec` therefore means every encode component."""
     flag = str(flag or "all=legacy")
     choice = K.parse_flag(flag)
     if any(v == "vec" for v in choice.values()):
@@ -116,6 +123,7 @@ class ObsRequest:
     memory: Optional[dict]          # the seat's polybots_extra memory dict
     game: Any = None                # MachineGame (other_turn() for the privileged view)
     want_priv: bool = False
+    role: int = ROLE_LEARNER        # MemoryBank role of this seat (bank mode); a seat without memory gets -1
 
 
 @dataclass
@@ -311,11 +319,21 @@ class WiredPbx(_Wired):
         objs = _slot_objs(ctx)
         rows = out.rows(sel)
         off = ctx.legal.offsets
+        bank = ctx.extras.get("pbx_bank")
+        stateful = bank is not None and self.group in STATEFUL_GROUPS
+        role = ctx.extras.get("pbx_role")
         for r, slot in zip(rows.tolist(), np.asarray(sel, np.int64).tolist()):
             so = objs[slot]
+            if stateful:
+                pctx, br = self._bank_ctx(bank, ctx.tick, so, int(role[slot]), slot)
+            else:
+                pctx, br = so.ctx(), -1
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", RuntimeWarning)   # actions.py's BLAS flags (values exact)
-                res = self.module.compute(so.ctx())
+                res = self.module.compute(pctx)
+            if br >= 0:   # bank mode: the state the oracle left goes back into the bank, observed this tick
+                bank.import_group(self.group, br, slot, pctx.memory.get(self.group))
+                bank.mark(self.group, ctx.tick, np.array([br]), np.array([slot]))
             n_legal = len(so.tr.legal)
             planes = np.asarray(res.get("planes", np.zeros((0,))), np.float32).reshape(-1)
             scal = np.asarray(res.get("scalars", np.zeros((0,))), np.float32).reshape(-1)
@@ -327,6 +345,23 @@ class WiredPbx(_Wired):
                 lg = np.asarray(res.get("legal"), np.float32).reshape(n_legal, self.ls.stop - self.ls.start)
                 out.feats[a:b, self.ls] = lg[so.raw_idx]
         return np.ones(len(sel), bool)
+
+    def _bank_ctx(self, bank, tick, so, role: int, slot: int):
+        """Bank mode (M5g's bank-aware legacy kernel on the slot's own translation): a Ctx whose memory holds only
+        this group's state exported from the bank (each group reads and writes only its own key). Memory group:
+        if the bank already observed this (role, slot) at this tick, `turn_obj` is the oracle's turn so its guard
+        skips a second update."""
+        from pol_env.Tribes.py.polybots_extra import Ctx
+
+        base = so.ctx()
+        if role < 0:
+            return Ctx(turn=base.turn, tr=base.tr, turns_ended=base.turns_ended, memory=None, _p=base.p), -1
+        d = bank.export_group(self.group, role, slot)
+        if (self.group == "memory" and d is not None
+                and bank.observed("memory", tick, np.array([role]), np.array([slot]))[0]):
+            d["turn_obj"] = base.turn
+        mem = {} if d is None else {self.group: d}
+        return Ctx(turn=base.turn, tr=base.tr, turns_ended=base.turns_ended, memory=mem, _p=base.p), role
 
 
 class WiredPrivileged(_Wired):
@@ -359,7 +394,24 @@ WIRED_LEGACY = _wired_factories()
 
 
 class WiredKernelSet(K.KernelSet):
-    """KernelSet whose legacy kernels (the choice and the fallback) for the encode components are the wired ones."""
+    """KernelSet whose legacy kernels (the choice and the fallback) for the encode components are the wired ones.
+    Keeps its own call / slot / fallback counts (`self.stats`), since kernels.STATS is process-wide."""
+
+    def __init__(self, choice):
+        super().__init__(choice)
+        self.stats: Dict[str, Dict[str, int]] = {}
+
+    def run(self, name, ctx, sel, out):
+        g = K.STATS[name]
+        before = (g["calls"], g["slots"], g["fallback"])
+        try:
+            return super().run(name, ctx, sel, out)
+        finally:
+            g = K.STATS[name]
+            mine = self.stats.setdefault(name, {"calls": 0, "slots": 0, "fallback": 0})
+            mine["calls"] += g["calls"] - before[0]
+            mine["slots"] += g["slots"] - before[1]
+            mine["fallback"] += g["fallback"] - before[2]
 
     def _kernel(self, name, impl):
         if impl == "legacy" and name in WIRED_LEGACY:
@@ -384,6 +436,15 @@ class _WrapperConfig:
         self.key = (self.spec, self.base_cfg)
         self.tables = tables_for(self.spec, names)
         self.type_starts = np.array([s for _, s, _ in action_type_table(w._catalog)], np.int64)
+        self._lf_tables = None
+        self._names = names
+
+    @property
+    def legal_feature_tables(self):
+        if self._lf_tables is None:
+            from pol_env.Tribes.py.batched.kernels.legal_features import tables_for as lf_tables_for
+            self._lf_tables = lf_tables_for(self.spec, self._names, getattr(self.wrapper, "RULES_VERSION", None))
+        return self._lf_tables
 
 
 class ObservePipeline:
@@ -400,6 +461,19 @@ class ObservePipeline:
         self._cfg: Dict[int, _WrapperConfig] = {}
         self.stats = {"calls": 0, "slots": 0, "groups": 0, "seconds": 0.0, "seconds_translate": 0.0,
                       "seconds_kernels": {}}
+        # M5g memory bank (bank mode: any stateful pbx group on vec). One per shard (one pipeline per machine);
+        # row (role, slot) belongs to the seat memory dict `_owner[role][slot]`: the oracle starts a game with a new
+        # dict (`_pbx_memory = {}`, a new PolicySeat or `seat.reset()`), and a new dict resets the row, so the bank
+        # resets exactly when the legacy memory does (retried starts included).
+        choice = kset.choice
+        self.bank_mode = any(choice.get(f"pbx.{g}") == "vec" for g in STATEFUL_GROUPS)
+        self.bank = None
+        if self.bank_mode:
+            from pol_env.Tribes.py.batched.kernels.pbx.memory_bank import MemoryBank
+            self.bank = MemoryBank(int(eb.G), roles=2)
+        self._owner = [[None] * int(eb.G) for _ in range(2)]
+        self._last_turn = [[None] * int(eb.G) for _ in range(2)]
+        self.bank_resets = 0
 
     @classmethod
     def from_flag(cls, eb, flag: Optional[str]) -> Optional["ObservePipeline"]:
@@ -413,7 +487,8 @@ class ObservePipeline:
         pipeline's own timers."""
         return {"flag": self.resolved.flag if self.resolved else None,
                 "vec": list(self.resolved.vec_components()) if self.resolved else [],
-                "fallback": fallback_report(),
+                "fallback": fallback_report(getattr(self.kset, "stats", None)),
+                "bank": {"mode": self.bank_mode, "resets": self.bank_resets},
                 "pipeline": {k: (round(v, 3) if isinstance(v, float) else
                                  ({a: round(b, 3) for a, b in v.items()} if isinstance(v, dict) else v))
                              for k, v in self.stats.items()}}
@@ -462,6 +537,33 @@ class ObservePipeline:
         d[name] = d.get(name, 0.0) + time.perf_counter() - t
         return r
 
+    def _bank_roles(self, ta, sel: np.ndarray, objs) -> np.ndarray:
+        """Roles over all G slots (-1 outside `sel`); resets a (role, slot) row whose seat memory dict is new and
+        reproduces the oracle's once-per-turn-object guard: a seat observing the very turn object it observed last
+        counts as observed at this tick (the memory group then skips its update), any other turn as not observed."""
+        bank = self.bank
+        role = np.full(int(self.eb.G), ROLE_NONE, np.int64)
+        for s in sel.tolist():
+            req = objs[s].req
+            r = int(req.role) if req.memory is not None else ROLE_NONE
+            if r < 0:
+                continue
+            if r > 1:
+                raise ValueError(f"wiring: memory bank role {r} (expected 0 or 1)")
+            role[s] = r
+            if self._owner[r][s] is not req.memory:
+                bank.reset(np.array([s]), np.array([r]))
+                self._owner[r][s] = req.memory
+                self._last_turn[r][s] = None
+                self.bank_resets += 1
+            if self._last_turn[r][s] is req.turn:
+                for g in STATEFUL_GROUPS:
+                    bank.mark(g, ta, np.array([r]), np.array([s]))
+            else:
+                bank._seen_seq[:, r, s] = 0
+            self._last_turn[r][s] = req.turn
+        return role
+
     def _run_group(self, ta, cfg: _WrapperConfig, sel: np.ndarray, objs, results) -> None:
         from pol_env.Tribes.py.batched.kernels.catalog import run_catalog
         from pol_env.Tribes.py.polybots_env import Encoded
@@ -473,10 +575,17 @@ class ObservePipeline:
             turns[s] = int(objs[s].req.turns_ended)
             memory[s] = objs[s].req.memory
         priv_sel = np.array([s for s in sel.tolist() if objs[s].req.want_priv], np.int64)
-        ctx = K.TickContext(tick=ta, extras={
+        extras = {
             "engine_names": self.names, "names": self.names, "catalog_tables": cfg.tables,
             "base_obs_config": cfg.base_cfg, "turns": turns, "turns_ended": turns, "pbx_memory": memory,
-            "slot_obs": objs, "type_starts": cfg.type_starts})
+            "slot_obs": objs, "type_starts": cfg.type_starts}
+        if self.kset.choice.get("legal_features") == "vec":
+            extras["legal_feature_tables"] = cfg.legal_feature_tables
+        if self.bank_mode:
+            extras["pbx_bank"] = self.bank
+            extras["pbx_role"] = self._bank_roles(ta, sel, objs)
+            del extras["pbx_memory"]
+        ctx = K.TickContext(tick=ta, extras=extras)
         out = K.KernelOut.for_selection(G, sel, obs=np.zeros((g, spec.OBS_DIM), np.float32),
                                         priv=np.zeros((g, spec.OBS_DIM), np.float32) if len(priv_sel) else None)
         kset = self.kset
@@ -544,22 +653,23 @@ def seat_eligible(seat) -> bool:
             and wrapper_eligible(seat.encoder.wrapper))
 
 
-def policy_seat_move_gen(seat, turn, turns_ended: int, decide_snapshot: bool = False):
+def policy_seat_move_gen(seat, turn, turns_ended: int, decide_snapshot: bool = False, role: int = ROLE_OPPONENT):
     """PolicySeat.move with its translate + attach_extra + encode answered by the machine's ObservePipeline
     (`("observe", ObsRequest)`). `decide_snapshot`: the network decision is yielded as ("decide", "snapshot",
     (snapshot, enc)) (SnapshotPool grouped mode); otherwise `act` runs inline (batch 1). Seats the pipeline does
-    not cover run the legacy PolicySeat.move."""
+    not cover run the legacy PolicySeat.move. `role`: the seat's MemoryBank row (1 a league snapshot opponent,
+    0 the evaluator's learner)."""
     if not seat_eligible(seat):
         if decide_snapshot:
             from pol_env.Tribes.py.batched.opponents.snapshot_pool import policy_seat_move_gen as legacy_gen
             return (yield from legacy_gen(seat, turn, turns_ended))
         return seat.move(turn, turns_ended)
-    index, source = yield from _move_gen(seat, turn, turns_ended, decide_snapshot)
+    index, source = yield from _move_gen(seat, turn, turns_ended, decide_snapshot, role)
     seat.counts[source] = seat.counts.get(source, 0) + 1
     return index
 
 
-def _move_gen(seat, turn, turns_ended, decide_snapshot):
+def _move_gen(seat, turn, turns_ended, decide_snapshot, role=ROLE_OPPONENT):
     """PolicySeat._move, line for line, for an eligible seat (no unit safety, extras read)."""
     from pol_env.Tribes.py import polybots_env as pe
     ab = pe.ab
@@ -570,7 +680,7 @@ def _move_gen(seat, turn, turns_ended, decide_snapshot):
             return i, "deferred_capture"
         seat.pending = None
         return pe.end_turn_index(turn), "policy"
-    tr, enc, _ = yield ("observe", ObsRequest(turn, int(turns_ended), seat.encoder, seat.memory))
+    tr, enc, _ = yield ("observe", ObsRequest(turn, int(turns_ended), seat.encoder, seat.memory, role=role))
     if not tr.legal:
         return ab.heuristic_move(turn), "heuristic"
     if not enc.valid.any():
@@ -593,11 +703,13 @@ def _move_gen(seat, turn, turns_ended, decide_snapshot):
     return index, "policy"
 
 
-def fallback_report() -> Dict[str, Dict[str, float]]:
-    """kernels.STATS for the encode components, with the fallback rate."""
+def fallback_report(stats: Optional[Dict[str, Dict[str, int]]] = None) -> Dict[str, Dict[str, float]]:
+    """Call / slot / fallback counts of the encode components, with the fallback rate: `stats` (a
+    WiredKernelSet's own counts, as ObservePipeline.report passes) or, without it, the process-wide kernels.STATS."""
+    src = K.STATS if stats is None else stats
     rep = {}
     for c in ENCODE_COMPONENTS:
-        s = K.STATS.get(c)
+        s = src.get(c)
         if s:
             rep[c] = {"calls": s["calls"], "slots": s["slots"], "fallback": s["fallback"],
                       "rate": (s["fallback"] / s["slots"]) if s["slots"] else 0.0}

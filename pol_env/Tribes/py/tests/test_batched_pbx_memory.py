@@ -183,8 +183,9 @@ class MemoryBankTest(unittest.TestCase):
         self.assertEqual(bank.digest(0, 0)[1][0], T.memory_digest(root)[1][0])
 
     def test_bank_aware_legacy_regardless_of_import_order(self):
-        """A legacy kernel registered before the pbx modules (M2's PbxGroupKernel) is wrapped: bank mode gets the
-        bank-aware kernel, other modes the earlier one; a non-bank-aware legacy kernel makes bank mode raise."""
+        """Whichever of kernels/legacy.py and the pbx modules registers first, the registered legacy kernel of a
+        stateful group is bank-aware (bank mode gets the bank-aware kernel); a non-bank-aware legacy kernel makes
+        bank mode raise."""
         K, C, _ = P._imports()
         from pol_env.Tribes.py.batched.kernels import legacy as L  # noqa: F401  (registers M2's kernels)
         for g in GROUPS:
@@ -195,14 +196,19 @@ class MemoryBankTest(unittest.TestCase):
             try:
                 del K._REGISTRY[key]
                 L.register_all()                       # M2 first ...
-                self.assertIsInstance(K._REGISTRY[key](), L.PbxGroupKernel)
+                self.assertIsInstance(K._REGISTRY[key](), L.AutoLegacy)
+                C.require_bank_aware_legacy(g)
+                C.register_group(g, lambda inp: None)  # ... then the pbx module: kept
+                self.assertIsInstance(K._REGISTRY[key](), L.AutoLegacy)
+                del K._REGISTRY[key]
+                C.register_group(g, lambda inp: None)  # the pbx module first ...
+                self.assertIsInstance(K._REGISTRY[key](), C.BankAwareLegacyKernel)
+                L.register_all()                       # ... then M2: the same dispatcher
+                self.assertIsInstance(K._REGISTRY[key](), L.AutoLegacy)
+                C.require_bank_aware_legacy(g)
+                K._REGISTRY[key] = lambda: L.PbxGroupKernel(g)
                 with self.assertRaises(RuntimeError):
                     C.require_bank_aware_legacy(g)
-                C.register_group(g, lambda inp: None)  # ... then the pbx module
-                k = K._REGISTRY[key]()
-                self.assertIsInstance(k, C.BankAwareLegacyKernel)
-                self.assertIsInstance(k._inner_factory(), L.PbxGroupKernel)
-                C.require_bank_aware_legacy(g)
             finally:
                 K._REGISTRY.clear()
                 K._REGISTRY.update(saved)

@@ -44,14 +44,13 @@ class ResolveTest(unittest.TestCase):
             if m not in self._mods:
                 del sys.modules[m]
 
-    def test_all_vec_downgrades_missing_kernels(self):
+    def test_all_vec_covers_every_encode_component(self):
         from pol_env.Tribes.py.batched import wiring as W
         r = W.resolve("all=vec")
         self.assertTrue(r.active)
-        for c in ("catalog", "base_obs", "privileged", "pbx.units", "pbx.cities", "pbx.actions", "pbx.terrain",
-                  "pbx.territory", "pbx.opponent"):
+        for c in W.ENCODE_COMPONENTS:
             self.assertEqual(r.choice[c], "vec", c)
-        for c in ("legal_features", "pbx.threat", "pbx.memory", "reward", "rush", "champion", "snapshot"):
+        for c in ("reward", "rush", "champion", "snapshot", "unit_ids"):
             self.assertEqual(r.choice[c], "legacy", c)
             self.assertIn(c, r.downgraded)
 
@@ -59,8 +58,33 @@ class ResolveTest(unittest.TestCase):
         from pol_env.Tribes.py.batched import wiring as W
         self.assertFalse(W.resolve(None).active)
         self.assertFalse(W.resolve("all=legacy").active)
-        self.assertFalse(W.resolve("legal_features=vec").active)   # nothing available: legacy
+        self.assertFalse(W.resolve("reward=vec").active)           # not an encode component: legacy
+        self.assertTrue(W.resolve("legal_features=vec").active)
         self.assertTrue(W.resolve("pbx.units=vec").active)
+
+    def test_registry_order_independent(self):
+        """kernels/legacy.py before or after the vec modules: the same order-independent legacy kernels."""
+        from pol_env.Tribes.py.batched import kernels as K
+        from pol_env.Tribes.py.batched import wiring as W
+        import importlib
+        W.load_vec_kernels()
+        L = importlib.import_module("pol_env.Tribes.py.batched.kernels.legacy")
+        for c in W.ENCODE_COMPONENTS:
+            self.assertEqual(type(K._REGISTRY[(c, "legacy")]()).__name__, "AutoLegacy", c)
+        K._REGISTRY.clear()
+        L.register_all()
+        W.load_vec_kernels()
+        for c in W.ENCODE_COMPONENTS:
+            self.assertEqual(type(K._REGISTRY[(c, "legacy")]()).__name__, "AutoLegacy", c)
+            self.assertTrue(K.registered(c, "vec"), c)
+
+    def test_bank_mode(self):
+        from pol_env.Tribes.py.batched import wiring as W
+        ks = W.WiredKernelSet(W.resolve("all=vec").choice)
+        self.assertTrue(any(ks.choice[f"pbx.{g}"] == "vec" for g in W.STATEFUL_GROUPS))
+        ks2 = W.WiredKernelSet(W.resolve("all=vec,pbx.memory=legacy,pbx.territory=legacy,pbx.terrain=legacy,"
+                                         "pbx.opponent=legacy").choice)
+        self.assertFalse(any(ks2.choice[f"pbx.{g}"] == "vec" for g in W.STATEFUL_GROUPS))
 
     def test_bad_flag_raises(self):
         from pol_env.Tribes.py.batched import wiring as W
@@ -97,10 +121,37 @@ class WiredVecEnvParityTest(unittest.TestCase):
         self.assertIsNone(out["rng_leak"])
         self.assertGreater(out["episodes"], 0)
         k = out["batched_stats"][0]["kernels"]
-        self.assertIn("pbx.units", k["vec"])
-        for name, v in k["fallback"].items():
+        from pol_env.Tribes.py.batched import wiring as W
+        self.assertEqual(set(k["vec"]), set(W.ENCODE_COMPONENTS))
+        self.assertTrue(k["bank"]["mode"])
+        self.assertGreater(k["bank"]["resets"], 0)
+        observes = out["batched_stats"][0]["observes"]
+        for name, v in k["fallback"].items():    # this pipeline's own counts (not the process-wide STATS)
             self.assertGreater(v["slots"], 0, name)
+            self.assertLessEqual(v["slots"], observes, name)
             self.assertLessEqual(v["rate"], 0.001, name)
+
+    def _forced(self, mode):
+        from pol_env.Tribes.py.batched import wiring as W
+        from tools.batched import forced_fallback as F
+        res = F.run("rush_padded", mode, steps=int(os.environ.get("POLYVISION_WIRING_L3_STEPS", "30")), n=4)
+        self.assertIsNone(res["mismatch"], res["mismatch"])
+        self.assertIsNone(res["rng_leak"])
+        self.assertGreater(res["episodes"], 0)
+        self.assertEqual(set(res["fallback"]), set(W.ENCODE_COMPONENTS))
+        for name, v in res["fallback"].items():
+            self.assertGreater(v["fallback"], 0, name)
+            if mode == "all":
+                self.assertEqual(v["fallback"], v["slots"], name)
+            else:
+                self.assertLess(v["fallback"], v["slots"], name)
+
+    def test_l3_forced_fallback_half(self):
+        """Every vec kernel refuses every second slot: the wired legacy kernels (bank-aware) redo them, bitwise."""
+        self._forced("half")
+
+    def test_l3_forced_fallback_all(self):
+        self._forced("all")
 
 
 if __name__ == "__main__":
