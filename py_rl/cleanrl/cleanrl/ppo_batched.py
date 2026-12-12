@@ -29,7 +29,7 @@ Batched flags (all optional):
                             fixed (num_minibatches x B // num_minibatches rows per epoch; constant shapes for MPS)
   --kernels all=legacy      kernels/__init__.py flag syntax; M2 runs the oracle's per-slot code, so only all=legacy
   --champion-batch exact    exact | batched | pairsafe (opponents/champion_slots.py; exact for evaluation and parity)
-  --snapshot-batch batch1   batch1 | grouped (opponents/snapshot_pool.py)
+  --snapshot-batch batch1   batch1 | stacked (exact, M5h) | grouped (opponents/snapshot_pool.py)
   --snapshot-pool           one model per league snapshot shared by every slot (a Generator per slot)
   --engine-workers W        engine_fast Batch worker threads per shard (default 1)
 """
@@ -67,7 +67,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--ragged-minibatch", default=None, choices=("ceil", "fixed"))
     p.add_argument("--kernels", default="all=legacy")
     p.add_argument("--champion-batch", default="exact", choices=("exact", "batched", "pairsafe"))
-    p.add_argument("--snapshot-batch", default="batch1", choices=("batch1", "grouped"))
+    p.add_argument("--snapshot-batch", default="batch1", choices=("batch1", "stacked", "grouped"))
     p.add_argument("--snapshot-pool", action="store_true")
     p.add_argument("--engine-workers", type=int, default=1)
     p.add_argument("--batched-help", action="store_true")

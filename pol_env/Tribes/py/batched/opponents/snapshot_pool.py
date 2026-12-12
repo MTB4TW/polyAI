@@ -9,6 +9,11 @@ exactly with the pool, test_batched_snapshot.py).
     SnapshotPool.act(snap_ids, obs, legal, gens, mode) -> int64[k] global ids
 
 - `batch1`: one forward per decision (the legacy shape, exact). Parity and evaluation mode.
+- `stacked` (M5h, exact): per snapshot, one batched forward over the slots that ask it this round
+  (`snapshot_exact.ExactForward`: convolutions as im2col + one GEMM over the states, the small layers per state,
+  the scorer on the valid legal rows packed in blocks of the legacy width), probabilities bitwise equal to batch 1
+  (selftest per model, the first decisions re-checked at batch 1); each slot samples its own row with its own
+  Generator. Parity-safe; a snapshot that is not eligible or fails a check keeps batch 1.
 - `grouped`: one forward per snapshot over all slots that ask it this round, legal rows padded to a common width
   (E12: SnapshotOpponent stacks rows), then each slot samples its own probability row with its own Generator,
   padded back to the legacy width so the Generator consumes exactly what batch 1 would. A batched CPU forward is
@@ -28,7 +33,7 @@ from typing import Callable, Dict, List, Literal, Optional, Sequence
 
 import numpy as np
 
-Mode = Literal["batch1", "grouped"]
+Mode = Literal["batch1", "stacked", "grouped"]
 GROUPED_STATS = {"decisions": 0, "forwards": 0, "checked": 0, "agree": 0, "max_abs_prob_diff": 0.0,
                  "legacy_route": 0}
 
@@ -88,6 +93,23 @@ class SnapshotPool:
         for key, js in groups.items():
             first = snapshots[js[0]] if snapshots is not None else self.base[key]
             model = getattr(first, "_pool_base", first)
+            if mode == "stacked":  # M5h, exact: snapshot_exact.ExactForward (selftested, first decisions verified)
+                probs = stacked_probs(model, [obs[j] for j in js], [ids[j] for j in js], [valid[j] for j in js],
+                                      [feats[j] for j in js])
+                if probs is None:
+                    for j in js:
+                        STACKED_STATS["ineligible"] += 1
+                        out[j] = int(snapshots[j].act(obs[j], ids[j], valid[j], feats[j]))
+                    continue
+                STACKED_STATS["groups"] += 1
+                STACKED_STATS["decisions"] += len(js)
+                for row, j in enumerate(js):
+                    if check:
+                        ref = batch1_probs(model, obs[j], ids[j], valid[j], feats[j])
+                        STACKED_STATS["checked"] += 1
+                        STACKED_STATS["bitwise"] += int(torch_equal(ref, probs[row]))
+                    out[j] = int(np.asarray(ids[j])[sample_slot(model, probs[row], gens[j], valid[j])])
+                continue
             probs = grouped_probs(model, [obs[j] for j in js], [ids[j] for j in js], [valid[j] for j in js],
                                   [feats[j] for j in js])
             GROUPED_STATS["forwards"] += 1
@@ -107,6 +129,33 @@ class SnapshotPool:
                     GROUPED_STATS["agree"] += int(ref_slot == slot)
                 out[j] = int(np.asarray(ids[j])[slot])
         return out
+
+
+STACKED_STATS = {"decisions": 0, "groups": 0, "ineligible": 0, "checked": 0, "bitwise": 0}
+
+
+def torch_equal(a, b) -> bool:
+    import torch
+    return bool(torch.equal(a, b))
+
+
+def stacked_eligible(model) -> bool:
+    """The snapshot's agent is SpatialResNetAgent's own forward (snapshot_exact.eligible); the per-model selftest
+    still decides whether the exact batched path is used."""
+    agent = getattr(model, "agent", None)
+    if agent is None:
+        return False
+    from pol_env.Tribes.py.batched.opponents import snapshot_exact
+    return snapshot_exact.eligible(agent)
+
+
+def stacked_probs(model, vecs, idss, valids, featss):
+    """[k, W] probabilities for k states of one snapshot, each row bitwise the batch-1 row SnapshotOpponent.act
+    samples from (opponents/snapshot_exact.py: im2col + one GEMM per conv over the states, per-state small layers,
+    the scorer on the valid rows packed in W-row blocks), or None when the model is not eligible, its selftest
+    failed or a verified decision differed (the caller then runs batch 1)."""
+    from pol_env.Tribes.py.batched.opponents import snapshot_exact
+    return snapshot_exact.exact_probs(model, vecs, idss, valids, featss)
 
 
 def _clone_gen(g):
