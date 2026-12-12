@@ -14,6 +14,15 @@ s11 on those positions. Most of the gain is s11 no longer giving human moves nea
 moves. Whether it plays better is open: the next step is a paired check against the champion (polybots diagnostic,
 not canonical).
 
+**Second fine-tune and first win-rate check, 12 Dec (polybots diagnostic, not canonical).** Shards rebuilt with the
+replay-gap memory reset (same 5,604 positions). `tools/human_bc.py train --kl-coef 1.0 --epochs 12` (sigmoid
+weighting, lr 3e-5; 8 min on CPU) gives `runs/human_bc_train/s11_bc_kl1/`: held-out BC loss 7.29 -> 3.61, top-1
+25.3% -> 26.5%, KL 0.46 nats from s11 (best epoch 12, still improving slowly). Against the champion, seeds 5001-5040
+x both seats, oumaji, argmax (80 games): **21.25% vs s11's 23.75%, paired difference -2.5 points, SE 6.2** (11
+games only it won, 13 only s11 won), `outputs/polybots_diagnostics/winter_s11_bc_kl1_vs_champ_oumaji_dev5001_40`.
+No detectable change either way: imitating about 5,600 human moves moves the policy's probabilities but not its
+play at this sample size.
+
 **Can the human moves be recovered? Yes.** Each saved state holds the whole command list from command 0, and the bot
 has saved every state it received since the fix after 4 Dec, so the first snapshot of a game comes right after
 command 0. The game is replayed from that snapshot and each recorded command is matched byte for byte to one legal
@@ -257,5 +266,6 @@ the run.
 | First baseline: coach_s11 top-1 agreement by bucket | 10 minutes | shards exist (12 Dec) |
 | Supervised fine-tune (`tools/human_bc.py train`) | none | built, tested |
 | Auxiliary BC loss in `ppo.py` behind flags, with tests | none | built (CHANGELOG 128) |
-| One run with BC on, then a paired win-rate evaluation | overnight, plus about 1 hour of evaluation | to do |
+| Supervised fine-tune, then a paired win-rate diagnostic | 20 minutes | done 12 Dec: -2.5 points, SE 6.2 (no detectable change) |
+| One PPO run with the BC term on, then a paired win-rate evaluation | overnight, plus about 1 hour of evaluation | to do |
 | Kenzim route (Rust bindings, translator, terms) | several days, plus the legal question | blocked |
