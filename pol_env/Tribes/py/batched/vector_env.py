@@ -238,6 +238,15 @@ class BatchedPolybotsVecEnv(gym.vector.VectorEnv):
                       f"translations={int(pipe.stats.get('translations', 0))}", flush=True)
             except Exception as exc:   # never let the report break close()
                 print(f"[BATCHED] kernel report unavailable: {exc!r}", flush=True)
+            try:   # read-only: how many decisions went through the batched opponent paths in this process
+                from pol_env.Tribes.py.batched.shards import _opponent_path_stats
+                ps = _opponent_path_stats()
+                print(f"[BATCHED] opponent paths: "
+                      f"champion_states={int(ps.get('champion_slots', {}).get('states', 0))} "
+                      f"stacked_snapshot_decisions={int(ps.get('snapshot_pool', {}).get('decisions', 0))}",
+                      flush=True)
+            except Exception as exc:
+                print(f"[BATCHED] opponent paths unavailable: {exc!r}", flush=True)
         for chain in self._chains:
             try:
                 chain.close()

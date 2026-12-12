@@ -207,9 +207,11 @@ def run(config: str = "rush", n: int = 6, rows: int = 120, rollouts: int = 3, se
         batches.append((st, b.boot_obs.copy(), b.boot_done.copy(), dict(b.stats)))
     t_ragged = time.time() - t0
     ragged_kernels = None
+    shard_paths = None
     if int(shards) > 1:
         sst = ragged.shard_stats()
         ragged_kernels = [x.get("kernels") for x in sst]
+        shard_paths = [x.get("opponent_paths") for x in sst]
         ragged.close()
     else:
         ragged_kernels = ragged.stats.get("kernels")
@@ -233,6 +235,8 @@ def run(config: str = "rush", n: int = 6, rows: int = 120, rollouts: int = 3, se
            "ragged_kernel_report": ragged_kernels, "lock_kernel_report": m_l.stats.get("kernels"),
            "games_by_opponent": opponents, "opp": dict(opp or {}), "lock_opp": lock_opp,
            "opponent_paths": _opponent_paths(),
+           # sharded ragged side: each shard process's own counters (the in-process ones above miss them)
+           "ragged_shard_opponent_paths": shard_paths,
            "seconds": {"ragged": round(t_ragged, 2), "lockstep": round(t_lock, 2)}}
     for s in range(n):
         for t, (k, r) in enumerate(seq[s]):

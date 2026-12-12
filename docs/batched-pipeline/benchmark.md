@@ -31,8 +31,14 @@ read-only diagnostic: the shard `stats` command now also reports that process's 
 | T3 ragged, champion:sample, 1 / 2 shards | same | **PASS**. 729 / 735 rows, 514 / 503 GAE rows, 33 / 34 games, 0 fallbacks |
 | P7 `eval_slots.py --kernels all=vec`, DEV seeds 1-20, both seats, rush + champion_polybots, 8 slots, FE=1 (exact evaluation modes, rule E1) | allfeat 1M | **80/80** `episodes.jsonl` rows identical, 8,167 learner observations, 0 fallbacks |
 | P7, same | coach s11 1.5M (`polyAI-coach/runs/modal/devin_coach_v1_modal_s11/.../model_checkpoint_1500000`) | **80/80** identical, 7,017 observations, 0 fallbacks |
-| committed `tools/tests/test_batched_combined.py` (opt-in) | L3 league / champion_shm x 1 / 2 shards (150 steps); T3 league / champion x 1 / 2 shards (ragged all-on vs the reference lockstep); T1 `ppo.py` (async) vs `ppo_batched.py` all-on, `--async-update`, N=4, bitwise (checkpoints, resume bundle, sidecar, scalars), with the snapshot-only league (the M5h setting) and with champion:sample, each x 1 / 2 shards | **12 passed** (98 s). Every vec run had every slot on the pipeline and 0 fallbacks |
+| committed `tools/tests/test_batched_combined.py` (opt-in) | L3 league / champion_shm x 1 / 2 shards (150 steps); T3 league / champion x 1 / 2 shards (ragged all-on vs the reference lockstep); T1 `ppo.py` (async) vs `ppo_batched.py` all-on, `--async-update`, N=4, bitwise (checkpoints, resume bundle, sidecar, scalars), with the snapshot-only league (the M5h setting, 20-turn games, 1,536 steps) and with champion:sample, each x 1 / 2 shards | **12 passed** (about 4 min with `test_train_equivalence_m5h.py`). Every vec run had every slot on the pipeline and 0 fallbacks. Every test now also asserts that the batched opponent paths it is about really ran, counted in each shard process: T1 league 1,365 stacked snapshot decisions (680 + 685 with 2 shards), T1 champion 395 pairsafe states (207 + 188), T3 2-shard counters from the ragged shard processes |
 | regression after the tool changes | `test_batched_vecenv_parity.py`, `test_batched_scheduler_invariance.py`, `test_batched_shards.py`, `test_batched_opponents_m5h.py` | 22 passed |
+
+**Fixed after review: the league T1 tests were vacuous.** The base T1 harness runs 4-turn games, which changes
+`phase1_environment_version` (horizon 4). The league then rejected the snapshot (allfeat 1M, horizon 20) as
+incompatible and never played it, so the league T1 tests here and M5h's `test_t1_league_snapshot_stacked*` compared
+runs without a single snapshot decision. They now run 20-turn games (1,536 steps to finish enough of them) and pass
+bitwise with the snapshot actually playing (1,365 stacked decisions). The T1 champion tests were not affected.
 
 What these gates cover that was not covered before: `stacked` / `pairsafe` with `--shards 2`, with the ragged scheduler,
 and with `POLYVISION_FAST_ENCODER_EXTRA=1`. They also cover all of that together with every vec kernel, so the M5h
@@ -58,7 +64,12 @@ Tool changes made for these gates:
 - `vecenv_parity.run(sharded_kw=...)`
 - `ragged_invariance.py --champion-batch / --snapshot-batch / --snapshot-pool / --lock-plain`
 - `bench_vecenv.py --snapshot-pool --seed`
-- `shards.py`: the `stats` command adds `opponent_paths`
+- `shards.py`: the `stats` command adds `opponent_paths`; so does the ragged shard worker's `stats` command
+  (`scheduler.py`), which `ragged_invariance.py` now reports as `ragged_shard_opponent_paths`
+- `vector_env.py`: at close, next to the kernel report, one read-only line per process,
+  `[BATCHED] opponent paths: champion_states=N stacked_snapshot_decisions=M`, which the T1 tests check
+- `test_train_equivalence_batched._equiv(ignore_tags=...)` passes `--ignore-tags` through (unused by the committed
+  tests)
 
 ## 2. Benchmark (`tools/batched/bench_combined.py`)
 
@@ -113,21 +124,40 @@ Notes:
 - Every run exited 0. Logs and the raw JSONL are in the session scratchpad (`combined/bench_logs`,
   `combined/bench.jsonl`), not in the repo.
 
-**Speed-up over today's ppo.py on this Mac (same recipe, same window):**
+**Speed-up over today's ppo.py on this Mac (same recipe, same window).** The first row is one fixed configuration,
+the recommended one (lockstep N=512, 1 shard, the README command). The "best" columns pick the best cell per regime,
+so they are a different configuration in each row and flatter the result.
 
-| regime | ppo.py async | best lockstep all-on | best ragged all-on |
-|---|---|---|---|
-| whole window, median of run medians | 350 | 574 (N=512, 1 shard): **1.64x** | 429 (N=512, 4 shards): 1.23x |
-| update at <= 3 epochs (close to the coach steady state) | 430 | 754 (N=512, 2 shards): **1.75x** | 690 (512/4): 1.60x |
-| update at 8 epochs (learner-bound) | 239 | 331-346: 1.4x | 313: 1.3x |
+| regime | ppo.py async | recommended: lockstep 512/1 | best lockstep cell | best ragged cell |
+|---|---|---|---|---|
+| whole window, median of run medians | 350 | 574: **1.64x** | 574 (512/1): 1.64x | 429 (512/4): 1.23x |
+| update at <= 3 epochs (close to the coach steady state) | 430 | 614: **1.43x** | 754 (512/2): 1.75x | 690 (512/4): 1.60x |
+| update at 8 epochs (learner-bound) | 239 | 304: **1.27x** | 346 (128/1): 1.45x | 313 (512/4): 1.31x |
 
-The plan's 1.3x acceptance gate (section 0) is met by lockstep all-on on this Mac in every regime. The margin is
-1.4-1.75x. These are diagnostic numbers from three repeats on one machine; no L4 measurement exists.
+- **The plan's 1.3x acceptance gate (section 0) is met by the recommended configuration in two of the three
+  regimes**: 1.64x over the whole window and 1.43x at <= 3 epochs. At 8 epochs it is 1.27x, just below the gate,
+  because every configuration is learner-bound there. Only a different cell per regime clears 1.3x everywhere.
+- The 1.75x figure is the best of six lockstep cells. That cell (512/2) is unstable: its whole-window run medians
+  are 468 / 640 / 291 (median 468, below 512/1's 574), the 291 being the disturbed window described above.
+- These are diagnostic numbers from three repeats on one machine; no L4 measurement exists.
+
+**Epoch counts confound the ragged vs lockstep comparison.** Under the same `target_kl`, ragged ran more epochs per
+update. Over the measured iterations the mean was about 6 epochs for ragged (5.8-6.1) against 4.3-4.8 for `ppo.py`
+and lockstep. Ragged never stopped after 1 epoch (its minimum was 2-3), while most of lockstep's "<= 3 epochs"
+iterations stopped after 1 epoch (12 of 18 for 512/2). So "ragged 0.6-0.8x lockstep" and "690 vs 754" are not
+like for like: ragged pays for more epochs. At the same epoch count the two are close. At exactly 4 epochs: ragged
+512/4 568 SPS (9 iterations), ragged 512/2 525 (9), lockstep 512/1 562 (2), lockstep 128/2 539 (6), `ppo.py` 378 (6).
+At exactly 3 epochs: ragged 512/4 676 (2), lockstep 512/1 648 (2). The buckets are small.
+
+A likely cause, not verified: `ppo.py` and lockstep run `--async-update`, so each update trains on a rollout that
+was collected by the policy from before the previous update. Its approx_kl starts higher and `target_kl` stops it
+sooner. `ppo_ragged.py` updates synchronously on fully on-policy data, so it runs more epochs before hitting the
+same KL. If that is the cause, an overlapped ragged update would also run fewer epochs.
 
 ### Is the learner now the bound? (Mac, MPS)
 
 - **At 8 epochs, yes, for every configuration.** An 8-epoch update takes about 12 s per 4096 samples on MPS, longer
-  than any batched rollout. Every config then lands at 300-350 SPS. The lockstep trainer waits for the learner: the
+  than any batched rollout. Every config then lands at 260-350 SPS (ragged 128/1 259 is the lowest). The lockstep trainer waits for the learner: the
   `wait` is 1-3 s per iteration.
 - **At the coach steady state (about 2.5 epochs), lockstep is still rollout-bound, and ragged's env side is ahead of the
   learner.**
@@ -141,47 +171,63 @@ The plan's 1.3x acceptance gate (section 0) is met by lockstep all-on on this Ma
     learner cap, but `ppo_ragged.py` runs the update synchronously, so its trainer SPS is rows / (rollout + update).
 - **The next lever on the Mac is an overlapped update for the ragged scheduler, not more env work** (the plan's stop
   rule, section 0.7). With ragged's env side at about 1.9k rows/s and a learner cap of about 1.0-1.1k SPS at 2.5 epochs,
-  ragged with an async update would be learner-bound at about **1.0k SPS**: about 2.4x today's `ppo.py` in the same
-  regime (430), against 1.75x for lockstep. Ideally the update would run in a separate process to avoid the GIL
+  ragged with an async update would be learner-bound at about **1.0k SPS**: about 2.3x today's `ppo.py` in the same
+  regime (430), against 1.43x for the recommended lockstep configuration. This rests on the Mac learner-cap estimate
+  above, not on a measured overlapped ragged run. Ideally the update would run in a separate process to avoid the GIL
   contention seen in lockstep. Neither exists yet.
 
 ### Projected L4 SPS
 
-Sources: the earlier measured **L4 learner cap of about 3.3k samples/s (fp32, 8 epochs)**, and the coach L4 runs'
-average of **2.5 epochs** under target_kl.
+Sources: the coach L4 runs' own logs (m0a-benchmark.md section 2: s11/s12/s15, read only), and this Mac's ragged
+all-on runs.
 
-- **Learner cap on the L4.**
-  - At 8 epochs: 3.3k SPS.
-  - At 2.5 epochs: 3.3k x 8 / 2.5 ≈ **10.5k SPS**. This is an upper bound, because the fixed per-update cost (GAE,
-    recompute, diagnostics) does not scale with the epochs. On the Mac that cost is 10-20% of a 2.5-epoch update.
-- **Env side on the L4.** On the Mac, ragged all-on gives about 490 rows/s per shard process (1.95k with 4 shards).
-  Env-only (below): 1.05 ms of CPU per learner row in one process, 1.94 ms per row with 4 shards.
-  - Per-core speed of the L4 host relative to this Mac comes from today's `ppo.py` at the same N=32. The L4 runs
-    logged a median of 233 SPS in steady state (s11/s12/s15), against 430 here at <= 3 epochs. That gives a factor
-    of about 0.54.
-  - With about 14 shard processes on the 16-vCPU host, the env side is about 14 x 490 x 0.54 ≈ **3.7k rows/s**.
-- **Projection: about 3.5-4k SPS on the L4** with ragged all-on (or lockstep with many shards), about 15x today's
-  233 SPS. This assumes an overlapped update for ragged; lockstep's barrier and its in-process update thread would
-  cost part of it.
-  - At the steady-state 2.5 epochs the L4 learner (cap about 10k) is **not** the bound. The env side is.
-  - If an update ran all 8 epochs (critic warm-up, cold starts), the learner would bind at about 3.3k.
-  - This is a projection, not a measurement. It rests on the 0.54 per-core factor, on shard scaling to 14 processes
-    (measured only up to 4 here), and on the BLAS selftests for `pairsafe` / `stacked` / threat passing on Linux.
-    They have not been run there. If they fail, those paths fall back to the slower exact code.
+- **Learner on the L4, measured in steady state: about 3.4-4.4k samples/s.** The coach L4 runs' `update_s` median is
+  1.21 s (s11, median 3 epochs) and 0.93 s (s12 and s15, median 2 epochs) per 4096-sample update, i.e. 4096 / 1.21 ≈
+  3.4k and 4096 / 0.93 ≈ 4.4k rows/s. That includes the fixed per-update cost (GAE, recompute, diagnostics) and the
+  contention of `--async-update` with the rollout, so it is the realistic figure. An earlier draft of this document
+  rescaled the 8-epoch cap of 3.3k linearly to about 10.5k at 2.5 epochs; the measured data does not support that,
+  because the fixed cost does not shrink with the epochs.
+  - If an update runs all 8 epochs (critic warm-up, cold starts), the learner is slower still (about 3.3k, the
+    earlier 8-epoch measurement, or lower).
+- **Env side on the L4, projected: about 2-2.5k rows/s.** On the Mac, ragged all-on gives about 490 rows/s per shard
+  process (1.95k with 4 shards, policy forwards included), and each shard uses about one core (1.94 ms of CPU per
+  row with 4 shards; see the env-only run below).
+  - Speed of one L4 vCPU relative to one Mac core comes from today's `ppo.py` at the same N=32, which loads every core
+    on both machines. The L4 runs logged a median of 233 SPS in steady state, against 430 here at <= 3 epochs: a
+    whole-machine ratio of 0.54. The L4 host has 16 vCPUs (about 8 physical cores) and this Mac 10 cores, so per
+    vCPU the ratio is about 0.54 x 10 / 16 ≈ **0.34**.
+  - With about 14 shard processes on the 16 vCPUs: 14 x 490 x 0.34 ≈ **2.3k rows/s**, if shards scale linearly. They
+    were already flattening on the Mac: ragged at N=512 went from 1,722 to 1,954 rows/s (+13%) from 2 to 4 shards.
+    So 2.3k is closer to an upper estimate than a midpoint.
+  - (An earlier draft multiplied 14 x 490 by the whole-machine ratio 0.54, labelled per core, and got 3.7k. That
+    double-counts the L4's vCPUs.)
+- **Projection: about 1.5-2.3k SPS on the L4 with ragged all-on, roughly 6-10x today's 233 SPS.**
+  - With today's synchronous ragged update, SPS ≈ 1 / (1/env + 1/learner) ≈ 1 / (1/2.3k + 1/3.9k) ≈ **1.45k**.
+  - With an overlapped update (not built), SPS ≈ min(env, learner) ≈ **2-2.3k**, minus the contention of the update
+    with the rollout. The env side is the likelier bound, but the learner (3.4-4.4k) is within 1.5-2x of it, so it is
+    close to co-binding; any env speed-up past about 3.5k would make the learner the bound.
+  - Lockstep with many shards would land below this: its barrier and its in-process update thread cost part of it.
+  - This is a projection, not a measurement. It rests on the 0.34 per-vCPU factor (from one whole-machine ratio), on
+    shard scaling to 14 processes (measured only up to 4 here, already sub-linear), and on the BLAS selftests for
+    `pairsafe` / `stacked` / threat passing on Linux. They have not been run there. If they fail, those paths fall
+    back to the slower exact code.
 
-### Env-only ceiling of the best configuration (`bench_vecenv.py --config league`, N=512, all-on, random legal learner actions, 15 steps after 3 warm-up)
+### Env-only snapshot (`bench_vecenv.py --config league`, N=512, all-on, random legal learner actions)
 
-| layout | env steps/s |
+**One run per layout, 15 vector steps after 3 warm-up steps, straight after reset**, so it covers the early game only.
+It is **not a ceiling**: in the real trainer, ragged reached higher env throughput than this in every layout, policy
+forwards included (986 vs 878 rows/s at 1 shard, 1,722 vs 1,306 at 2, 1,954 vs 1,865 at 4). One possible reason (not
+checked): right after reset every slot is in its first turns, which may cost more per learner row than the mix of
+game phases a long trainer window sees. It is kept for the per-row CPU breakdown below, not as a bound on the trainers.
+
+| layout | env steps/s (single 15-step run) |
 |---|---|
 | 1 process (`batched`) | 878 |
 | 2 shards | 1,306 |
 | 4 shards | 1,865 |
 
-At N=512 with 1 shard, the best lockstep trainer reached 614 rows/s at low epochs, 70% of its env-only ceiling. With 2
-shards it reached 754 against a ceiling of 1,306 (58%). The gap is the policy forward, the legal-tensor extraction and
-the concurrent update.
-
-Per learner row, in-process N=512 all-on (the best trainer configuration's env), in ms of CPU. There were 1.39
+Per learner row, in-process N=512 all-on (the best trainer configuration's env), in ms of CPU, from the same single
+early-game run. There were 1.39
 observations per learner row (league snapshot seats included), 1.0 translations, 51.6 slots per observe call, and 0
 fallbacks.
 
@@ -217,20 +263,33 @@ POLYVISION_FAST_ENCODER_EXTRA=1 python tools/batched/bench_vecenv.py --config le
 > `--snapshot-batch stacked --snapshot-pool`, `POLYVISION_FAST_ENCODER_EXTRA=1`) is bitwise equal to the old path
 > under lockstep (L3 league and champion_shm, T1 league-snapshot and champion, 1 and 2 shards) and ragged (T3 vs the
 > reference lockstep, league and champion, 1 and 2 shards), and P7 80/80 for allfeat 1M and s11 1.5M. New opt-in
-> test `tools/tests/test_batched_combined.py` (12 tests). Tools: `opponents_parity --shards`,
+> test `tools/tests/test_batched_combined.py` (12 tests). The league T1 tests (here and M5h's) now run 20-turn games;
+> with 4-turn games the snapshot was rejected as incompatible and never played. Tools: `opponents_parity --shards`,
 > `ragged_invariance` opponent flags and `--lock-plain`, `bench_vecenv --snapshot-pool`, new `bench_combined.py`.
-> Diagnostic Mac benchmark: lockstep all-on 1.64x (whole window) to 1.75x (<= 3 epochs) today's ppo.py.
+> Diagnostic Mac benchmark (3 repeats x 12 iterations): the recommended lockstep all-on configuration (N=512, 1
+> shard) trained at 1.64x today's ppo.py over the whole window, 1.43x at <= 3 epochs and 1.27x at 8 epochs.
 > No change to the environment, observation, action space, reward or network; no contract bump.
 
 ## Incomplete
 
 - **Ragged has no overlapped update.** It is the measured gap between ragged's env side (1.95k rows/s) and its trainer
   SPS (429), and the most valuable next change. It is not built (`ppo_ragged.py` refuses `--async-update`).
-- **No L4 / Linux run.** The L4 numbers are a projection, and the BLAS-dependent selftests are untested there.
+- **No L4 / Linux run.** The L4 numbers are a projection (about 1.5-2.3k SPS, with the measured L4 learner at
+  3.4-4.4k close to co-binding), and the BLAS-dependent selftests are untested there.
+- **Ragged vs lockstep is confounded by epochs.** Ragged ran about 6 epochs per update against about 4.5 for
+  lockstep under the same `target_kl` (probably on-policy vs one-update-stale data). An epoch-matched or
+  fixed-epoch run would settle the comparison.
 - **Short windows.** 14 iterations per run, all inside the warm-start epoch climb. A steady-state measurement (more than
   100 iterations, epochs settled around 2.5) would replace the "<= 3 epochs" stand-in.
 - **Shard scaling** is measured only up to 4 shards, on 4 performance and 6 efficiency cores.
 - **League game counts in T3 are small** (8-10 games per run at 8 slots); the L3 and T1 league runs carry most of the
   league evidence.
+- **T1 never has pairsafe and stacked active together.** A T1 with the snapshot league plus the scripted champion
+  (`POLYVISION_COMBAT_LEAGUE_SIMPLE_PROB=0.5`, `..._SCRIPTED=champion_polybots`), and one with the coach league as
+  is, both diverge from the first rollout **already on the plain path** (`ppo_batched.py` with legacy kernels and
+  exact opponents; first difference in iteration 0's losses and legal-width scalars). So this is a pre-existing
+  trainer-level gap in the league-with-scripted-opponents setting, not an all-on effect, and it was not
+  investigated further here. The L3 league runs (coach mix, both paths active, env level) are the evidence for the
+  two together.
 - Not gated together: `--champion-batch batched` and `--snapshot-batch grouped` (not exact by design), and
   `--ragged-update-rows` / `--ragged-minibatch fixed` with all-on (only the default update shapes ran).

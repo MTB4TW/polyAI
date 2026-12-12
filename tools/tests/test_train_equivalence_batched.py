@@ -32,7 +32,7 @@ ARGS = ["--total-timesteps", "384", "--num-envs", "4", "--num-steps", "32", "--n
 
 @unittest.skipUnless(RUN and INIT.exists(), "opt-in: POLYVISION_RUN_BATCHED_EQUIV=1 and the allfeat 1M checkpoint")
 class BatchedTrainEquivalenceTest(unittest.TestCase):
-    def _equiv(self, extra=(), batched_args="", env=None, kernels=None):
+    def _equiv(self, extra=(), batched_args="", env=None, kernels=None, ignore_tags=None):
         from tools.batched.record_traces import COACH_ENV
         e = dict(os.environ)
         # The coach polybots environment without the league (docs/batched-pipeline/m0a.md), with 4-turn games so
@@ -48,6 +48,8 @@ class BatchedTrainEquivalenceTest(unittest.TestCase):
             cmd.append(f"--batched-args={batched_args}")
         if kernels:
             cmd.append(f"--kernels={kernels}")
+        if ignore_tags:
+            cmd.append(f"--ignore-tags={ignore_tags}")
         cmd += ["--", *ARGS, *extra]
         p = subprocess.run(cmd, cwd=REPO, env=e, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stdout[-4000:] + p.stderr[-2000:])

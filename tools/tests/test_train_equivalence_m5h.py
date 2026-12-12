@@ -38,11 +38,17 @@ class M5hTrainEquivalenceTest(unittest.TestCase):
     _equiv = base.BatchedTrainEquivalenceTest._equiv
     _check_kernels_ran = base.BatchedTrainEquivalenceTest._check_kernels_ran
 
+    # 20-turn games: the snapshot (allfeat 1M) was trained at horizon 20, and the base test's 4-turn games change
+    # phase1_environment_version, so the league would reject the snapshot and never play it (these tests were
+    # vacuous before; docs/batched-pipeline/benchmark.md). Longer runs to finish MIN_GAMES 20-turn games.
+    LEAGUE_ARGS = ["--async-update", "--total-timesteps", "1536"]
+
     def test_t1_league_snapshot_stacked(self):
-        self._equiv(["--async-update"], batched_args=STACKED, env=league_env())
+        self._equiv(self.LEAGUE_ARGS, batched_args=STACKED, env=dict(league_env(), POLYVISION_MAX_TURNS="20"))
 
     def test_t1_league_snapshot_stacked_vec_kernels(self):
-        self._equiv(["--async-update"], batched_args=STACKED, env=league_env(), kernels="all=vec")
+        self._equiv(self.LEAGUE_ARGS, batched_args=STACKED, env=dict(league_env(), POLYVISION_MAX_TURNS="20"),
+                    kernels="all=vec")
 
     @unittest.skipUnless(os.environ.get("KEVINZ_CHAMPION_WEIGHTS"), "champion weights not set")
     def test_t1_champion_pairsafe_m5h(self):

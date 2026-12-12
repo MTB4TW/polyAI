@@ -606,7 +606,9 @@ def _ragged_shard_main(pipe, shard: int, G: int, offset: int, obs_name: str, pri
             elif cmd == "state":
                 pipe.send(("ok", core.state()))
             elif cmd == "stats":
-                pipe.send(("ok", {**dict(core.stats), "machine": dict(machine.stats)}))
+                from pol_env.Tribes.py.batched.shards import _opponent_path_stats   # read-only counters
+                pipe.send(("ok", {**dict(core.stats), "machine": dict(machine.stats),
+                                  "opponent_paths": _opponent_path_stats()}))
             elif cmd == "close":
                 del mine, mine_p
                 shm_o.close()

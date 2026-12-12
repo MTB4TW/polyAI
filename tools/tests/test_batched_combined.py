@@ -127,8 +127,15 @@ class CombinedRaggedT3Test(_EnvRestore):
         reps = r["ragged_kernel_report"] if shards > 1 else [r["ragged_kernel_report"]]
         self._no_fallbacks(reps, r)
         self.assertFalse(r["lock_kernel_report"] and r["lock_kernel_report"].get("vec"), r)
-        if shards == 1:
-            self.assertGreater(r["opponent_paths"].get("champion_slots", {}).get("states", 0), 0, r)
+        # the batched opponent paths really ran on the ragged side: in-process counters with 1 shard (the reference
+        # lockstep side uses exact / batch-1 modes, so it adds nothing to these two), the shard processes' with 2
+        paths = [r["opponent_paths"]] if shards == 1 else list(r["ragged_shard_opponent_paths"] or [])
+        self.assertEqual(len(paths), shards, r)
+        states = sum(int((p or {}).get("champion_slots", {}).get("states", 0)) for p in paths)
+        self.assertGreater(states, 0, f"pairsafe never ran: {paths}")
+        if config == "league":
+            dec = sum(int((p or {}).get("snapshot_pool", {}).get("decisions", 0)) for p in paths)
+            self.assertGreater(dec, 0, f"stacked snapshots never ran: {paths}")
         return r
 
     def test_league_one_shard(self):
@@ -150,24 +157,50 @@ class CombinedLockstepT1Test(_EnvRestore):
     """ppo.py (async) vs ppo_batched.py all-on, bitwise."""
 
     _equiv = _t1base.BatchedTrainEquivalenceTest._equiv
-    _check_kernels_ran = _t1base.BatchedTrainEquivalenceTest._check_kernels_ran
+    _want_paths = ()   # set per test: which batched opponent paths must have run in the candidate
+
+    def _check_kernels_ran(self, stdout, batched_args):
+        """The base check (every slot on the kernel pipeline, 0 fallbacks), plus: the batched opponent paths ran in
+        every candidate process ([BATCHED] opponent paths, one line per shard, printed at env close)."""
+        import re
+        _t1base.BatchedTrainEquivalenceTest._check_kernels_ran(self, stdout, batched_args)
+        log = Path(re.search(r"\[EQUIV\] candidate log: (.+)", stdout).group(1).strip()).read_text()
+        shards = int((re.search(r"--shards=(\d+)", batched_args or "") or [None, 1])[1])
+        lines = re.findall(r"\[BATCHED\] opponent paths: champion_states=(\d+) stacked_snapshot_decisions=(\d+)", log)
+        self.assertEqual(len(lines), shards, log[-3000:])
+        champ = sum(int(c) for c, _ in lines)
+        stacked = sum(int(d) for _, d in lines)
+        if "pairsafe" in self._want_paths:
+            self.assertGreater(champ, 0, f"pairsafe never ran: {lines}")
+        if "stacked" in self._want_paths:
+            self.assertGreater(stacked, 0, f"stacked snapshots never ran: {lines}")
+
+    # The league tests need 20-turn games: the snapshot (allfeat 1M) was trained at horizon 20, and the base test's
+    # 4-turn games change phase1_environment_version, so the league rejects the snapshot as incompatible and no
+    # snapshot game is ever played (the stacked path would then be vacuous). 20-turn games need a longer run to
+    # finish MIN_GAMES games.
+    LEAGUE_ARGS = ["--async-update", "--total-timesteps", "1536"]
 
     def _league(self):
         from tools.tests.test_train_equivalence_m5h import league_env
-        return dict(league_env(), **FE)
+        return dict(league_env(), POLYVISION_MAX_TURNS="20", **FE)
 
     def test_t1_league_snapshot_all_on(self):
-        self._equiv(["--async-update"], batched_args=ALL_ON_FLAGS, env=self._league(), kernels="all=vec")
+        self._want_paths = ("stacked",)
+        self._equiv(self.LEAGUE_ARGS, batched_args=ALL_ON_FLAGS, env=self._league(), kernels="all=vec")
 
     def test_t1_league_snapshot_all_on_two_shards(self):
-        self._equiv(["--async-update"], batched_args=f"--shards=2 {ALL_ON_FLAGS}", env=self._league(),
+        self._want_paths = ("stacked",)
+        self._equiv(self.LEAGUE_ARGS, batched_args=f"--shards=2 {ALL_ON_FLAGS}", env=self._league(),
                     kernels="all=vec")
 
     def test_t1_champion_all_on(self):
+        self._want_paths = ("pairsafe",)
         self._equiv(["--async-update"], batched_args=ALL_ON_FLAGS, kernels="all=vec",
                     env=dict(FE, POLYVISION_POLYBOTS_OPPONENT="champion_polybots:sample"))
 
     def test_t1_champion_all_on_two_shards(self):
+        self._want_paths = ("pairsafe",)
         self._equiv(["--async-update"], batched_args=f"--shards=2 {ALL_ON_FLAGS}", kernels="all=vec",
                     env=dict(FE, POLYVISION_POLYBOTS_OPPONENT="champion_polybots:sample"))
 
