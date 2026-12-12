@@ -16,6 +16,13 @@ another observation layout (fog memory, unit status), a malformed board, the wra
 profiling modes -- returns None and the caller runs the slow path, which also raises the slow path's own errors.
 
 The slow path stays as it was: POLYVISION_FAST_ENCODER=0 runs it alone.
+
+The coach-v1 interface (the extra polybots inputs, POLYVISION_POLYBOTS_EXTRA=1, and the extra action families,
+POLYVISION_COMBAT_EXTRA_ACTIONS) is opt-in on top of that: POLYVISION_FAST_ENCODER_EXTRA=1 (default off) lets this
+module encode such a wrapper too. It places the extra block that polybots_extra.attach put in the obs dict (planes,
+scalars and the 110 legal columns) exactly where the wrapper's `_dict_to_array` / `_append_polybots_extra_features`
+put it; the extra families take the wrapper's own canonicalizer and feature methods. Unset, such a wrapper takes the
+slow path as before. tools/tests/test_fast_encoder_coach.py checks parity on coach-v1 games.
 """
 
 from __future__ import annotations
@@ -37,6 +44,8 @@ from pol_env.Tribes.py.environment_contract import (
 )
 
 FAST_ENCODER_ENV_VAR = "POLYVISION_FAST_ENCODER"
+# Opt-in (default off): the fast path also for a wrapper with the extra polybots inputs / extra action families.
+FAST_ENCODER_EXTRA_ENV_VAR = "POLYVISION_FAST_ENCODER_EXTRA"
 
 _CITY_RE = re.compile(r"by city\s+(-?\d+)")
 _INT = int
@@ -56,14 +65,19 @@ def fast_encoder_enabled(environ=None) -> bool:
     return str(environ.get(FAST_ENCODER_ENV_VAR, "1")).strip().lower() not in ("0", "false", "off", "no")
 
 
+def fast_encoder_extra_enabled(environ=None) -> bool:
+    """POLYVISION_FAST_ENCODER_EXTRA=1: the fast path also encodes the coach-v1 interface (default off)."""
+    environ = os.environ if environ is None else environ
+    return str(environ.get(FAST_ENCODER_EXTRA_ENV_VAR, "0")).strip().lower() in ("1", "true", "on", "yes")
+
+
 def wrapper_supported(w) -> bool:
     """The wrapper settings the fast path reproduces (others: the slow path)."""
     if getattr(w, "_profile_sps_enabled", False) or getattr(w, "_feature_equiv_check_enabled", False):
         return False
-    # the extra polybots inputs (CHANGELOG 117: their planes, scalars and legal columns) and extra action families
-    # are not written here (the layout below has no extra block): an extras checkpoint takes the slow path it
-    # was trained on
-    if getattr(w, "POLYBOTS_EXTRA", False) or getattr(w, "EXTRA_ACTIONS", ()):
+    # the extra polybots inputs (CHANGELOG 117: their planes, scalars and legal columns) and extra action families:
+    # only with POLYVISION_FAST_ENCODER_EXTRA=1 (opt-in); otherwise an extras checkpoint takes the slow path
+    if (getattr(w, "POLYBOTS_EXTRA", False) or getattr(w, "EXTRA_ACTIONS", ())) and not fast_encoder_extra_enabled():
         return False
     if getattr(w, "_filter_equiv_check_enabled", False):
         return False
@@ -347,8 +361,9 @@ _LAYOUTS = {}
 
 
 def _layout(w, width, height):
+    # the arguments of the wrapper's own observation_layout call in _dict_to_array
     key = (width, height, getattr(w, "RULES_VERSION", None), getattr(w, "FOG_MEMORY", None),
-           getattr(w, "UNIT_STATUS", None))
+           getattr(w, "UNIT_STATUS", None), bool(getattr(w, "POLYBOTS_EXTRA", False)))
     lay = _LAYOUTS.get(key)
     if lay is None:
         lay = _LAYOUTS[key] = observation_layout(*key)
@@ -398,6 +413,21 @@ def _np_mean(values) -> float:
     for v in values:
         total += float(v)
     return total / n
+
+
+def _pbx_block(obs, key, n):
+    """TribesGymWrapper._polybots_extra_block(obs, key, n): the extra polybots values polybots_extra.attach put in the
+    obs dict (as float32, flat), None when the obs has none (the slow path's zeros: `out` is already zero), or
+    False where the slow path raises (a block of another size)."""
+    from pol_env.Tribes.py.polybots_extra import PBX_OBS_KEY
+
+    block = obs.get(PBX_OBS_KEY) if isinstance(obs, dict) else None
+    if block is None:
+        return None
+    arr = np.asarray(block[key], dtype=np.float32).reshape(-1)
+    if arr.shape[0] != int(n):
+        return False
+    return arr
 
 
 def _diplomacy_scalars(obs, controlled_tribe, effective_techs):
@@ -539,6 +569,14 @@ def obs_vector(w, obs, board: Optional[Board] = None) -> Optional[np.ndarray]:
                 continue
             return None  # unmapped territory: the slow path raises
 
+    # 6e. the extra polybots planes (POLYVISION_POLYBOTS_EXTRA=1), copied as the slow path copies them
+    if lay.polybots_extra_end > lay.polybots_extra_start:
+        planes = _pbx_block(obs, "planes", lay.polybots_extra_end - lay.polybots_extra_start)
+        if planes is False:
+            return None
+        if planes is not None:
+            out[lay.polybots_extra_start:lay.polybots_extra_end] = planes
+
     # 5. roads
     road = (road_raw > 0.5)
     road[fog] = False
@@ -613,9 +651,21 @@ def obs_vector(w, obs, board: Optional[Board] = None) -> Optional[np.ndarray]:
     scal.extend(encode_owned_city_slots(canonical, width=width, height=height))
     if lay.diplomacy_scalar_end > lay.diplomacy_scalar_start:
         scal.extend(_diplomacy_scalars(obs, controlled, effective_techs))
-    if lay.legacy_scalar_start + len(scal) != lay.expected_obs_dim:
+    if lay.fog_scalar_end > lay.fog_scalar_start:
         return None
-    out[lay.legacy_scalar_start:] = scal
+    scal_end = lay.polybots_extra_scalar_start  # == expected_obs_dim without the extra inputs
+    if lay.legacy_scalar_start + len(scal) != scal_end:
+        return None
+    out[lay.legacy_scalar_start:scal_end] = scal
+    # 13. the extra polybots scalars
+    if lay.polybots_extra_scalar_end > lay.polybots_extra_scalar_start:
+        pbx = _pbx_block(obs, "scalars", lay.polybots_extra_scalar_end - lay.polybots_extra_scalar_start)
+        if pbx is False:
+            return None
+        if pbx is not None:
+            out[lay.polybots_extra_scalar_start:lay.polybots_extra_scalar_end] = pbx
+    if lay.polybots_extra_scalar_end != lay.expected_obs_dim:
+        return None
     return out
 
 
@@ -755,6 +805,35 @@ def legal_features(w, ids, valid, id_to_raw, legal, obs, board: Optional[Board] 
             flat[rb.idx] = np.asarray(rb.vals, dtype=np.float64)  # float64 -> float32: one rounding per value
     if getattr(w, "UNIT_STATUS", False):
         features = w._append_attack_outcome_features(features, ids, valid, id_to_raw, legal)
+    if getattr(w, "POLYBOTS_EXTRA", False):
+        features = _append_pbx_legal(w, features, ids_a, valid_a, id_to_raw, legal, obs)
+    return features
+
+
+def _append_pbx_legal(w, features, ids_a, valid_a, id_to_raw, legal, obs):
+    """w._append_polybots_extra_features(features, ids, valid, id_to_raw, legal, obs): each valid slot's extra
+    polybots legal columns (the last ones) are the row polybots_extra.attach gave its raw action; None where the slow
+    path raises (rows of another shape)."""
+    from pol_env.Tribes.py.environment_contract import UNIT_STATUS_ACTION_FEATURES
+    from pol_env.Tribes.py.polybots_extra import PBX_OBS_KEY
+
+    n_extra = len(w.LEGAL_ACTION_FEATURE_NAMES) - len(type(w).LEGAL_ACTION_FEATURE_NAMES) \
+        - (len(UNIT_STATUS_ACTION_FEATURES) if getattr(w, "UNIT_STATUS", False) else 0)
+    base = int(features.shape[1]) - n_extra
+    block = obs.get(PBX_OBS_KEY) if isinstance(obs, dict) else None
+    rows = None if block is None else np.asarray(block["legal"], dtype=np.float32)
+    if rows is None or n_extra <= 0:
+        return features
+    if rows.ndim != 2 or rows.shape[1] != n_extra or rows.shape[0] != len(legal):
+        return None  # the slow path raises ObservationContractError
+    slots, raws = [], []
+    for slot in np.flatnonzero(valid_a[: features.shape[0]]).tolist():
+        raw = id_to_raw.get(int(ids_a[slot]))
+        if raw is not None and 0 <= int(raw) < rows.shape[0]:
+            slots.append(slot)
+            raws.append(int(raw))
+    if slots:
+        features[slots, base:] = rows[raws]
     return features
 
 

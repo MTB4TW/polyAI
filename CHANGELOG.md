@@ -2,6 +2,32 @@
 
 All notable changes to this project are documented in this file.
 
+## [Batched-M5a-Fast_Encoder_Coach_Interface] - (2026-12-12)
+
+- **Opt-in fast encoder for the coach-v1 interface** (`POLYVISION_FAST_ENCODER_EXTRA=1`, default off).
+  `pol_env/Tribes/py/polybots_fast_encoder.py` used to refuse any wrapper with the extra polybots inputs
+  (`POLYVISION_POLYBOTS_EXTRA`) or extra action families (`POLYVISION_COMBAT_EXTRA_ACTIONS`), so coach-v1 always
+  took the slow wrapper encoder. With the new setting it encodes them too:
+  - it copies the extra planes (obs 7139-22022) and scalars (22183-22423) that `polybots_extra.attach` put in the
+    obs dict, as `_dict_to_array` does;
+  - it copies the 110 extra legal columns, after the 47 base and 4 attack-outcome columns, as
+    `_append_polybots_extra_features` does;
+  - the extra families go through the wrapper's own canonicalizer and feature methods.
+  A malformed extra block is handed to the slow path, which raises its own error.
+- Its observation layout now passes the wrapper's `POLYBOTS_EXTRA` to `observation_layout` explicitly, as
+  `_dict_to_array` does. Before, it was read from the environment.
+- Behaviour is bitwise unchanged. With the setting unset, every wrapper takes exactly the path it took before.
+  With it set, `tools/tests/test_fast_encoder_coach.py` found no difference from the slow path:
+  - Scripted games (random, rush, champion; both seats; data seeds 30800-30899): about 14k decisions. Obs,
+    legal ids, valid mask, features[512,161] and held-back captures were compared, plus about 29k `array()` calls
+    on the own and merged views.
+  - `PolybotsCombatEnv` stepped in lockstep with the setting on and off (random, rush, champion and an allfeat-1M
+    league snapshot; seeds 30900-30989): about 6.8k fast-path encodes. Every obs, reward, termination flag and info array,
+    privileged obs included, was compared.
+  - The fast path never fell back.
+- No contract change: what each checkpoint sees is unchanged. Diagnostic timing is in
+  `docs/batched-pipeline/m5a-encoder.md`.
+
 ## [Phase2-Coach_Level_Up_Reward-122] - (2026-12-04)
 
 - **New opt-in reward `level_up`** (`POLYVISION_COMBAT_REWARD_LEVEL_UP`, default 0 = off): at our END_TURN, the weight

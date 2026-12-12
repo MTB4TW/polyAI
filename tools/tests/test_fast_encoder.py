@@ -52,6 +52,30 @@ class PieceTest(unittest.TestCase):
         for legal in ([], None, [object()], [{"type": "END_TURN"}, "x"]):
             self.assertFalse(fe.wrapper_supported(SimpleNamespace(_current_legal_actions=legal)), legal)
 
+    def test_extras_interface_is_opt_in(self):
+        """A coach-v1 wrapper (extra polybots inputs / extra action families) takes the fast path only with
+        POLYVISION_FAST_ENCODER_EXTRA=1 (parity: tools/tests/test_fast_encoder_coach.py); a plain wrapper is
+        unaffected by that setting."""
+        from types import SimpleNamespace
+
+        legal = [{"type": "END_TURN"}]
+        plain = SimpleNamespace(_current_legal_actions=legal)
+        coach = SimpleNamespace(_current_legal_actions=legal, POLYBOTS_EXTRA=True, EXTRA_ACTIONS=("BUILD_ROAD",))
+        for value, on in ((None, False), ("0", False), ("off", False), ("1", True), ("true", True)):
+            env = {} if value is None else {fe.FAST_ENCODER_EXTRA_ENV_VAR: value}
+            self.assertEqual(fe.fast_encoder_extra_enabled(env), on, value)
+        saved = os.environ.pop(fe.FAST_ENCODER_EXTRA_ENV_VAR, None)
+        try:
+            self.assertFalse(fe.wrapper_supported(coach))
+            self.assertTrue(fe.wrapper_supported(plain))
+            os.environ[fe.FAST_ENCODER_EXTRA_ENV_VAR] = "1"
+            self.assertTrue(fe.wrapper_supported(coach))
+            self.assertTrue(fe.wrapper_supported(plain))
+        finally:
+            os.environ.pop(fe.FAST_ENCODER_EXTRA_ENV_VAR, None)
+            if saved is not None:
+                os.environ[fe.FAST_ENCODER_EXTRA_ENV_VAR] = saved
+
     def test_short_mean_is_numpy_mean(self):
         rng = random.Random(0)
         for _ in range(20000):
