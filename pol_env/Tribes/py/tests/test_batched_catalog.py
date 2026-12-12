@@ -274,17 +274,20 @@ class CatalogTracesTest(unittest.TestCase):
         n = len(self.big.status)
         sel = np.arange(n)
         base = self.C.legal_from_moves(self.big, sel, self.tb)
-        # a village rule on: refused exactly where the viewer owns fewer than 2 (translated) cities, the rest equal
+        # a village rule on: refused exactly where the viewer owns fewer than 2 (translated) cities
         spec = dataclasses.replace(self.spec, rules_off=tuple(r for r in self.spec.rules_off
                                                               if r != "village_forced_moves"))
         self.assertFalse(spec.supported())
         tb = self.C.CatalogTables.build(spec, self.names)
         out = self.C.legal_from_moves(self.big, sel, tb)
-        few = np.array([sum(1 for c in ab.translate(self.C.turn_from_tick(self.big, j, self.names)).obs["city"].values()
-                            if c["tribeID"] == 0) < 2 for j in sel])
-        self.assertGreater(int(few.sum()), 0)
-        self.assertGreater(int((~few).sum()), 0)
-        np.testing.assert_array_equal(out.ok, base.ok & ~few)
+        # ... and a village tile (translated terrain OUR_VILLAGE) is visible
+        trs = [ab.translate(self.C.turn_from_tick(self.big, j, self.names)) for j in sel]
+        few = np.array([sum(1 for c in tr.obs["city"].values() if c["tribeID"] == 0) < 2 for tr in trs])
+        vis = np.array([bool((np.asarray(tr.obs["board"]["terrain"]) == ab.OUR_VILLAGE).any()) for tr in trs])
+        gated = few & vis
+        self.assertGreater(int(gated.sum()), 0)
+        self.assertGreater(int((~gated).sum()), 0)
+        np.testing.assert_array_equal(out.ok, base.ok & ~gated)
         for j in np.flatnonzero(out.ok):
             for a, b in zip(_slot(out, j), _slot(base, j)):
                 np.testing.assert_array_equal(a, b)

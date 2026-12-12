@@ -481,11 +481,16 @@ def legal_from_moves(ta, sel, tables: Optional[CatalogTables] = None, turns_ende
     if tb.village_gate:
         # the village rules act when the viewer owns fewer than 2 (translated) cities: ab.city_grid_mask & explored
         # & owned by the viewer, the same test as above (hiding beyond 9 cities never changes "fewer than 2")
+        # ... and only when a visible uncaptured village exists: the wrapper's forced captures, forced moves and
+        # progress moves all need a position in `_get_visible_uncaptured_village_positions` (translated terrain
+        # OUR_VILLAGE = ab's explored & city improvement & not city_grid_mask, minus tiles with a city), so a slot
+        # without any explored village tile gets the rules-off list and an empty queue. Superset: every village tile.
         rul = tiles[sel, P["ruling_city"]]
         exp = tiles[sel, P["explored"]]
-        city = (exp == 1) & (imp_s == 1) & (own_s > 0) & ((rul < 0) | (rul == np.arange(NT))) & \
-            (own_s == viewer[:, None])
-        ok &= city.sum(axis=1) >= 2
+        grid_city = (imp_s == 1) & (own_s > 0) & ((rul < 0) | (rul == np.arange(NT)))
+        city = (exp == 1) & grid_city & (own_s == viewer[:, None])
+        village = ((exp == 1) & (imp_s == 1) & ~grid_city).any(axis=1)
+        ok &= (city.sum(axis=1) >= 2) | ~village
     if tb.backtrack_gate:
         if turns_ended is None:
             ok[:] = False
