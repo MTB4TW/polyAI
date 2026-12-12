@@ -2,6 +2,44 @@
 
 All notable changes to this project are documented in this file.
 
+## [Batched-M0a-PPO_Update_Extraction-123] - (2026-12-12)
+
+### Scope (training loop refactor plus two opt-in flags; defaults bitwise unchanged; no environment, observation, action, reward, network or checkpoint change, so no contract version changes)
+
+Milestone M0a of the batched training pipeline (`docs/batched-pipeline/m0a.md`).
+
+### Changes
+- `py_rl/cleanrl/cleanrl/ppo_update.py` (new): the PPO update, moved out of `ppo.py`'s `main()` unchanged
+  (`run_ppo_update(UpdateState, UpdateBatch, args)`), with `legal_batch` (the old `_legal_batch`) and the
+  `legal_widths_per_row` / `round_legal_width` helpers (still importable from `ppo.py`). `ppo.py` calls it from a thin
+  `_run_ppo_update` wrapper (main thread or the `--async-update` learner thread, as before).
+- `--old-logprob-recompute-mode legacy|grouped` (default `legacy`, the old check). `grouped` recomputes the stored
+  log-probabilities in the rollout's own shapes: each forward group (one rollout step, or one `--overlap-rollout`
+  half) with exactly its rows and the legal width the rollout used, under `precision.no_tf32()` (the rollout forwards
+  run with TF32 off too in this mode). It fails when the p99.9 of |diff| exceeds `--old-logprob-recompute-tol` or the
+  maximum exceeds 10 x tol, and logs `losses/old_logprob_recompute_{max,p999}`. `--recompute-sample-every k` checks
+  every k-th group only. The PPO ratio still uses the stored log-probabilities, and an invalid slot or a slot whose id
+  is not the action stays a hard error.
+- `--env-backend async` (default and only backend) through the new `vector_env_factory.py`: the `async` branch is the
+  old `make_training_vector_env` code (AsyncVectorEnv, or OverlappedVectorEnv with `--overlap-rollout`). Later
+  backends call `register_backend` without editing `ppo.py`.
+- `precision.py` (new): `no_tf32()`.
+- `tools/batched/train_equivalence.py` (new): runs `ppo.py` at a git commit and the working tree with identical
+  arguments and compares every checkpoint (policy, privileged critic with PopArt buffers, Adam moments and steps, RNG
+  states, return normaliser, sidecar) and every logged scalar except wall-clock timings.
+- `tools/batched/bench_update.py` (new): update samples/s for the coach network, and epochs completed under
+  `target_kl` read from real runs' logs. Mac numbers: `docs/batched-pipeline/m0a-benchmark.md` (diagnostic).
+
+### Evidence
+- T0-extract (pre-extraction commit `c200dd6c` vs this change, real polybots env, CPU, 1 thread, N=4, T=32,
+  3 iterations, init from allfeat 1M, privileged critic, gamma per turn): **bitwise identical** (every tensor and
+  scalar) with `--trim-legal-padding`, with `--trim-legal-padding --async-update`, with full width, and with
+  `--overlap-rollout`. A changed `--ent-coef` is detected (negative control).
+- `--old-logprob-recompute-mode grouped` in the same runs: recompute difference exactly 0.0 on the CPU (legacy: 1.5e-5
+  to 3.4e-5, above the 1e-5 default tolerance), and weights, optimizer state and every other scalar identical to the
+  legacy run.
+- `tools/tests/test_ppo_update_extraction.py` (fast tests always; T0 opt-in with `POLYVISION_RUN_BATCHED_EQUIV=1`).
+
 ## [Phase2-Coach_Level_Up_Reward-122] - (2026-12-04)
 
 - **New opt-in reward `level_up`** (`POLYVISION_COMBAT_REWARD_LEVEL_UP`, default 0 = off): at our END_TURN, the weight
