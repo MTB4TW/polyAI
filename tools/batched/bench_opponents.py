@@ -16,7 +16,8 @@
               per mode configuration
     trainer   trainer SPS (tools/batched/bench_wiring.py's ppo.py runs: coach mix from allfeat 1M, --mps
               --async-update) per opponent configuration; a configuration is MODES[@m2] with MODES = champion/
-              snapshot, @m2 = the M2 opponent code (POLYVISION_BATCHED_CHAMPION_STACKED=0 GEMM=0), @nopool = without
+              snapshot, @m2 = the M2 opponent code (POLYVISION_BATCHED_CHAMPION_STACKED=0 GEMM=0
+              SHARE_NAMES=0), @nopool = without
               --snapshot-pool (the default ppo_batched configuration)
 
 Diagnostic only (shared machine: expect 10-30% noise between runs).
@@ -439,7 +440,8 @@ def trainer(slots, shards, kernels, configs, iterations, batch, seed, log_dir, p
             extra = ["--champion-batch", c, "--snapshot-batch", sm] + (["--snapshot-pool"] if use_pool else [])
             saved = dict(os.environ)
             if m2:
-                os.environ.update(POLYVISION_BATCHED_CHAMPION_STACKED="0", POLYVISION_BATCHED_CHAMPION_GEMM="0")
+                os.environ.update(POLYVISION_BATCHED_CHAMPION_STACKED="0", POLYVISION_BATCHED_CHAMPION_GEMM="0",
+                                  POLYVISION_BATCHED_CHAMPION_SHARE_NAMES="0")
             try:
                 r = BW.run(n, shards, kernels, iterations, batch, seed, Path(log_dir) / spec.replace("/", "-"),
                            extra=extra)
@@ -466,6 +468,7 @@ def _live_spec(spec: str, pool: bool):
     tags = spec.split("@")[1:]
     champion_slots.STACKED[0] = "m2" not in tags
     champion_fast.GEMM[0] = "m2" not in tags
+    champion_slots.SHARE_NAMES[0] = "m2" not in tags
     return _modes(spec), pool and "nopool" not in tags
 
 
