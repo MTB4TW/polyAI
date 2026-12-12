@@ -27,7 +27,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 
-def make(kind: str, n: int, league_seed: int, shards: int, modes: dict):
+def make(kind: str, n: int, league_seed: int, shards: int, modes: dict, pool: bool = False):
     import gymnasium as gym
     from tools.batched import vecenv_parity as V
     if kind == "legacy_sync":
@@ -38,18 +38,20 @@ def make(kind: str, n: int, league_seed: int, shards: int, modes: dict):
     if kind == "batched":
         from pol_env.Tribes.py.batched.rng import LegacyRng
         from pol_env.Tribes.py.batched.vector_env import make_vec_env
-        return make_vec_env(n, modes=modes, league_rngs=[LegacyRng(league_seed, i + 1).league_rng(i) for i in range(n)])
+        return make_vec_env(n, modes=modes, snapshot_pool=pool,
+                            league_rngs=[LegacyRng(league_seed, i + 1).league_rng(i) for i in range(n)])
     if kind == "sharded":
         from pol_env.Tribes.py.batched.shards import ShardedVecEnv
-        return ShardedVecEnv(n, shards=shards, modes=modes, league_seed=league_seed)
+        return ShardedVecEnv(n, shards=shards, modes=modes, league_seed=league_seed, snapshot_pool=pool)
     raise ValueError(kind)
 
 
-def bench(kind: str, config: str, n: int, steps: int, warmup: int, shards: int, modes: dict, seed: int = 30500):
+def bench(kind: str, config: str, n: int, steps: int, warmup: int, shards: int, modes: dict, seed: int = 30500,
+          pool: bool = False):
     from tools.batched import vecenv_parity as V
     V.setup(config)
     t0 = time.perf_counter()
-    env = make(kind, n, seed + 1, shards, modes)
+    env = make(kind, n, seed + 1, shards, modes, pool)
     startup = time.perf_counter() - t0
     rng = np.random.default_rng([seed, 7])
     try:
@@ -146,6 +148,8 @@ def main(argv=None):
     p.add_argument("--snapshot-batch", default="batch1")
     p.add_argument("--kinds", nargs="+", default=["legacy_sync", "batched", "sharded"])
     p.add_argument("--kernels", default=None, help="kernel flag for batched/sharded (POLYVISION_BATCHED_KERNELS)")
+    p.add_argument("--snapshot-pool", action="store_true", help="batched/sharded: one model per league snapshot")
+    p.add_argument("--seed", type=int, default=30500)
     a = p.parse_args(argv)
     if a.kernels is not None:
         os.environ["POLYVISION_BATCHED_KERNELS"] = a.kernels
@@ -153,7 +157,9 @@ def main(argv=None):
     modes = {"champion": a.champion_batch, "snapshot": a.snapshot_batch}
     for k in a.kinds:
         n = min(a.num_envs, a.async_max) if k == "legacy_async" else a.num_envs
-        print(json.dumps(bench(k, a.config, n, a.steps, a.warmup, a.shards, modes)), flush=True)
+        r = bench(k, a.config, n, a.steps, a.warmup, a.shards, modes, seed=a.seed, pool=a.snapshot_pool)
+        r["snapshot_pool"] = bool(a.snapshot_pool) if k in ("batched", "sharded") else None
+        print(json.dumps(r), flush=True)
         os.environ.clear()
         os.environ.update(saved)
 

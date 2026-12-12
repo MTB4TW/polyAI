@@ -30,6 +30,23 @@ import gymnasium as gym
 from gymnasium.vector.utils import batch_space
 
 
+def _opponent_path_stats() -> dict:
+    """This process's batched-opponent counters (champion_slots, champion_fast, snapshot_pool, snapshot_exact), for
+    the parity tools: how many decisions went through each batched path. Only modules already imported are read."""
+    import sys as _sys
+    out = {}
+    for short, mod, attrs in (("champion_slots", "champion_slots", ("STATS",)),
+                              ("champion_fast", "champion_fast", ("STATS",)),
+                              ("snapshot_pool", "snapshot_pool", ("STACKED_STATS",)),
+                              ("snapshot_exact", "snapshot_exact", ("STATS",))):
+        m = _sys.modules.get("pol_env.Tribes.py.batched.opponents." + mod)
+        for a in attrs:
+            d = getattr(m, a, None) if m is not None else None
+            if isinstance(d, dict):
+                out[short] = {k: v for k, v in d.items() if isinstance(v, (int, float, bool, str))}
+    return out
+
+
 def _shard_main(pipe, shard: int, G: int, offset: int, shm_name: str, n_total: int, obs_dim: int, kwargs: dict):
     try:
         from pol_env.Tribes.py.batched.vector_env import make_vec_env
@@ -61,7 +78,9 @@ def _shard_main(pipe, shard: int, G: int, offset: int, shm_name: str, n_total: i
                 name, args, kw = data
                 pipe.send(("ok", env.call(name, *args, **kw)))
             elif cmd == "stats":
-                pipe.send(("ok", dict(env.machine.stats)))
+                st = dict(env.machine.stats)
+                st["opponent_paths"] = _opponent_path_stats()
+                pipe.send(("ok", st))
             elif cmd == "close":
                 env.close()
                 del mine, obs_all

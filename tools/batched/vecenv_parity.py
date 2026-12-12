@@ -240,8 +240,9 @@ def choose_actions(infos: dict, n: int, rng: np.random.Generator) -> np.ndarray:
 
 
 def run(config: str, n: int = 8, steps: int = 200, seed: int = 30400, league_seed: int = 30401,
-        verbose: bool = True, shards: int = 1, policies: Sequence = ()) -> dict:
-    """shards > 1: the batched side is shards.ShardedVecEnv (S shard processes, obs through shared memory).
+        verbose: bool = True, shards: int = 1, policies: Sequence = (), sharded_kw: Optional[dict] = None) -> dict:
+    """shards > 1: the batched side is shards.ShardedVecEnv (S shard processes, obs through shared memory);
+    sharded_kw: extra ShardedVecEnv arguments (modes, snapshot_pool; tools/batched/opponents_parity.py).
     policies: checkpoint paths for L6 (PolicyProbe): at every reset and step, each policy's logits and values on
     the legacy side's batched inputs must equal those on the batched side's, bitwise."""
     setup(config)
@@ -251,7 +252,7 @@ def run(config: str, n: int = 8, steps: int = 200, seed: int = 30400, league_see
     t0 = time.perf_counter()
     if shards > 1:
         from pol_env.Tribes.py.batched.shards import ShardedVecEnv
-        batched = ShardedVecEnv(n, shards=shards, league_seed=league_seed)
+        batched = ShardedVecEnv(n, shards=shards, league_seed=league_seed, **dict(sharded_kw or {}))
     else:
         batched = make_batched(n, league_seed)
     t_bat = time.perf_counter() - t0

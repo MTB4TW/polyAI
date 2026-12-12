@@ -25,7 +25,9 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 
-def run(config: str, n: int, steps: int, modes: dict, pool: bool, seed: int = 30400) -> dict:
+def run(config: str, n: int, steps: int, modes: dict, pool: bool, seed: int = 30400, shards: int = 1) -> dict:
+    """shards > 1: the batched side is ShardedVecEnv with the same modes and pool (opponent counters are read from
+    each shard process)."""
     from tools.batched import vecenv_parity as V
 
     orig = V.make_batched
@@ -47,11 +49,16 @@ def run(config: str, n: int, steps: int, modes: dict, pool: bool, seed: int = 30
             for k in d:
                 d[k] = 0
         CF.STATS["gemm_states"] = 0
-        out = V.run(config, n, steps, seed=seed, league_seed=seed + 1, verbose=False)
-        out["opponent_paths"] = {"champion_slots": dict(CSL.STATS), "champion_gemm_states": CF.STATS["gemm_states"],
-                                 "champion_gemm_selftest": CF.STATS["gemm_selftest"],
-                                 "snapshot_stacked": dict(SP.STACKED_STATS),
-                                 "snapshot_exact": dict(SE.STATS)}
+        out = V.run(config, n, steps, seed=seed, league_seed=seed + 1, verbose=False, shards=int(shards),
+                    sharded_kw={"modes": dict(modes), "snapshot_pool": pool})
+        if int(shards) > 1:
+            out["opponent_paths"] = [st.get("opponent_paths") for st in out.get("batched_stats", [])]
+        else:
+            out["opponent_paths"] = {"champion_slots": dict(CSL.STATS),
+                                     "champion_gemm_states": CF.STATS["gemm_states"],
+                                     "champion_gemm_selftest": CF.STATS["gemm_selftest"],
+                                     "snapshot_stacked": dict(SP.STACKED_STATS),
+                                     "snapshot_exact": dict(SE.STATS)}
         out["modes"], out["snapshot_pool"] = modes, pool
         out["kernels"] = os.environ.get("POLYVISION_BATCHED_KERNELS", "all=legacy")
         return out
@@ -69,6 +76,7 @@ def main(argv=None):
     p.add_argument("--snapshot-batch", default="stacked")
     p.add_argument("--snapshot-pool", action="store_true")
     p.add_argument("--kernels", default=None)
+    p.add_argument("--shards", type=int, default=1, help="batched side in S shard processes (ShardedVecEnv)")
     a = p.parse_args(argv)
     if a.kernels is not None:
         os.environ["POLYVISION_BATCHED_KERNELS"] = a.kernels
@@ -76,8 +84,11 @@ def main(argv=None):
     bad = 0
     for c in a.config:
         r = run(c, a.num_envs, a.steps, {"champion": a.champion_batch, "snapshot": a.snapshot_batch},
-                a.snapshot_pool, a.seed)
-        r.pop("batched_stats", None)
+                a.snapshot_pool, a.seed, shards=a.shards)
+        kr = [st.get("kernels") for st in r.pop("batched_stats", None) or []]
+        r["kernel_reports"] = [{"vec": k.get("vec"), "fallbacks": sum(v["fallback"] for v in k["fallback"].values()),
+                                "component_slots": sum(v["slots"] for v in k["fallback"].values())}
+                               if isinstance(k, dict) and "fallback" in k else None for k in kr]
         print(json.dumps(r, default=str), flush=True)
         bad += r["mismatch"] is not None or r.get("rng_leak") is not None
         os.environ.clear()

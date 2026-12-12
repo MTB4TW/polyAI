@@ -71,7 +71,9 @@ def load_agent(path, obs_space, act_space):
     return agent, meta
 
 
-def build(config: str, n: int, league_seed: int, kernels=None):
+def build(config: str, n: int, league_seed: int, kernels=None, opp: dict | None = None):
+    """opp: the ppo_batched opponent options {"champion_batch", "snapshot_batch", "snapshot_pool"} (default: the
+    exact modes, no pool)."""
     from pol_env.Tribes.py.batched import slot_machine as SM
     from pol_env.Tribes.py.batched.rng import LegacyRng
     from pol_env.Tribes.py.batched.vector_env import isolated_global_rngs
@@ -80,9 +82,34 @@ def build(config: str, n: int, league_seed: int, kernels=None):
     if config == "league":
         lr = LegacyRng(league_seed, n)
         leagues = [("auto", lr.league_rng(i)) for i in range(n)]
+    opp = dict(opp or {})
+    modes = {"champion": opp.get("champion_batch", "exact"), "snapshot": opp.get("snapshot_batch", "batch1")}
+    deciders = None
+    if modes["champion"] != "exact" or modes["snapshot"] != "batch1":
+        from pol_env.Tribes.py.batched.opponents import deciders as make_deciders
+        deciders = make_deciders(modes)
     with isolated_global_rngs():
-        machine, _ = SM.build_shard(n, leagues=leagues, privileged_obs=True, kernels=kernels)
+        machine, _ = SM.build_shard(n, leagues=leagues, privileged_obs=True, kernels=kernels, modes=modes,
+                                    deciders=deciders, snapshot_pool=bool(opp.get("snapshot_pool")))
     return machine
+
+
+def _opponent_paths(reset: bool = False) -> dict:
+    """In-process counters of the batched opponent paths (both sides of an in-process run add up here; shard
+    processes of a sharded ragged side are not included). reset: zero them first."""
+    import sys as _sys
+    out = {}
+    for mod, attr in (("champion_slots", "STATS"), ("snapshot_pool", "STACKED_STATS"), ("snapshot_exact", "STATS"),
+                      ("champion_fast", "STATS")):
+        m = _sys.modules.get("pol_env.Tribes.py.batched.opponents." + mod)
+        d = getattr(m, attr, None) if m is not None else None
+        if isinstance(d, dict):
+            if reset:
+                for k, v in d.items():
+                    if isinstance(v, int) and not isinstance(v, bool):
+                        d[k] = 0
+            out[mod] = {k: v for k, v in d.items() if isinstance(v, (int, float, bool))}
+    return out
 
 
 def per_slot(store):
@@ -113,10 +140,13 @@ def compare_rows(a, ia, b, ib, where):
 
 def run(config: str = "rush", n: int = 6, rows: int = 120, rollouts: int = 3, seed: int = 30500,
         run_seed: int = 30501, league_seed: int = 30502, per_row: bool = True, verbose: bool = True,
-        policy_path=None, kernels=None, shards: int = 1, lock_kernels=None, observe_min: float = 0.0) -> dict:
+        policy_path=None, kernels=None, shards: int = 1, lock_kernels=None, observe_min: float = 0.0,
+        opp: dict | None = None, lock_opp: dict | None = None) -> dict:
     """kernels: the ragged side's --kernels flag (default: POLYVISION_BATCHED_KERNELS, else all=legacy);
     lock_kernels: the lockstep side's (default: the same). shards > 1: the ragged side runs
-    ShardedRaggedScheduler over that many shard processes."""
+    ShardedRaggedScheduler over that many shard processes. opp / lock_opp: the ragged / lockstep side's opponent
+    options (champion_batch, snapshot_batch, snapshot_pool; default exact modes, no pool; lock_opp defaults to
+    opp)."""
     import torch
 
     setup(config)
@@ -130,17 +160,18 @@ def run(config: str = "rush", n: int = 6, rows: int = 120, rollouts: int = 3, se
     from pol_env.Tribes.py.batched.wiring import flag_from_env
 
     torch.set_num_threads(1)
+    _opponent_paths(reset=True)
     kernels = kernels or flag_from_env()
     lock_kernels = lock_kernels or kernels
     t0 = time.time()
     if int(shards) > 1:
         from pol_env.Tribes.py.batched.scheduler import ShardedRaggedScheduler
         spec = {"kernels": kernels, "league_seed": league_seed if config == "league" else None,
-                "observe_min": observe_min}
+                "observe_min": observe_min, **dict(opp or {})}
         ragged = ShardedRaggedScheduler(n, int(shards), spec, legal_trim=32, priv=True)
         obs_space, act_space = ragged.observation_space, ragged.action_space
     else:
-        m_r = build(config, n, league_seed, kernels)
+        m_r = build(config, n, league_seed, kernels, opp)
         ragged = RaggedScheduler(m_r, legal_trim=32, priv=True, observe_min=observe_min)
         obs_space, act_space = m_r.slots[0].observation_space, m_r.slots[0].action_space
     agent, meta = load_agent(policy_path or ALLFEAT_1M, obs_space, act_space)
@@ -190,7 +221,8 @@ def run(config: str = "rush", n: int = 6, rows: int = 120, rollouts: int = 3, se
     T = max(len(v) for v in seq.values())
 
     t1 = time.time()
-    m_l = build(config, n, league_seed, lock_kernels)
+    lock_opp = dict(opp or {}) if lock_opp is None else dict(lock_opp)
+    m_l = build(config, n, league_seed, lock_kernels, lock_opp)
     lock_store, _, _ = lockstep_rows(LockstepScheduler(m_l), policy, T, seed, legal_trim=32, priv=True)
     t_lock = time.time() - t1
     lseq = per_slot(lock_store)
@@ -199,7 +231,9 @@ def run(config: str = "rush", n: int = 6, rows: int = 120, rollouts: int = 3, se
            "compared": 0, "mismatch": None, "episodes_ragged": int(sum(int(b[3]["episodes"]) for b in batches[-1:])),
            "ragged_stats": batches[-1][3], "kernels": kernels, "lock_kernels": lock_kernels, "shards": int(shards),
            "ragged_kernel_report": ragged_kernels, "lock_kernel_report": m_l.stats.get("kernels"),
-           "games_by_opponent": opponents, "seconds": {"ragged": round(t_ragged, 2), "lockstep": round(t_lock, 2)}}
+           "games_by_opponent": opponents, "opp": dict(opp or {}), "lock_opp": lock_opp,
+           "opponent_paths": _opponent_paths(),
+           "seconds": {"ragged": round(t_ragged, 2), "lockstep": round(t_lock, 2)}}
     for s in range(n):
         for t, (k, r) in enumerate(seq[s]):
             msg = compare_rows(batches[k][0], r, lock_store, int(lseq[s][t]), f"slot {s} row {t} (rollout {k})")
@@ -254,9 +288,16 @@ def main(argv=None):
     p.add_argument("--lock-kernels", default=None, help="lockstep side --kernels (default: --kernels)")
     p.add_argument("--shards", type=int, default=1, help="ragged side: ShardedRaggedScheduler over S processes")
     p.add_argument("--observe-min", type=float, default=0.0)
+    p.add_argument("--champion-batch", default="exact", help="ragged side (and lockstep side unless --lock-plain)")
+    p.add_argument("--snapshot-batch", default="batch1")
+    p.add_argument("--snapshot-pool", action="store_true")
+    p.add_argument("--lock-plain", action="store_true",
+                   help="lockstep side: exact / batch1 opponents, no pool (the reference configuration)")
     a = p.parse_args(argv)
+    opp = {"champion_batch": a.champion_batch, "snapshot_batch": a.snapshot_batch, "snapshot_pool": a.snapshot_pool}
     r = run(a.config, a.slots, a.rows, a.rollouts, a.seed, per_row=not a.batched_forward, kernels=a.kernels,
-            shards=a.shards, lock_kernels=a.lock_kernels, observe_min=a.observe_min)
+            shards=a.shards, lock_kernels=a.lock_kernels, observe_min=a.observe_min, opp=opp,
+            lock_opp={} if a.lock_plain else None)
     print("[T3]", "PASS" if r["mismatch"] is None else "FAIL " + r["mismatch"], f"compared={r['compared']}",
           f"gae_rows={r.get('gae_rows_checked')}")
     return 0 if r["mismatch"] is None else 1
