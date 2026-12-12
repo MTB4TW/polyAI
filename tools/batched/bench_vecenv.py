@@ -54,6 +54,7 @@ def bench(kind: str, config: str, n: int, steps: int, warmup: int, shards: int, 
     rng = np.random.default_rng([seed, 7])
     try:
         _, infos = env.reset(seed=seed)
+        _reset_stats(env, kind)
         episodes, t_run = 0, 0.0
         for t in range(warmup + steps):
             acts = V.choose_actions(infos, n, rng)
@@ -62,12 +63,72 @@ def bench(kind: str, config: str, n: int, steps: int, warmup: int, shards: int, 
             if t >= warmup:
                 t_run += time.perf_counter() - t1
                 episodes += int((te | tr).sum())
-        return {"kind": kind, "config": config, "num_envs": n, "shards": shards if kind == "sharded" else None,
-                "modes": modes if kind in ("batched", "sharded") else None, "steps": steps,
-                "startup_s": round(startup, 1), "env_steps_per_s": round(n * steps / t_run, 1),
-                "ms_per_vector_step": round(1000 * t_run / steps, 1), "episodes": episodes}
+        out = {"kind": kind, "config": config, "num_envs": n, "shards": shards if kind == "sharded" else None,
+               "modes": modes if kind in ("batched", "sharded") else None, "steps": steps,
+               "kernels": os.environ.get("POLYVISION_BATCHED_KERNELS", "all=legacy") if kind in ("batched", "sharded")
+               else None,
+               "startup_s": round(startup, 1), "env_steps_per_s": round(n * steps / t_run, 1),
+               "ms_per_vector_step": round(1000 * t_run / steps, 1), "episodes": episodes}
+        prof = _profile(env, kind, n * (warmup + steps))
+        if prof:
+            out["profile"] = prof
+        return out
     finally:
         env.close()
+
+
+def _machine_stats(env, kind):
+    if kind == "batched":
+        return [env.machine.stats]
+    if kind == "sharded":
+        return env.stats()
+    return []
+
+
+def _reset_stats(env, kind):
+    """Zero the machine counters after the reset so the profile covers steps only (in-process shard only)."""
+    if kind == "batched":
+        m = env.machine
+        for k, v in list(m.stats.items()):
+            if isinstance(v, (int, float)):
+                m.stats[k] = type(v)(0)
+        if m.observer is not None:
+            from pol_env.Tribes.py.batched import kernels as K
+            K.reset_stats()
+            st = m.observer.stats
+            for k, v in list(st.items()):
+                st[k] = {} if isinstance(v, dict) else type(v)(0)
+
+
+def _profile(env, kind, rows):
+    """Per learner row (one slot's step), summed over shards: machine time, engine, the observation pipeline and
+    each kernel's share (ms per learner row; shards run in parallel, so these are CPU, not wall, ms)."""
+    stats = _machine_stats(env, kind)
+    if not stats:
+        return None
+    tot = lambda k: sum(float(s.get(k, 0.0)) for s in stats)  # noqa: E731
+    out = {"rows": rows, "ms_machine": 1e3 * tot("seconds_total") / rows,
+           "ms_engine": 1e3 * tot("seconds_engine") / rows, "ms_observe": 1e3 * tot("seconds_observe") / rows,
+           "observes_per_row": tot("observes") / rows,
+           "slots_per_observe_call": tot("observes") / max(1.0, tot("observe_calls"))}
+    kern: dict = {}
+    fb: dict = {}
+    for s in stats:
+        k = s.get("kernels")
+        if not k:
+            continue
+        p = k["pipeline"]
+        kern["translate"] = kern.get("translate", 0.0) + p["seconds_translate"]
+        for name, sec in p["seconds_kernels"].items():
+            kern[name] = kern.get(name, 0.0) + sec
+        for name, v in k["fallback"].items():
+            a = fb.setdefault(name, [0, 0])
+            a[0] += v["fallback"]
+            a[1] += v["slots"]
+    if kern:
+        out["ms_kernels"] = {k: round(1e3 * v / rows, 4) for k, v in kern.items()}
+        out["fallback"] = {k: f"{a}/{b}" for k, (a, b) in fb.items()}
+    return {k: (round(v, 4) if isinstance(v, float) else v) for k, v in out.items()}
 
 
 def main(argv=None):
@@ -81,7 +142,10 @@ def main(argv=None):
     p.add_argument("--champion-batch", default="exact")
     p.add_argument("--snapshot-batch", default="batch1")
     p.add_argument("--kinds", nargs="+", default=["legacy_sync", "batched", "sharded"])
+    p.add_argument("--kernels", default=None, help="kernel flag for batched/sharded (POLYVISION_BATCHED_KERNELS)")
     a = p.parse_args(argv)
+    if a.kernels is not None:
+        os.environ["POLYVISION_BATCHED_KERNELS"] = a.kernels
     saved = dict(os.environ)
     modes = {"champion": a.champion_batch, "snapshot": a.snapshot_batch}
     for k in a.kinds:

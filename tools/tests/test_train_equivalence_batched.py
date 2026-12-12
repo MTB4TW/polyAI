@@ -32,7 +32,7 @@ ARGS = ["--total-timesteps", "384", "--num-envs", "4", "--num-steps", "32", "--n
 
 @unittest.skipUnless(RUN and INIT.exists(), "opt-in: POLYVISION_RUN_BATCHED_EQUIV=1 and the allfeat 1M checkpoint")
 class BatchedTrainEquivalenceTest(unittest.TestCase):
-    def _equiv(self, extra=(), batched_args="", env=None):
+    def _equiv(self, extra=(), batched_args="", env=None, kernels=None):
         from tools.batched.record_traces import COACH_ENV
         e = dict(os.environ)
         # The coach polybots environment without the league (docs/batched-pipeline/m0a.md), with 4-turn games so
@@ -46,6 +46,8 @@ class BatchedTrainEquivalenceTest(unittest.TestCase):
         cmd = [sys.executable, str(REPO / "tools" / "batched" / "train_equivalence_batched.py")]
         if batched_args:
             cmd.append(f"--batched-args={batched_args}")
+        if kernels:
+            cmd.append(f"--kernels={kernels}")
         cmd += ["--", *ARGS, *extra]
         p = subprocess.run(cmd, cwd=REPO, env=e, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stdout[-4000:] + p.stderr[-2000:])
@@ -66,6 +68,21 @@ class BatchedTrainEquivalenceTest(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("KEVINZ_CHAMPION_WEIGHTS"), "champion weights not set")
     def test_t1_champion_pairsafe(self):
         self._equiv(["--async-update"], batched_args="--champion-batch=pairsafe",
+                    env={"POLYVISION_POLYBOTS_OPPONENT": "champion_polybots:sample"})
+
+    # kernel wiring (docs/batched-pipeline/wiring.md): every available vec kernel on, still bitwise equal
+    def test_t0_vec_kernels(self):
+        self._equiv(kernels="all=vec")
+
+    def test_t1_vec_kernels(self):
+        self._equiv(["--async-update"], kernels="all=vec")
+
+    def test_t1_vec_kernels_two_shards(self):
+        self._equiv(["--async-update"], batched_args="--shards=2", kernels="all=vec")
+
+    @unittest.skipUnless(os.environ.get("KEVINZ_CHAMPION_WEIGHTS"), "champion weights not set")
+    def test_t1_vec_kernels_champion_pairsafe(self):
+        self._equiv(["--async-update"], batched_args="--champion-batch=pairsafe", kernels="all=vec",
                     env={"POLYVISION_POLYBOTS_OPPONENT": "champion_polybots:sample"})
 
 

@@ -36,6 +36,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 PLAY_LINE = "kind = game.play(index)"
+LEARNER_LINE = "index = learner.move(turn, game.turns_ended[mover])"
 SKIP_FIELDS = ("duration_seconds",)
 
 
@@ -45,8 +46,10 @@ def _machine_play(game, index):
     return game.finish_play(pre, applied)
 
 
-def play_game_gen():
-    """evaluate_polybots.play_game as a slot coroutine (same globals, one line changed)."""
+def play_game_gen(wired: bool = False):
+    """evaluate_polybots.play_game as a slot coroutine (same globals, one line changed). `wired` (kernel wiring,
+    batched/wiring.py): the learner's PolicySeat.move becomes a coroutine whose encode is answered by the machine's
+    ObservePipeline (a second one-line change)."""
     from tools import evaluate_polybots as EP
 
     src = textwrap.dedent(inspect.getsource(EP.play_game))
@@ -54,13 +57,21 @@ def play_game_gen():
         raise RuntimeError(f"evaluate_polybots.play_game changed: expected exactly one {PLAY_LINE!r}")
     src = src.replace("def play_game(", "def play_game_gen(", 1).replace(
         PLAY_LINE, "kind = yield from _machine_play(game, index)")
+    if wired:
+        if src.count(LEARNER_LINE) != 1:
+            raise RuntimeError(f"evaluate_polybots.play_game changed: expected exactly one {LEARNER_LINE!r}")
+        src = src.replace(LEARNER_LINE,
+                          "index = yield from _wired_move(learner, turn, game.turns_ended[mover])")
     ns = dict(vars(EP))
     ns["_machine_play"] = _machine_play
+    if wired:
+        from pol_env.Tribes.py.batched.wiring import policy_seat_move_gen
+        ns["_wired_move"] = policy_seat_move_gen
     exec(compile(src, f"<slot {EP.__file__}:play_game>", "exec"), ns)
     return ns["play_game_gen"]
 
 
-def run_slots(argv: List[str], slots: int = 8) -> Path:
+def run_slots(argv: List[str], slots: int = 8, kernels: str = "all=legacy") -> Path:
     """The evaluator's schedule and settings (its own parse_args and setup steps), played G games at a time."""
     from tools import evaluate_polybots as EP
     from pol_env.Tribes.py import polybots_env as pe
@@ -108,7 +119,9 @@ def run_slots(argv: List[str], slots: int = 8) -> Path:
             return None
 
     machine = _EvalMachine(eb, [None] * G)
-    gen_fn = play_game_gen()
+    from pol_env.Tribes.py.batched.wiring import ObservePipeline
+    machine.observer = ObservePipeline.from_flag(eb, kernels)
+    gen_fn = play_game_gen(wired=machine.observer is not None)
     sched = EP.schedule(args.opponents, EP.seed_range(args), tuple(args.seats), args.map,
                         learner_tribe=EP.LEARNER_TRIBES[args.learner_tribe])
     out_dir = args.output_root / (args.eval_id or f"slots_{model.stem}_{int(time.time())}")
@@ -126,7 +139,7 @@ def run_slots(argv: List[str], slots: int = 8) -> Path:
     with open(out_dir / "episodes.jsonl", "w") as fh:
         for k in sorted(rows):
             fh.write(json.dumps(rows[k], sort_keys=True) + "\n")
-    (out_dir / "machine_stats.json").write_text(json.dumps(machine.stats, indent=2) + "\n")
+    (out_dir / "machine_stats.json").write_text(json.dumps(machine.stats, indent=2, default=str) + "\n")
     return out_dir
 
 
@@ -149,6 +162,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--slots", type=int, default=8)
     ap.add_argument("--reference", type=Path, default=None, help="an existing evaluator folder (skip the reference run)")
+    ap.add_argument("--kernels", default="all=legacy", help="kernel flag for the slot run (batched/wiring.py); "
+                    "all=vec: every available vec kernel")
     ns, rest = ap.parse_known_args(argv)
     if not any(a == "--output-root" or a.startswith("--output-root=") for a in rest):
         rest += ["--output-root", str(REPO_ROOT / "runs" / "batched_eval")]
@@ -163,7 +178,15 @@ def main(argv=None):
         os.environ.clear()
         os.environ.update(saved)
     t1 = time.perf_counter()
-    cand = run_slots(rest + ["--eval-id", f"slots_{tag}"], slots=ns.slots)
+    cand = run_slots(rest + ["--eval-id", f"slots_{tag}"], slots=ns.slots, kernels=ns.kernels)
+    try:
+        st = json.loads((cand / "machine_stats.json").read_text())
+        if "kernels" in st:
+            fb = st["kernels"]["fallback"]
+            print("[P7] kernels " + ns.kernels + ": " + ", ".join(
+                f"{k} {v['fallback']}/{v['slots']}" for k, v in fb.items()), flush=True)
+    except Exception:
+        pass
     t2 = time.perf_counter()
     n, diffs = compare(ref, cand)
     print(f"[P7] reference {ref} ({t1 - t0:.0f} s); slots {cand} ({t2 - t1:.0f} s)")
