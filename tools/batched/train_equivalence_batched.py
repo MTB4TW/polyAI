@@ -45,10 +45,12 @@ def main(argv=None):
     cand = BATCHED_REL
     if ns.kernels:
         extra = ["--kernels", ns.kernels] + extra
-    dir_b = _run(cand, f"equiv_batched_{tag}", extra + ppo_args, os.path.join(ns.log_dir, f"batched_{tag}.log"))
+    log_b = os.path.join(ns.log_dir, f"batched_{tag}.log")
+    dir_b = _run(cand, f"equiv_batched_{tag}", extra + ppo_args, log_b)
     t2 = time.time()
     print(f"[EQUIV] reference ppo.py (async): {dir_a} ({t1 - t0:.0f} s)\n"
-          f"[EQUIV] candidate ppo_batched.py: {dir_b} ({t2 - t1:.0f} s)")
+          f"[EQUIV] candidate ppo_batched.py: {dir_b} ({t2 - t1:.0f} s)\n"
+          f"[EQUIV] candidate log: {log_b}")
     sc = _scalars(dir_b)
     games = max([v for _, v in sc.get("combat/games_completed", [])], default=0.0)
     print(f"[EQUIV] episodes: games_completed={int(games)} episodic_length_events="

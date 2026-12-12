@@ -283,6 +283,13 @@ class CatalogTracesTest(unittest.TestCase):
         # ... and a village tile (translated terrain OUR_VILLAGE) is visible
         trs = [ab.translate(self.C.turn_from_tick(self.big, j, self.names)) for j in sel]
         few = np.array([sum(1 for c in tr.obs["city"].values() if c["tribeID"] == 0) < 2 for tr in trs])
+        # the proxy above is the wrapper's own condition (register_env: `_get_city_count(obs) < 2`, the tribe's
+        # citiesID list) on every translated observation
+        from pol_env.Tribes.py.register_env import TribesGymWrapper
+        wrapper_few = np.array([TribesGymWrapper._get_city_count(None, tr.obs) < 2 for tr in trs])
+        np.testing.assert_array_equal(few, wrapper_few)
+        self.assertGreater(int(few.sum()), 0)
+        self.assertGreater(int((~few).sum()), 0)
         vis = np.array([bool((np.asarray(tr.obs["board"]["terrain"]) == ab.OUR_VILLAGE).any()) for tr in trs])
         gated = few & vis
         self.assertGreater(int(gated.sum()), 0)

@@ -292,11 +292,26 @@ class AutoLegacy(_Legacy):
             return self._m2(ctx, sel, out)
         if self._standin is None:
             self._standin = standin(self.name)
-        if "encoder" not in extras and getattr(ctx, "games", None) is not None and len(sel):
-            env = ctx.games[int(sel[0])]
-            if getattr(env, "encoder", None) is not None:
-                ctx.extras["encoder"] = env.encoder
-        return self._standin(ctx, sel, out)
+        if ("encoder" in extras or getattr(ctx, "extras", None) is None or getattr(ctx, "games", None) is None
+                or not len(sel)):
+            return self._standin(ctx, sel, out)
+        # no encoder given: each slot's own (a selection may mix wrappers), one stand-in call per encoder; the
+        # tick's extras are left as they were
+        groups: dict = {}
+        for s in sel.tolist():
+            enc = getattr(ctx.games[int(s)], "encoder", None)
+            groups.setdefault(id(enc), (enc, []))[1].append(s)
+        res = None
+        try:
+            for enc, slots in groups.values():
+                if enc is None:
+                    ctx.extras.pop("encoder", None)
+                else:
+                    ctx.extras["encoder"] = enc
+                res = self._standin(ctx, np.asarray(slots, dtype=np.int64), out)
+        finally:
+            ctx.extras.pop("encoder", None)
+        return res
 
 
 class _AutoFactory:

@@ -683,6 +683,10 @@ def attach_kernels(machine: SlotMachine, kernels: Optional[str] = None):
     if pipe is not None:
         for env in machine.slots:
             env.observer_on = wiring.wrapper_eligible(env.encoder.wrapper)
-        if not any(env.observer_on for env in machine.slots):
+        on = sum(1 for env in machine.slots if env.observer_on)
+        if not on:
             print(f"[BATCHED] --kernels {flag}: no slot encoder has the coach-v1 layout; legacy path", flush=True)
+        else:   # one line per shard; tests (T0/T1 vec) check that the pipeline really ran
+            print(f"[BATCHED] kernel pipeline: flag={flag} observer_on={on}/{len(machine.slots)} "
+                  f"vec={','.join(pipe.resolved.vec_components())}", flush=True)
     return pipe

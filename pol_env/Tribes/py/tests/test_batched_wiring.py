@@ -131,6 +131,19 @@ class WiredVecEnvParityTest(unittest.TestCase):
             self.assertLessEqual(v["slots"], observes, name)
             self.assertLessEqual(v["rate"], 0.001, name)
 
+    def test_l3_rush_villages_all_vec(self):
+        """Village rules on (only city_wall_mask off): the catalog's per-slot village gate sends the slots where the
+        wrapper's forced village captures could apply to the legacy path; still bitwise, with some vec slots."""
+        from tools.batched import vecenv_parity as V
+        os.environ["POLYVISION_BATCHED_KERNELS"] = "all=vec"
+        out = V.run("rush_villages", n=4, steps=int(os.environ.get("POLYVISION_WIRING_L3_STEPS", "40")),
+                    verbose=False)
+        self.assertIsNone(out["mismatch"], out["mismatch"])
+        self.assertIsNone(out["rng_leak"])
+        fb = out["batched_stats"][0]["kernels"]["fallback"]["catalog"]
+        self.assertGreater(fb["slots"], 0)
+        self.assertLess(fb["fallback"], fb["slots"], fb)
+
     def test_l3_league_lazy_translate(self):
         """League snapshot seats (PolicySeat) read only the legal rows' engine moves: with every encode component
         vec they skip translate (RowTranslation from the CSR), and L3 still holds bitwise."""
@@ -141,18 +154,20 @@ class WiredVecEnvParityTest(unittest.TestCase):
         self.assertIsNone(out["rng_leak"])
         st = out["batched_stats"][0]
         p = st["kernels"]["pipeline"]
-        if out["kinds"].get("snapshot"):
-            self.assertLess(p["translations"], st["observes"])
+        self.assertGreater(out["kinds"].get("snapshot", 0), 0, f"no snapshot seat played: {out['kinds']}")
+        self.assertLess(p["translations"], st["observes"])
         for name, v in st["kernels"]["fallback"].items():
             self.assertEqual(v["fallback"], 0, name)
 
-    def _forced(self, mode):
+    def _forced(self, mode, config="rush_padded", steps="30"):
         from pol_env.Tribes.py.batched import wiring as W
         from tools.batched import forced_fallback as F
-        res = F.run("rush_padded", mode, steps=int(os.environ.get("POLYVISION_WIRING_L3_STEPS", "30")), n=4)
+        res = F.run(config, mode, steps=int(os.environ.get("POLYVISION_WIRING_L3_STEPS", steps)), n=4)
         self.assertIsNone(res["mismatch"], res["mismatch"])
         self.assertIsNone(res["rng_leak"])
         self.assertGreater(res["episodes"], 0)
+        if config == "league":
+            self.assertGreater((res["kinds"] or {}).get("snapshot", 0), 0, res["kinds"])
         self.assertEqual(set(res["fallback"]), set(W.ENCODE_COMPONENTS))
         for name, v in res["fallback"].items():
             self.assertGreater(v["fallback"], 0, name)
@@ -167,6 +182,11 @@ class WiredVecEnvParityTest(unittest.TestCase):
 
     def test_l3_forced_fallback_all(self):
         self._forced("all")
+
+    def test_l3_forced_fallback_league_half(self):
+        """League snapshot seats with lazy translate: a refused slot makes a legacy piece build SlotObs.tr on demand
+        for a request that skipped translate; still bitwise."""
+        self._forced("half", config="league", steps="60")
 
 
 if __name__ == "__main__":

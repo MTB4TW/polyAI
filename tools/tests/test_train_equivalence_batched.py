@@ -55,6 +55,27 @@ class BatchedTrainEquivalenceTest(unittest.TestCase):
         m = re.search(r"\[EQUIV\] episodes: games_completed=(\d+)", p.stdout)
         self.assertIsNotNone(m, p.stdout[-2000:])
         self.assertGreaterEqual(int(m.group(1)), MIN_GAMES, p.stdout[-2000:])
+        if kernels:
+            self._check_kernels_ran(p.stdout, batched_args)
+
+    def _check_kernels_ran(self, stdout, batched_args):
+        """A vec run must really use the pipeline: otherwise PASS would compare legacy with legacy."""
+        m = re.search(r"\[EQUIV\] candidate log: (.+)", stdout)
+        self.assertIsNotNone(m, stdout[-2000:])
+        log = Path(m.group(1).strip()).read_text()
+        shards = int((re.search(r"--shards=(\d+)", batched_args or "") or [None, 1])[1])
+        on = re.findall(r"\[BATCHED\] kernel pipeline: flag=\S+ observer_on=(\d+)/(\d+) vec=(\S+)", log)
+        self.assertEqual(len(on), shards, log[-3000:])
+        for k, g, vec in on:
+            self.assertEqual(k, g, "every slot must be on the pipeline")
+            self.assertIn("catalog", vec.split(","))
+            self.assertIn("pbx.memory", vec.split(","))
+        rep = re.findall(r"\[BATCHED\] kernel report: component_slots=(\d+) fallbacks=(\d+) observes=(\d+)", log)
+        self.assertEqual(len(rep), shards, log[-3000:])
+        for slots, falls, obs in rep:
+            self.assertGreater(int(obs), 0)
+            self.assertGreater(int(slots), 0)
+            self.assertEqual(int(falls), 0, f"fallbacks in a coach-v1 rush run: {rep}")
 
     def test_t0_sync_update(self):
         self._equiv()

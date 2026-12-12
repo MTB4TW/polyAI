@@ -5,7 +5,8 @@ Status: implemented, opt-in, default off (`--kernels all=legacy` is unchanged an
 base_obs, legal features 47 + 4, the 8 pbx groups including threat and memory, privileged), with a per-slot
 legacy fallback. With it, L1, L3 (1 and 2 shards), forced-fallback L3, T0/T1 and the P7 DEV-episodes check stay
 bitwise equal to legacy, with **0 fallbacks** on every coach-v1 gate. Every speed number below is a **diagnostic**
-measured on the shared 10-core MacBook (other agents running, load average 3-6; expect 10-30% noise between runs).
+measured on the shared 10-core MacBook (other agents running, load average 3-6). Run-to-run noise is about **2x**
+(two env-only runs doing identical vec work differed 2x in every timer), so only large ratios mean anything.
 
 ## What was built
 
@@ -115,9 +116,15 @@ unit-safety seat, keeps the legacy inline path.
 | L3, 2 shards, N=8 | the same through `ShardedVecEnv` | identical counts, all OK, 0 fallbacks |
 | forced-fallback L3, N=8 | `forced_fallback.py`: every vec kernel refuses every second slot (`half`) or every slot (`all`); the wired / bank-aware legacy kernels redo them | rush_padded half (253 of 506 per component) and all (506/506); league half (~1,148 of 2,296) and all (2,296/2,296), 45 episodes; champion_shm half (~623 of 1,245), 72 episodes: **all OK, no RNG leak**, bank mode on |
 | village rules ON | `vecenv_parity --config rush_villages` (village rules + backtrack ON), N=8 | max 30 turns, 200 steps, 26 episodes: OK, catalog fallback **374 / 1,608 (23%)** (was 1,204 / 1,608 = 75% with the cities-only gate, 100% before); max 12 turns, 300 steps, 59 episodes: OK, catalog 769 / 2,430 (32%); every other component 0 |
-| T0 / T1 | `test_train_equivalence_batched.py`: ppo.py (async) vs the batched trainer, now `ppo_batched.py --kernels all=vec` directly, N=4, checkpoints + resume bundle + sidecar + scalars | **8 passed** (4 legacy, 4 vec: T0, T1, T1 2 shards, T1 champion pairsafe) |
+| T0 / T1 | `test_train_equivalence_batched.py`: ppo.py (async) vs the batched trainer, now `ppo_batched.py --kernels all=vec` directly, N=4, checkpoints + resume bundle + sidecar + scalars | **8 passed** (4 legacy, 4 vec: T0, T1, T1 2 shards, T1 champion pairsafe); the vec tests now also read the candidate log and require `observer_on` = every slot in every shard and 0 fallbacks (e.g. T0: 4/4 slots, 400 observes, 4,800 component slots, 0 fallbacks) |
 | P7 DEV episodes | `eval_slots.py --kernels all=vec`, DEV seeds 1-20, both seats, rush + champion_polybots, argmax, 8 slots (diagnostic, not canonical) | allfeat 1M: **80/80 rows identical**, 8,167 learner observations, 0 fallbacks; s11 1.5M: **80/80 identical**, 7,017 observations, 0 fallbacks |
-| unit + JVM suite | every `pol_env/Tribes/py/tests/test_batched_*.py` file in **one** pytest process, `POLYVISION_RUN_JAVA_TESTS=1` | **176 passed**, 2 skipped (opt-in long L1 sets), 0 failed (the 8 T0/T1 tests in the same run skip without `POLYVISION_RUN_BATCHED_EQUIV=1`; they passed separately, above) (incl. `test_batched_pbx_threat.py::test_batch_hygiene` / `::test_legacy_fallback_path`, which failed in a shared process on the base) |
+| unit + JVM suite | every `pol_env/Tribes/py/tests/test_batched_*.py` and `tools/tests/test_batched_*.py` file, the ragged tests and `test_train_equivalence_batched.py` in **one** pytest process, `POLYVISION_RUN_JAVA_TESTS=1 POLYVISION_RUN_BATCHED_EQUIV=1`, champion weights set | at the review-fix commit: **223 passed, 3 skipped** (long L1 sets / unrecorded edge traces), 0 failed; includes the lazy-translate L3 test (now requires a snapshot seat), the league forced-fallback test (lazy-translate fallback), the rush_villages L3 test and `RaggedFlagTest` |
+
+Evidence note: the earlier filed logs for P7, forced fallback and the first suite run predate the lazy-translate
+commit (06a7c5f4), and the suite rerun after ae114205 skipped the JVM tests. The suite row above is a full rerun with
+JVM and equivalence tests at the review-fix commit; the L3 league N=8 row was rerun there too (300 steps: 68
+episodes, 3,605 observations, 2,412 translations, 0 fallbacks, OK). The P7 and N=8 forced-fallback / 2-shard rows
+were not rerun after 06a7c5f4 (the committed N=4 league forced-fallback and 2-shard T1 tests cover the same paths).
 
 Fallback rate: 0 for every encode component on every coach-v1 gate (the test ceiling is 0.1%).
 
@@ -153,8 +160,9 @@ Env steps/s. 15 steps (N=128) / 6 steps (N=512) after 3 warm-up steps; 1 shard =
 | 512 | 2 | 0 | 418 | 743 | 1.78x |
 | 512 | 2 | 1 | 475 | 860 | 1.81x |
 
-(The two N=128 single-shard vec runs differ by 2x with nothing that matters to vec changed: that is the machine
-noise. With every component vec, FE changes nothing on the vec side.) Against the previous wiring (legal
+(The two N=128 single-shard vec runs do identical work (same rows, 1.0 translations per row, 0 fallbacks) yet
+differ 2x in env steps/s and in every kernel timer: that is the machine noise, and it bounds what this table can
+show. Ratios under ~2x, e.g. 1.16x and 1.30x, are not established. The N=512 runs are only 6 vector steps.) Against the previous wiring (legal
 features, threat and memory legacy): N=512, 1 shard, vec 326 -> 642 env steps/s.
 
 ### Trainer SPS (`bench_wiring.py`, `ppo_batched.py --kernels`, `--mps --async-update`, coach mix from allfeat 1M, 4096 samples/iteration)
@@ -174,9 +182,12 @@ from ~3 to ~6 during the matrix; pairs ran back to back from the same seed). T =
 | 512 | 2 | 1 | 167 | 292 | 1.75x | 12.4 / 10.1 |
 
 The N=512 rows ran under the higher load (legacy 1 shard 185 here vs 234 in the previous wiring's run; the FE=1
-pair's update time doubled, a sign of CPU contention, not of the encoder). The ratios are the usable signal: vec
-beats legacy in every pair, 1.2-2.2x; the plan's 1.3x acceptance gate is met at N=128 (1 shard) and N=512 (both
-shard counts, FE off) and not at N=128 with 2 shards. The default stays `all=legacy` (a human decision).
+pair's update time doubled, a sign of CPU contention, not of the encoder). Each SPS is the median of only 3
+post-startup iterations from fresh games, and SPS falls every iteration (games get longer; e.g. 128/1 vec
+569, 372, 350, 225). With ~2x noise this matrix does **not** establish a speedup: vec is ahead in every pair, but
+the small ratios (1.16-1.3x) are inside the noise and even the ~2x ones are single runs. Whether the plan's 1.3x
+gate is met is open until a quiet-machine rerun with more iterations and repeats. The default stays `all=legacy`
+(a human decision).
 
 ### What remains per learner row
 
@@ -209,8 +220,18 @@ scheduler should widen them.
   vec modules. `AutoLegacy` (kernels/legacy.py) now owns the legacy entry of every encode component whatever the
   import order, so the old order hazard (`test_legacy_kernels_reproduce_the_slot_encoding`, the base_obs dispatch
   tests after `test_batched_spec`, `test_batched_pbx_threat` in a shared process) is gone.
-- The ragged scheduler (parallel work) drives the same `SlotMachine.run`; observe requests are answered there, so
-  it gets the wiring as long as it keeps calling `run` (or answers `("observe", ...)` with `machine.observer`).
+- The ragged scheduler (M3, merged) does **not** go through `SlotMachine.run`: `RaggedScheduler._loop` serves only
+  `decide` / `learner` / `play`, so the pipeline's `("observe", ObsRequest)` yields would stall it (it crashed in
+  `settle`). `ppo_batched.prepare` therefore refuses `--scheduler ragged` with any vec encode kernel
+  (`RaggedFlagTest` in tools/tests/test_ragged_trainer.py). Wiring ragged means answering `observe` in
+  scheduler.py with `machine.observer` (H3's files).
+- Every vec run prints `[BATCHED] kernel pipeline: flag=... observer_on=k/G vec=...` per shard at start and
+  `[BATCHED] kernel report: component_slots=... fallbacks=... observes=... translations=...` at close; the T0/T1
+  vec tests read these from the candidate log and require every slot on the pipeline and 0 fallbacks.
+- `MemoryBank.unmark(roles, slots, groups=None)` (new, tested) replaces the wiring's write to the private
+  `_seen_seq`.
+- `AutoLegacy`'s stand-in branch now uses each slot's own encoder (one call per encoder) when the context has none,
+  and leaves the tick's extras as it found them (it used to keep slot `sel[0]`'s encoder for the whole tick).
 
 ## Changelog note (to fold into CHANGELOG.md)
 
@@ -221,6 +242,7 @@ scheduler should widen them.
 > every component is vec. The catalog's village / backtrack refusal is per slot. Opt-in, default `all=legacy`
 > (unchanged path). Bitwise equal to legacy (L1, L3 1/2 shards, forced-fallback L3, T0/T1, P7), 0 fallbacks on
 > coach v1. No change to the environment, observation, action space, reward or network; no contract bump.
+> `--scheduler ragged` with vec encode kernels is refused (the ragged scheduler does not serve observe requests).
 
 ## Incomplete
 

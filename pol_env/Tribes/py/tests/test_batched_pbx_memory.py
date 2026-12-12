@@ -144,6 +144,30 @@ class MemoryBankTest(unittest.TestCase):
             st = {"size": 11, "ghosts": [(0, 0, 1, 0)] * 17}
             bank._import_memory(0, 0, dict(_fresh_state(), **st))
 
+    def test_mark_unmark_guard_api(self):
+        """mark / observed / unmark (the guard API batched/wiring.py uses): unmark clears only the chosen rows and
+        groups, and keeps the state."""
+        _, _, MB = P._imports()
+        bank = MB.MemoryBank(3, roles=2)
+        tick = object()
+        r, s = np.array([1, 0]), np.array([2, 1])
+        for g in MB.GROUPS:
+            bank.mark(g, tick, r, s)
+        for g in MB.GROUPS:
+            self.assertTrue(bank.observed(g, tick, r, s).all(), g)
+        dec = bank.m_dec.copy()
+        bank.unmark(np.array([1]), np.array([2]), groups=("memory",))
+        self.assertFalse(bank.observed("memory", tick, np.array([1]), np.array([2]))[0])
+        self.assertTrue(bank.observed("memory", tick, np.array([0]), np.array([1]))[0])
+        others = [g for g in MB.GROUPS if g != "memory"]
+        for g in others:
+            self.assertTrue(bank.observed(g, tick, np.array([1]), np.array([2]))[0], g)
+        bank.unmark(np.array([1]), np.array([2]))
+        for g in MB.GROUPS:
+            self.assertFalse(bank.observed(g, tick, np.array([1]), np.array([2]))[0], g)
+            self.assertTrue(bank.observed(g, tick, np.array([0]), np.array([1]))[0], g)
+        np.testing.assert_array_equal(bank.m_dec, dec)
+
     def test_guard_per_slot_interleaved_ticks(self):
         """Tick A on slot 0, tick B on slot 1, tick A on slot 0 again: slot 0 observes once (the legacy turn_obj
         guard is per seat dict), and A, B, A on the same slot observes three times, as the legacy dict does."""

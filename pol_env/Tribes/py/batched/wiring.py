@@ -627,7 +627,7 @@ class ObservePipeline:
                 for g in STATEFUL_GROUPS:
                     bank.mark(g, ta, np.array([r]), np.array([s]))
             else:
-                bank._seen_seq[:, r, s] = 0
+                bank.unmark(np.array([r]), np.array([s]))
             self._last_turn[r][s] = req.turn
         return role
 
