@@ -2,6 +2,162 @@
 
 All notable changes to this project are documented in this file.
 
+## [Batched-Wiring-Vec_Kernels_In_Slot_Machine-137] - (2026-12-12)
+
+- **Opt-in wiring of the vec kernels into the batched slot machine** (`--kernels` / `POLYVISION_BATCHED_KERNELS`,
+  default `all=legacy`, which runs the oracle's per-slot `_observe` exactly as before). With `all=vec`, the vec
+  kernels (catalog, base_obs, privileged, pbx units / cities / territory / terrain / opponent / actions) run over
+  every waiting slot of a shard per tick, with per-slot legacy fallback (`pol_env/Tribes/py/batched/wiring.py`).
+  Legal features 47 + 4, threat and memory stay legacy.
+- Bitwise equal to legacy with every available vec kernel on (L1, L3, T0/T1, P7 DEV episodes), with 0 fallbacks on
+  every gate.
+- Not done: `ppo_batched.py` itself still refuses vec kernels; `tools/batched/ppo_batched_kernels.py` is the
+  launcher for them. The `--snapshot-batch grouped` + vec combination was not gated separately. Small
+  observation batches lose much of the gain. Speed numbers in `docs/batched-pipeline/wiring.md` are diagnostic.
+- No change to the environment, observation, action space, reward or network; no contract bump.
+
+## [Batched-M5g-Memory_Bank-136] - (2026-12-12)
+
+- **Opt-in `MemoryBank` and `pbx.memory` vec kernel** (`pol_env/Tribes/py/batched/kernels/pbx/memory_bank.py`,
+  enabled with `--kernels pbx.memory=vec,...` plus a bank in `ctx.extras["pbx_bank"]`; default `all=legacy`).
+  The stateful parts of `pbx.terrain` / `pbx.territory` / `pbx.opponent` now read the bank instead of running the
+  legacy bookkeeping per slot.
+- Bit-exact against `polybots_extra`, outputs and memory digest after every observation point, on the golden
+  traces, a 500k-decision fuzz and synthetic states. The bank's once-per-tick guard is per (group, role, slot),
+  like the legacy `turn_obj`. The stateful groups' legacy kernel is bank-aware whatever the import order. Bank mode
+  requires explicit per-slot roles.
+- Not done: the slot machine does not own a bank yet, so nothing in the training or evaluation path imports
+  these modules; T0-vec and the P7 DEV episodes check wait on that. Only the smoke trace set was replayed. The
+  turn-boundary excess fix, unseen kills, ghost trimming at the cap, territory clears and temple destroy / back
+  are covered by synthetic states, not organic play.
+- No change to any default path, observation, action interface or contract version.
+
+## [Batched-M5f-Threat_Kernel-135] - (2026-12-12)
+
+- **Opt-in vec kernel `pbx.threat`** (`pol_env/Tribes/py/batched/kernels/pbx/threat.py`, bitboard flood fill on
+  uint64[..., 2] lanes in `kernels/bitboard.py`) and a vectorized `unit_safety.exposed_units`
+  (`kernels/unit_safety.py`). Bit-exact (signed zeros included) against `polybots_extra/threat.py` and
+  `tools/unit_safety.py` on the golden traces and over 1M fuzzed decisions. Default stays `all=legacy`.
+- Slots with more than 9 own city tiles fall back to legacy. The BLAS residue model is calibrated at run time per
+  legal list length and was verified on Apple Accelerate only.
+- Not done: T0-vec and the P7 DEV episodes gate (the kernel is not wired into the batched env), and
+  `exposed_units_batch` is not called by any reward path yet.
+- No change to any default path, observation, action interface, reward or contract version.
+
+## [Batched-M5d-Legal_Features_Kernel-134] - (2026-12-12)
+
+- **Opt-in vec kernel for the 47 base + 4 attack-outcome legal-feature columns**
+  (`batched/kernels/legal_features.py`, board tables in `batched/kernels/tables.py`), enabled with
+  `--kernels legal_features=vec` (default `all=legacy`). Bit-exact with translate + the wrapper's
+  `_build_legal_action_features_padded` + `_append_attack_outcome_features` on every golden-trace state, synthetic
+  states and 1,000,348 live decisions of both seats against random / rush / champion. A slot falls back to legacy
+  when the viewer has more than 9 cities.
+- New tools: `tools/batched/fuzz_legal_features.py`, `tools/batched/bench_legal_features.py`.
+- Not done: T0-vec and the P7-style DEV episodes check (the slot machine does not dispatch this kernel). CONVERT,
+  HEAL_OTHERS and BREAK_PEACE rows are rare in played games and are covered by synthetic fuzz.
+- No change to any observation, legal feature, interface string or contract version; nothing on the default path
+  imports it.
+
+## [Batched-M3-Ragged_Scheduler-133] - (2026-12-12)
+
+- **Opt-in ragged scheduler** `ppo_batched.py --scheduler ragged [--rows-per-rollout B]`
+  (`pol_env/Tribes/py/batched/scheduler.py` `RaggedScheduler`, `py_rl/cleanrl/cleanrl/ppo_ragged.py`). Each slot
+  plays one engine decision per tick. Learner rows are sampled by Gumbel-max from a counter-based Philox stream
+  keyed by (slot, episode, decision). Legal rows are stored as CSR (`rollout_store.py`). Advantages come from
+  `gae.compute_gae_ragged` (per-slot segments, gamma per turn).
+- The update is the unchanged `run_ppo_update`; `UpdateBatch` gained two optional fields, `gae_fn` and
+  `forward_groups`, which default to None (old behaviour). `RowPolicy` gained a `keys` argument. Sidecars equal the
+  lockstep trainer's, plus an informational `training_batched_scheduler`.
+- Lockstep stays the default, and ragged stays opt-in: on the Mac with one in-process shard it measured 0.87x
+  lockstep (about 0.9x on the league mix, 0.8-0.9x on rush), not faster, so the plan's 1.3x gate is not met.
+  Diagnostic.
+- Limits: one in-process shard only; `--resume`, `--async-update`, `--overlap-rollout`, `--teacher`,
+  `--norm-returns` and `--track` are refused; `--stagger-resets` and `--old-logprob-source` are not implemented;
+  the M3-AB 1M-step A/B (T4) has not been run, so ragged must not become a default before it passes.
+- No change to the environment, observation, action space, reward or network, and no contract version bump.
+
+## [Batched-M5e-Terrain_Territory_Opponent-132] - (2026-12-12)
+
+- **Opt-in vec kernels `pbx.terrain`, `pbx.territory`, `pbx.opponent`**
+  (`pol_env/Tribes/py/batched/kernels/pbx/`), bit-exact against `polybots_extra` on the golden traces and 1M fuzzed
+  decisions. The stateful parts run the legacy bookkeeping per slot until M5g. Default stays `all=legacy`.
+- Not done: T0-vec and the P7 DEV episodes gate (need the batched env). Only the committed smoke trace set was
+  replayed.
+- No change to any default path, observation, action interface or contract version.
+
+## [Batched-M5e-Actions_Kernel-131] - (2026-12-12)
+
+- **Opt-in vec kernel `pbx.actions`** (`pol_env/Tribes/py/batched/kernels/pbx/actions.py`), bitwise equal to
+  `polybots_extra/actions.py` on the golden traces and on 100k fuzzed decisions, with per-slot legacy fallback
+  for movers with more than 9 visible cities.
+- New tools: `tools/batched/fuzz_pbx_actions.py` and `tools/batched/bench_pbx_actions.py`.
+- Default stays `all=legacy`. No change to the environment, observation or checkpoints, and no contract bump.
+
+## [Batched-M5e-Cities_Kernel-130] - (2026-12-12)
+
+- **Opt-in vec kernel for the polybots_extra cities group** (`--kernels pbx.cities=vec`), bitwise equal to legacy
+  on traces, 240k fuzzed decisions and perturbed states. At G=1 it is about 6x slower than legacy, so small
+  ragged ticks lose.
+- Review fixes: tests no longer depend on file order; `engine_names_of` no longer grows its layout cache per
+  call; `CitiesLegacy` raises a clear `ValueError` when a LegalCSR row is not in translate's `arena_index`.
+- Not done: T0-vec, the P7 DEV episodes check, L2 on `full` traces and ragged extremes. `kernels/__init__.py` does
+  not import the kernel, so it registers only when `kernels.pbx.cities` is imported.
+- No environment, observation or contract change.
+
+## [Batched-M5e-Units_Kernel-129] - (2026-12-12)
+
+- **Opt-in `pbx.units` vec kernel** (`--kernels pbx.units=vec`), bit-exact with `polybots_extra.units` on the
+  golden traces and on a fuzz of 120k decisions. Default unchanged (`all=legacy`).
+- Not done: T0-vec and the DEV episodes check. No fuzz game produced an own boat with a passenger (covered by
+  perturbation only). The privileged view is not supported (its pbx block is zero).
+- No observation, action or contract change.
+
+## [Batched-M5c-Base_Observation_Kernels-128] - (2026-12-12)
+
+- **Opt-in vec kernels for the base observation** (`kernels/base_obs.py`) and the privileged critic observation
+  (`kernels/privileged.py`), enabled with `--kernels base_obs=vec,privileged=vec`. Bit-exact with translate +
+  `_dict_to_array` and with merge_views + translate + array: golden traces, random states, and 104k distinct
+  live-fuzzed engine decisions of both seats (plus 42k env re-checks) against random / rush / champion. The slot
+  falls back to legacy when there are more than 9 own cities.
+- Not done: T0-vec and the P7-style DEV episodes check; L2 on `full` traces (104k fuzzed decisions meets the task's
+  100k gate, not the plan's 1M); snapshot opponents were not fuzzed as such.
+- No change to any observation, interface string or contract version; nothing on the default path imports them.
+
+## [Batched-M5b-Legal_List_Catalog_Kernel-127] - (2026-12-12)
+
+- **Opt-in vec kernel for the legal list** (`batched/kernels/catalog.py`): catalog ids, type index and engine row,
+  the drylands fishing filter and the 512 cap, for many slots at once. Bit-exact against legacy on every trace
+  state and on more than 100k fuzzed decisions. The resource-gather filter, village / backtrack rules and more than
+  9 cities fall back to legacy. Default off.
+- New tools: `tools/batched/fuzz_catalog.py` and `tools/batched/bench_catalog.py`.
+- Nothing changes in the env, observation, action space or contract.
+
+## [Batched-M2-Slot_Machine_Batched_Env-126] - (2026-12-12)
+
+- **Opt-in batched training path** `py_rl/cleanrl/cleanrl/ppo_batched.py` (or `ppo.py --env-backend batched`).
+  It plays N legacy-identical envs as slots of one engine Batch per shard, in-process or in `--shards S`
+  processes, with optional batched opponents (`--champion-batch pairsafe|batched`, `--snapshot-batch grouped`).
+  Default off.
+- With the league off, training is bitwise equal to ppo.py's async backend (T0/T1). With the league on, the env
+  outputs equal the legacy envs' (L1, L3), and league snapshot loads no longer touch the trainer's torch RNG.
+  Bitwise training equality is not tested with the league on, because the legacy league rng is unseeded. Only
+  `pairsafe` is network-bitwise; `batched` champion mode is not.
+- `ppo.py --env-backend batched` used directly refuses non-combat processes, other env ids, `--capture-video`,
+  `--overlap-rollout` and env-side teachers.
+- Not done: vec kernels are not wired in (`--kernels` accepts only `all=legacy`); A/B half double buffering;
+  L1 ran on 624 games, not 2000. Per core the slot machine runs at the legacy speed (diagnostic).
+- No change to the environment, observation, action space, reward or network, and no contract version bump.
+
+## [Batched-M1-Multigame_Vector_Env-125] - (2026-12-12)
+
+- **Opt-in `--env-backend multigame`** (`--games-per-worker M`) runs N = W x M combat envs in W worker processes
+  with M unchanged games each (`polybots_multigame.py`, `multigame_vector_env.py`). Byte-identical per column to
+  AsyncVectorEnv (gate P1, including mixed league opponents), and training is bitwise identical to the async
+  backend (T0). `resume.py` treats `env_backend` and `games_per_worker` as informational.
+- Combat only; the default stays `async`.
+- A training-loop option only: no change to the env, observation, action interface or checkpoints, so no contract
+  bump.
+
 ## [Batched-M5a-Fast_Encoder_Coach_Interface-124] - (2026-12-12)
 
 - **Opt-in fast encoder for the coach-v1 interface** (`POLYVISION_FAST_ENCODER_EXTRA=1`, default off).
