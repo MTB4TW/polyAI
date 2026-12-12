@@ -46,7 +46,7 @@ class ScheduleTest(unittest.TestCase):
 
 
 class PlayGameTest(unittest.TestCase):
-    def play(self, batch, seat, max_turns=4):
+    def play(self, batch, seat, max_turns=4, **kw):
         game = pe.EngineGame(batch, FakeEngine)
         g = ev.Game("rush", 3, seat, 1, pe.TRIBE_BARDUR, pe.TRIBE_IMPERIUS, 0)
         tr_cache = {}
@@ -67,7 +67,7 @@ class PlayGameTest(unittest.TestCase):
 
         enc.encode = encode
         learner = pe.PolicySeat(enc, act)
-        return ev.play_game(game, g, learner, lambda turn: pe.rush_move(turn, None), max_turns)
+        return ev.play_game(game, g, learner, lambda turn: pe.rush_move(turn, None), max_turns, **kw)
 
     def test_win_when_the_learner_captures(self):
         row = self.play(FakeBatch(capture_seat=1, capture_turn=1), seat=1)
@@ -81,6 +81,23 @@ class PlayGameTest(unittest.TestCase):
         self.assertEqual(row["outcome"], "timeout")
         self.assertEqual((row["learner_turns"], row["opponent_turns"]), (3, 3))
         self.assertEqual(row["seat"], 2)
+
+    def test_long_game_timeout_reasons(self):
+        row = self.play(FakeBatch(capture_seat=0), seat=1, max_turns=3)
+        self.assertNotIn("timeout_reason", row)  # off by default: rows as before
+        row = self.play(FakeBatch(capture_seat=0), seat=1, max_turns=40, timeout_reason=True)
+        self.assertEqual((row["outcome"], row["timeout_reason"], row["learner_turns"]), ("timeout", "turn_limit", 40))
+
+        class ActionLimited(FakeBatch):  # the engine stops the game as truncated after 9 moves
+            def step(self, choice):
+                out = super().step(choice)
+                if len(self.played) >= 9:
+                    self._status[0] = pe.STATUS_TRUNCATED
+                return out
+
+        row = self.play(ActionLimited(capture_seat=0), seat=1, max_turns=40, timeout_reason=True)
+        self.assertEqual((row["outcome"], row["timeout_reason"]), ("timeout", "action_limit"))
+        self.assertLess(row["learner_turns"], 40)
 
     def test_stopped(self):
         row = self.play(FakeBatch(refuse=True), seat=1)
@@ -104,6 +121,7 @@ class SummaryTest(unittest.TestCase):
     def test_cli_defaults(self):
         a = ev.parse_args(["--model-path", "x.cleanrl_model"])
         self.assertEqual((a.opponents, a.seeds, a.seats, a.map, a.policy), (["rush", "heuristic"], 100, [1, 2], 1, "argmax"))
+        self.assertEqual((a.max_turns, a.action_limit), (None, None))
 
 
 if __name__ == "__main__":

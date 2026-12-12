@@ -2,6 +2,129 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Polybots_No_Legal_Guard-127] - (2026-12-11)
+
+- **Fix for run B's crash** (`ValueError: Each policy decision requires at least one valid legal action` after
+  1,162,240 steps, `DEVICE=mps --async-update`). It was not reproduced: about 4,200 probe games and 180k env steps on
+  run B's settings delivered no empty mask. The likeliest cause is the trainer. On MPS the `--async-update` learner
+  thread trained on the GPU while the rollout thread ran its forwards and mask copies there, and PyTorch's MPS backend
+  is not thread-safe. The same update's `[PRIVILEGED_CRITIC]` line is also missing from the log. The env had two
+  unguarded paths, both now closed.
+- `ppo.py`: with `--async-update` on MPS the update now runs in the main thread when it is submitted
+  (`_InlineExecutor`). The policy lag of 1 is unchanged; the overlap is lost on MPS only. CUDA and the CPU keep the
+  thread. A failed learner job prints its traceback at once (`_report_learner_failure`). Rollout and reset legal
+  masks are built and checked on the CPU before they move to the device (`_extract_policy_legal_tensors`, same
+  tensors). An empty row now raises a RuntimeError that names the env index and its info. If the device-side check
+  fails anyway, the error says the CPU masks were valid.
+- `polybots_env.py`: `reset()` now sends the learner's first decision through the same handling as `step()`
+  (`_advance_to_learner_decision`). A turn the policy cannot express is ended for the learner, and if none remains a
+  new map is drawn. Safety net in `step()`: if a running game under the turn limit would return without the learner
+  to move with a legal action (the stale return after the opponent's early stop), the game ends as a timeout with
+  `polybots_truncation: "no_legal"`, and a warning with the details is printed (at the 1st, 10th, 100th, 1000th, then every 10000th occurrence in a process). It does not end with an
+  empty mask.
+- `PolicySeat` (league snapshots, `tools/evaluate_polybots.py`, `tools/real_game_bot.py`) already played the
+  heuristic on an empty decision; a test now covers it. Games that never hit these paths are byte-identical: 36
+  fixed games (rush, heuristic and champion_polybots opponents, both seats, run B's settings, 2,395 steps) gave
+  identical obs, reward and info hashes against HEAD. No contract change. Tests: `NoLegalActionTest` in
+  `tools/tests/test_polybots_env.py`, `tools/tests/test_trainer_no_legal_action.py`.
+
+## [Phase2-Polybots_Game_Turns-126] - (2026-12-11)
+
+- **Opt-in game length apart from the encoder horizon** (`POLYVISION_POLYBOTS_GAME_TURNS`, default unset = today's
+  behaviour, byte-identical in a 12-game parity check against HEAD). A number gives that many turns per side; `off`
+  or `0` gives the 200-turn safety stop. `POLYVISION_MAX_TURNS` stays the encoder horizon, so the version string and
+  observation are unchanged and `--init-from` s11 works (no contract bump). In a long game the policy sees the turn
+  as at most horizon-1, as the live bot already does (`PolybotsConfig.encoder_turn`); the reward keeps the real turn.
+  Decision limits scale with the game length unless set (engine cap 10000, which engine_fast enforces). Long games
+  only: a turn with more legal moves than the network's slots ends the game as a timeout (`legal_overflow`) and
+  policy seats play the heuristic for it; the last step's info carries `polybots_truncation`.
+- `tools/evaluate_polybots.py`: `--max-turns 0` and `--action-limit`; long games scale the action limit and record
+  `timeout_reason`.
+- Metrics (`POLYVISION_POLYBOTS_METRICS=1`): game turns (`turns_max`, `opp_turns`), truncation reasons
+  (`trunc/<reason>`), and learner economy by stage (turns 1-5 ... 31+: stars held, spent, spend share, income),
+  each averaged only over games that reached the stage.
+- League stats (`combat_selfplay.LeagueStatsTracker`, logging only): `league/loss_rate/<opp>`,
+  `league/timeout_rate/<opp>`, and by opponent tribe `league/tribe_share/<tribe>` and
+  `league/tribe_{win,loss,timeout}_rate/<tribe>`.
+- New diagnostic tool `tools/star_usage.py` (`docs/winter/star-usage.md`).
+
+## [Phase2-Polybots_Training_Metrics-125] - (2026-12-11)
+
+- **New opt-in per-game metrics** (`POLYVISION_POLYBOTS_METRICS=1`, default off; logging only, no contract change):
+  `pol_env/Tribes/py/polybots_metrics.py` watches the moves of both seats (kind, price, and for an attack both unit
+  kinds and the engine's attack preview) and reads the mover's own view at each END_TURN. At game end the info gets
+  `pbm/<name>`; ppo.py logs per-iteration means as `metrics/<name>`: the attack matrix
+  (`attack/<ours>_vs_<theirs>_n` / `_dmg`, `attacked_by/...`), damage dealt and taken, kills, losses and units trained
+  per unit type, giants (trained, gained, max alive, damage), explorers (and late explorers, after the
+  `EXPLORER_WASTE_THRESHOLD` share of the map is revealed), stars held at turn start / end and spent by category,
+  techs, roads, monuments, buildings, captures, level-ups, city levels, game length and result, opponent totals.
+  A key once seen is logged every iteration (0 when no game had it); a metrics error is printed once and never stops
+  training. Overhead about 1.3% of an env step (one env, random actions).
+- Hook: two lines at the end of `PolybotsCombatEnv.__init__`; `ppo.py` gains `log_scalars` and the flush next to
+  `charts/SPS`. Tests: `pol_env/Tribes/py/tests/test_polybots_metrics.py`.
+
+## [Phase2-Winter_Reward_Terms-124] - (2026-12-11)
+
+- **New opt-in reward terms** for Kevin's winter-break behaviour list (`pol_env/Tribes/py/winter_rewards.py`; every
+  weight `POLYVISION_COMBAT_REWARD_<NAME>` defaults to 0 = off and is never computed when 0; reward only, no contract
+  change):
+  - `MONUMENT` + `MONUMENT_CITY_LEVEL` x level of the city ruling the tile, per monument the learner builds, read from
+    its own view before and after the action (polybots only; never on END_TURN or CAPTURE, so taking a city with a
+    monument pays nothing); each monument kind pays at most once per game.
+  - `EXPLORER_WASTE`: penalty for taking an explorer once `EXPLORER_WASTE_THRESHOLD` (0.85) of the map is revealed.
+  - `UNIT_DIVERSITY`: the first unit of each type other than Warrior, Rider and explorer the learner trains in a game
+    (once per type, so train/disband cannot farm it). `UNIT_TYPES`: potential per distinct unit type owned.
+  - `GIANT_USE` per enemy HP a learner giant's attack removes, `GIANT_KILL` per enemy unit it kills (the existing
+    `GIANT` pays only for giants owned).
+  - `STAR_SPEND` per star of the chosen action's price (never END_TURN, so income never counts).
+  - `FRONTLINE_ROAD` per road built on a tile strictly nearer the nearest enemy city than the learner's nearest city.
+- Hooks: `register_env.py` (`COMBAT_REWARD_DEFAULTS`, `COMBAT_EVENT_TERMS`, the phi term, the call at the end of
+  `_combat_event_rewards`, a per-game `_winter_paid` set); `polybots_env.py` stores the learner's view after the action
+  for the monument term. Tests: `pol_env/Tribes/py/tests/test_winter_rewards.py`.
+- First used by run B (`cluster/winter/long_b.sh`).
+
+## [Phase2-Polybots_Monuments-123] - (2026-12-11)
+
+Written on Dec 4 (exp/kevin-coaching-v1, never merged) and ported onto coach v1 on Dec 11 for winter run B. The
+numbers below are from Dec 4.
+
+### Scope (combat on polybots-engine only, opt-in with `POLYVISION_POLYBOTS_MONUMENTS=1`; Phase 1, Tribes and every existing checkpoint are untouched; contract: new version suffix `+monuments_v1`)
+
+### Changes
+- `tools/arena_bot.py`: `MONUMENT_TO_BUILDING` maps the game's monument improvements 23-29 to our catalog's monument
+  buildings (23 ALTAR_OF_PEACE, 24 TOWER_OF_WISDOM, 25 GRAND_BAZAR, 26 EMPERORS_TOMB, 27 GATE_OF_POWER,
+  28 PARK_OF_FORTUNE, 29 EYE_OF_GOD). The rule data is not read for this: 27-29 follow what engine_fast shows
+  (27 is first offered when the progression task whose counter counts to 10 kills completes, 28 when a city reaches
+  level 5, 29 when all four corners are explored; champion games on dev seeds 1-100), 23-26 the order of
+  kevinz917's engine conditions. `translate(..., monuments=None)` (default: the variable) then offers monument
+  Build moves as BUILD actions and shows built monuments in the building channels; without the flag nothing changes
+  (`IMPROVEMENT_TO_BUILDING` keeps its 12 entries).
+- `pol_env/Tribes/py/environment_contract.py`: `MONUMENTS_ENV_VAR`, `MONUMENTS_VERSION_SUFFIX = "+monuments_v1"`,
+  `resolve_monuments` (refused with POLYVISION_ENGINE=tribes), `monuments_of_version`.
+- `pol_env/Tribes/py/polybots_env.py`: `polybots_environment_version` puts `+monuments_v1` right after the engine
+  marker when the flag is on; `checkpoint_interface` / `use_checkpoint_interface` carry the variable, so evaluators,
+  `tools/real_game_bot.py` and league snapshots follow the checkpoint, and a value set by hand that differs is
+  refused. `load_snapshot`: in a monuments run, a snapshot trained without monuments is checked against the version
+  it expects and never offered a monument BUILD (`hide_monument_builds` over its id map); it still sees built
+  monuments in the building channels. The turn memo key includes the flag.
+- `py_rl/cleanrl/cleanrl/ppo.py`: `--init-from` may add the variable to a checkpoint without it (growable). The catalog
+  and observation size are unchanged, so no weights grow: the 847 monument BUILD ids (7 x 121 tiles) already exist and
+  start untrained. `init_from._reward_version` ignores the suffix, so `--reset auto` keeps the critic.
+- `docs/polybots-engine.md`: the setting and the versions paragraph.
+
+### Numbers (diagnostics, dev seeds 1-100, not canonical)
+- Champion (`champion_polybots:sample`) self-play, Oumaji against Bardur/Imperius/Xin-xi, drylands 11x11, 20 turns
+  per side: 134 of 200 seat-games are offered at least one monument (27: 124, 28: 47, 29: 30, 23: 3, 24-26: 0),
+  median first offer turn 14; the champion builds 27 112 times, 28 44, 29 28 (monuments cost no stars).
+- allfeat_1m (Oumaji, argmax, monuments hidden from it) against the champion (argmax), dev seeds 1-40: allfeat_1m's
+  seat is offered a monument in 16 of 40 games (29: 13, 27: 10), the champion's in 29 of 40 (27: 29, 28: 8, 29: 4).
+- allfeat_1m's encoder with the flag offers the monument BUILD in every forced position tried (seeds 1, 2, 3, 5) and
+  the engine builds it; allfeat_1m itself puts p = 0.0000-0.02 on it (never trained on these ids).
+
+### Validation
+- `tools/tests/test_arena_bot.py` (`Monuments`, `MonumentsOnTheEngine`; the encoder check with
+  POLYVISION_RUN_JAVA_TESTS=1).
+
 ## [Phase2-Coach_Level_Up_Reward-122] - (2026-12-04)
 
 - **New opt-in reward `level_up`** (`POLYVISION_COMBAT_REWARD_LEVEL_UP`, default 0 = off): at our END_TURN, the weight

@@ -94,7 +94,8 @@ POLYVISION_RUN_JAVA_TESTS=1 .venv/bin/python -m unittest -v tools.tests.test_pol
   `previews` (attack forecasts) and `other_view` (the other seat's view). The default game is 11×11 Drylands
   (preset 1), game mode 4 (Might: win by capturing the capitals, our CAPITALS mode), learner Bardur (tribe 4)
   against Imperius, Xin-xi or Oumaji (7, 13, 10), which is our training mix. Each side plays at most
-  `POLYVISION_MAX_TURNS` (20) turns, as on Tribes. Training map seeds start at 1,000,000; evaluation uses seeds
+  `POLYVISION_MAX_TURNS` (20) turns, as on Tribes (`POLYVISION_POLYBOTS_GAME_TURNS` sets a longer game without
+  changing the horizon, see Settings). Training map seeds start at 1,000,000; evaluation uses seeds
   below that.
 - **Observation and actions.** `tools/arena_bot.translate` turns the learner's view and legal moves into our combat
   observation dict and Tribes-format legal actions, and the Tribes wrapper's own code encodes them. That code is
@@ -166,6 +167,13 @@ version for the 4M checkpoint's settings is `combat_v5_scaled_scalars_horizon_20
   refused. The riders 8M checkpoint thus gets 7,300 observations, 51 legal-action features, its 9 extra action
   families (the arena adapter maps them, docs/arena.md) and every wrapper rule off, including the village rules,
   so the env's deferred village captures do not happen for it.
+- **Monuments (opt-in, CHANGELOG 123).** `POLYVISION_POLYBOTS_MONUMENTS=1` offers the game's monument Build moves
+  (improvements 23-29) as BUILD actions on the catalog's existing monument ids and shows built monuments in the
+  building channels (`tools/arena_bot.MONUMENT_TO_BUILDING`). The catalog and observation size stay the same; the
+  version gains `+monuments_v1` right after the engine marker, and `use_checkpoint_interface` sets the variable from
+  it, so a checkpoint without monuments is never offered them. `--init-from` may add it (the monument ids start
+  untrained; the critic is kept). In a monuments run, a league or evaluation snapshot trained without them is loaded
+  with monument builds taken out of its choices (`load_snapshot`, `hide_monument_builds`).
 
 ## Settings
 
@@ -180,8 +188,12 @@ version for the 4M checkpoint's settings is `combat_v5_scaled_scalars_horizon_20
 | `POLYVISION_POLYBOTS_LEARNER_TRIBES` / `_OPPONENT_TRIBES` | 4 / 7,13,10 | game tribe ids, drawn per game |
 | `POLYVISION_POLYBOTS_OPPONENT` | rush | rush, heuristic or random |
 | `POLYVISION_POLYBOTS_SWAP_PROB` | 0 | share of games with the learner in seat 2 (the cluster job sets 0.5) |
-| `POLYVISION_POLYBOTS_ACTION_LIMIT` | 3000 | engine decisions (both seats) before the engine truncates a game |
-| `POLYVISION_POLYBOTS_MAX_DECISIONS` | 1000 | learner decisions per game before truncation |
+| `POLYVISION_MAX_TURNS` | 20 | the encoder's turn horizon: part of the environment version (`..._horizon_20`) and the scale of the turn features, so it must match the checkpoint. Also the game's turn limit per side unless `POLYVISION_POLYBOTS_GAME_TURNS` is set |
+| `POLYVISION_POLYBOTS_GAME_TURNS` | (unset) | the game's own turn limit per side, apart from the horizon. Unset: the horizon (as before). `0` or `off`: no turn limit, only a safety stop at 200 turns per side. The observation, the environment version and the reward's turn scales (`early_win`, the late-game terms) stay on the horizon, so `--init-from` a horizon-20 checkpoint still works (past turn 20 the turn features read as they do in the live bot's real games, and `early_win` is 0). Set: the last step's info also has `polybots_truncation` (`turn_limit`, `max_decisions`, `action_limit`, `engine_stopped`, `legal_overflow`). Long games reach more legal moves than the network's `POLYVISION_MAX_LEGAL_ACTIONS` slots (521 > 512 seen in a random-vs-random game): set, that game ends as a timeout (`legal_overflow`) instead of stopping the run; unset, it raises as before. A snapshot or evaluated policy seat plays the arena heuristic for such a move (counted as `legal_overflow`) |
+| `POLYVISION_POLYBOTS_ACTION_LIMIT` | 3000 | engine decisions (both seats) before the engine truncates a game. With `GAME_TURNS` set and this unset: 250 x game turns, from 3000 up to 10000 (engine_fast 0.2.0 refuses a larger limit, so games past about 40 turns may stop on it; `polybots_truncation` says so) |
+| `POLYVISION_POLYBOTS_MAX_DECISIONS` | 1000 | learner decisions per game before truncation. With `GAME_TURNS` set and this unset: max(1000, 100 x game turns) |
+| `POLYVISION_POLYBOTS_METRICS` | 0 | 1: per-game metrics in W&B as `metrics/*` (`pol_env/Tribes/py/polybots_metrics.py`): turns (`turns`, `opp_turns`, `turns_max`), timeout reasons (`trunc/*`), and the economy by game stage, `stage/{stars_end,spent,spend_share,income}_t01_05 .. _t31p`, each the mean over the games that reached that stage (`reached_*` is the share that did) |
+| `POLYVISION_POLYBOTS_MONUMENTS` | 0 | 1: monuments are legal BUILD actions and shown (version `+monuments_v1`; set from the checkpoint when one is loaded) |
 | `POLYVISION_POLYBOTS_IDS` | rules | ids from the rule file's names when there is one, or `adapter` for the adapter's tables |
 | `POLYVISION_POLYBOTS_ENGINE_MODULE` | engine_fast | another engine module; `tools.tests.polybots_fakes` runs the trainer on the fake game (smoke tests only) |
 

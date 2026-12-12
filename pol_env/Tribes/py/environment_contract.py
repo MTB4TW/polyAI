@@ -298,6 +298,32 @@ def polybots_extra_of_version(environment_version) -> bool:
     return POLYBOTS_EXTRA_VERSION_SUFFIX in str(environment_version or "")
 
 
+# Monuments on polybots-engine (opt-in, POLYVISION_POLYBOTS_MONUMENTS=1, combat on POLYVISION_ENGINE=polybots only;
+# CHANGELOG 123). Without it tools/arena_bot.translate leaves the game's monument Build moves (improvements 23-29) out
+# of the legal actions and the building channels. With it they become BUILD actions on catalog ids that already exist
+# (ALTAR_OF_PEACE .. TOWER_OF_WISDOM, arena_bot.MONUMENT_TO_BUILDING) and show in the building channels. Neither the
+# catalog nor the observation size changes, only what is legal and seen, so the version gains MONUMENTS_VERSION_SUFFIX
+# (polybots_env puts it right after the engine marker): a checkpoint without it is never offered monuments silently.
+MONUMENTS_ENV_VAR = "POLYVISION_POLYBOTS_MONUMENTS"
+MONUMENTS_VERSION_SUFFIX = "+monuments_v1"
+
+
+def resolve_monuments(environ: Mapping[str, str] | None = None) -> bool:
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(MONUMENTS_ENV_VAR, "") or "").strip()
+    if raw in ("", "0"):
+        return False
+    if raw != "1":
+        raise ValueError(f"{MONUMENTS_ENV_VAR}={raw!r}: expected 0 or 1")
+    if str(environ.get("POLYVISION_ENGINE", "polybots") or "polybots").strip().lower() != "polybots":
+        raise ValueError(f"{MONUMENTS_ENV_VAR}=1 needs POLYVISION_ENGINE=polybots (the Tribes engine is unchanged)")
+    return True
+
+
+def monuments_of_version(environment_version) -> bool:
+    return MONUMENTS_VERSION_SUFFIX in str(environment_version or "")
+
+
 _POLYBOTS_EXTRA_SIZES: tuple = ()
 
 
