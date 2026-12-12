@@ -87,11 +87,21 @@ def interface_meta(args, infos, obs_space, act_space) -> dict:
     }
     if args.norm_obs:
         meta["observation_normalization"] = OBS_NORMALIZATION_VERSION
+    # The values exactly as ppo.py reads them: per-env infos batched by gymnasium's VectorEnv._add_info (numbers
+    # become numpy scalars, which the sidecar writer stores with default=str), then ppo._extract_vector_field.
+    from py_rl.cleanrl.cleanrl.ppo import _extract_vector_field
+
+    venv = gym.vector.VectorEnv.__new__(gym.vector.VectorEnv)
+    venv.num_envs = len(infos)
+    vinfos: dict = {}
+    for i, inf in enumerate(infos):
+        vinfos = venv._add_info(vinfos, inf, i)
     for k in ("catalog_version", "phase1_opening_version", "phase1_environment_version", "canonicalizer_version",
               "map_width", "map_height", "observation_dim", "action_space_n", "action_catalog_fingerprint",
               "global_action_space_n", "action_offset_table_hash", "max_legal_actions",
               "legal_action_feature_version"):
-        meta[k] = next((inf.get(k) for inf in infos if inf.get(k) is not None), None)
+        vals = _extract_vector_field(vinfos, k, len(infos), default_value=None)
+        meta[k] = next((v for v in vals if v is not None), None)
     if meta.get("global_action_space_n") is not None and int(meta["global_action_space_n"]) != int(act_space.n):
         raise RuntimeError("reported global_action_space_n does not match the action space")
     return meta
