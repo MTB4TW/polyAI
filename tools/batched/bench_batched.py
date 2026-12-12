@@ -13,7 +13,11 @@
                   few hundred ticks); mid-game states in the traces have 100-240 legal rows, so these numbers are an
                   upper bound for the mid-game, not a measurement of it.
 
-Later milestones add --mode component (us per learner row, legacy vs vec, on the full traces) and --mode trainer.
+  --mode trainer  (M1) real ppo.py with --backend async|multigame --workers W --games-per-worker M: trainer SPS,
+                  p50/p99 vector step time and barrier efficiency. Implemented in tools/batched/bench_trainer.py,
+                  which takes the remaining arguments (see its docstring).
+
+Later milestones add --mode component (us per learner row, legacy vs vec, on the full traces).
 
     POLYVISION_COMBAT_MODE=1 POLYVISION_ENGINE=polybots .venv/bin/python tools/batched/bench_batched.py --mode engine
 """
@@ -100,8 +104,15 @@ def bench_engine(G: int, workers: int, ticks: int, warmup: int, seed: int = 0, o
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--mode" in argv and argv[argv.index("--mode") + 1:argv.index("--mode") + 2] == ["trainer"]:
+        i = argv.index("--mode")
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import bench_trainer
+
+        return bench_trainer.main(argv[:i] + argv[i + 2:])
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--mode", choices=("engine",), default="engine")
+    ap.add_argument("--mode", choices=("engine", "trainer"), default="engine")
     ap.add_argument("--G", default="256,1024,4096")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--ticks", type=int, default=200)
@@ -126,4 +137,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

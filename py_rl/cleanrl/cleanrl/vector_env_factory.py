@@ -37,7 +37,17 @@ def _build_batched(args, env_fns):
     return build_from_args(args, env_fns)
 
 
-_BACKENDS: Dict[str, Callable] = {DEFAULT_BACKEND: _build_async, "batched": _build_batched}
+def _build_multigame(args, env_fns):
+    """Batched-pipeline M1 (opt-in, combat only): W worker processes x M games (--games-per-worker)."""
+    from py_rl.cleanrl.cleanrl.multigame_vector_env import build_multigame
+    return build_multigame(args, env_fns)
+
+
+_BACKENDS: Dict[str, Callable] = {
+    DEFAULT_BACKEND: _build_async,
+    "batched": _build_batched,
+    "multigame": _build_multigame,
+}
 
 
 def register_backend(name: str, builder: Callable, *, replace: bool = False) -> None:

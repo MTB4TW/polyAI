@@ -54,6 +54,11 @@ STRUCTURAL_ARGS = ("env_id", "network_arch", "actor_mode", "num_envs", "num_step
 # Settings that only change the schedule: allowed, with a warning.
 SCHEDULE_ARGS = ("learning_rate", "total_timesteps", "anneal_lr", "teacher", "teacher_coef", "teacher_decay_frac",
                  "num_minibatches", "update_epochs", "ent_coef", "vf_coef", "clip_coef", "target_kl")
+# Settings that only change how the rollout is scheduled, not what it contains (batched pipeline M1): allowed,
+# reported as information. num_envs stays structural (the rollout's shape).
+INFORMATIONAL_ARGS = ("env_backend", "games_per_worker")
+# A bundle saved before these flags existed ran the default async backend.
+_INFO_DEFAULTS = {"env_backend": "async", "games_per_worker": 0}
 
 
 def resume_path(checkpoint_path: str) -> str:
@@ -143,7 +148,10 @@ def check_resume_args(saved: Dict[str, Any], args) -> list:
     if bad:
         raise SystemExit("--resume: these settings differ from the run being resumed:\n  " + "\n  ".join(bad))
     return [f"{k}: {saved.get(k)!r} -> {now.get(k)!r}" for k in SCHEDULE_ARGS
-            if k in saved and k in now and saved.get(k) != now.get(k)]
+            if k in saved and k in now and saved.get(k) != now.get(k)] + [
+        f"{k}: {saved.get(k, _INFO_DEFAULTS.get(k))!r} -> {now.get(k)!r} (informational: scheduling only)"
+        for k in INFORMATIONAL_ARGS
+        if k in now and saved.get(k, _INFO_DEFAULTS.get(k)) != now.get(k)]
 
 
 def restore_rng(rng: dict):
