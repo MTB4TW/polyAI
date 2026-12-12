@@ -31,7 +31,13 @@ def _build_async(args, env_fns):
     return make_async_vector_env(env_fns, overlap_rollout=bool(getattr(args, "overlap_rollout", False)))
 
 
-_BACKENDS: Dict[str, Callable] = {DEFAULT_BACKEND: _build_async}
+def _build_multigame(args, env_fns):
+    """Batched-pipeline M1 (opt-in, combat only): W worker processes x M games (--games-per-worker)."""
+    from py_rl.cleanrl.cleanrl.multigame_vector_env import build_multigame
+    return build_multigame(args, env_fns)
+
+
+_BACKENDS: Dict[str, Callable] = {DEFAULT_BACKEND: _build_async, "multigame": _build_multigame}
 
 
 def register_backend(name: str, builder: Callable, *, replace: bool = False) -> None:

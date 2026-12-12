@@ -238,6 +238,9 @@ class Args:
     """with --old-logprob-recompute-mode grouped: recompute only every k-th forward group (1 = all)"""
     env_backend: str = "async"
     """training vector env backend (vector_env_factory.py); async is gymnasium's AsyncVectorEnv as before"""
+    games_per_worker: int = 0
+    """with --env-backend multigame: games per worker process (num_envs must be a multiple; 0 = 1 or
+    POLYVISION_GAMES_PER_WORKER). Informational for --resume"""
 
     # to be filled in runtime
     batch_size: int = 0
