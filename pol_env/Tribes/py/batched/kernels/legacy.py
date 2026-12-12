@@ -221,9 +221,120 @@ def _named(cls, name):
     return k
 
 
+# --- order-independent legacy kernels for the encode components ---------------------------------------------------
+#
+# Two kinds of legacy kernel exist for every encode component: M2's (above: copy the slot env's own legacy encoding,
+# `ctx.games`) and the per-slot stand-ins of the vec modules (translate + the oracle code from the tick, e.g.
+# `m5e_common.LegacyGroupKernel`, `legal_features.LegalFeaturesLegacy`). Which one the registry held used to depend
+# on which module was imported first. `AutoLegacy` replaces both registrations and picks per call, from what the
+# TickContext carries:
+#   1. bank mode (`ctx.extras["pbx_bank"]`) and a stateful pbx group: the bank-aware `LegacyGroupKernel`;
+#   2. `ctx.games` holds a legacy encoding for every selected slot: M2's copy kernel;
+#   3. otherwise the stand-in (an encoder missing from extras is taken from the slot env when `ctx.games` has one).
+
+_STANDINS = {
+    "catalog": ("pol_env.Tribes.py.batched.kernels.catalog", "LegacyCatalog"),
+    "base_obs": ("pol_env.Tribes.py.batched.kernels.base_obs", "BaseObsLegacy"),
+    "privileged": ("pol_env.Tribes.py.batched.kernels.privileged", "PrivilegedLegacy"),
+    "legal_features": ("pol_env.Tribes.py.batched.kernels.legal_features", "LegalFeaturesLegacy"),
+    "pbx.cities": ("pol_env.Tribes.py.batched.kernels.pbx.cities", "CitiesLegacy"),
+    "pbx.actions": ("pol_env.Tribes.py.batched.kernels.pbx.actions", "LegacyKernel"),
+}
+_BANK_GROUPS = ("memory", "territory", "opponent", "terrain")
+ENCODE = ("catalog", "base_obs", "legal_features", "privileged") + tuple(f"pbx.{g}" for g in PBX_GROUPS)
+
+
+def standin(name: str):
+    """The vec module's per-slot legacy kernel for `name` (computes from the tick; no slot env needed)."""
+    import importlib
+
+    if name in _STANDINS:
+        mod, attr = _STANDINS[name]
+        return getattr(importlib.import_module(mod), attr)()
+    from pol_env.Tribes.py.batched.kernels.pbx.m5e_common import LegacyGroupKernel
+
+    return LegacyGroupKernel(name.split(".", 1)[1])
+
+
+def _has_encodings(ctx, sel) -> bool:
+    games = getattr(ctx, "games", None)
+    if games is None:
+        return False
+    try:
+        return all(games[int(s)] is not None and getattr(games[int(s)], "_enc", None) is not None for s in sel)
+    except (IndexError, KeyError, TypeError):
+        return False
+
+
+class AutoLegacy(_Legacy):
+    """The registered legacy kernel of an encode component (see above); bank-aware for the stateful pbx groups."""
+
+    bank_aware = True
+
+    def __init__(self, name: str):
+        super().__init__(name)
+        self._m2 = None
+        self._standin = None
+        self._bank = None
+
+    def __call__(self, ctx, sel, out):
+        sel = np.asarray(sel, dtype=np.int64)
+        extras = getattr(ctx, "extras", None) or {}
+        group = self.name.split(".", 1)[1] if self.name.startswith("pbx.") else None
+        if group in _BANK_GROUPS and extras.get("pbx_bank") is not None:
+            if self._bank is None:
+                from pol_env.Tribes.py.batched.kernels.pbx.m5e_common import LegacyGroupKernel
+                self._bank = LegacyGroupKernel(group)
+            return self._bank(ctx, sel, out)
+        if _has_encodings(ctx, sel):
+            if self._m2 is None:
+                self._m2 = _factories()[self.name]()
+            return self._m2(ctx, sel, out)
+        if self._standin is None:
+            self._standin = standin(self.name)
+        if ("encoder" in extras or getattr(ctx, "extras", None) is None or getattr(ctx, "games", None) is None
+                or not len(sel)):
+            return self._standin(ctx, sel, out)
+        # no encoder given: each slot's own (a selection may mix wrappers), one stand-in call per encoder; the
+        # tick's extras are left as they were
+        groups: dict = {}
+        for s in sel.tolist():
+            enc = getattr(ctx.games[int(s)], "encoder", None)
+            groups.setdefault(id(enc), (enc, []))[1].append(s)
+        res = None
+        try:
+            for enc, slots in groups.values():
+                if enc is None:
+                    ctx.extras.pop("encoder", None)
+                else:
+                    ctx.extras["encoder"] = enc
+                res = self._standin(ctx, np.asarray(slots, dtype=np.int64), out)
+        finally:
+            ctx.extras.pop("encoder", None)
+        return res
+
+
+class _AutoFactory:
+    bank_aware = True
+
+    def __init__(self, name: str):
+        self.name = name
+
+    def __call__(self):
+        return AutoLegacy(self.name)
+
+
 def register_all() -> None:
+    """Register the legacy kernels. Encode components always get `AutoLegacy` (replacing a stand-in or bank-aware
+    wrapper a vec module registered earlier, so the result does not depend on import order); the others
+    (rush, champion, snapshot, reward, unit_ids) M2's kernels unless one is registered."""
+    from pol_env.Tribes.py.batched import kernels as K
+
     for name, fac in _factories().items():
-        if not registered(name, "legacy"):
+        if name in ENCODE:
+            if not isinstance(K._REGISTRY.get((name, "legacy")), _AutoFactory):
+                register(name, "legacy", _AutoFactory(name))
+        elif not registered(name, "legacy"):
             register(name, "legacy", fac)
     missing = [c for c in COMPONENTS if not registered(c, "legacy")]
     if missing:  # pragma: no cover

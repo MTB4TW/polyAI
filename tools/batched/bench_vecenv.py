@@ -95,6 +95,8 @@ def _reset_stats(env, kind):
         if m.observer is not None:
             from pol_env.Tribes.py.batched import kernels as K
             K.reset_stats()
+            if hasattr(m.observer.kset, "stats"):
+                m.observer.kset.stats.clear()   # the pipeline's own fallback counts
             st = m.observer.stats
             for k, v in list(st.items()):
                 st[k] = {} if isinstance(v, dict) else type(v)(0)
@@ -119,6 +121,7 @@ def _profile(env, kind, rows):
             continue
         p = k["pipeline"]
         kern["translate"] = kern.get("translate", 0.0) + p["seconds_translate"]
+        out["translations_per_row"] = out.get("translations_per_row", 0.0) + p.get("translations", 0) / rows
         for name, sec in p["seconds_kernels"].items():
             kern[name] = kern.get(name, 0.0) + sec
         for name, v in k["fallback"].items():

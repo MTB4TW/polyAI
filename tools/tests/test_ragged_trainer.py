@@ -113,5 +113,31 @@ class RaggedTrainerTest(unittest.TestCase):
             self.assertEqual(a["training_batched_scheduler"]["minibatch"], "fixed")
 
 
+class RaggedFlagTest(unittest.TestCase):
+    """Fast, always on: the ragged scheduler does not serve the ObservePipeline's observe requests, so
+    ppo_batched.prepare must refuse ragged + any vec encode kernel (it used to crash in RaggedScheduler.settle)."""
+
+    def _prepare(self, kernels):
+        saved = dict(os.environ)
+        os.environ.update({"POLYVISION_COMBAT_MODE": "1", "POLYVISION_ENGINE": "polybots"})
+        try:
+            from py_rl.cleanrl.cleanrl import ppo_batched
+            return ppo_batched.prepare(["--scheduler", "ragged", "--slots", "8", "--kernels", kernels,
+                                        "--num-envs", "8"])
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
+    def test_ragged_refuses_vec_encode_kernels(self):
+        for flag in ("all=vec", "pbx.threat=vec", "all=legacy,catalog=vec"):
+            with self.assertRaises(SystemExit) as cm:
+                self._prepare(flag)
+            self.assertIn("ragged", str(cm.exception), flag)
+
+    def test_ragged_accepts_legacy_kernels(self):
+        _, opts = self._prepare("all=legacy")
+        self.assertEqual(opts["scheduler"], "ragged")
+
+
 if __name__ == "__main__":
     unittest.main()

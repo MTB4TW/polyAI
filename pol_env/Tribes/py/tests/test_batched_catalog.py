@@ -269,11 +269,42 @@ class CatalogTracesTest(unittest.TestCase):
             np.testing.assert_array_equal(a, b)
 
     def test_unsupported_settings_refuse_every_slot(self):
+        from tools import arena_bot as ab
+
+        n = len(self.big.status)
+        sel = np.arange(n)
+        base = self.C.legal_from_moves(self.big, sel, self.tb)
+        # a village rule on: refused exactly where the viewer owns fewer than 2 (translated) cities
         spec = dataclasses.replace(self.spec, rules_off=tuple(r for r in self.spec.rules_off
                                                               if r != "village_forced_moves"))
+        self.assertFalse(spec.supported())
         tb = self.C.CatalogTables.build(spec, self.names)
-        out = self.C.legal_from_moves(self.big, np.arange(10), tb)
-        self.assertFalse(out.ok.any())
+        out = self.C.legal_from_moves(self.big, sel, tb)
+        # ... and a village tile (translated terrain OUR_VILLAGE) is visible
+        trs = [ab.translate(self.C.turn_from_tick(self.big, j, self.names)) for j in sel]
+        few = np.array([sum(1 for c in tr.obs["city"].values() if c["tribeID"] == 0) < 2 for tr in trs])
+        # the proxy above is the wrapper's own condition (register_env: `_get_city_count(obs) < 2`, the tribe's
+        # citiesID list) on every translated observation
+        from pol_env.Tribes.py.register_env import TribesGymWrapper
+        wrapper_few = np.array([TribesGymWrapper._get_city_count(None, tr.obs) < 2 for tr in trs])
+        np.testing.assert_array_equal(few, wrapper_few)
+        self.assertGreater(int(few.sum()), 0)
+        self.assertGreater(int((~few).sum()), 0)
+        vis = np.array([bool((np.asarray(tr.obs["board"]["terrain"]) == ab.OUR_VILLAGE).any()) for tr in trs])
+        gated = few & vis
+        self.assertGreater(int(gated.sum()), 0)
+        self.assertGreater(int((~gated).sum()), 0)
+        np.testing.assert_array_equal(out.ok, base.ok & ~gated)
+        for j in np.flatnonzero(out.ok):
+            for a, b in zip(_slot(out, j), _slot(base, j)):
+                np.testing.assert_array_equal(a, b)
+        # the unit-2 backtrack rule on: refused at turn counts 1 and 2 (and everywhere without turns)
+        spec = dataclasses.replace(self.spec, rules_off=tuple(r for r in self.spec.rules_off if r != "unit2_backtrack"))
+        tb = self.C.CatalogTables.build(spec, self.names)
+        self.assertFalse(self.C.legal_from_moves(self.big, sel, tb).ok.any())
+        turns = np.arange(n) % 5
+        out = self.C.legal_from_moves(self.big, sel, tb, turns)
+        np.testing.assert_array_equal(out.ok, base.ok & (turns != 1) & (turns != 2))
         spec = dataclasses.replace(self.spec, rg_filter=True)
         tb = self.C.CatalogTables.build(spec, self.names)
         out = self.C.legal_from_moves(self.big, np.arange(len(self.big.status)), tb)

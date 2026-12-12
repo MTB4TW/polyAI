@@ -173,8 +173,19 @@ class KernelContractTest(unittest.TestCase):
         cls.K = import_batched("kernels")
 
     def setUp(self):
+        # the registry is process-wide: restore what other test files registered (vec modules register on import
+        # only, so a cleared registry would break every later dispatch test in the same pytest process)
+        self._saved_registry = dict(self.K._REGISTRY)
+        self._saved_stats = {k: dict(v) for k, v in self.K.STATS.items()}
         self.K.reset_stats()
         self.K._REGISTRY.clear()
+
+    def tearDown(self):
+        self.K._REGISTRY.clear()
+        self.K._REGISTRY.update(self._saved_registry)
+        self.K.STATS.clear()
+        for k, v in self._saved_stats.items():
+            self.K.STATS[k].update(v)
 
     def test_flags(self):
         K = self.K

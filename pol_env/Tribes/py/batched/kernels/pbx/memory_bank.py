@@ -300,6 +300,16 @@ class MemoryBank:
     def mark(self, group: str, tick, roles, slots) -> None:
         self._seen_seq[GI[group], roles, slots] = self._seq(tick)
 
+    def unmark(self, roles, slots, groups=None) -> None:
+        """Clear the once-per-tick guard of the selected (role, slot) rows (every group unless given): the next
+        observation of any tick counts as new, the state itself is kept. batched/wiring.py uses it when a seat
+        observes a turn object other than the one it observed last."""
+        roles = np.atleast_1d(np.asarray(roles, np.int64))
+        slots = np.atleast_1d(np.asarray(slots, np.int64))
+        gis = [GI[g] for g in (GROUPS if groups is None else groups)]
+        for gi in gis:
+            self._seen_seq[gi, roles, slots] = 0
+
     def forget_ticks(self) -> None:
         """Drop the guard (every (group, role, slot) counts as not observed by any tick)."""
         self._seen_seq[:] = 0

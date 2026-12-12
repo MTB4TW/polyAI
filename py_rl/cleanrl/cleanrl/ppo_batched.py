@@ -27,7 +27,9 @@ Batched flags (all optional):
   --per-row-forward         ragged: one policy forward per row (batch-invariant logits; for parity runs, slow)
   --ragged-minibatch ceil   ragged: ceil (every row once per epoch, minibatch ceil(rows / num_minibatches)) |
                             fixed (num_minibatches x B // num_minibatches rows per epoch; constant shapes for MPS)
-  --kernels all=legacy      kernels/__init__.py flag syntax; M2 runs the oracle's per-slot code, so only all=legacy
+  --kernels all=legacy      kernels/__init__.py flag syntax; all=legacy (default) runs the oracle's per-slot code,
+                            all=vec every encode vec kernel (batched/wiring.py, per-slot legacy fallback;
+                            lockstep only: refused with --scheduler ragged)
   --champion-batch exact    exact | batched | pairsafe (opponents/champion_slots.py; exact for evaluation and parity)
   --snapshot-batch batch1   batch1 | grouped (opponents/snapshot_pool.py)
   --snapshot-pool           one model per league snapshot shared by every slot (a Generator per slot)
@@ -103,9 +105,16 @@ def prepare(argv):
         raise SystemExit("--rows-per-rollout / --per-row-forward / --ragged-minibatch need --scheduler ragged")
     from pol_env.Tribes.py.batched.kernels import parse_flag  # noqa: E402  (also checks combat on polybots)
 
-    choice = parse_flag(ns.kernels)
-    if any(v != "legacy" for v in choice.values()):
-        raise SystemExit(f"--kernels {ns.kernels}: M2 runs the legacy per-slot code; vec kernels plug in with M5")
+    choice = parse_flag(ns.kernels)   # validates the flag; vec encode kernels run through batched/wiring.py
+    if ragged:
+        from pol_env.Tribes.py.batched.wiring import ENCODE_COMPONENTS  # noqa: E402
+
+        vec = [c for c in ENCODE_COMPONENTS if choice.get(c) == "vec"]
+        if vec:
+            # the ObservePipeline makes slots yield ("observe", ...) requests; RaggedScheduler serves only
+            # decide / learner / play, so the run would stall and crash. Refuse instead.
+            raise SystemExit(f"--kernels {ns.kernels}: vec encode kernels ({', '.join(vec)}) run only under "
+                             "--scheduler lockstep; the ragged scheduler does not serve observe requests yet")
     n = _num_envs(rest)
     slots = n if ns.slots is None else int(ns.slots)
     if slots != n and not ragged:

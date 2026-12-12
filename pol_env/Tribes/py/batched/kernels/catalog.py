@@ -174,9 +174,19 @@ class CatalogSpec:
                                    extra_actions=self.extra_actions)
 
     def supported(self) -> bool:
-        """Settings this kernel reproduces (otherwise every slot falls back to legacy)."""
+        """Settings this kernel reproduces on every slot (coach v1). With a village rule or the unit-2 backtrack
+        rule on, it is exact only per slot (see `gated`): slots where such a rule could act fall back to legacy."""
         off = set(self.rules_off)
         return (self.width, self.height) == (S, S) and all(r in off for r in VILLAGE_RULES) and "unit2_backtrack" in off
+
+    def village_rules_on(self) -> bool:
+        return any(r not in set(self.rules_off) for r in VILLAGE_RULES)
+
+    def backtrack_on(self) -> bool:
+        return "unit2_backtrack" not in set(self.rules_off)
+
+    def board_supported(self) -> bool:
+        return (self.width, self.height) == (S, S)
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -205,6 +215,11 @@ class CatalogTables:
     type_starts: np.ndarray  # int64[T] composed-net action-type block starts
     rg_family: int = F["RESOURCE_GATHERING"]
     supported: bool = True
+    # per-slot gates (kernel wiring, village rules ON): the wrapper's village rules act only when the viewer owns
+    # fewer than 2 cities (`_get_city_count(obs) < 2`), the unit-2 backtrack rule only when its turn count is 1 or 2.
+    # Those slots are refused (legacy fallback); every other slot's list is the same as with the rules off.
+    village_gate: bool = False
+    backtrack_gate: bool = False
     _turn_names: Optional[dict] = field(default=None, repr=False)
 
     def __post_init__(self):
@@ -327,7 +342,8 @@ class CatalogTables:
         starts = np.array([s for _, s, _ in action_type_table(cat)], np.int64)
         return cls(spec=spec, kind_ids=kinds, planes=planes, ko_fam=ko_fam, ko_cond=ko_cond, fam_base=fam_base,
                    fam_ma=fam_ma, fam_mb=fam_mb, fam_mo=fam_mo, fam_asel=fam_asel, lut=lut.astype(np.int32),
-                   type_starts=starts, supported=spec.supported(), _turn_names=names)
+                   type_starts=starts, supported=spec.board_supported(),
+                   village_gate=spec.village_rules_on(), backtrack_gate=spec.backtrack_on(), _turn_names=names)
 
 
 def _family_options(fam, ab) -> set:
@@ -432,9 +448,10 @@ def _slot_rows(moves_off: np.ndarray, sel: np.ndarray):
     return starts[out_row] + local, out_row, local
 
 
-def legal_from_moves(ta, sel, tables: Optional[CatalogTables] = None) -> K.LegalCSR:
+def legal_from_moves(ta, sel, tables: Optional[CatalogTables] = None, turns_ended=None) -> K.LegalCSR:
     """The legal list of each slot in `sel` (int64 slot indices into `ta`), as a LegalCSR in the order of `sel`.
-    Slots with ok False get no rows (their list comes from the legacy kernel)."""
+    Slots with ok False get no rows (their list comes from the legacy kernel). `turns_ended` (indexable by slot)
+    is read only when the unit-2 backtrack rule is on (without it every slot is refused then)."""
     tb = tables if tables is not None else tables_for()
     sel = np.asarray(sel, dtype=np.int64).reshape(-1)
     g = len(sel)
@@ -461,6 +478,25 @@ def legal_from_moves(ta, sel, tables: Optional[CatalogTables] = None) -> K.Legal
         city = (exp == 1) & (imp_s[w] == 1) & (own_s[w] > 0) & ((rul < 0) | (rul == np.arange(NT))) & \
             (own_s[w] == viewer[w, None])
         ok[w[city.sum(axis=1) > 9]] = False
+    if tb.village_gate:
+        # the village rules act when the viewer owns fewer than 2 (translated) cities: ab.city_grid_mask & explored
+        # & owned by the viewer, the same test as above (hiding beyond 9 cities never changes "fewer than 2")
+        # ... and only when a visible uncaptured village exists: the wrapper's forced captures, forced moves and
+        # progress moves all need a position in `_get_visible_uncaptured_village_positions` (translated terrain
+        # OUR_VILLAGE = ab's explored & city improvement & not city_grid_mask, minus tiles with a city), so a slot
+        # without any explored village tile gets the rules-off list and an empty queue. Superset: every village tile.
+        rul = tiles[sel, P["ruling_city"]]
+        exp = tiles[sel, P["explored"]]
+        grid_city = (imp_s == 1) & (own_s > 0) & ((rul < 0) | (rul == np.arange(NT)))
+        city = (exp == 1) & grid_city & (own_s == viewer[:, None])
+        village = ((exp == 1) & (imp_s == 1) & ~grid_city).any(axis=1)
+        ok &= (city.sum(axis=1) >= 2) | ~village
+    if tb.backtrack_gate:
+        if turns_ended is None:
+            ok[:] = False
+        else:
+            te = np.array([int(turns_ended[int(s_)]) for s_ in sel], np.int64)
+            ok &= (te != 1) & (te != 2)
 
     moves_off = np.asarray(ta.moves_off)
     idx, orow, local = _slot_rows(moves_off, sel)
@@ -633,7 +669,7 @@ class VecCatalog:
     def __call__(self, ctx, sel, out) -> np.ndarray:
         tb = _tables_from_ctx(ctx, self.tables)
         sel = np.asarray(sel, dtype=np.int64)
-        csr = legal_from_moves(ctx.tick, sel, tb)
+        csr = legal_from_moves(ctx.tick, sel, tb, (getattr(ctx, "extras", None) or {}).get("turns_ended"))
         out.extras.setdefault(PARTS_KEY, []).append((sel, csr))
         return csr.ok.copy()
 

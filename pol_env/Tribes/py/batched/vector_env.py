@@ -227,6 +227,17 @@ class BatchedPolybotsVecEnv(gym.vector.VectorEnv):
         if self.closed:
             return
         self.closed = True
+        pipe = getattr(self.machine, "observer", None)
+        if pipe is not None and hasattr(pipe, "report"):
+            try:   # kernel wiring: what ran and how often each encode component fell back (one line per shard)
+                fb = pipe.report().get("fallback", {})
+                slots = sum(int(v["slots"]) for v in fb.values())
+                falls = sum(int(v["fallback"]) for v in fb.values())
+                print(f"[BATCHED] kernel report: component_slots={slots} fallbacks={falls} "
+                      f"observes={int(pipe.stats.get('slots', 0))} "
+                      f"translations={int(pipe.stats.get('translations', 0))}", flush=True)
+            except Exception as exc:   # never let the report break close()
+                print(f"[BATCHED] kernel report unavailable: {exc!r}", flush=True)
         for chain in self._chains:
             try:
                 chain.close()
