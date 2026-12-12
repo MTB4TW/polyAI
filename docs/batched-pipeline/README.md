@@ -138,10 +138,35 @@ Other switches:
 | Ragged rows equal lockstep rows per slot | T3 (`ragged_invariance.py`; 1 and 2 shards; legacy and vec) | m3.md |
 | CSR update equals the padded update | P8 (`test_ragged_update.py`), GAE and store tests | m3.md |
 | `stacked` / `pairsafe` equal batch 1 / exact | E1 (14,504 champion states), snapshot replay (4,212 decisions), L3, M5h T1 | m5h-opponents.md |
+| Everything on together (all=vec, pairsafe, stacked + pool, FE=1) | L3 and T1 (1 and 2 shards), T3 ragged vs the reference lockstep (1 and 2 shards), P7 80/80 for both checkpoints; `test_batched_combined.py` | benchmark.md |
 
 What is **not** claimed bitwise: training with the league on against ppo.py (the legacy league rng is unseeded, so
 only env outputs are compared), ragged vs lockstep training (different sampler by design; T3 compares rows with
 batch-1 forwards, and M3-AB is the statistical check), `--champion-batch batched` and `--snapshot-batch grouped`.
+
+## Recommended configuration (coach-v1 recipe; diagnostic, benchmark.md)
+
+Every switch below is exact (bitwise equal to the old path), and they were gated **together** (benchmark.md: L3, T1,
+T3, P7). The defaults stay legacy; switching a default is a human decision.
+
+```
+POLYVISION_FAST_ENCODER_EXTRA=1 python py_rl/cleanrl/cleanrl/ppo_batched.py \
+    --kernels all=vec --champion-batch pairsafe --snapshot-batch stacked --snapshot-pool \
+    --num-envs 512 --num-steps 8 --num-minibatches 8 --async-update --shards 1 \
+    <the usual coach ppo.py flags: --mps or CUDA, --trim-legal-padding, --update-epochs 8, --target-kl 0.02, ...>
+```
+
+- **Mac (M5, MPS):** lockstep, N=512, 1-2 shards, `--async-update`.
+  - Measured 574 trainer SPS (median of 3 runs) against 350 for today's `ppo.py` async N=32 (1.64x).
+  - When the update runs <= 3 epochs: 754 against 430 (1.75x).
+  - At 8 epochs every configuration is learner-bound (about 300-350 SPS).
+- **Ragged** (`--scheduler ragged --slots 512 --rows-per-rollout 4096 --shards 4`) has the fastest env side: 1.95k
+  rows/s, policy forwards included. Its update is synchronous, though, so it trains slower than lockstep today
+  (429 SPS). Use it once it gets an overlapped update.
+- **L4 / Linux:** not measured. Run `tools/batched/run_suite.sh` there first and check the startup logs for selftest
+  fallbacks (pairsafe, stacked, threat). The projection in benchmark.md is about 3.5-4k SPS, env-bound, with about 14
+  shards; the L4 learner cap at 2.5 epochs (about 10k) would not be the bound.
+- Evaluation and parity runs keep the exact modes (`--champion-batch exact --snapshot-batch batch1`, rule E1).
 
 ## Running the gates
 
@@ -206,15 +231,18 @@ milestone docs.
 - **Village rules ON** still fall back in the catalog on 23-32% of calls (early game, fewer than 2 cities with a
   village in sight). Coach v1 runs with these rules off, so this costs nothing there, but a recipe with them on
   would lose part of the catalog gain (results stay exact).
-- **Ragged is not faster on the Mac.** About 0.8x lockstep at 16 slots, 1.05-1.08x at 128 slots (one run each,
-  within noise). The Mac is learner-bound; ragged should pay off with many cores per learner (the L4), which is not
-  measured.
+- **Ragged is not faster on the Mac.** In the quiet-machine benchmark (benchmark.md, 3 repeats) ragged all-on trained
+  at 0.6-0.8x lockstep all-on. Its rollout is the fastest (1.95k rows/s at N=512 with 4 shards), but its update is
+  synchronous. An overlapped update for ragged is the next lever; ragged should also pay off with many cores per
+  learner (the L4), which is not measured.
 - **Speed numbers are diagnostic.** All were measured on a shared MacBook with other jobs running (noise up to 2x).
   Vec was ahead of legacy in every pair (1.82x at N=512: 739 vs 405 env steps/s, one run of 6 vector steps, inside
-  the ~2x noise band), so the plan's 1.3x gates are not established.
+  the ~2x noise band), so the plan's 1.3x gates were not established by those runs. The quiet-machine benchmark
+  (benchmark.md: 3 repeats x 12 iterations, load below 2.5) measured lockstep all-on at 1.4-1.75x today's `ppo.py`
+  on the Mac, depending on the epoch regime. That is still one machine and diagnostic, with no L4 run.
 - **Not run:** M3-AB (the 1M-step A/B that must pass before ragged can be a default), M4, M6, M7 (L7 acceptance
-  replay and the default switch). Not gated: `stacked` / `pairsafe` with `--shards > 1` or with ragged; `grouped`
-  + vec kernels.
+  replay and the default switch). Not gated: `grouped` + vec kernels. (`stacked` / `pairsafe` with `--shards 2`,
+  with ragged and with FE=1 are now gated together with all=vec; see benchmark.md.)
 - The learner still translates per slot (the largest remaining piece of the observation step at N=512).
 
 ## Milestone documents
@@ -233,6 +261,7 @@ milestone docs.
 - [m5g-memory.md](m5g-memory.md): memory bank
 - [wiring.md](wiring.md): kernels in the slot machine, ObservePipeline, gates and speed
 - [m5h-opponents.md](m5h-opponents.md): stacked snapshots and the faster pairsafe champion
+- [benchmark.md](benchmark.md): combined gates (everything on) and the quiet-machine trainer benchmark
 
 The milestone documents describe the state at each merge; where a later milestone changed something, a short
 "Later status" note points to it. CHANGELOG entries 123-140 summarise each step.
