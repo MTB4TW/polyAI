@@ -211,3 +211,8 @@ threat (M5f) and memory (M5g); then the opponents (batched champion `pairsafe`, 
   remotely); the in-process numbers do not.
 - Small observation batches (few slots per call: many shards, or the tail of opponent turns in lockstep) lose
   much of the gain; the ragged scheduler should widen them.
+- Pre-existing test-order issue (not from this change): running `test_batched_spec.py` (it clears the kernel
+  registry) before `test_batched_base_obs.py` in one pytest process, after another file imported `base_obs`, fails
+  two base_obs dispatch tests ("no vec kernel registered"). Each file passes alone and in alphabetical order.
+  `test_batched_wiring.py` restores the registry and module table it found, and `wiring.load_vec_kernels`
+  re-registers vec kernels after such a clear.
