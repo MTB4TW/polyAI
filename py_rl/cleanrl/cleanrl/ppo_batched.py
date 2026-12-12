@@ -11,15 +11,22 @@ parses the batched flags, checks them, and runs ppo.py as __main__ with `--env-b
 ppo.py is duplicated or patched. Gate T0/T1: tools/tests/test_train_equivalence.py (bitwise equal to ppo.py with
 N=4 legacy envs, sync and --async-update).
 
-The ragged scheduler (M3) needs its own rollout loop (rows arrive per slot, not per [T, N] step) and will live
-here; until then `--scheduler ragged` is refused.
+`--scheduler ragged` (M3) needs its own rollout loop (rows arrive per slot, not per [T, N] step): it runs
+ppo_ragged.py (RaggedScheduler + CSR RolloutStore + compute_gae_ragged + the same run_ppo_update) instead of ppo.py.
+Lockstep stays the default.
 
 Batched flags (all optional):
   --slots G                 slots of the lockstep vector env; must equal --num-envs (default: --num-envs)
   --shards S                1 (default): one in-process shard. S > 1: S shard processes (pol_env/Tribes/py/batched/
                             shards.py), G must divide by S
-  --scheduler lockstep      (ragged: M3)
-  --rng legacy              (counter: M3) legacy = each slot reproduces the legacy env's random streams (rng.py)
+  --scheduler lockstep      lockstep (default; ppo.py's loop) | ragged (ppo_ragged.py, one shard)
+  --rng legacy              lockstep: legacy = each slot reproduces the legacy env's random streams (rng.py).
+                            ragged: counter (the default there) = learner actions by Gumbel-max keyed by
+                            (slot, episode, decision) from CounterRng(--seed)
+  --rows-per-rollout B      ragged: closed learner rows per rollout before the drain (default num_envs x num_steps)
+  --per-row-forward         ragged: one policy forward per row (batch-invariant logits; for parity runs, slow)
+  --ragged-minibatch ceil   ragged: ceil (every row once per epoch, minibatch ceil(rows / num_minibatches)) |
+                            fixed (num_minibatches x B // num_minibatches rows per epoch; constant shapes for MPS)
   --kernels all=legacy      kernels/__init__.py flag syntax; M2 runs the oracle's per-slot code, so only all=legacy
   --champion-batch exact    exact | batched | pairsafe (opponents/champion_slots.py; exact for evaluation and parity)
   --snapshot-batch batch1   batch1 | grouped (opponents/snapshot_pool.py)
@@ -54,7 +61,10 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--slots", type=int, default=None)
     p.add_argument("--shards", type=int, default=1)
     p.add_argument("--scheduler", default="lockstep")
-    p.add_argument("--rng", default="legacy")
+    p.add_argument("--rng", default=None)
+    p.add_argument("--rows-per-rollout", type=int, default=None)
+    p.add_argument("--per-row-forward", action="store_true")
+    p.add_argument("--ragged-minibatch", default=None, choices=("ceil", "fixed"))
     p.add_argument("--kernels", default="all=legacy")
     p.add_argument("--champion-batch", default="exact", choices=("exact", "batched", "pairsafe"))
     p.add_argument("--snapshot-batch", default="batch1", choices=("batch1", "grouped"))
@@ -81,10 +91,16 @@ def prepare(argv):
         raise SystemExit(0)
     if any(a == "--env-backend" or a.startswith("--env-backend=") for a in rest):
         raise SystemExit("ppo_batched.py sets --env-backend batched itself")
-    if ns.scheduler != "lockstep":
-        raise SystemExit(f"--scheduler {ns.scheduler}: only lockstep exists in M2 (ragged is M3)")
-    if ns.rng != "legacy":
-        raise SystemExit(f"--rng {ns.rng}: only legacy exists in M2 (counter is M3)")
+    if ns.scheduler not in ("lockstep", "ragged"):
+        raise SystemExit(f"--scheduler {ns.scheduler}: lockstep or ragged")
+    ragged = ns.scheduler == "ragged"
+    ns.rng = ns.rng or ("counter" if ragged else "legacy")
+    if not ragged and ns.rng != "legacy":
+        raise SystemExit(f"--rng {ns.rng}: the lockstep scheduler runs ppo.py's own sampler (legacy only)")
+    if ragged and ns.rng != "counter":
+        raise SystemExit(f"--rng {ns.rng}: the ragged scheduler samples with the counter rng")
+    if not ragged and (ns.rows_per_rollout is not None or ns.per_row_forward or ns.ragged_minibatch):
+        raise SystemExit("--rows-per-rollout / --per-row-forward / --ragged-minibatch need --scheduler ragged")
     from pol_env.Tribes.py.batched.kernels import parse_flag  # noqa: E402  (also checks combat on polybots)
 
     choice = parse_flag(ns.kernels)
@@ -92,21 +108,34 @@ def prepare(argv):
         raise SystemExit(f"--kernels {ns.kernels}: M2 runs the legacy per-slot code; vec kernels plug in with M5")
     n = _num_envs(rest)
     slots = n if ns.slots is None else int(ns.slots)
-    if slots != n:
+    if slots != n and not ragged:
         raise SystemExit(f"--slots {slots} must equal --num-envs {n} under the lockstep scheduler")
     if ns.shards < 1 or slots % ns.shards:
         raise SystemExit(f"--shards {ns.shards} must divide --slots {slots}")
+    if ragged and ns.shards != 1:
+        raise SystemExit("--scheduler ragged runs one in-process shard (M3); --shards > 1 is not implemented for it")
     opts = {"champion_batch": ns.champion_batch, "snapshot_batch": ns.snapshot_batch,
             "snapshot_pool": "1" if ns.snapshot_pool else "0", "engine_workers": str(int(ns.engine_workers)),
             "shards": str(int(ns.shards)), "kernels": ns.kernels, "rng": ns.rng}
     for k, v in opts.items():
         os.environ[OPTION_ENV[k]] = str(v)
+    if ragged:
+        ropts = {"slots": slots, "champion_batch": ns.champion_batch, "snapshot_batch": ns.snapshot_batch,
+                 "snapshot_pool": bool(ns.snapshot_pool), "engine_workers": int(ns.engine_workers),
+                 "rows_per_rollout": ns.rows_per_rollout, "per_row": bool(ns.per_row_forward),
+                 "minibatch": ns.ragged_minibatch or "ceil",
+                 "scheduler": "ragged", "rng": ns.rng}
+        return list(rest), ropts
     return list(rest) + ["--env-backend", "batched"], opts
 
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     ppo_argv, opts = prepare(argv)
+    if opts.get("scheduler") == "ragged":
+        print(f"[BATCHED] ragged scheduler: {opts}", flush=True)
+        from py_rl.cleanrl.cleanrl import ppo_ragged
+        return ppo_ragged.main(ppo_argv, opts)
     print(f"[BATCHED] lockstep slot machine: {opts}", flush=True)
     sys.argv = [PPO_PATH] + ppo_argv
     runpy.run_path(PPO_PATH, run_name="__main__")

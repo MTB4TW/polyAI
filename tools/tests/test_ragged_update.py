@@ -1,0 +1,249 @@
+"""M3 gate P8 (batched-pipeline plan): one ragged rollout updated from the CSR store equals the same rollout updated
+from padded buffers: identical parameters (bitwise), losses, KL and recompute diagnostics in fp32 on the CPU.
+
+A synthetic ragged rollout (random slots acting in random forward groups, legal counts 1..512, episode ends inside
+segments) is "collected" with batched_sampler.policy_act exactly as RaggedScheduler does (one forward per group at
+round_legal_width(max n, 32, 512)). Path A feeds run_ppo_update through ppo_ragged.ragged_update_inputs as the
+trainer does: R holds no legal tensors, UpdateBatch.legal_csr (CSRLegalOnDevice) densifies each minibatch / forward
+group from the CSR rows on its own. Path B builds the padded [B, 1, 512] buffers directly from the padded rows (what
+ppo.py stores), with --trim-legal-padding trimming every minibatch. Both use compute_gae_ragged and the grouped
+old-logprob recompute (forward groups from the rollout), so the recompute difference is exactly 0. Further checks:
+without --trim-legal-padding (every forward at 512), the legacy recompute (chunked under CSR), and fixed minibatches.
+No JVM needed.
+"""
+import copy
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+REPO = Path(__file__).resolve().parents[2]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+D, F, N_ACT, G = 64, 12, 600, 6
+
+
+def _rollout(seed=30020, B_target=90):
+    import gymnasium as gym
+    import torch
+
+    from py_rl.cleanrl.cleanrl.agent_factory import make_agent
+    from py_rl.cleanrl.cleanrl.batched_sampler import GumbelSampler, policy_act
+    from py_rl.cleanrl.cleanrl.rollout_store import LearnerRows, RolloutStore, pad_csr, round_legal_width
+
+    class _Rng:  # CounterRng's interface without the combat-only package import
+        def __init__(self, s):
+            self.g = np.random.default_rng(s)
+
+        def gumbel_argmax(self, logits, keys, valid=None, purpose=None):
+            lg = logits.detach().double().numpy()
+            score = np.where(valid.numpy(), lg - np.log(-np.log(self.g.random(lg.shape))), -np.inf)
+            return score.argmax(1)
+
+    rng = np.random.default_rng(seed)
+    torch.manual_seed(seed)
+    spaces = SimpleNamespace(single_observation_space=gym.spaces.Box(-1, 1, (D,), np.float32),
+                             single_action_space=gym.spaces.Discrete(N_ACT))
+    agent = make_agent(spaces, network_arch="mlp", actor_mode="legal_features", max_legal_actions=512,
+                       legal_action_feature_dim=F)
+    sampler = GumbelSampler(_Rng(seed + 1))
+    store = RolloutStore(D, F, priv=False)
+    padded = {}  # row -> (ids512, valid512, feats512)
+    open_row = {}
+    done_flag = np.zeros(G, bool)
+    group = 0
+    while store.closed_count < B_target or open_row:
+        ready = [s for s in range(G) if s not in open_row and rng.random() < 0.6] if store.closed_count < B_target else []
+        if ready:
+            cnt = rng.integers(1, 120, size=len(ready))
+            cnt[rng.random(len(ready)) < 0.05] = 512
+            ids = np.zeros((len(ready), 512), np.int64)
+            valid = np.zeros((len(ready), 512), bool)
+            feats = np.zeros((len(ready), 512, F), np.float32)
+            for k, c in enumerate(cnt):
+                ids[k, :c] = np.sort(rng.choice(N_ACT, size=c, replace=False))
+                valid[k, :c] = True
+                feats[k, :c] = rng.normal(size=(c, F))
+            w = round_legal_width(int(cnt.max()), 32, 512)
+            obs = rng.normal(size=(len(ready), D)).astype(np.float32)
+            out = policy_act(agent, torch.as_tensor(obs), torch.as_tensor(ids[:, :w]), torch.as_tensor(valid[:, :w]),
+                             torch.as_tensor(feats[:, :w]), sampler, np.array(ready), np.zeros(len(ready)),
+                             np.zeros(len(ready)))
+            off, gid, f = LearnerRows.legal_csr(ids, valid, feats)
+            L = len(ready)
+            idx = store.append(LearnerRows(obs=obs, legal_offsets=off, legal_gid=gid, legal_feats=f,
+                                           selected_slot=out.slot.numpy(), action=out.gid.numpy(),
+                                           logprob=out.logprob.numpy(), value=out.value.numpy(),
+                                           done=done_flag[ready].copy(), turn_count=np.zeros(L), slot=np.array(ready),
+                                           episode=np.zeros(L), decision=np.zeros(L),
+                                           forward_group_id=np.full(L, group), group_width=np.full(L, w)))
+            group += 1
+            for k, (s, r) in enumerate(zip(ready, idx)):
+                open_row[s] = int(r)
+                padded[int(r)] = (ids[k], valid[k], feats[k])
+        # close some open rows (the step finished)
+        for s in list(open_row):
+            if rng.random() < 0.5:
+                end = bool(rng.random() < 0.1)
+                store.set_reward([open_row.pop(s)], [rng.normal()], [end])
+                done_flag[s] = end
+    batch = SimpleNamespace(store=store, boot_obs=rng.normal(size=(G, D)).astype(np.float32), boot_priv=None,
+                            boot_done=done_flag.copy())
+    return agent, batch, padded
+
+
+def _args():
+    from py_rl.cleanrl.cleanrl import ppo as P
+    a = P.Args()
+    a.actor_mode, a.max_legal_actions, a.legal_action_feature_dim = "legal_features", 512, F
+    a.gamma_per_turn, a.trim_legal_padding, a.old_logprob_recompute_mode = True, True, "grouped"
+    a.old_logprob_recompute_tol, a.update_epochs, a.num_minibatches, a.num_iterations = 1e-6, 3, 4, 10
+    a.target_kl, a.clip_vloss, a.norm_obs = None, False, False
+    return a
+
+
+def _update(agent, R, boot, gae_fn, groups, B, width, args, seed=7, legal_csr=None, mb_fn=None, mb=None):
+    import torch
+
+    from py_rl.cleanrl.cleanrl.ppo_update import UpdateBatch, UpdateState, run_ppo_update
+
+    agent = copy.deepcopy(agent)
+    opt = torch.optim.Adam(agent.parameters(), lr=1e-3, eps=1e-5)
+
+    class _S:
+        def scale(self, l):
+            return l
+
+        def unscale_(self, o):
+            pass
+
+        def step(self, o):
+            o.step()
+
+        def update(self):
+            pass
+
+    class _P:
+        def add(self, *a):
+            pass
+
+    st = UpdateState(agent=agent, optimizer=opt, device=torch.device("cpu"), obs_shape=(D,), action_shape=(),
+                     action_n=N_ACT, legal_trim=32, grad_scaler=_S(), update_autocast_dtype=None,
+                     non_critic_params=[p for n, p in agent.named_parameters() if ".critic." not in "." + n],
+                     profiler=_P())
+    a = copy.copy(args)
+    from py_rl.cleanrl.cleanrl.ppo_ragged import minibatch_size_for
+    a.num_steps, a.num_envs, a.batch_size, a.max_legal_actions = B, 1, B, width
+    a.minibatch_size = mb or minibatch_size_for(B, 4)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    stats = run_ppo_update(st, UpdateBatch(R=R, boot=boot, it=1, rollout_step=B, teacher_coef_now=0.0,
+                                           behaviour_net=agent, gae_fn=gae_fn, forward_groups=groups,
+                                           legal_csr=legal_csr, minibatch_indices=mb_fn), a)
+    return agent, dict(stats.logs)
+
+
+def _padded_R(R, batch, padded, B):
+    import torch
+    order, _, _ = batch.store.segment_order()
+    RB = dict(R)
+    RB["legal_global_ids"] = torch.as_tensor(np.stack([padded[int(r)][0] for r in order])).view(B, 1, 512)
+    RB["legal_action_valid_mask"] = torch.as_tensor(np.stack([padded[int(r)][1] for r in order])).view(B, 1, 512)
+    RB["legal_action_features"] = torch.as_tensor(np.stack([padded[int(r)][2] for r in order])).view(B, 1, 512, F)
+    return RB
+
+
+def _assert_same(tc, a_agent, b_agent, a_logs, b_logs, keys=("losses/policy_loss", "losses/value_loss",
+                                                              "losses/approx_kl", "losses/entropy",
+                                                              "losses/old_logprob_recompute_max", "losses/clipfrac")):
+    import torch
+    for (k, va), (_, vb) in zip(a_agent.state_dict().items(), b_agent.state_dict().items()):
+        tc.assertTrue(torch.equal(va, vb), k)
+    for k in keys:
+        tc.assertEqual(a_logs[k], b_logs[k], k)
+
+
+class RaggedUpdateP8Test(unittest.TestCase):
+    def test_csr_equals_padded_update(self):
+        import torch
+
+        from py_rl.cleanrl.cleanrl.ppo_ragged import ragged_update_inputs
+
+        agent, batch, padded = _rollout()
+        args = _args()
+        R, boot, gae_fn, groups, B, width, csr = ragged_update_inputs(batch, torch.device("cpu"), args, 32)
+        self.assertGreaterEqual(B, 90)
+        self.assertLess(width, 512 + 1)
+        self.assertIsNotNone(csr)
+        self.assertIsNone(R["legal_global_ids"])  # the trainer never builds a [B, width] legal tensor
+        RB = _padded_R(R, batch, padded, B)
+        # the device-side densification equals the padded rows cut at any width >= the rows' counts
+        rng = np.random.default_rng(1)
+        for _ in range(20):
+            rows = rng.choice(B, size=int(rng.integers(1, B)), replace=False)
+            k = int(max(csr.counts[rows].max(), 1)) + int(rng.integers(0, 40))
+            k = min(k, 512)
+            ids, valid, feats = csr.padded(rows, k)
+            self.assertTrue(torch.equal(ids, RB["legal_global_ids"].view(B, 512)[rows, :k]))
+            self.assertTrue(torch.equal(valid, RB["legal_action_valid_mask"].view(B, 512)[rows, :k]))
+            self.assertTrue(torch.equal(feats, RB["legal_action_features"].view(B, 512, F)[rows, :k]))
+        a_agent, a_logs = _update(agent, R, boot, gae_fn, groups, B, width, args, legal_csr=csr)
+        b_agent, b_logs = _update(agent, RB, boot, gae_fn, groups, B, 512, args)
+        _assert_same(self, a_agent, b_agent, a_logs, b_logs)
+        self.assertEqual(a_logs["losses/old_logprob_recompute_max"], 0.0)
+        # the pre-fix path (whole rollout densified at the rollout width) gives the same update too
+        RD, _, _, _, _, _, none = ragged_update_inputs(batch, torch.device("cpu"), args, 32, dense_legal=True)
+        self.assertIsNone(none)
+        d_agent, d_logs = _update(agent, RD, boot, gae_fn, groups, B, width, args)
+        _assert_same(self, a_agent, d_agent, a_logs, d_logs)
+        # deterministic: the same path twice
+        c_agent, c_logs = _update(agent, R, boot, gae_fn, groups, B, width, args, legal_csr=csr)
+        _assert_same(self, a_agent, c_agent, a_logs, c_logs)
+        # the update moved the parameters
+        moved = any(not torch.equal(v, w) for v, w in zip(agent.state_dict().values(), a_agent.state_dict().values()))
+        self.assertTrue(moved)
+
+    def test_csr_untrimmed_and_fixed_minibatches(self):
+        import torch
+
+        from py_rl.cleanrl.cleanrl.ppo_ragged import fixed_minibatches, ragged_update_inputs
+
+        agent, batch, padded = _rollout(seed=30021)
+        args = _args()
+        args.trim_legal_padding = False
+        R, boot, gae_fn, groups, B, width, csr = ragged_update_inputs(batch, torch.device("cpu"), args, 0)
+        self.assertEqual(width, 512)
+        RB = _padded_R(R, batch, padded, B)
+        mb = 90 // 4
+        for fn_seed in (None, 3):
+            mb_fn = None if fn_seed is None else fixed_minibatches(B, mb, 4)
+            a_agent, a_logs = _update(agent, R, boot, gae_fn, groups, B, 512, args, legal_csr=csr, mb_fn=mb_fn,
+                                      mb=mb if mb_fn else None)
+            b_agent, b_logs = _update(agent, RB, boot, gae_fn, groups, B, 512, args, mb_fn=mb_fn,
+                                      mb=mb if mb_fn else None)
+            _assert_same(self, a_agent, b_agent, a_logs, b_logs)
+        # fixed minibatches: constant size, disjoint, num_minibatches of them
+        fn = fixed_minibatches(B, mb, 4)
+        mbs = fn(0)
+        self.assertEqual([len(m) for m in mbs], [mb] * 4)
+        self.assertEqual(len(np.unique(np.concatenate(mbs))), 4 * mb)
+
+    def test_csr_legacy_recompute(self):
+        import torch
+
+        from py_rl.cleanrl.cleanrl.ppo_ragged import ragged_update_inputs
+
+        agent, batch, padded = _rollout(seed=30022)
+        args = _args()
+        args.old_logprob_recompute_mode = "legacy"
+        args.old_logprob_recompute_tol = 1e-4
+        R, boot, gae_fn, groups, B, width, csr = ragged_update_inputs(batch, torch.device("cpu"), args, 32)
+        _, logs = _update(agent, R, boot, gae_fn, groups, B, width, args, legal_csr=csr)
+        self.assertLess(logs["losses/old_logprob_recompute_max_abs_diff"], 1e-4)
+
+
+if __name__ == "__main__":
+    unittest.main()

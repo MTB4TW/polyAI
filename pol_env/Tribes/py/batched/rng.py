@@ -83,13 +83,98 @@ class LegacyRng:
                 env.snapshot.generator.set_state(st["snapshot"])
 
 
+# --- CounterRng (M3): a counter-based stream, so a draw depends on (slot, episode, decision, purpose) only -----------
+
+PURPOSE_ID = {name: k for k, name in enumerate(PURPOSES)}
+_M0, _M1 = np.uint64(0xD2511F53), np.uint64(0xCD9E8D57)
+_W0, _W1 = 0x9E3779B9, 0xBB67AE85
+_MASK32 = np.uint64(0xFFFFFFFF)
+
+
+def philox4x32(ctr: np.ndarray, key: tuple, rounds: int = 10) -> np.ndarray:
+    """Philox4x32-10 (Salmon et al., Random123) on a [..., 4] array of 32-bit counters (any integer dtype holding
+    values < 2**32) with a 2-word key; returns uint32 [..., 4]. Vectorised in numpy uint64 arithmetic."""
+    c = np.asarray(ctr).astype(np.uint64) & _MASK32
+    c0, c1, c2, c3 = c[..., 0], c[..., 1], c[..., 2], c[..., 3]
+    k0, k1 = int(key[0]) & 0xFFFFFFFF, int(key[1]) & 0xFFFFFFFF
+    for r in range(rounds):
+        if r:
+            k0, k1 = (k0 + _W0) & 0xFFFFFFFF, (k1 + _W1) & 0xFFFFFFFF
+        p0 = _M0 * c0
+        p1 = _M1 * c2
+        hi0, lo0 = p0 >> np.uint64(32), p0 & _MASK32
+        hi1, lo1 = p1 >> np.uint64(32), p1 & _MASK32
+        c0, c1, c2, c3 = hi1 ^ c1 ^ np.uint64(k0), lo1, hi0 ^ c3 ^ np.uint64(k1), lo0
+    return np.stack([c0, c1, c2, c3], axis=-1).astype(np.uint32)
+
+
 class CounterRng:
+    """Production random stream (plan 3.7): every draw is a pure function of (run_seed, slot, episode, decision,
+    purpose[, index]) through Philox4x32-10, so it does not depend on scheduling, batch composition or the order in
+    which slots are served. Lockstep and ragged scheduling therefore sample identical actions for the same
+    (slot, episode, decision) given identical logits (gate T3).
+
+    Counter layout: (slot, episode, decision, purpose << 20 | block), key (run_seed low 32 bits, high 32 bits).
+    Each block gives 4 x 32 bits = 2 float64 uniforms with 53 random bits each."""
+
+    BLOCK_BITS = 20
+
     def __init__(self, run_seed: int):
         self.run_seed = int(run_seed)
+        self.key = (self.run_seed & 0xFFFFFFFF, (self.run_seed >> 32) & 0xFFFFFFFF)
 
-    def uniform(self, slot, episode, decision, purpose) -> np.ndarray:
-        """float64 in [0, 1) per (slot, episode, decision, purpose)."""
-        raise NotImplementedError("M3")
+    def _purpose(self, purpose) -> int:
+        return int(PURPOSE_ID[purpose]) if isinstance(purpose, str) else int(purpose)
 
-    def gumbel_argmax(self, logits, keys):
-        raise NotImplementedError("M3")
+    def uniform(self, slot, episode, decision, purpose, n: int = 1) -> np.ndarray:
+        """float64 in (0, 1) per (slot, episode, decision, purpose): shape [L, n] for L keys (scalars broadcast);
+        n uniforms per key. Never exactly 0 or 1 (safe for log(-log(u)))."""
+        slot, episode, decision = np.broadcast_arrays(np.atleast_1d(np.asarray(slot, dtype=np.int64)),
+                                                      np.atleast_1d(np.asarray(episode, dtype=np.int64)),
+                                                      np.atleast_1d(np.asarray(decision, dtype=np.int64)))
+        n = int(n)
+        nblocks = (n + 1) // 2
+        if nblocks >= (1 << self.BLOCK_BITS):
+            raise ValueError(f"too many uniforms per key: {n}")
+        L = slot.shape[0]
+        blocks = np.arange(nblocks, dtype=np.int64)
+        ctr = np.empty((L, nblocks, 4), dtype=np.int64)
+        ctr[..., 0] = slot[:, None]
+        ctr[..., 1] = episode[:, None]
+        ctr[..., 2] = decision[:, None]
+        ctr[..., 3] = (self._purpose(purpose) << self.BLOCK_BITS) | blocks[None, :]
+        words = philox4x32(ctr, self.key).astype(np.uint64)            # [L, nblocks, 4]
+        hi = words[..., 0::2] >> np.uint64(5)                          # 27 bits
+        lo = words[..., 1::2] >> np.uint64(6)                          # 26 bits
+        m = (hi << np.uint64(26)) | lo                                 # 53 bits, [L, nblocks, 2]
+        u = (m.astype(np.float64) + 0.5) / 9007199254740992.0
+        return u.reshape(L, nblocks * 2)[:, :n]
+
+    def gumbel_argmax(self, logits, keys, valid=None, purpose="learner_sample") -> np.ndarray:
+        """Sample one index per row of `logits` [L, K] (numpy or torch, log-probabilities up to a constant) by
+        Gumbel-max with this stream's noise for keys = (slot, episode, decision) arrays of length L. Entries where
+        `valid` is False (or the logit is <= -1e7, the policy's mask fill) are never chosen. Returns int64 [L]."""
+        if hasattr(logits, "detach"):
+            logits = logits.detach().float().cpu().numpy()
+        lg = np.asarray(logits, dtype=np.float64)
+        L, K = lg.shape
+        slot, episode, decision = keys
+        u = self.uniform(slot, episode, decision, purpose, n=K)
+        score = lg - np.log(-np.log(u))
+        mask = lg > -1e7
+        if valid is not None:
+            if hasattr(valid, "detach"):
+                valid = valid.detach().cpu().numpy()
+            mask &= np.asarray(valid, dtype=bool)
+        score = np.where(mask, score, -np.inf)
+        if not mask.any(axis=1).all():
+            raise ValueError("gumbel_argmax: a row has no valid entry")
+        return score.argmax(axis=1).astype(np.int64)
+
+    def state(self) -> dict:
+        """Nothing advances: the stream is stateless given the counters (the scheduler's per-slot episode and
+        decision counters are what a resume must restore)."""
+        return {"run_seed": self.run_seed}
+
+    def load(self, state: dict) -> None:
+        self.__init__(int(state["run_seed"]))
