@@ -134,6 +134,12 @@ class PbxInputs:
         self.me = self.scalars[:, tb.si["viewer"]].astype(np.int64)
         self.turns_ended = np.asarray(turns_ended, np.int64).reshape(g)
         self.memory = list(memory)
+        self.cache = {}            # derived arrays shared by the kernels of one call (memory_bank.view_of, ...)
+        # memory bank (M5g): set by gather_inputs; bank_role -1 = no memory for that row
+        self.bank = None
+        self.bank_role = np.full(g, -1, np.int64)
+        self.bank_slot = self.sel.copy()
+        self.tick = tick
         self.ok = np.ones(g, dtype=bool)
         if self._all_tiles.ndim != 3 or self._all_tiles.shape[2] != N:
             self.ok[:] = False
@@ -185,6 +191,110 @@ class PbxInputs:
         return self.memory[i] is not None
 
 
+def roles_of(ctx, sel: np.ndarray) -> np.ndarray:
+    """Bank role per selected slot (bank mode only).
+
+    Read from `ctx.extras["pbx_role"]` if given, else `ctx.role`; either must be an int array over ALL G slots of
+    the tick, indexed by slot (0 learner, 1 opponent, -1 = no memory: the kernel writes the no-memory outputs and
+    the bank is left untouched). It is indexed by slot, not by position in `sel`, because one TickContext serves
+    several selections (the legacy fallback re-runs a subset of `sel`). There is no default: bank mode without
+    roles raises instead of silently giving every slot the learner's memory."""
+    extras = getattr(ctx, "extras", None) or {}
+    role = extras.get("pbx_role")
+    if role is None:
+        role = getattr(ctx, "role", None)
+    if role is None:
+        raise ValueError("pbx bank mode: no roles (set ctx.extras['pbx_role'] or ctx.role, an array over all G "
+                         "slots of the tick, -1 = no memory)")
+    role = np.asarray(role, np.int64)
+    G = len(ctx.tick.scalars)
+    if role.shape != (G,):
+        raise ValueError(f"pbx bank mode: roles of shape {role.shape}; expected ({G},), one per slot of the tick "
+                         "(indexed by slot, not by position in sel)")
+    out = role[np.asarray(sel, np.int64)]
+    if out.size and (out.min() < -1):
+        raise ValueError(f"pbx bank mode: role {int(out.min())} (expected -1, 0 or 1)")
+    return out
+
+
+def _turns_ended(ctx, sel: np.ndarray, names: dict) -> np.ndarray:
+    extras = getattr(ctx, "extras", None) or {}
+    tick = ctx.tick
+    te = extras.get("turns_ended")
+    if te is not None:
+        return np.array([int(v) for v in _index_seq(te, sel)], np.int64)
+    viewer = np.asarray(tick.scalars)[sel, tables(names).si["viewer"]].astype(np.int64)
+    st = getattr(ctx, "state", None)
+    if st is not None and getattr(st, "turns_ended", None) is not None:
+        return np.asarray(st.turns_ended)[sel, viewer].astype(np.int64)
+    if getattr(ctx, "games", None) is not None:
+        return np.array([int(ctx.games[int(s)].turns_ended.get(int(v), 0)) for s, v in zip(sel, viewer)], np.int64)
+    raise ValueError("pbx kernel: no turns_ended source (extras['turns_ended'], state or games)")
+
+
+def inputs_without_rows(ctx, sel: np.ndarray) -> PbxInputs:
+    """PbxInputs of the selected slots without legal rows (what a memory bank observation reads)."""
+    sel = np.asarray(sel, np.int64)
+    extras = getattr(ctx, "extras", None) or {}
+    names = extras.get("engine_names") or default_names()
+    z = np.zeros(0, np.int64)
+    return PbxInputs(ctx.tick, sel, names, _turns_ended(ctx, sel, names), [None] * len(sel), z, z,
+                     np.zeros(len(sel) + 1, np.int64))
+
+
+def _attach_bank(ctx, inp: PbxInputs) -> None:
+    """Bank mode (`ctx.extras["pbx_bank"]`, a MemoryBank indexed by slot, roles from `roles_of`), or the
+    dict-compatible mode (`ctx.extras["pbx_memory"]` dicts): a temporary bank over the selected rows, imported from
+    the dicts (`attach_dicts`) and exported back after the kernel (`detach_dicts`)."""
+    extras = getattr(ctx, "extras", None) or {}
+    bank = extras.get("pbx_bank")
+    if bank is not None:
+        inp.bank = bank
+        inp.bank_role = roles_of(ctx, inp.sel)
+        inp.bank_slot = inp.sel.copy()
+        inp.bank_dicts = False
+    else:
+        inp.bank_dicts = True
+
+
+def attach_dicts(inp: PbxInputs, groups) -> None:
+    """Dict mode: a temporary MemoryBank (one row per selected slot) holding the dicts' state of `groups`."""
+    from pol_env.Tribes.py.batched.kernels.pbx import memory_bank as MB
+
+    if inp.bank is not None:
+        return
+    bank = MB.MemoryBank(max(1, inp.g), roles=1)
+    role = np.full(inp.g, -1, np.int64)
+    for i, root in enumerate(inp.memory):
+        if not isinstance(root, dict):
+            continue
+        role[i] = 0
+        for g in groups:
+            bank.import_group(g, 0, i, root.get(g))
+        st = root.get("memory")
+        if "memory" in groups and isinstance(st, dict) and MB.is_token_for(st.get("turn_obj"), inp.tick,
+                                                                           int(inp.sel[i])):
+            bank.mark("memory", inp.tick, np.array([0]), np.array([i]))
+    inp.bank, inp.bank_role, inp.bank_slot = bank, role, np.arange(inp.g, dtype=np.int64)
+
+
+def detach_dicts(inp: PbxInputs, groups) -> None:
+    """Dict mode: write the temporary bank's state of `groups` back into the slots' dicts (in place)."""
+    from pol_env.Tribes.py.batched.kernels.pbx import memory_bank as MB
+
+    if not getattr(inp, "bank_dicts", False) or inp.bank is None:
+        return
+    for i, root in enumerate(inp.memory):
+        if not isinstance(root, dict) or not inp.ok[i]:
+            continue
+        for g in groups:
+            d = inp.bank.export_group(g, 0, i, MB.token_for(inp.tick, int(inp.sel[i])))
+            if d is None:
+                root.pop(g, None)
+            else:
+                root[g] = d
+
+
 def gather_inputs(ctx, sel: np.ndarray, out) -> "tuple[PbxInputs, np.ndarray, np.ndarray]":
     """(inputs, output rows, feature row indices) for a kernel call."""
     sel = np.asarray(sel, np.int64)
@@ -193,21 +303,11 @@ def gather_inputs(ctx, sel: np.ndarray, out) -> "tuple[PbxInputs, np.ndarray, np
     extras = getattr(ctx, "extras", None) or {}
     names = extras.get("engine_names") or default_names()
     tick = ctx.tick
-    te = extras.get("turns_ended")
-    if te is not None:
-        turns = np.array([int(v) for v in _index_seq(te, sel)], np.int64)
-    else:
-        viewer = np.asarray(tick.scalars)[sel, tables(names).si["viewer"]].astype(np.int64)
-        st = getattr(ctx, "state", None)
-        if st is not None and getattr(st, "turns_ended", None) is not None:
-            turns = np.asarray(st.turns_ended)[sel, viewer].astype(np.int64)
-        elif getattr(ctx, "games", None) is not None:
-            turns = np.array([int(ctx.games[int(s)].turns_ended.get(int(v), 0)) for s, v in zip(sel, viewer)],
-                             np.int64)
-        else:
-            raise ValueError("pbx kernel: no turns_ended source (extras['turns_ended'], state or games)")
+    turns = _turns_ended(ctx, sel, names)
     memory = _index_seq(extras.get("pbx_memory"), sel)
-    return PbxInputs(tick, sel, names, turns, memory, pos, raw, off), out_rows, fidx
+    inp = PbxInputs(tick, sel, names, turns, memory, pos, raw, off)
+    _attach_bank(ctx, inp)
+    return inp, out_rows, fidx
 
 
 # --- output slices -------------------------------------------------------------------------------------------------
@@ -275,11 +375,28 @@ class LegacyGroupKernel:
         ok = np.ones(inp.g, dtype=bool)
         ps, ss, ls = group_slices(self.group)
         raw = np.asarray(ctx.legal.raw_row, np.int64)[fidx] if len(fidx) else np.zeros(0, np.int64)
+        bank = inp.bank           # bank mode: export the group's state, run the oracle, import it back
+        stateful = bank is not None and self.group in _BANK_GROUPS
         for i, slot in enumerate(inp.sel.tolist()):
             turn = slot_turn(ctx.tick, slot, inp.names)
             te = int(inp.turns_ended[i])
             tr = ab.translate(turn, te)
-            res = self.module.compute(pbx.Ctx(turn=turn, tr=tr, turns_ended=te, memory=inp.memory[i]))
+            memory = inp.memory[i]
+            if bank is not None:
+                r, bs = int(inp.bank_role[i]), int(inp.bank_slot[i])
+                memory = None
+                if r >= 0 and stateful:
+                    d = bank.export_group(self.group, r, bs)
+                    memory = {} if d is None else {self.group: d}
+                    if (self.group == "memory" and d is not None
+                            and bank.observed("memory", ctx.tick, np.array([r]), np.array([bs]))[0]):
+                        d["turn_obj"] = turn          # already observed this tick: the legacy guard skips the update
+                elif r >= 0:
+                    memory = {}
+            res = self.module.compute(pbx.Ctx(turn=turn, tr=tr, turns_ended=te, memory=memory))
+            if bank is not None and stateful and memory is not None:
+                bank.import_group(self.group, r, bs, memory.get(self.group))
+                bank.mark(self.group, ctx.tick, np.array([r]), np.array([bs]))
             r = int(out_rows[i])
             if out.obs is not None:
                 if ps.stop > ps.start:
@@ -305,19 +422,84 @@ class VecGroupKernel:
         self.compute_batch = compute_batch
 
     def __call__(self, ctx, sel, out) -> np.ndarray:
+        stateful = self.group in _BANK_GROUPS
+        if stateful and (getattr(ctx, "extras", None) or {}).get("pbx_bank") is not None:
+            require_bank_aware_legacy(self.group)
         inp, out_rows, fidx = gather_inputs(ctx, sel, out)
+        if stateful:
+            attach_dicts(inp, (self.group,))     # dict mode only (no-op with ctx.extras["pbx_bank"])
         planes, scalars, legal, ok = self.compute_batch(inp)
+        if stateful:
+            inp.ok &= ok
+            detach_dicts(inp, (self.group,))
         write_outputs(self.group, out, out_rows, fidx, planes, scalars, legal)
         return ok
 
 
+_BANK_GROUPS = ("memory", "territory", "opponent", "terrain")
+
+
+class BankAwareLegacyKernel:
+    """`pbx.<group>` legacy of a stateful group: with `ctx.extras["pbx_bank"]` the bank-aware LegacyGroupKernel
+    (export / compute / import, so the bank stays current); otherwise the legacy kernel that was registered before
+    (e.g. M2's PbxGroupKernel) or, if none, LegacyGroupKernel. This makes the bank-mode fallback independent of
+    the order in which kernels/legacy.py and the pbx modules are imported."""
+
+    impl = "legacy"
+    bank_aware = True
+
+    def __init__(self, group: str, inner_factory=None):
+        self.group = group
+        self.name = f"pbx.{group}"
+        self._inner_factory = inner_factory
+        self._bank_kernel = None
+        self._inner = None
+
+    def __call__(self, ctx, sel, out) -> np.ndarray:
+        if (getattr(ctx, "extras", None) or {}).get("pbx_bank") is not None:
+            if self._bank_kernel is None:
+                self._bank_kernel = LegacyGroupKernel(self.group)
+            return self._bank_kernel(ctx, sel, out)
+        if self._inner is None:
+            self._inner = (self._inner_factory or (lambda: LegacyGroupKernel(self.group)))()
+        return self._inner(ctx, sel, out)
+
+
+class _BankAwareFactory:
+    bank_aware = True
+
+    def __init__(self, group: str, inner_factory=None):
+        self.group, self.inner_factory = group, inner_factory
+
+    def __call__(self):
+        return BankAwareLegacyKernel(self.group, self.inner_factory)
+
+
+def require_bank_aware_legacy(group: str) -> None:
+    """Bank mode: the registered legacy kernel (the vec kernel's fallback) must update the bank."""
+    from pol_env.Tribes.py.batched import kernels as K
+
+    fac = K._REGISTRY.get((f"pbx.{group}", "legacy"))
+    if not getattr(fac, "bank_aware", False):
+        raise RuntimeError(f"pbx.{group}: the registered legacy kernel ({fac!r}) is not bank-aware; in bank mode "
+                           "its fallback would leave the memory bank stale (register it with "
+                           "m5e_common.register_group)")
+
+
 def register_group(group: str, compute_batch) -> None:
-    """Register `pbx.<group>` vec (and legacy, unless another module registered one already)."""
+    """Register `pbx.<group>` vec, and legacy: for the four stateful groups always a bank-aware legacy kernel
+    (wrapping any legacy kernel registered before, used outside bank mode); for the others LegacyGroupKernel
+    unless another module registered one already."""
     from pol_env.Tribes.py.batched import kernels as K
 
     K.register(f"pbx.{group}", "vec", lambda: VecGroupKernel(group, compute_batch))
-    if not K.registered(f"pbx.{group}", "legacy"):
-        K.register(f"pbx.{group}", "legacy", lambda: LegacyGroupKernel(group))
+    key = (f"pbx.{group}", "legacy")
+    if group in _BANK_GROUPS:
+        prior = K._REGISTRY.get(key)
+        if not getattr(prior, "bank_aware", False):
+            K.register(*key, _BankAwareFactory(group, prior))
+    elif not K.registered(*key):
+        K.register(*key, lambda: LegacyGroupKernel(group))
 
 
 # --- small array helpers -------------------------------------------------------------------------------------------

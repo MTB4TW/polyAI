@@ -3,8 +3,8 @@
 The planes, the 24 stateless scalars and the 13 legal columns are array code over the selected slots (integer
 masks and counts, float64 for the scalars as the legacy Python floats, float32 where the legacy arrays are
 float32). The four memory scalars (territory change since the end of our previous turn and the game-long enemy
-maximum, `memory["territory"]`) stay the legacy bookkeeping, run per slot on the slot's own memory dict with the
-legacy code's exact steps (M5g replaces it with a memory bank).
+maximum, `memory["territory"]`) are read from the memory bank (`memory_bank.MemoryBank`, M5g), which runs the
+legacy bookkeeping as array code.
 
 The nearest-enemy-territory distance is a chebyshev distance transform (repeated 3x3 dilation, exact integers)
 instead of the legacy [121, 121] distance-matrix minimum; both give the same integers.
@@ -51,26 +51,6 @@ def _cheb_distance(mask: np.ndarray) -> np.ndarray:
         d[new] = k
         reach = nxt
     return d.reshape(g, N)
-
-
-def _memory_vals(mem_root, te: int, cur: tuple, n_enemy: int):
-    """The legacy memory bookkeeping (territory.compute, `if isinstance(ctx.memory, dict)`), step for step."""
-    mem_vals = [0.0, 0.0, 0.0, 0.0]
-    if isinstance(mem_root, dict):
-        mem = mem_root.setdefault("territory", {})
-        if te < mem.get("te", te):
-            mem.clear()
-        if "te" in mem and te != mem["te"]:
-            mem["ref"] = mem["cur"]
-        mem["te"], mem["cur"] = te, cur
-        mem["max_enemy"] = max(int(mem.get("max_enemy", 0)), n_enemy)
-        then = mem.get("ref")
-        if then is not None:
-            mem_vals[0] = max(-1.0, min(1.0, (cur[0] - then[0]) / 10.0))
-            mem_vals[1] = max(-1.0, min(1.0, (cur[1] - then[1]) / 10.0))
-            mem_vals[2] = max(0.0, min(2.0, (cur[2] - then[2]) / 20.0))
-        mem_vals[3] = min(2.0, mem["max_enemy"] / 30.0)
-    return mem_vals
 
 
 def _cnt(n: np.ndarray, k: int) -> np.ndarray:
@@ -175,10 +155,12 @@ def compute_batch(inp: C.PbxInputs):
     sc[:, 19], sc[:, 20], sc[:, 21] = _cnt(n_border, 10), _cnt(n_frontier, 30), _cnt(n_ruin, 5)
     sc[:, 22], sc[:, 23] = _cnt(n_eff, 10), _cnt(n_route, 20)
     sc[:, 24:28] = 0.0
-    for i in range(g):  # memory scalars: the legacy bookkeeping on the slot's memory (stateful; M5g)
-        if inp.memory[i] is not None and inp.ok[i]:
-            sc[i, 24:28] = _memory_vals(inp.memory[i], int(inp.turns_ended[i]),
-                                        (int(n_own[i]), int(n_enemy[i]), int(n_explored[i])), int(n_enemy[i]))
+    bank = inp.bank  # memory scalars: end-of-previous-turn counts from the memory bank (M5g)
+    if bank is not None:
+        bank.observe_inputs(inp, inp.bank_role, inp.bank_slot, inp.tick, ("territory",))
+        rows = np.flatnonzero((inp.bank_role >= 0) & inp.ok)
+        if len(rows):
+            sc[rows, 24:28] = bank.territory_values(inp.bank_role[rows], inp.bank_slot[rows])
     sc32 = sc.astype(np.float32)
 
     out = B.astype(np.float32)

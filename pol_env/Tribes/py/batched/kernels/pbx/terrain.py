@@ -2,8 +2,8 @@
 
 Everything but the temple level is array code over the selected slots (engine tile order, integer counts first,
 float32 where the legacy code is float32). The temple level needs the seat's memory (the game turn each temple was
-first seen, `memory["terrain"]`): it stays the legacy code, `terrain._temple_levels`, called per slot on the
-slot's own memory dict (M5g replaces it with a memory bank). Slots whose temple plane is non-zero also take the
+first seen, `memory["terrain"]`): it is read from the memory bank (`memory_bank.MemoryBank`, M5g; in the
+dict-compatible mode a temporary bank imported from and exported back to the slots' dicts). Slots whose temple plane is non-zero also take the
 legacy expression for the level sums (its float32 summation order matters there: level / 5 is not dyadic).
 
 Exactness notes (np.array_equal and bitwise against the legacy code):
@@ -14,8 +14,6 @@ Exactness notes (np.array_equal and bitwise against the legacy code):
 """
 
 from __future__ import annotations
-
-from types import SimpleNamespace
 
 import numpy as np
 
@@ -118,21 +116,21 @@ def compute_batch(inp: C.PbxInputs):
         linked = is_prod & (owner > 0) & (_neighbour_match_count(imp, _SUPPLY_OF[imp_c], owner) > 0)
         planes[:, _P_PROD] = np.where(pbranch[:, None], sign * linked, 0)
 
-    # temple level: the legacy code on each slot's memory (stateful; M5g)
+    # temple level: the game turn each temple was first seen, from the memory bank (M5g)
     temple_any = np.zeros(g, bool)
-    temple_xy = planes[:, _P_TEMPLE].reshape(g, SIZE, SIZE).transpose(0, 2, 1) > 0
-    explored_xy = explored.reshape(g, SIZE, SIZE).transpose(0, 2, 1)
-    sign_xy = sign.reshape(g, SIZE, SIZE).transpose(0, 2, 1)
-    for i in range(g):
-        mem = inp.memory[i]
-        if mem is None or not inp.ok[i]:
-            continue
-        shim = SimpleNamespace(memory=mem, turns_ended=int(inp.turns_ended[i]),
-                               turn=SimpleNamespace(names=inp.names, scalars=inp.scalars[i]))
-        level = T._temple_levels(shim, temple_xy[i], explored_xy[i])
-        if level is not None:
-            planes[i, _LV0 + 2] = (sign_xy[i] * level / T.TEMPLE_SCALE).T.reshape(-1)
-            temple_any[i] = True
+    bank = inp.bank
+    if bank is not None:
+        bank.observe_inputs(inp, inp.bank_role, inp.bank_slot, inp.tick, ("terrain",))
+        rows = np.flatnonzero((inp.bank_role >= 0) & inp.ok)
+        if len(rows):
+            temple, _, gt = bank.temple_inputs(inp)
+            tm = temple[rows]
+            hit = tm.any(axis=1)
+            rows, tm = rows[hit], tm[hit]
+            if len(rows):
+                level = bank.temple_levels(inp.bank_role[rows], inp.bank_slot[rows], tm, gt[rows])
+                planes[rows, _LV0 + 2] = sign[rows] * level / T.TEMPLE_SCALE
+                temple_any[rows] = True
 
     # scalars
     tsum = np.count_nonzero(planes[:, :_I0 + 3], axis=2).astype(np.float32)
