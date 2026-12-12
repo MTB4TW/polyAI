@@ -1,7 +1,9 @@
 # M5a: fast encoder on the coach-v1 interface
 
-Status: implemented and opt-in (`POLYVISION_FAST_ENCODER_EXTRA=1`, default off). With the setting unset, every wrapper
-takes exactly the path it took before.
+Status: the encoder part is implemented and opt-in (`POLYVISION_FAST_ENCODER_EXTRA=1`, default off). With the
+setting unset, a coach-v1 wrapper takes the slow path as before. One default-path change is described under the
+layout table below. Two items of the plan's M5a row are still open (see "Open items"), so the milestone is not
+fully complete.
 
 ## What changed
 
@@ -20,15 +22,23 @@ milestone does not touch. The encoder only places them, exactly as the slow wrap
 | extra block of the wrong size | raises `ObservationContractError` | returns None: the slow path runs and raises the same error |
 
 The layout key now passes `bool(w.POLYBOTS_EXTRA)` to `observation_layout`, as `_dict_to_array` does. Before, it
-came from the environment variable.
+came from the environment variable. This changes one default path even with the new setting unset: a wrapper
+without the extra inputs, in a process where `POLYVISION_POLYBOTS_EXTRA=1` is set, used to get a layout with the
+extra block, fail the length check and take the slow path. It now stays on the fast path with the layout that
+`_dict_to_array` itself uses, so the arrays are the same. `tools/tests/test_fast_encoder.py`
+(`test_layout_follows_the_wrapper_not_the_environment`) checks that the layout equals the wrapper's for both
+wrapper kinds under every value of the variable. No end-to-end JVM test covers this mixed case.
 
 ## Parity
 
 The test is `tools/tests/test_fast_encoder_coach.py`. It needs JDK 11 on PATH and
 `POLYVISION_RUN_JAVA_TESTS=1`; champion games also need `KEVINZ_CHAMPION_WEIGHTS`. Every comparison is
-`np.array_equal` plus equal bytes. The `STATS` counters must show zero fallbacks.
+`np.array_equal` plus equal bytes. The `STATS` counters must show zero fallbacks (stricter than the plan's `tools/check_fast_paths.py` gate, which
+the tests do not use). The slow-path encoder and the slow-path env get their own empty static-row memo caches
+(`SHARED_MEMO_ATTRS`), so a feature row memoized by one path is never served to the other.
 
-The last run used `POLYVISION_FAST_ENCODER_COACH_GAMES=30` and finished with all 10 tests OK in 74 s:
+The last run used `POLYVISION_FAST_ENCODER_COACH_GAMES=30` (champion games included) and finished with all 11 tests
+OK in 158 s:
 
 | test | what is compared | fast encodes | fast `array()` | fallbacks |
 |---|---|---|---|---|
@@ -38,11 +48,34 @@ The last run used `POLYVISION_FAST_ENCODER_COACH_GAMES=30` and finished with all
 | env lockstep, random + rush opponents (30900+, 30920+) | every obs, reward, terminated, truncated, info array (privileged obs included) of two `PolybotsCombatEnv`s, one per setting | 4278 | 4231 | 0 |
 | env lockstep, champion opponent (30940+) | same | 1070 | 1070 | 0 |
 | env lockstep, allfeat 1M league snapshot (30960+; the snapshot's own encode is included) | same | 1485 | 508 | 0 |
+| every extra action family (mind-bender player vs rush, 30700+; plain seeds 30803-30805, 30828) | same as the scripted games | 4544 | 9142 | 0 |
 | extra block is placed | non-zero pbx planes, scalars and legal columns | 146 | | 0 |
 | malformed extra block | slow and fast raise the same error; a missing block gives zeros on both paths | | | |
 | off by default | no fast part runs while the setting is unset | | | |
 
 Learner seats alternate with the seed (`learner_seat = 1 + seed % 2`). Every seed is >= 30000.
+
+### Extra action families
+
+The plain random, rush and champion games never make HEAL_OTHERS or CONVERT legal: they need mind benders, which
+need Philosophy. The test therefore adds a scripted mind-bender player (Xin-xi; it researches Climbing, Meditation
+and Philosophy, trains mind benders, and takes heal / convert / promote / destroy whenever they are legal) against
+rush, plus a few plain seeds that reach the rarer families. It requires every family to get slots whose
+feature rows are compared. Slots compared in the last run:
+
+| BUILD_ROAD | DISBAND | BURN_FOREST | DESTROY | MAKE_VETERAN | HEAL_OTHERS | CONVERT |
+|---|---|---|---|---|---|---|
+| 2558 | 103 | 16 | 14 | 31 | 117 | 129 |
+
+BURN_FOREST, DESTROY and MAKE_VETERAN are still thin (tens of rows each). These families go through the
+wrapper's generic static-row and coordinate code on both paths.
+
+## Open items
+
+- `batched/kernels/fast_encode.py` (the `Kernel("encode", "vec")` wrapper of plan section 4, M5a) is not written:
+  it depends on M0b's kernel interface, which is not in this worktree.
+- The fallback gate is the tests' zero-fallback assertion on `STATS`, not `tools/check_fast_paths.py`. Wiring the
+  coach interface into that tool is still to do.
 
 ## Speed (diagnostic)
 

@@ -6,12 +6,17 @@ array() of the own view and of the merged view (the privileged critic's input, e
 - engine_fast installed and POLYVISION_RUN_JAVA_TESTS=1 (starts the Tribes wrapper, JVM):
   * games between random, rush and (KEVINZ_CHAMPION_WEIGHTS set) champion players on data seeds 30000+, every
     decision of both seats encoded both ways, each seat with its own extra-input memory (polybots_extra.attach);
+  * games of a scripted mind-bender player (Xin-xi; researches Climbing -> Meditation -> Philosophy, trains mind
+    benders, takes HEAL_OTHERS / CONVERT / MAKE_VETERAN / DESTROY whenever legal) against rush, so that HEAL_OTHERS
+    and CONVERT, which the plain games never reach, get slots and are compared too (all seven extra families);
   * PolybotsCombatEnv end to end: two envs (fast extra path on / off) stepped in lockstep with the same seeds and
     learner actions against random, rush, champion (KEVINZ_CHAMPION_WEIGHTS) and a league snapshot (the 1M
     allfeat checkpoint when present: its own encode goes through the same path), both learner seats; every obs,
     reward, termination and info array (privileged obs included) must be identical.
   Every comparison is bytewise (np.array_equal plus equal bytes, so NaN would count as different only if the bits
-  differ), and the fast parts must not have handed any position back to the slow path (STATS).
+  differ), and the fast parts must not have handed any position back to the slow path (STATS). The slow-path
+  encoders and envs get their own empty static-row memo caches (fast_encoder.SHARED_MEMO_ATTRS), so no memoized
+  feature row computed by one path is served to the other.
 
     export PATH=<JDK 11>/bin:$PATH
     POLYVISION_RUN_JAVA_TESTS=1 .venv/bin/python -m unittest -v tools.tests.test_fast_encoder_coach
@@ -56,6 +61,55 @@ def _real_engine():
     except (ImportError, ValueError, OSError):
         return None
     return engine_fast if int(getattr(engine_fast, "RULES", 0)) == pe.ENGINE_RULES_VERSION else None
+
+
+EXTRA_FAMILIES = tuple(COACH_INTERFACE["POLYVISION_COMBAT_EXTRA_ACTIONS"].split(","))
+
+
+def independent_copy(encoder):
+    """encoder.copy() with its own empty static-row memo caches: WrapperEncoder.copy shares them on the fast path,
+    which would let one path serve the other a memoized feature row."""
+    c = encoder.copy()
+    for name in fe.SHARED_MEMO_ATTRS:
+        if hasattr(c.wrapper, name):
+            setattr(c.wrapper, name, type(getattr(c.wrapper, name))())
+    return c
+
+
+def bender_move(turn, rng):
+    """A scripted mind-bender player (to reach HEAL_OTHERS and CONVERT): heal / convert / promote / destroy /
+    capture when legal; research Philosophy, Meditation, Climbing; train mind benders; otherwise sometimes rush,
+    sometimes a random move or the end of the turn."""
+    from tools import arena_bot as ab
+
+    names = pe.move_kinds(turn)
+    moves = np.asarray(turn.moves)
+    cols = {n: i for i, n in enumerate(turn.names["move_fields"])}
+    p = ab.planes(turn)
+    order = list(range(len(names)))
+    rng.shuffle(order)
+
+    def field(i, name):
+        return int(moves[i][cols[name]])
+
+    for i in order:
+        if names[i] in ("HealOthers", "Promote", "Destroy", "Capture"):
+            return i
+        if names[i] == "Attack" and field(i, "source") >= 0:
+            sx, sy = p.xy(field(i, "source"))
+            if int(p["unit_kind"][sx, sy]) == ab.UNIT_MIND_BENDER:
+                return i
+    tech = {v: k for k, v in ab.TECH_TO_OURS.items()}
+    for t in (tech["PHILOSOPHY"], tech["MEDITATION"], tech["CLIMBING"]):
+        for i in order:
+            if names[i] == "Research" and field(i, "option") == t:
+                return i
+    for i in order:
+        if names[i] == "Train" and field(i, "option") == ab.UNIT_MIND_BENDER:
+            return i
+    if rng.random() < 0.3:
+        return pe.rush_move(turn, rng)
+    return pe.end_turn_index(turn) if rng.random() < 0.5 else pe.random_move(turn, rng)
 
 
 def same(test, x, y, what):
@@ -159,9 +213,8 @@ class CoachFastEncoderTest(unittest.TestCase):
             info = cls.encoder.info_metadata()
             for k in ("phase1_environment_version", "legal_action_feature_version", "action_catalog_fingerprint"):
                 assert str(info[k]) == str(meta[k]), (k, info[k], meta[k])
-        set_fast(False)
-        cls.slow = cls.encoder.copy()
         set_fast(True)
+        cls.slow = independent_copy(cls.encoder)  # its own memo caches: nothing served across the paths
         cls.fast = cls.encoder.copy()
         cls.ef = _real_engine()
         cls.champion_seat = None
@@ -194,9 +247,12 @@ class CoachFastEncoderTest(unittest.TestCase):
         self.assertGreaterEqual(seed, 30000)
         game = pe.EngineGame(pe.make_batch(self.ef, 11), self.ef)
         rng = np.random.default_rng(seed)
-        tribes = [pe.TRIBE_BARDUR if k == "champion" else t
-                  for k, t in zip(kinds, [pe.TRIBE_OUMAJI, pe.TRIBE_IMPERIUS] if seed % 2 else
-                                  [pe.TRIBE_BARDUR, pe.TRIBE_XIN_XI])]
+        if "bender" in kinds:  # Xin-xi starts with Climbing, the first step to mind benders
+            tribes = [pe.TRIBE_XIN_XI if k == "bender" else pe.TRIBE_BARDUR for k in kinds]
+        else:
+            tribes = [pe.TRIBE_BARDUR if k == "champion" else t
+                      for k, t in zip(kinds, [pe.TRIBE_OUMAJI, pe.TRIBE_IMPERIUS] if seed % 2 else
+                                      [pe.TRIBE_BARDUR, pe.TRIBE_XIN_XI])]
         game.reset(seed, tribes)
         if self.champion_seat is not None:
             self.champion_seat.reset(seed)
@@ -213,11 +269,14 @@ class CoachFastEncoderTest(unittest.TestCase):
                 index = self.champion_seat.move_game(game)
             elif kind == "rush":
                 index = pe.rush_move(turn, rng)
+            elif kind == "bender":
+                index = bender_move(turn, rng)
             else:
                 index = pe.random_move(turn, rng)
             game.play(index)
 
-    def _games(self, seeds, kinds_of):
+    def _games(self, seeds, kinds_of, slotted=None):
+        """slotted (a Counter): legal action types that got a slot (so their feature rows were compared)."""
         from tools import arena_bot as ab
 
         n = 0
@@ -228,6 +287,8 @@ class CoachFastEncoderTest(unittest.TestCase):
                 pe.attach_extra(self.encoder, tr, turn, te, memory[seat])
                 if tr.legal:
                     enc = encode_both(self, self.slow, self.fast, tr.obs, tr.legal, te)
+                    if slotted is not None:
+                        slotted.update(tr.legal[raw].get("type") for raw in enc.id_to_raw.values())
                     self.assertEqual(enc.vec.shape, (22423,))
                     self.assertEqual(enc.feats.shape, (512, 161))
                 array_both(self, self.slow, self.fast, tr.obs, te)  # the own view with its extra block
@@ -253,6 +314,26 @@ class CoachFastEncoderTest(unittest.TestCase):
                         lambda s: ("champion", "random") if s % 2 else ("rush", "champion"))
         self.assertGreater(n, 20 * GAMES)
         self.assert_no_fallback(20 * GAMES)
+
+    def test_every_extra_action_family_both_seats(self):
+        """Every extra action family gets slots whose feature rows are compared: mind-bender games reach HEAL_OTHERS
+        and CONVERT (which the plain games never do), a few chosen plain seeds the rarer BURN_FOREST and DESTROY."""
+        import collections
+
+        slotted = collections.Counter()
+        games = max(8, GAMES)
+        n = self._games(range(30700, 30700 + games),
+                        lambda s: ("bender", "rush") if s % 2 else ("rush", "bender"), slotted=slotted)
+        # plain games whose seeds reach the rarer families: BURN_FOREST (30803, 30804), DESTROY (30805), MAKE_VETERAN
+        # (30828, besides the mind-bender games)
+        n += self._games((30803, 30804, 30805), lambda s: ("random", "random"), slotted=slotted)
+        n += self._games((30828,), lambda s: ("random", "rush"), slotted=slotted)
+        print(f"\n[coach parity] extra families with compared slots: { {f: slotted[f] for f in EXTRA_FAMILIES} }",
+              file=sys.stderr)
+        for family in EXTRA_FAMILIES:  # all seven, HEAL_OTHERS and CONVERT included
+            self.assertGreater(slotted[family], 0, f"{family} never got a slot: {dict(slotted)}")
+        self.assertGreater(n, 40 * games)
+        self.assert_no_fallback(40 * games)
 
     def test_extra_block_is_placed(self):
         """The extra planes/scalars/legal columns are really written (not zeros everywhere)."""
@@ -329,11 +410,11 @@ class CoachFastEncoderTest(unittest.TestCase):
         cfg = pe.PolybotsConfig(opponent=opponent, swap_prob=0.5, learner_tribes=(pe.TRIBE_BARDUR,), max_turns=20)
         league = None
         if league_seed is not None:
-            enc = self.encoder.copy()
+            enc = independent_copy(self.encoder)
             league = FakeLeague(pe.load_snapshot(str(SNAPSHOT), enc, memo=False), league_seed)
             env = pe.PolybotsCombatEnv(encoder=enc, config=cfg, league=league, privileged_obs=True)
         else:
-            env = pe.PolybotsCombatEnv(encoder=self.encoder.copy(), config=cfg, privileged_obs=True)
+            env = pe.PolybotsCombatEnv(encoder=independent_copy(self.encoder), config=cfg, privileged_obs=True)
         return env
 
     def _lockstep(self, opponent, seeds, league=False):

@@ -16,15 +16,25 @@ All notable changes to this project are documented in this file.
   A malformed extra block is handed to the slow path, which raises its own error.
 - Its observation layout now passes the wrapper's `POLYBOTS_EXTRA` to `observation_layout` explicitly, as
   `_dict_to_array` does. Before, it was read from the environment.
-- Behaviour is bitwise unchanged. With the setting unset, every wrapper takes exactly the path it took before.
-  With it set, `tools/tests/test_fast_encoder_coach.py` found no difference from the slow path:
+  One default path changes with the new setting unset: a wrapper without the extra inputs, in a process where
+  `POLYVISION_POLYBOTS_EXTRA=1` is set, used to fail the layout length check and take the slow path. It now stays
+  on the fast path with the wrapper's own layout. `tools/tests/test_fast_encoder.py` checks that this layout is the
+  wrapper's; no end-to-end test covers that mixed case.
+- Behaviour is bitwise unchanged in every case tested. With the setting unset, a coach-v1 wrapper takes the slow
+  path as before. With it set, `tools/tests/test_fast_encoder_coach.py` found no difference from the slow path:
   - Scripted games (random, rush, champion; both seats; data seeds 30800-30899): about 14k decisions. Obs,
     legal ids, valid mask, features[512,161] and held-back captures were compared, plus about 29k `array()` calls
     on the own and merged views.
   - `PolybotsCombatEnv` stepped in lockstep with the setting on and off (random, rush, champion and an allfeat-1M
     league snapshot; seeds 30900-30989): about 6.8k fast-path encodes. Every obs, reward, termination flag and info array,
     privileged obs included, was compared.
+  - All seven extra action families got compared slots. A scripted mind-bender player against rush (seeds
+    30700-30729) reaches HEAL_OTHERS (117 slots) and CONVERT (129), which the plain games never reach. Chosen plain
+    seeds add BURN_FOREST (16) and DESTROY (14); MAKE_VETERAN has 31. These last three are still thin.
+  - The slow-path encoders and envs have their own memo caches, so no memoized feature row crosses the paths.
   - The fast path never fell back.
+- Still open: the `batched/kernels/fast_encode.py` kernel wrapper (needs M0b) and the `tools/check_fast_paths.py`
+  gate (the tests require zero fallbacks instead).
 - No contract change: what each checkpoint sees is unchanged. Diagnostic timing is in
   `docs/batched-pipeline/m5a-encoder.md`.
 

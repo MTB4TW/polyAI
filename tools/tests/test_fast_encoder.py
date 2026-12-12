@@ -76,6 +76,34 @@ class PieceTest(unittest.TestCase):
             if saved is not None:
                 os.environ[fe.FAST_ENCODER_EXTRA_ENV_VAR] = saved
 
+    def test_layout_follows_the_wrapper_not_the_environment(self):
+        """The layout is the one the wrapper's own _dict_to_array builds: POLYBOTS_EXTRA comes from the wrapper, so a
+        wrapper without the extra inputs gets the layout without the extra block even when POLYVISION_POLYBOTS_EXTRA=1
+        is set in the process (M5a: before, the variable decided, the length check failed and the slow path ran;
+        both give the same arrays), and an extras wrapper gets the extra block with the variable unset."""
+        from types import SimpleNamespace
+
+        from pol_env.Tribes.py.environment_contract import observation_layout
+
+        saved = os.environ.get("POLYVISION_POLYBOTS_EXTRA")
+        try:
+            for value in ("1", "0", None):
+                if value is None:
+                    os.environ.pop("POLYVISION_POLYBOTS_EXTRA", None)
+                else:
+                    os.environ["POLYVISION_POLYBOTS_EXTRA"] = value
+                for extra in (False, True):
+                    w = SimpleNamespace(RULES_VERSION=None, FOG_MEMORY=False, UNIT_STATUS=True, POLYBOTS_EXTRA=extra)
+                    got = fe._layout(w, 11, 11)
+                    want = observation_layout(11, 11, None, False, True, extra)  # what _dict_to_array passes
+                    self.assertEqual(got, want, (value, extra))
+                    self.assertEqual(got.polybots_extra_end > got.polybots_extra_start, extra, (value, extra))
+        finally:
+            if saved is None:
+                os.environ.pop("POLYVISION_POLYBOTS_EXTRA", None)
+            else:
+                os.environ["POLYVISION_POLYBOTS_EXTRA"] = saved
+
     def test_short_mean_is_numpy_mean(self):
         rng = random.Random(0)
         for _ in range(20000):
