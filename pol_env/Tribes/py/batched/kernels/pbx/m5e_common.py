@@ -192,15 +192,29 @@ class PbxInputs:
 
 
 def roles_of(ctx, sel: np.ndarray) -> np.ndarray:
-    """Bank role per selected slot: `ctx.role[slot]` (an array over all G slots of the tick; -1 = no memory) or
-    `ctx.extras["pbx_role"][slot]`; 0 for every slot when neither is given."""
+    """Bank role per selected slot (bank mode only).
+
+    Read from `ctx.extras["pbx_role"]` if given, else `ctx.role`; either must be an int array over ALL G slots of
+    the tick, indexed by slot (0 learner, 1 opponent, -1 = no memory: the kernel writes the no-memory outputs and
+    the bank is left untouched). It is indexed by slot, not by position in `sel`, because one TickContext serves
+    several selections (the legacy fallback re-runs a subset of `sel`). There is no default: bank mode without
+    roles raises instead of silently giving every slot the learner's memory."""
     extras = getattr(ctx, "extras", None) or {}
-    role = getattr(ctx, "role", None)
+    role = extras.get("pbx_role")
     if role is None:
-        role = extras.get("pbx_role")
+        role = getattr(ctx, "role", None)
     if role is None:
-        return np.zeros(len(sel), np.int64)
-    return np.asarray(role, np.int64)[np.asarray(sel, np.int64)]
+        raise ValueError("pbx bank mode: no roles (set ctx.extras['pbx_role'] or ctx.role, an array over all G "
+                         "slots of the tick, -1 = no memory)")
+    role = np.asarray(role, np.int64)
+    G = len(ctx.tick.scalars)
+    if role.shape != (G,):
+        raise ValueError(f"pbx bank mode: roles of shape {role.shape}; expected ({G},), one per slot of the tick "
+                         "(indexed by slot, not by position in sel)")
+    out = role[np.asarray(sel, np.int64)]
+    if out.size and (out.min() < -1):
+        raise ValueError(f"pbx bank mode: role {int(out.min())} (expected -1, 0 or 1)")
+    return out
 
 
 def _turns_ended(ctx, sel: np.ndarray, names: dict) -> np.ndarray:
@@ -250,7 +264,6 @@ def attach_dicts(inp: PbxInputs, groups) -> None:
     if inp.bank is not None:
         return
     bank = MB.MemoryBank(max(1, inp.g), roles=1)
-    bank._guard(inp.tick)
     role = np.full(inp.g, -1, np.int64)
     for i, root in enumerate(inp.memory):
         if not isinstance(root, dict):
@@ -261,7 +274,7 @@ def attach_dicts(inp: PbxInputs, groups) -> None:
         st = root.get("memory")
         if "memory" in groups and isinstance(st, dict) and MB.is_token_for(st.get("turn_obj"), inp.tick,
                                                                            int(inp.sel[i])):
-            bank._seen[MB.GI["memory"], 0, i] = True
+            bank.mark("memory", inp.tick, np.array([0]), np.array([i]))
     inp.bank, inp.bank_role, inp.bank_slot = bank, role, np.arange(inp.g, dtype=np.int64)
 
 
@@ -409,8 +422,10 @@ class VecGroupKernel:
         self.compute_batch = compute_batch
 
     def __call__(self, ctx, sel, out) -> np.ndarray:
-        inp, out_rows, fidx = gather_inputs(ctx, sel, out)
         stateful = self.group in _BANK_GROUPS
+        if stateful and (getattr(ctx, "extras", None) or {}).get("pbx_bank") is not None:
+            require_bank_aware_legacy(self.group)
+        inp, out_rows, fidx = gather_inputs(ctx, sel, out)
         if stateful:
             attach_dicts(inp, (self.group,))     # dict mode only (no-op with ctx.extras["pbx_bank"])
         planes, scalars, legal, ok = self.compute_batch(inp)
@@ -424,13 +439,67 @@ class VecGroupKernel:
 _BANK_GROUPS = ("memory", "territory", "opponent", "terrain")
 
 
+class BankAwareLegacyKernel:
+    """`pbx.<group>` legacy of a stateful group: with `ctx.extras["pbx_bank"]` the bank-aware LegacyGroupKernel
+    (export / compute / import, so the bank stays current); otherwise the legacy kernel that was registered before
+    (e.g. M2's PbxGroupKernel) or, if none, LegacyGroupKernel. This makes the bank-mode fallback independent of
+    the order in which kernels/legacy.py and the pbx modules are imported."""
+
+    impl = "legacy"
+    bank_aware = True
+
+    def __init__(self, group: str, inner_factory=None):
+        self.group = group
+        self.name = f"pbx.{group}"
+        self._inner_factory = inner_factory
+        self._bank_kernel = None
+        self._inner = None
+
+    def __call__(self, ctx, sel, out) -> np.ndarray:
+        if (getattr(ctx, "extras", None) or {}).get("pbx_bank") is not None:
+            if self._bank_kernel is None:
+                self._bank_kernel = LegacyGroupKernel(self.group)
+            return self._bank_kernel(ctx, sel, out)
+        if self._inner is None:
+            self._inner = (self._inner_factory or (lambda: LegacyGroupKernel(self.group)))()
+        return self._inner(ctx, sel, out)
+
+
+class _BankAwareFactory:
+    bank_aware = True
+
+    def __init__(self, group: str, inner_factory=None):
+        self.group, self.inner_factory = group, inner_factory
+
+    def __call__(self):
+        return BankAwareLegacyKernel(self.group, self.inner_factory)
+
+
+def require_bank_aware_legacy(group: str) -> None:
+    """Bank mode: the registered legacy kernel (the vec kernel's fallback) must update the bank."""
+    from pol_env.Tribes.py.batched import kernels as K
+
+    fac = K._REGISTRY.get((f"pbx.{group}", "legacy"))
+    if not getattr(fac, "bank_aware", False):
+        raise RuntimeError(f"pbx.{group}: the registered legacy kernel ({fac!r}) is not bank-aware; in bank mode "
+                           "its fallback would leave the memory bank stale (register it with "
+                           "m5e_common.register_group)")
+
+
 def register_group(group: str, compute_batch) -> None:
-    """Register `pbx.<group>` vec (and legacy, unless another module registered one already)."""
+    """Register `pbx.<group>` vec, and legacy: for the four stateful groups always a bank-aware legacy kernel
+    (wrapping any legacy kernel registered before, used outside bank mode); for the others LegacyGroupKernel
+    unless another module registered one already."""
     from pol_env.Tribes.py.batched import kernels as K
 
     K.register(f"pbx.{group}", "vec", lambda: VecGroupKernel(group, compute_batch))
-    if not K.registered(f"pbx.{group}", "legacy"):
-        K.register(f"pbx.{group}", "legacy", lambda: LegacyGroupKernel(group))
+    key = (f"pbx.{group}", "legacy")
+    if group in _BANK_GROUPS:
+        prior = K._REGISTRY.get(key)
+        if not getattr(prior, "bank_aware", False):
+            K.register(*key, _BankAwareFactory(group, prior))
+    elif not K.registered(*key):
+        K.register(*key, lambda: LegacyGroupKernel(group))
 
 
 # --- small array helpers -------------------------------------------------------------------------------------------

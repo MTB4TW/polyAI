@@ -705,7 +705,7 @@ def bench(samples, Gs=(1, 64, 1024), repeats: int = 5, legacy_slots: int = 256) 
                 times.setdefault(f"{g}_read", []).append(time.perf_counter() - t0)
             for g in GROUPS:   # observe + read of one group, from the same starting state
                 bank.__dict__.update(copy.deepcopy(snap))
-                bank._tick = None
+                bank.forget_ticks()
                 kern = kset.get(f"pbx.{g}")
                 o = out_()
                 t0 = time.perf_counter()

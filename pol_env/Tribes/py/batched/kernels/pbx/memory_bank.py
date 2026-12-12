@@ -18,7 +18,9 @@ the engine tile y * 11 + x as the legacy dict is.
 with array code over the slots (integer-first, float64 where the legacy code computes in Python floats, float32 at
 the same points), exactly as the legacy `compute` calls would update the dicts. Each (group, role, slot) is updated
 at most once per tick object: the legacy memory group's `turn_obj` identity guard (`memory.py:435`); the other
-groups' updates are idempotent, so the guard changes nothing for them. The vec kernels (`pbx.memory`, and
+groups' updates are idempotent, so the guard changes nothing for them. Like the legacy dict, which keeps the last
+`turn_obj` per seat, the guard is kept per (group, role, slot): ticks of other slots or roles in between (e.g. the
+opponent seat's tick) do not reset it. The vec kernels (`pbx.memory`, and
 `pbx.terrain` / `pbx.territory` / `pbx.opponent`) call it for their own group and then only read the bank.
 
 `export_group` / `import_group` convert one (role, slot) to and from the legacy dict format. They are the memory
@@ -194,9 +196,12 @@ class MemoryBank:
         self.o_evidence = z(dt=_U64)
         self.o_ours = z(N)
         self.o_road = z(N)
-        # the once-per-tick guard
-        self._tick = None
-        self._seen = np.zeros((len(GROUPS), R, G), bool)
+        # the once-per-tick guard: per (group, role, slot), the sequence number of the tick object that last
+        # observed it (0 = none), as the legacy memory dict keeps the last `turn_obj` per seat
+        self._seen_seq = np.zeros((len(GROUPS), R, G), np.int64)
+        self._ticks = {}            # id(tick) -> (tick, seq); holds the tick so its id is not reused meanwhile
+        self._next_seq = 1
+        self._prune_at = 64
 
     # -- reset ------------------------------------------------------------------------------------------------------
 
@@ -208,7 +213,7 @@ class MemoryBank:
             rr = np.full(len(slots), int(r), np.int64)
             for g in GROUPS:
                 self._absent(g, rr, slots)
-            self._seen[:, r, slots] = False
+            self._seen_seq[:, r, slots] = 0
 
     def _absent(self, group: str, rr, ss) -> None:
         if group == "memory":
@@ -267,19 +272,38 @@ class MemoryBank:
 
     # -- the once-per-tick guard ------------------------------------------------------------------------------------
 
-    def _guard(self, tick) -> None:
-        if tick is None or tick is not self._tick:
-            self._tick = tick
-            self._seen[:] = False
+    def _seq(self, tick) -> int:
+        """Sequence number of a tick object (identity); a new one for every call with tick None (never guards)."""
+        if tick is not None:
+            hit = self._ticks.get(id(tick))
+            if hit is not None and hit[0] is tick:
+                return hit[1]
+        seq = self._next_seq
+        self._next_seq += 1
+        if tick is not None:
+            self._ticks[id(tick)] = (tick, seq)
+            if len(self._ticks) > self._prune_at:
+                live = set(np.unique(self._seen_seq).tolist())
+                self._ticks = {k: v for k, v in self._ticks.items() if v[1] in live or v[1] == seq}
+                self._prune_at = max(64, 2 * len(self._ticks))
+        return seq
 
     def observed(self, group: str, tick, roles, slots) -> np.ndarray:
-        if tick is None or tick is not self._tick:
+        """Whether each (role, slot) of `group` was last observed by this very tick object."""
+        if tick is None:
             return np.zeros(len(slots), bool)
-        return self._seen[GI[group], roles, slots]
+        hit = self._ticks.get(id(tick))
+        if hit is None or hit[0] is not tick:
+            return np.zeros(len(slots), bool)
+        return self._seen_seq[GI[group], roles, slots] == hit[1]
 
     def mark(self, group: str, tick, roles, slots) -> None:
-        self._guard(tick)
-        self._seen[GI[group], roles, slots] = True
+        self._seen_seq[GI[group], roles, slots] = self._seq(tick)
+
+    def forget_ticks(self) -> None:
+        """Drop the guard (every (group, role, slot) counts as not observed by any tick)."""
+        self._seen_seq[:] = 0
+        self._ticks = {}
 
     # -- observation points -----------------------------------------------------------------------------------------
 
@@ -299,19 +323,19 @@ class MemoryBank:
 
     def observe_inputs(self, inp, roles: np.ndarray, slots: np.ndarray, tick, groups: Sequence[str] = GROUPS):
         """`observe` on already gathered inputs: rows of `inp` with role >= 0 and inp.ok, at bank (roles, slots)."""
-        self._guard(tick)
+        seq = self._seq(tick)
         roles = np.asarray(roles, np.int64)
         slots = np.asarray(slots, np.int64)
         base = (roles >= 0) & np.asarray(inp.ok, bool)
         done = np.zeros(len(slots), bool)
         for g in groups:
             gi = GI[g]
-            rows = np.flatnonzero(base & ~self._seen[gi, np.maximum(roles, 0), slots])
+            rows = np.flatnonzero(base & (self._seen_seq[gi, np.maximum(roles, 0), slots] != seq))
             if not len(rows):
                 continue
             rr, ss = roles[rows], slots[rows]
             getattr(self, f"_observe_{g}")(inp, rows, rr, ss)
-            self._seen[gi, rr, ss] = True
+            self._seen_seq[gi, rr, ss] = seq
             done[rows] = True
         return done
 

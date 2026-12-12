@@ -144,6 +144,93 @@ class MemoryBankTest(unittest.TestCase):
             st = {"size": 11, "ghosts": [(0, 0, 1, 0)] * 17}
             bank._import_memory(0, 0, dict(_fresh_state(), **st))
 
+    def test_guard_per_slot_interleaved_ticks(self):
+        """Tick A on slot 0, tick B on slot 1, tick A on slot 0 again: slot 0 observes once (the legacy turn_obj
+        guard is per seat dict), and A, B, A on the same slot observes three times, as the legacy dict does."""
+        K, _, MB = P._imports()
+        from tools.batched import traces as T
+        H = P.H
+        from pol_env.Tribes.py import polybots_env as pe
+        names = pe.engine_names(pe.import_engine())
+        samples = P.golden_samples([str(P.SMOKE)])
+        (st0, mem0), (st1, mem1) = samples[40], samples[41]
+        kset = K.KernelSet.from_flag(P._flag({}))
+        # (slot, role of slot 0) per call: B on another slot, or on the other role of the same slot
+        for case in (((0, 0), (1, 0), (0, 0)), ((0, 0), (0, 1), (0, 0))):
+            bank = MB.MemoryBank(2, roles=2)
+            bank.import_root(0, 0, copy.deepcopy(mem0))
+            bank.import_root(1, 0, copy.deepcopy(mem1))
+            bank.import_root(0, 1, copy.deepcopy(mem1))
+            states = [st0, st1]
+            tickA, tickB = H.make_tick(states), H.make_tick(states)
+            for tk, (slot, r0) in zip((tickA, tickB, tickA), case):
+                P.run_groups(tk, states, [slot], bank, np.array([r0, 0]), names, groups=("memory",), kset=kset)
+            root = copy.deepcopy(mem0)
+            H.legacy_group("memory", st0, root)
+            self.assertEqual(int(bank.m_dec[0, 0]), root["memory"]["decisions"], case)
+            self.assertEqual(bank.digest(0, 0)[1][0], T.memory_digest(root)[1][0], case)
+        # A, B, A on the same slot: the legacy dict's turn_obj is B before the second A, so A counts again
+        bank = MB.MemoryBank(1, roles=1)
+        bank.import_root(0, 0, copy.deepcopy(mem0))
+        ticks = [H.make_tick([st0]) for _ in range(2)]
+        for tk in (ticks[0], ticks[1], ticks[0]):
+            P.run_groups(tk, [st0], [0], bank, np.zeros(1, np.int64), names, groups=("memory",), kset=kset)
+        root = copy.deepcopy(mem0)
+        tA, tB = (H.State(copy.copy(st0.turn), st0.tr, st0.te, st0.rows) for _ in range(2))
+        for st in (tA, tB, tA):                # distinct turn objects, as the two ticks are
+            H.legacy_group("memory", st, root)
+        self.assertEqual(int(bank.m_dec[0, 0]), root["memory"]["decisions"])
+        self.assertEqual(bank.digest(0, 0)[1][0], T.memory_digest(root)[1][0])
+
+    def test_bank_aware_legacy_regardless_of_import_order(self):
+        """A legacy kernel registered before the pbx modules (M2's PbxGroupKernel) is wrapped: bank mode gets the
+        bank-aware kernel, other modes the earlier one; a non-bank-aware legacy kernel makes bank mode raise."""
+        K, C, _ = P._imports()
+        from pol_env.Tribes.py.batched.kernels import legacy as L  # noqa: F401  (registers M2's kernels)
+        for g in GROUPS:
+            key = (f"pbx.{g}", "legacy")
+            fac = K._REGISTRY[key]
+            self.assertTrue(getattr(fac, "bank_aware", False), g)
+            saved = dict(K._REGISTRY)
+            try:
+                del K._REGISTRY[key]
+                L.register_all()                       # M2 first ...
+                self.assertIsInstance(K._REGISTRY[key](), L.PbxGroupKernel)
+                with self.assertRaises(RuntimeError):
+                    C.require_bank_aware_legacy(g)
+                C.register_group(g, lambda inp: None)  # ... then the pbx module
+                k = K._REGISTRY[key]()
+                self.assertIsInstance(k, C.BankAwareLegacyKernel)
+                self.assertIsInstance(k._inner_factory(), L.PbxGroupKernel)
+                C.require_bank_aware_legacy(g)
+            finally:
+                K._REGISTRY.clear()
+                K._REGISTRY.update(saved)
+
+    def test_roles_validation(self):
+        """Bank mode needs roles over all G slots of the tick, indexed by slot; no silent default."""
+        K, C, MB = P._imports()
+        samples = P.golden_samples([str(P.SMOKE)])
+        states = [samples[0][0], samples[1][0], samples[2][0]]
+        tick = P.H.make_tick(states)
+        sel = np.array([2, 0])
+        mk = lambda role, extras=None: K.TickContext(tick=tick, role=role, extras=dict(extras or {}))  # noqa: E731
+        np.testing.assert_array_equal(C.roles_of(mk(np.array([1, -1, 0])), sel), [0, 1])
+        np.testing.assert_array_equal(C.roles_of(mk(None, {"pbx_role": np.array([0, 0, 1])}), sel), [1, 0])
+        with self.assertRaises(ValueError):
+            C.roles_of(mk(None), sel)
+        with self.assertRaises(ValueError):
+            C.roles_of(mk(np.array([0, 1])), sel)          # per selected slot: rejected
+
+    def test_dict_mode_golden_with_memory(self):
+        """The dict-compatible mode (ctx.extras['pbx_memory']) of all four stateful groups, golden traces."""
+        res = P.H.golden([str(P.SMOKE)], groups=("memory", "terrain", "territory", "opponent"))
+        self.assertTrue(res["ok"], json.dumps({k: v for k, v in res.items() if k != "samples"}, default=str)[:3000])
+        t = res["groups"]["memory"]
+        self.assertGreaterEqual(t["decisions"], 700)
+        self.assertEqual(t["digest_mismatch"], 0)
+        self.assertEqual(t.get("mismatch", 0), 0)
+
 
 def _fresh_state():
     from pol_env.Tribes.py.polybots_extra import memory as M

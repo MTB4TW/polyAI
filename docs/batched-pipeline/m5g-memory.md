@@ -42,15 +42,23 @@ integer masks and counts first, float64 where the legacy code uses Python floats
 - **Data-dependent branches.** Rare cases run per slot, but only on the slots where they occur: unobserved own
   moves at a turn boundary (the "excess" fix with its stable argsort) and ghost creation (the sorted candidate
   list). Ghost filtering, the ghost plane and everything else is vectorised over (slot, ghost index).
-- **Once per tick.** Each (group, role, slot) is observed at most once per tick object. This replaces the legacy
-  `turn_obj` identity guard. The other groups' updates are idempotent, so the guard is exact for them too.
+- **Once per tick.** Each (group, role, slot) is observed at most once per tick object. Like the legacy
+  `turn_obj` identity guard, which keeps the last turn object per seat dict, the bank keeps per (group, role,
+  slot) the sequence number of the tick object that last observed it. Ticks of other slots or of the other role
+  in between (e.g. the opponent seat's tick on role 1) do not reset it; tick A, B, A on the same (role, slot)
+  observes three times, as the legacy dict does. The bank holds a reference to each tick object it numbered (so
+  its `id` cannot be reused) and drops ticks no (group, role, slot) still refers to. The other groups' updates are
+  idempotent, so the guard is exact for them too.
   - The scheduler calls `observe` at each observation point: every `_observe`, including auto-EndTurn states, and
     every `PolicySeat.move`, never the forced cap EndTurn.
   - Or it lets the kernels do it. Each vec kernel observes its own group (a no-op if already done) and then only
     reads.
-- **Roles.** `ctx.role` is an array over **all G slots** of the tick (or `ctx.extras["pbx_role"]`): 0 is the
-  learner, 1 the opponent, -1 no memory (all-zero outputs, as the legacy `memory=None` path). Without either, every
-  slot is role 0.
+- **Roles.** `ctx.extras["pbx_role"]` (preferred) or `ctx.role` is an int array over **all G slots** of the tick,
+  indexed by slot: 0 is the learner, 1 the opponent, -1 no memory (all-zero outputs, as the legacy `memory=None`
+  path). It is indexed by slot, not by position in `sel`, because one TickContext serves several selections (the
+  fallback re-runs a subset of `sel`). Bank mode raises if neither is given or the shape is not `(G,)`; there is
+  no silent default to role 0. Note for the integrator: the frozen `TickContext` docstring ("the role of each
+  selected slot") is ambiguous; in bank mode it must be the per-slot array described here.
 - **New games.** `bank.reset(slots, roles=None)` gives a fresh, empty memory. The legacy "turns went backwards"
   resets (memory, territory, terrain) are reproduced too.
 
@@ -77,15 +85,16 @@ Exactness details:
     oracle sees, so its guard skips a second update.
   - Mixed configurations (some groups legacy, some vec, one bank) work the same way.
 
-Registration: `memory.py` calls `m5e_common.register_group("memory", compute_batch)` when imported (vec, plus the
-per-slot legacy kernel unless one is registered). `kernels/__init__.py` needs no hook. The batched env imports
+Registration: `memory.py` calls `m5e_common.register_group("memory", compute_batch)` when imported. For the four
+stateful groups it always registers the legacy kernel as a `BankAwareLegacyKernel`, which wraps whatever legacy
+kernel was registered before (M2's `PbxGroupKernel` if `kernels/legacy.py` was imported first). With
+`ctx.extras["pbx_bank"]` it runs the bank-aware `LegacyGroupKernel`; otherwise the wrapped kernel (or
+`LegacyGroupKernel` if none), so the non-bank behaviour is what it was for either import order. M2's
+`register_all` keeps an existing registration, so the order no longer matters. As a backstop, a vec kernel in bank
+mode raises if the registered legacy kernel is not bank-aware (`require_bank_aware_legacy`), instead of letting a
+fallback leave the bank stale. `kernels/__init__.py` needs no hook. The batched env imports
 `pol_env.Tribes.py.batched.kernels.pbx.{memory,terrain,territory,opponent}` and puts the bank and roles into the
-`TickContext`.
-
-**Integration note for M2/M5h.** M2's `kernels/legacy.py` legacy kernels copy the `SlotEnv` encoding. Used as the
-fallback of a bank-mode vec kernel, they would leave the bank without that slot's update. With a bank, register
-`m5e_common.LegacyGroupKernel` for the four stateful groups (it is bank-aware), or keep the legacy dicts as the
-source of truth until the slot machine switches to the bank. For M5h, the opponent seat's bank is role 1.
+`TickContext`. For M5h, the opponent seat's bank is role 1.
 
 ## Gates and results
 
@@ -100,7 +109,9 @@ groups.
 |---|---|---|
 | golden traces, bank mode | all 8 committed smoke traces, all 763 attach points (both roles), lockstep ticks; explicit `observe` on even ticks, the kernels' own observation on odd ticks; vs the recorded arrays and digests (whole memory and 4 groups) and vs live legacy | 0 mismatches, 0 bitwise-only, 0 digest mismatches (1,526 per group plus 1,526 whole-memory), 0 fallbacks |
 | golden, kernels observe alone | the same, no explicit `observe` | the same |
-| golden, dict-compatible mode | `tools/batched/pbx_m5e.py golden` with the memory group added | 0 / 0 / 0 for all four groups |
+| golden, dict-compatible mode | `pbx_m5e.golden` with all four groups (`test_dict_mode_golden_with_memory`) | 0 / 0 / 0 for all four groups |
+| interleaved ticks | tick A slot 0, tick B slot 1 (or slot 0 role 1), tick A slot 0; and A, B, A on one slot (`test_guard_per_slot_interleaved_ticks`) | decisions and memory digest equal legacy |
+| fallback registration | M2's legacy kernels registered first, then the pbx modules (`test_bank_aware_legacy_regardless_of_import_order`) | bank-aware wrapper; a non-bank-aware legacy kernel raises in bank mode |
 | live fuzz, bank mode | 2 x 250,032 decisions (seeds 70000-71291, 80000-81285; 2,578 games, turn limits 30 / 60 / 100; G=48 lockstep; both seats with memory, seat decisions 49% / 51%; the 8 random / rush / champion pairings about equally; explicit `observe` on even ticks; every 10th tick also without memory) | 0 mismatches, 0 bitwise-only, 0 non-finite, 0 digest mismatches (500,064 whole-memory plus 500,064 per group), 0 fallbacks (550,080 kernel slot-calls per group); 1,650,240 arrays per group |
 | synthetic memory states | 2,289 states (3 per golden attach point): perturbed previous views (moves, losses, enemy arrivals / departures next to the clouds, damage, retaliation, peace, captures), 0-16 ghosts, damage with up to 8 units in C or F layout, death / seen turns, former cities, temples (30%), ten owned cities (258 states), dicts reused for a new game (memory / territory / terrain); both modes (within 1,168, boundary 989, reused 132) | 0 mismatches, 0 digest mismatches in 6,867 arrays per group |
 | batch hygiene | 763 golden states (130 with no enemy in view, up to 143 rows, 22 with ghosts): embedding (one slot of a G=1024 tick and bank, the other slots with other memories and roles), a permutation, a subset, and 0 / 1 / 512 legal rows | 0 mismatches in 5,457 arrays per group, 0 digest mismatches (1,819) |
@@ -179,7 +190,9 @@ The machine is the shared 10-core Mac, one process, with two fuzz processes and 
 > `pbx.memory`. The stateful parts of `pbx.terrain` / `pbx.territory` / `pbx.opponent` now read the bank instead of
 > running the legacy bookkeeping per slot. All of it is bit-exact against `polybots_extra`, outputs and memory
 > digest after every observation point, on the golden traces, a 500k-decision fuzz and synthetic states. There is
-> no change to any default path, observation, action interface or contract version.
+> no change to any default path, observation, action interface or contract version. The bank's once-per-tick guard
+> is per (group, role, slot) like the legacy `turn_obj`; the stateful groups' legacy kernel is bank-aware whatever
+> the import order; bank mode requires explicit per-slot roles.
 
 ## Incomplete / open
 
@@ -192,4 +205,10 @@ The machine is the shared 10-core Mac, one process, with two fuzz processes and 
   kills are covered by the synthetic states (660 and 19 rows), not by organic play.
 - `tools/batched/bench_batched.py --mode component` is not wired. `pbx_memory.py bench` measures the same quantity.
 - The dict-compatible mode is slower than F6's per-slot bookkeeping. It is meant for tests and for the transition
-  only.
+  only. It writes a `(tick, slot)` token into the dict's `turn_obj`; if legacy code later computes the same
+  decision on that dict with the real turn object, the legacy guard does not recognise the token and counts the
+  decision a second time. Do not mix the two on one dict within a decision.
+- In organic play (fuzz) the turn-boundary excess fix fires rarely, and unseen kills, ghost trimming at the cap,
+  territory clears and temple destroy / back do not occur at all. Their parity rests on the synthetic states,
+  which are hand-built previous views. The T0-vec and P7 trainer-level gates wait on the slot machine owning a
+  bank.
