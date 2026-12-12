@@ -93,6 +93,35 @@ def check_reach(states, tally, where_fn=lambda i: ""):
     return units
 
 
+# --- unit_safety.exposed_units -------------------------------------------------------------------------------------
+
+_US_FIELDS = ("x", "y", "kind", "hp", "max_hp", "damage", "lethal", "exempt", "moved")
+
+
+def check_unit_safety(states, tally, where_fn=lambda i: "") -> dict:
+    """kernels/unit_safety.exposed_units_batch on one tick of `states` vs tools/unit_safety.exposed_units per state
+    (every field of every own unit, in order). Returns {units, lethal}."""
+    from pol_env.Tribes.py import polybots_env as pe
+    from pol_env.Tribes.py.batched.kernels import unit_safety as VU
+    from tools import unit_safety as US
+    _, _, H = _imports()
+
+    names = pe.engine_names(pe.import_engine())
+    tick = H.make_tick(states)
+    ex = VU.exposed_units_batch(tick, np.arange(len(states)), names=names)
+    units = lethal = 0
+    for i, st in enumerate(states):
+        want = US.exposed_units(st.turn)
+        got = VU.to_dicts(ex, i)
+        w = np.array([[u[f] for f in _US_FIELDS] for u in want], np.int64).reshape(-1, len(_US_FIELDS))
+        gt = np.array([[u[f] for f in _US_FIELDS] for u in got], np.int64).reshape(-1, len(_US_FIELDS))
+        tally.cmp(GROUP, "exposed_units", w, gt, where_fn(i))
+        tally.cmp(GROUP, "exposed_units_ok", np.array([True]), ex["ok"][i:i + 1], where_fn(i))
+        units += len(want)
+        lethal += sum(1 for u in want if u["lethal"] and not u["exempt"])
+    return {"units": units, "lethal": lethal}
+
+
 # --- golden traces --------------------------------------------------------------------------------------------------
 
 def golden(trace_dirs: Sequence, check_live: bool = True, reach: bool = True) -> dict:
@@ -108,7 +137,7 @@ def golden(trace_dirs: Sequence, check_live: bool = True, reach: bool = True) ->
     caches = [TurnCache(t) for t in traces]
     n_pts = [len(t["a_state"]) for t in traces]
     ps, ss, ls = _pbx_slices(GROUP)
-    units = 0
+    units = us_units = us_lethal = 0
     for k in range(max(n_pts)):
         live = [i for i in range(len(traces)) if k < n_pts[i]]
         states, roles = [], []
@@ -139,9 +168,13 @@ def golden(trace_dirs: Sequence, check_live: bool = True, reach: bool = True) ->
             tally.count(GROUP, decisions=1, rows=len(states[j].rows))
         if reach:
             units += check_reach(states, tally, lambda q: f"trace {live[q]} attach {k}")
+            us = check_unit_safety(states, tally, lambda q: f"trace {live[q]} attach {k}")
+            us_units += us["units"]
+            us_lethal += us["lethal"]
     H._fold_stats(tally, (GROUP,))
     out = tally.summary()
-    out.update(traces=len(traces), attach_points=int(sum(n_pts)), reach_units=units, cover=dict(V.COVER))
+    out.update(traces=len(traces), attach_points=int(sum(n_pts)), reach_units=units, cover=dict(V.COVER),
+               exposed_units={"units": us_units, "lethal_not_exempt": us_lethal})
     return out
 
 
@@ -153,12 +186,15 @@ def fuzz(decisions: int, seed0: int, G: int = 48, reach_every: int = 1, progress
     tick), plus the per-unit reach masks of every `reach_every`-th tick's states."""
     K, V, H = _imports()
     reach_tally = H.Tally()
-    counter = {"ticks": 0, "units": 0}
+    counter = {"ticks": 0, "units": 0, "us_units": 0, "us_lethal": 0}
     orig = H.run_kernel
 
     def run_kernel(group, impl, tick, states, sel, memory, names, kset=None):
         if reach_every and counter["ticks"] % reach_every == 0 and impl == "vec" and memory and memory[0] is not None:
             counter["units"] += check_reach(list(states), reach_tally)
+            us = check_unit_safety(list(states), reach_tally)
+            counter["us_units"] += us["units"]
+            counter["us_lethal"] += us["lethal"]
         if memory and memory[0] is not None:
             counter["ticks"] += 1
         return orig(group, impl, tick, states, sel, memory, names, kset)
@@ -173,6 +209,7 @@ def fuzz(decisions: int, seed0: int, G: int = 48, reach_every: int = 1, progress
         H.run_kernel = orig
     rs = reach_tally.summary()
     res["reach"] = {"ok": rs["ok"], "units": counter["units"], "ticks_checked": counter["ticks"],
+                    "exposed_units": counter["us_units"], "exposed_lethal_not_exempt": counter["us_lethal"],
                     "arrays": rs["groups"].get(GROUP, {}).get("arrays", 0),
                     "mismatch": rs["groups"].get(GROUP, {}).get("mismatch", 0), "first": rs["first"]}
     res["ok"] = bool(res["ok"] and rs["ok"])
@@ -222,6 +259,8 @@ def perturb(st, rng, mode: str):
             tiles[ix["unit_owner"], t] = np.where(rng.random(n) < 0.5, me, foe)
             tiles[ix["unit_moved"], t] = rng.random(n) < 0.3
             tiles[ix["unit_attacked"], t] = rng.random(n) < 0.2
+            tiles[ix["unit_health"], t] = rng.integers(1, 41, size=n)
+            tiles[ix["unit_veteran"], t] = rng.random(n) < 0.3
             tiles[ix["explored"], t[rng.random(n) < 0.8]] = 1
         elif m == "terrain":
             for plane, val, p in (("road", 1, 0.2), ("city_wall", 1, 0.3), ("improvement", 8, 0.04),
@@ -254,7 +293,7 @@ def synthetic(samples, per_mode: int = 400, seed: int = 0, G: int = 64) -> dict:
     K.reset_stats()
     for k in V.COVER:
         V.COVER[k] = 0
-    units = 0
+    units = us_units = us_lethal = 0
     per = {}
     for mode in ("peace", "truce", "units", "terrain", "tech", "all"):
         states = [perturb(samples[int(i)][0], rng, mode) for i in rng.integers(0, len(samples), size=per_mode)]
@@ -272,9 +311,13 @@ def synthetic(samples, per_mode: int = 400, seed: int = 0, G: int = 64) -> dict:
                 tally.cmp(GROUP, "legal", ref["legal"], legal[j], where)
                 tally.count(GROUP, decisions=1, rows=len(st.rows))
             units += check_reach(chunk, tally, lambda q: f"synthetic {mode} #{a + q}")
+            us = check_unit_safety(chunk, tally, lambda q: f"synthetic {mode} #{a + q}")
+            us_units += us["units"]
+            us_lethal += us["lethal"]
     H._fold_stats(tally, (GROUP,))
     out = tally.summary()
-    out.update(states=per, reach_units=units, cover=dict(V.COVER))
+    out.update(states=per, reach_units=units, cover=dict(V.COVER),
+               exposed_units={"units": us_units, "lethal_not_exempt": us_lethal})
     return out
 
 
@@ -337,6 +380,28 @@ def bench(samples, Gs=(1, 64, 1024), repeats: int = 5, legacy_slots: int = 256) 
         dt = (time.perf_counter() - t0) / legacy_slots
         best = dt if best is None else min(best, dt)
     r["legacy_compute_us"] = round(best * 1e6, 1)
+    # unit_safety.exposed_units: legacy per state vs exposed_units_batch
+    from pol_env.Tribes.py.batched.kernels import unit_safety as VU
+    from tools import unit_safety as US
+    best = None
+    for _ in range(repeats):
+        idx = rng.integers(0, len(samples), size=legacy_slots)
+        t0 = time.perf_counter()
+        for i in idx.tolist():
+            US.exposed_units(samples[i][0].turn)
+        dt = (time.perf_counter() - t0) / legacy_slots
+        best = dt if best is None else min(best, dt)
+    r["exposed_legacy_us"] = round(best * 1e6, 1)
+    for G in Gs:
+        idx = rng.integers(0, len(samples), size=G)
+        tick = H.make_tick([samples[i][0] for i in idx])
+        best = None
+        for _ in range(repeats):
+            t0 = time.perf_counter()
+            VU.exposed_units_batch(tick, np.arange(G), names=names)
+            dt = time.perf_counter() - t0
+            best = dt if best is None else min(best, dt)
+        r[f"exposed_vec_G{G}_us"] = round(best / G * 1e6, 2)
     kern = K.KernelSet.from_flag("pbx.threat=vec").get("pbx.threat")
     for G in Gs:
         idx = rng.integers(0, len(samples), size=G)

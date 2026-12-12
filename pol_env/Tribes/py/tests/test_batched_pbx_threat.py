@@ -99,10 +99,24 @@ class PbxThreatKernelTest(unittest.TestCase):
             want = np.where(masks[i][:, None], cheb, 11).min(axis=0) if masks[i].any() else np.full(121, 11)
             self.assertTrue(np.array_equal(dist[i], want))
 
-    def test_reach_masks_golden(self):
+    def test_reach_masks_and_exposed_units_golden(self):
         res = C.golden([str(C.SMOKE)], check_live=False, reach=True)
         self.assertGreater(res["reach_units"], 1000)
+        self.assertGreater(res["exposed_units"]["lethal_not_exempt"], 100)
         self._ok(res, min_decisions=700)
+
+    def test_attack_damage_matches_unit_safety(self):
+        from pol_env.Tribes.py.batched.kernels import unit_safety as VU
+        from tools import unit_safety as US
+
+        rng = np.random.default_rng(30002)
+        kinds = np.array(list(range(0, 50)) + [300, -1])
+        n = 4000
+        args = (rng.choice(kinds, n), rng.integers(-2, 45, n), rng.integers(-1, 45, n), rng.choice(kinds, n),
+                rng.integers(-2, 45, n), rng.integers(-1, 45, n), rng.choice([0, 10, 15, 40, -5], n))
+        got = VU.attack_damage(*args)
+        want = [US.attack_damage(*(int(a[i]) for a in args)) for i in range(n)]
+        self.assertEqual(got.tolist(), want)
 
     def test_golden_traces(self):
         dirs = [str(C.SMOKE)] + [d for d in os.environ.get("POLYVISION_BATCHED_TRACES", "").split(",") if d]
@@ -115,6 +129,7 @@ class PbxThreatKernelTest(unittest.TestCase):
         res = C.fuzz(n, seed0=int(os.environ.get("POLYVISION_PBX_FUZZ_SEED", "33500")), G=48, reach_every=3)
         self._ok(res, min_decisions=n)
         self.assertTrue(res["reach"]["ok"], res["reach"]["first"][:3])
+        self.assertGreater(res["reach"]["exposed_units"], 0)
         self.assertGreater(res["reach"]["units"], 0)
         self.assertGreater(res["seat_decisions"][1], 0)
         self.assertGreater(res["seat_decisions"][2], 0)
@@ -130,6 +145,7 @@ class PbxThreatKernelTest(unittest.TestCase):
         self.assertGreater(res["cover"]["peace"], 0)
         self.assertGreater(res["cover"]["blocked"], 0)
         self.assertGreater(res["cover"]["walls"], 0)
+        self.assertGreater(res["exposed_units"]["lethal_not_exempt"], 50)
 
     def test_blas_residue_model(self):
         res = C.blas_model(max_n=int(os.environ.get("POLYVISION_THREAT_BLAS_N", "64")), extra=(127, 128, 512, 513))
@@ -149,6 +165,30 @@ class PbxThreatKernelTest(unittest.TestCase):
         for a in (planes, scalars, legal):
             self.assertTrue(np.isfinite(a).all())
             self.assertEqual(a.dtype, np.float32)
+
+    def test_writes_only_its_slices(self):
+        from pol_env.Tribes.py import polybots_env as pe
+        from pol_env.Tribes.py.batched.kernels.pbx import m5e_common as M
+
+        states = [s for s, _ in self.samples()][:20]
+        G = len(states) + 3
+        states = states + states[:3]
+        tick = self.H.make_tick(states)
+        sel = np.arange(2, G)                                  # a subset of the tick
+        csr = self.H.make_csr(states, sel)
+        out = self.K.KernelOut.for_selection(G, sel, obs=np.full((len(sel), 22423), np.nan, np.float32),
+                                             feats=np.full((len(csr.raw_row), 161), np.nan, np.float32))
+        ctx = self.K.TickContext(tick=tick, legal=csr, extras={"engine_names": pe.engine_names(pe.import_engine())})
+        self.K.KernelSet.from_flag("all=legacy,pbx.threat=vec").run("pbx.threat", ctx, sel, out)
+        ps, ss, ls = M.group_slices("threat")
+        mine = np.zeros(22423, bool)
+        mine[ps], mine[ss] = True, True
+        self.assertTrue(np.isfinite(out.obs[:, mine]).all())
+        self.assertTrue(np.isnan(out.obs[:, ~mine]).all())
+        cols = np.zeros(161, bool)
+        cols[ls] = True
+        self.assertTrue(np.isfinite(out.feats[:, cols]).all())
+        self.assertTrue(np.isnan(out.feats[:, ~cols]).all())
 
     def test_legacy_fallback_path(self):
         orig = self.V.compute_batch
