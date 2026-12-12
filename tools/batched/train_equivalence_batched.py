@@ -21,7 +21,7 @@ REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 if REPO not in sys.path:
     sys.path.insert(0, REPO)
 
-from tools.batched.train_equivalence import PPO_REL, _run, compare_runs  # noqa: E402
+from tools.batched.train_equivalence import PPO_REL, _run, _scalars, compare_runs  # noqa: E402
 
 BATCHED_REL = os.path.join("py_rl", "cleanrl", "cleanrl", "ppo_batched.py")
 
@@ -44,6 +44,10 @@ def main(argv=None):
     t2 = time.time()
     print(f"[EQUIV] reference ppo.py (async): {dir_a} ({t1 - t0:.0f} s)\n"
           f"[EQUIV] candidate ppo_batched.py: {dir_b} ({t2 - t1:.0f} s)")
+    sc = _scalars(dir_b)
+    games = max([v for _, v in sc.get("combat/games_completed", [])], default=0.0)
+    print(f"[EQUIV] episodes: games_completed={int(games)} episodic_length_events="
+          f"{len(sc.get('charts/episodic_length', []))}")
     n, diffs = compare_runs(dir_a, dir_b, ignore_tags=ns.ignore_tags)
     if diffs:
         print(f"[EQUIV] FAIL: {len(diffs)} differences")

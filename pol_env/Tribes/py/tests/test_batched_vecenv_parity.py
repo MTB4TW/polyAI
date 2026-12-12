@@ -37,6 +37,27 @@ class BackendRegistrationTest(unittest.TestCase):
         self.assertIn("batched", vf.available_backends())
         self.assertEqual(vf.DEFAULT_BACKEND, "async")
 
+    def test_direct_backend_use_refuses_what_the_slots_cannot_honour(self):
+        """`ppo.py --env-backend batched` without ppo_batched.py: the env fns are not called, so a Phase 1 env
+        id, video, overlapped rollout or a non-combat process must be refused, not silently ignored."""
+        from types import SimpleNamespace
+        saved = dict(os.environ)
+        try:
+            os.environ.update(POLYVISION_COMBAT_MODE="1", POLYVISION_ENGINE="polybots")
+            from pol_env.Tribes.py.batched.vector_env import check_args
+            ok = dict(env_id="PolybotsCombat-v0", capture_video=False, overlap_rollout=False)
+            check_args(SimpleNamespace(**ok))
+            for bad in ({"env_id": "Polytopia-v0"}, {"capture_video": True}, {"overlap_rollout": True}):
+                with self.assertRaises(SystemExit, msg=bad):
+                    check_args(SimpleNamespace(**{**ok, **bad}))
+            os.environ["POLYVISION_COMBAT_MODE"] = "0"
+            os.environ.pop("POLYVISION_PHASE", None)
+            with self.assertRaises(SystemExit):
+                check_args(SimpleNamespace(**ok))
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
 
 @unittest.skipUnless(RUN_JAVA and _engine_ok(), "needs engine_fast, the JVM and POLYVISION_RUN_JAVA_TESTS=1")
 class VecEnvParityL3Test(unittest.TestCase):
@@ -54,6 +75,9 @@ class VecEnvParityL3Test(unittest.TestCase):
         from tools.batched import vecenv_parity as V
         r = V.run(config, n=8, steps=STEPS, verbose=False)
         self.assertIsNone(r["mismatch"], r)
+        # In-process slots must leave the trainer's global streams alone (python, numpy, torch), as worker
+        # processes do: e.g. league snapshot loads run nn.Module init under slot_machine.torch_rng_isolated.
+        self.assertIsNone(r.get("rng_leak"), r)
         self.assertEqual(r["steps"], STEPS)
         self.assertGreaterEqual(r["episodes"], min_episodes, r)
         return r
@@ -67,6 +91,22 @@ class VecEnvParityL3Test(unittest.TestCase):
     def test_champion_sample_shared_memory_rows(self):
         r = self._run("champion_shm")
         self.assertEqual(set(r["seats"]), {1, 2}, r)
+
+    def test_policy_logits_l6(self):
+        """L6: allfeat 1M and s11 logits and values, computed the way ppo.py's rollout computes them (trimmed
+        legal width, one forward over the slots in column order), are bitwise equal on legacy and batched inputs.
+        Coach league mix when the champion weights are set (compact legal rows), else rush with padded rows."""
+        from tools.batched.record_traces import ALLFEAT_1M, S11_DEFAULT
+        from tools.batched import vecenv_parity as V
+        policies = [p for p in (ALLFEAT_1M, S11_DEFAULT) if Path(p).exists()]
+        if not policies:
+            self.skipTest("no allfeat 1M / s11 checkpoint present")
+        config = "league" if os.environ.get("KEVINZ_CHAMPION_WEIGHTS") else "rush_padded"
+        steps = int(os.environ.get("POLYVISION_BATCHED_L6_STEPS", "60"))
+        r = V.run(config, n=8, steps=steps, verbose=False, policies=policies)
+        self.assertIsNone(r["mismatch"], r)
+        self.assertEqual(r["steps"], steps)
+        self.assertEqual(r["policy_states"], len(policies) * 8 * (steps + 1), r)
 
     def test_rush_padded_legal(self):
         r = self._run("rush_padded")

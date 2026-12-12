@@ -3,18 +3,23 @@
 TensorBoard scalar (tools/batched/train_equivalence_batched.py). T1 adds --async-update; the shard and pairsafe
 variants check `--shards 2` and `--champion-batch pairsafe` the same way.
 
-Opt-in (two short training runs each, ~30 s): POLYVISION_RUN_BATCHED_EQUIV=1, with the coach environment
-sourced (league off), JDK 11 on PATH and runs/init/allfeat_1m present. Champion variants need
+Opt-in (two short training runs each, ~30 s): POLYVISION_RUN_BATCHED_EQUIV=1, JDK 11 on PATH and
+runs/init/allfeat_1m present. The test sets the coach environment itself (record_traces.COACH_ENV, league off)
+with POLYVISION_MAX_TURNS=4 so each run finishes many games. Champion variants need
 KEVINZ_CHAMPION_WEIGHTS.
 """
 import os
+import re
 import subprocess
 import sys
 import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
 RUN = os.environ.get("POLYVISION_RUN_BATCHED_EQUIV") == "1"
+MIN_GAMES = 8  # with 4-turn games; one 20-turn game at most would barely test autoreset
 INIT = REPO / "runs" / "init" / "allfeat_1m" / "model_checkpoint_1000000.cleanrl_model"
 
 ARGS = ["--total-timesteps", "384", "--num-envs", "4", "--num-steps", "32", "--num-minibatches", "2", "--seed", "1",
@@ -28,10 +33,15 @@ ARGS = ["--total-timesteps", "384", "--num-envs", "4", "--num-steps", "32", "--n
 @unittest.skipUnless(RUN and INIT.exists(), "opt-in: POLYVISION_RUN_BATCHED_EQUIV=1 and the allfeat 1M checkpoint")
 class BatchedTrainEquivalenceTest(unittest.TestCase):
     def _equiv(self, extra=(), batched_args="", env=None):
+        from tools.batched.record_traces import COACH_ENV
         e = dict(os.environ)
+        # The coach polybots environment without the league (docs/batched-pipeline/m0a.md), with 4-turn games so
+        # every run crosses many episode ends (trainer-side autoreset, final_obs / final_info under the backend).
+        e.update({k: v for k, v in COACH_ENV.items() if k != "POLYVISION_PRIVILEGED_OBS"})
         for k in list(e):
-            if k.startswith("POLYVISION_COMBAT_LEAGUE"):
+            if k.startswith("POLYVISION_COMBAT_LEAGUE") or k == "KEVINZ_BOT_SRC":
                 e.pop(k)
+        e["POLYVISION_MAX_TURNS"] = os.environ.get("POLYVISION_BATCHED_EQUIV_MAX_TURNS", "4")
         e.update(env or {})
         cmd = [sys.executable, str(REPO / "tools" / "batched" / "train_equivalence_batched.py")]
         if batched_args:
@@ -40,6 +50,9 @@ class BatchedTrainEquivalenceTest(unittest.TestCase):
         p = subprocess.run(cmd, cwd=REPO, env=e, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stdout[-4000:] + p.stderr[-2000:])
         self.assertIn("[EQUIV] PASS", p.stdout)
+        m = re.search(r"\[EQUIV\] episodes: games_completed=(\d+)", p.stdout)
+        self.assertIsNotNone(m, p.stdout[-2000:])
+        self.assertGreaterEqual(int(m.group(1)), MIN_GAMES, p.stdout[-2000:])
 
     def test_t0_sync_update(self):
         self._equiv()

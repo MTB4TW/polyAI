@@ -44,6 +44,25 @@ def _engine_ok():
         return False
 
 
+class OraclePinTest(unittest.TestCase):
+    """SlotEnv re-expresses four PolybotsCombatEnv methods line for line, and the L1 fixtures were recorded from
+    the oracle as it was then: a later oracle change would leave those replays green. The pin catches it."""
+
+    def test_reexpressed_oracle_methods_are_unchanged(self):
+        saved = dict(os.environ)
+        os.environ.update(POLYVISION_COMBAT_MODE="1", POLYVISION_ENGINE="polybots")
+        try:
+            from pol_env.Tribes.py.batched import slot_machine as SM
+            now = SM.oracle_source_hashes()
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        changed = sorted(m for m in SM.ORACLE_METHODS if now[m] != SM.ORACLE_SOURCE_SHA256[m])
+        self.assertEqual(changed, [], "PolybotsCombatEnv methods changed since SlotEnv was derived: re-derive "
+                                      "slot_machine.SlotEnv's generators, re-record the L1 traces, then update "
+                                      f"ORACLE_SOURCE_SHA256 to {now}")
+
+
 @unittest.skipUnless(RUN_JAVA and _engine_ok(), "needs engine_fast, the JVM and POLYVISION_RUN_JAVA_TESTS=1")
 class SlotMachineL1Test(unittest.TestCase):
     @classmethod

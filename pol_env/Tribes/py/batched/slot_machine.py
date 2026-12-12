@@ -13,7 +13,11 @@ How a slot maps onto the legacy env
   `_end_info`, `_combat_states`, `_outcome`, the reward object, the league, the champion seat and the snapshot
   `PolicySeat` are the oracle's. Only `reset`, `_start_game`, `step` and `_play_opponent` are re-expressed as
   generators (`reset_gen`, `step_gen`, ...), line for line, with every `self.game.play(i)` replaced by
-  `yield from self._play(i)`. Nothing in the oracle files is edited or patched.
+  `yield from self._play(i)`. No oracle file is edited. One module global is swapped for the duration of a
+  slot's `__init__` (`polybots_env.make_kevinz_seat`, to share one champion parameter load; see make_slot_env),
+  under a lock and restored afterwards. `ORACLE_SOURCE_SHA256` pins the source of the four re-expressed methods:
+  if the oracle changes, the pin test fails (the recorded L1 traces alone would not notice), and SlotEnv must
+  be re-derived and the traces re-recorded.
 - `self.game` is a `MachineGame`: `EngineGame` on slot i of the shared batch (`engine_batch.SlotGame`), with
   `play` split into `begin_play` (checks, kills from the attack preview) and `finish_play` (the applied check,
   turns ended, decisions, unit-id carry) around the batched step.
@@ -49,6 +53,25 @@ Request = Tuple[Any, ...]
 SlotGen = Generator[Request, Any, Any]
 
 _CLASSES: Dict[str, type] = {}
+
+# sha256 of inspect.getsource(PolybotsCombatEnv.<method>) for the methods SlotEnv re-expresses as generators.
+# Pinned against the oracle the L1 traces were recorded from; test_batched_slot_machine.py checks it.
+ORACLE_SOURCE_SHA256: Dict[str, str] = {
+    "reset": "0c296935d992e75c32bcc10f3e54e7d0cd10ef0120c0fea8b5451aa0d259ea64",
+    "_start_game": "d010142df6b7c067fc97a807456227cf1f02ece5b6ee0a46714f7c186907d2c5",
+    "step": "b9b57b27043b2da9204629bea4dfbaef57b4263c1b9a164fec312d2aaf0a4f62",
+    "_play_opponent": "c0276f5b4a8c69618cdaff0247b95b0c4c3488bf7aa33e25ff7bfa7d259020a9",
+}
+ORACLE_METHODS = ("reset", "_start_game", "step", "_play_opponent")
+
+
+def oracle_source_hashes() -> Dict[str, str]:
+    """The current sha256 of each re-expressed oracle method's source (compare with ORACLE_SOURCE_SHA256)."""
+    import hashlib
+    import inspect
+
+    cls = _pe().PolybotsCombatEnv
+    return {m: hashlib.sha256(inspect.getsource(getattr(cls, m)).encode()).hexdigest() for m in ORACLE_METHODS}
 
 
 def _pe():
@@ -359,6 +382,21 @@ def make_slot_env(eb: EB.EngineBatch, slot: int, encoder, config=None, league=No
         # CombatLeague whose loader reads snapshots with this slot's encoder. ("auto", rng) seeds its stream (the
         # legacy league is unseeded; LegacyRng.league_rng gives parity runs a seeded one on both sides).
         league = _auto_league(env, None if isinstance(league, str) else league[1], snapshot_pool)
+    with _KEVINZ_PATCH_LOCK:
+        _init_slot_env(pe, env, eb, champion, encoder, config, league, reward_weights, privileged_obs)
+    env.game = MachineGame(eb, slot)
+    env.slot = int(slot)
+    env.machine_modes = dict(modes or {})
+    env.opp_dtt = 0
+    return env
+
+
+_KEVINZ_PATCH_LOCK = __import__("threading").Lock()
+
+
+def _init_slot_env(pe, env, eb, champion, encoder, config, league, reward_weights, privileged_obs):
+    """PolybotsCombatEnv.__init__ on `env`, with make_kevinz_seat swapped for the shared champion while it runs
+    (the caller holds _KEVINZ_PATCH_LOCK, so concurrent shard builds in threads cannot see each other's swap)."""
     saved_kevinz = None
     if champion is not None:
         # PolybotsCombatEnv.__init__ loads the champion with make_kevinz_seat; share one parameter load instead
@@ -376,11 +414,6 @@ def make_slot_env(eb: EB.EngineBatch, slot: int, encoder, config=None, league=No
     finally:
         if saved_kevinz is not None:
             pe.make_kevinz_seat = saved_kevinz
-    env.game = MachineGame(eb, slot)
-    env.slot = int(slot)
-    env.machine_modes = dict(modes or {})
-    env.opp_dtt = 0
-    return env
 
 
 def league_enabled(environ=None) -> bool:
@@ -395,7 +428,36 @@ def _auto_league(env, rng=None, pool=None):
     from pol_env.Tribes.py.combat_selfplay import CombatLeague
 
     loader = pool.loader if pool is not None else (lambda path, _w: pe.load_snapshot(path, env.encoder, memo=False))
-    return CombatLeague(environ=pe.league_environ(), rng=rng, loader=loader)
+    return CombatLeague(environ=pe.league_environ(), rng=rng, loader=torch_rng_isolated_loader(loader))
+
+
+class torch_rng_isolated:
+    """Save and restore torch's default (CPU) generator around a block. A snapshot load builds an nn.Module, whose
+    random init draws from that generator; with AsyncVectorEnv those loads run in worker processes, so in-process
+    slots must not let them reach the trainer's stream (ppo.py samples learner actions from it). Torch only: the
+    --async-update learner thread draws from np.random concurrently, and it never touches torch's generator, so
+    a torch-only save/restore on the rollout thread races nothing."""
+
+    def __enter__(self):
+        import torch
+        self._state = torch.random.get_rng_state()
+        return self
+
+    def __exit__(self, *exc):
+        import torch
+        torch.random.set_rng_state(self._state)
+        return False
+
+
+def torch_rng_isolated_loader(loader):
+    """A league loader whose snapshot loads (at reset and at league refreshes) leave the torch stream untouched."""
+
+    def load(path, wrapper=None):
+        with torch_rng_isolated():
+            return loader(path, wrapper)
+
+    load.__wrapped__ = loader
+    return load
 
 
 # --- the machine -----------------------------------------------------------------------------------------------------

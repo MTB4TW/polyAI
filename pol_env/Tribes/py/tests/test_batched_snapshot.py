@@ -89,6 +89,7 @@ class SnapshotPoolTest(unittest.TestCase):
         rep = self.S.replay_traces(self.traces, sr=sr)
         st = dict(SP.GROUPED_STATS)
         print("[grouped snapshot agreement]", st, "games exact:", rep.ok)
+        self.assertTrue(rep.ok, rep)  # every game equals the recorded legacy game, not just >= 99% of decisions
         self.assertGreater(st["checked"], 0)
         self.assertGreaterEqual(st["agree"] / st["checked"], 0.99, st)
         self.assertLess(st["forwards"], st["decisions"])  # requests really were grouped

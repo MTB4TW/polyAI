@@ -85,8 +85,11 @@ class isolated_global_rngs:
 
     Used around shard construction only (the trainer is single-threaded then). Not around step/reset: with
     --async-update the learner thread shuffles minibatches with np.random concurrently with the rollout, and a
-    save/restore on the rollout thread would clobber those draws. The slot code draws only from its own seeded
-    generators (LegacyRng), which T0/T1 verify: the trainer's global streams end bitwise equal to the async run's."""
+    save/restore on the rollout thread would clobber those draws. During step/reset the slot code draws from its
+    own seeded generators (LegacyRng); the one global draw, the nn.Module init of a league snapshot load at reset
+    or at a league refresh, runs under slot_machine.torch_rng_isolated (torch only, which the learner thread never
+    uses). T0/T1 (league off) check the trainer's streams end bitwise equal to the async run's; L3 (league on)
+    checks reset/step leave the python, numpy and torch global streams unchanged (`rng_leak`)."""
 
     def __enter__(self):
         import random
@@ -251,9 +254,31 @@ def batched_options(args=None) -> dict:
             "shards": int(get("shards", "POLYVISION_BATCHED_SHARDS", "1"))}
 
 
+def check_args(args) -> None:
+    """The env fns are not called, so whatever they would carry must be what the slots build: PolybotsCombat on
+    polybots-engine in combat mode, no video, no env-side teacher, no overlapped rollout. Refuse the rest (also
+    when `ppo.py --env-backend batched` is run directly, bypassing ppo_batched.py's own checks)."""
+    from pol_env.Tribes.py.polybots_env import combat_mode_enabled, polybots_enabled
+
+    if not (polybots_enabled() and combat_mode_enabled()):
+        raise SystemExit("--env-backend batched is combat on polybots-engine only: set POLYVISION_ENGINE=polybots "
+                         "and POLYVISION_COMBAT_MODE=1 / POLYVISION_PHASE=2")
+    env_id = getattr(args, "env_id", None)
+    if env_id is not None and str(env_id) != "PolybotsCombat-v0":
+        raise SystemExit(f"--env-backend batched builds PolybotsCombat-v0 slots, not {env_id}")
+    for flag in ("capture_video", "overlap_rollout"):
+        if getattr(args, flag, False):
+            raise SystemExit(f"--{flag.replace('_', '-')} is not supported with --env-backend batched")
+    from py_rl.cleanrl.cleanrl.teacher_kickstart import TEACHER_ENV_VAR
+    if str(os.environ.get(TEACHER_ENV_VAR, "") or "").strip().lower() not in ("", "0", "none", "off", "false", "no"):
+        raise SystemExit("an env-side --teacher is not supported with --env-backend batched "
+                         "(--teacher checkpoint:PATH, learner-side, is)")
+
+
 def build_from_args(args, env_fns):
     """vector_env_factory builder: len(env_fns) slots (the env fns are not called), in one in-process shard or,
     with --shards S > 1, in S shard processes (shards.py)."""
+    check_args(args)
     o = batched_options(args)
     modes = {"champion": o["champion"], "snapshot": o["snapshot"]}
     n = len(env_fns)
