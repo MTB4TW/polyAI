@@ -2,6 +2,40 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Human_BC_Training-128] - (2026-12-12)
+
+- **Training on human games, opt-in; default behaviour unchanged.** `ppo.py` gains an auxiliary behaviour-cloning
+  loss on human moves (`py_rl/cleanrl/cleanrl/human_bc_aux.py`): `--human-bc-data DIR[,DIR]` (unset: off),
+  `--human-bc-coef 0.05` (0: off), `--human-bc-decay-steps 0` (linear decay to 0 over that many env steps; 0 =
+  constant), `--human-bc-batch 256`, `--human-bc-weighting sigmoid`, `--human-bc-held-out 0.2`. Each PPO minibatch
+  adds `coef(t) * weighted cross-entropy` on a batch of human positions from the non-held-out games, outside the
+  critic warm-up. The shards load once at start-up and are refused unless they match the run's interface
+  (environment version without the engine marker, observation and legal-feature sizes, legal width). Logged as
+  `losses/human_bc`, `charts/human_bc_coef`; the sidecar records `training_human_bc` (informational). With the flags
+  unset no code path changes (`human_bc` is None and the loss is untouched). No contract change: what a checkpoint
+  sees and does is unchanged.
+- `tools/human_bc.py train`: supervised fine-tune of a checkpoint (default coach_s11_1500k) on the human shards:
+  Elo-weighted cross-entropy on the human's move over the legal slots plus `--kl-coef` (0.5) times KL(start policy ||
+  policy) against forgetting; held-out games by the stable split; the best epoch on the held-out objective is kept
+  (early stopping). Writes the usual checkpoint files (source name, sidecar + `training_human_bc` and `resumed_from`,
+  privileged critic copied unchanged) and `train_report.json`. CPU, 2 torch threads.
+- `tools/human_recover.py`: recovers every human move from the live bot's saved states in one command (latest
+  snapshot's full command history replayed from the earliest loadable snapshot, the snapshot chain as the fallback;
+  `tools/human_replay.recover_real_game`, factored out of `build`). One shard per game plus `manifest.json`;
+  idempotent and resumable (unchanged games skipped, a game with new states rebuilt alone); names games by index and
+  a sha256 prefix only. `HumanShardWriter` writes through a temporary file and takes a fixed file name.
+  First build (12 Dec, s11 encoder): 70 games, 5,894 human decisions replayed, 5,604 labelled (95.1%) from 63
+  games, 15 MB of shards. The shards are private derived data under `runs/` (mode 600), never committed.
+  After a replay gap (commands the replay could not follow, between two segments) the human seat's extra-input
+  memory is reset at the first decision after the gap (`Decision.gap`), so the memory inputs never claim a history
+  that was skipped (36 resets over the 70 games). The manifest records `labelled_by_kind`, `memory_resets` and
+  `label_rate_by_kind` (labelled vs unlabelled per move kind) so the moves the action space cannot express are visible.
+  The fine-tune's `resumed_from.global_step` is now the source checkpoint's own step (1,500,000 for coach_s11), with
+  the source's earlier `resumed_from` kept as `source_resumed_from`.
+- Tests: `tools/tests/test_human_recover.py` (synthetic only: command parsing, replay on a fake engine with a failed
+  snapshot check, a replay gap marking the next decision and resetting the memory, recovery idempotency and privacy, the trainer reducing held-out loss on toy data, checkpoint
+  round-trip on coach_s11 when present, PPO flags off by default, the auxiliary loss's schedule and interface checks).
+
 ## [Phase2-Polybots_No_Legal_Guard-127] - (2026-12-11)
 
 - **Fix for run B's crash** (`ValueError: Each policy decision requires at least one valid legal action` after

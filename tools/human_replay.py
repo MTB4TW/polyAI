@@ -244,6 +244,7 @@ class Decision:
     cmd: int
     seat: int
     round: int
+    gap: bool = False  # the first human decision after a stretch of the game the replay could not follow
 
 
 class _SlotGame:
@@ -312,6 +313,7 @@ def replay_real_game(ef, pe, snapshots: List[Snapshot], human_seat: int, stats: 
         k = start.n
         if k_done < 0:
             stats["commands_before_first_snapshot"] += start.n
+        gap = k_done >= 0 and start.n > k_done + 1  # commands between the last segment and this one were skipped
         while k < len(cmds):
             if k in by_n and k != start.n:  # a later snapshot: does the replay agree with it?
                 snap = by_n[k]
@@ -344,7 +346,8 @@ def replay_real_game(ef, pe, snapshots: List[Snapshot], human_seat: int, stats: 
             tn = g.turn_scalar(turn)
             if mover == human_seat:
                 stats["human_commands"] += 1
-                yield Decision(turn, hits[0], tn, k, mover, tn)
+                yield Decision(turn, hits[0], tn, k, mover, tn, gap)
+                gap = False
             else:
                 stats["bot_commands"] += 1
             g.step(hits[0])
@@ -461,8 +464,12 @@ POSITION_FIELDS = ("obs", "value", "unexpressed", "outcome", "seat", "role", "tu
 
 
 class HumanShardWriter:
-    def __init__(self, out: Path, limit: int, meta: dict):
-        self.out, self.limit, self.meta = Path(out), int(limit), meta
+    """Positions -> compressed shards h0000.npz, h0001.npz, ... (`name`: one fixed file name instead, for a writer
+    that flushes once, as tools/human_recover.py does per game). Each file is written to a hidden temporary name
+    and renamed into place, so an interrupted build never leaves a truncated *.npz behind."""
+
+    def __init__(self, out: Path, limit: int, meta: dict, name: Optional[str] = None):
+        self.out, self.limit, self.meta, self.name = Path(out), int(limit), meta, name
         self.index = self.positions = 0
         self.files: List[str] = []
         self._reset()
@@ -498,9 +505,13 @@ class HumanShardWriter:
                 "won": np.asarray(p["won"], np.int8), "cmd": np.asarray(p["cmd"], np.int32),
                 "source": np.asarray(p["source"], np.int8), "meta": np.array(json.dumps(self.meta))}
         make_private_dir(self.out)
-        path = self.out / f"h{self.index:04d}.npz"
-        np.savez_compressed(path, **data)
-        os.chmod(path, 0o600)
+        path = self.out / (self.name if self.name else f"h{self.index:04d}.npz")
+        tmp = self.out / f".{path.name}.partial"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            np.savez_compressed(fh, **data)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
         self.files.append(path.name)
         self.positions += n
         self.index += 1
@@ -538,6 +549,8 @@ class GameReport:
     labelled: int = 0
     reasons: Dict[str, int] = field(default_factory=dict)
     note: str = ""
+    memory_resets: int = 0
+    labelled_kinds: Dict[str, int] = field(default_factory=dict)  # labelled positions by move kind
 
 
 def _label_game(labeler: Optional[Labeler], decisions: Iterator[Decision], rep: GameReport, writer, source: int,
@@ -547,6 +560,9 @@ def _label_game(labeler: Optional[Labeler], decisions: Iterator[Decision], rep: 
     rows = []
     for d in decisions:
         rep.decisions += 1
+        if getattr(d, "gap", False):
+            memory.clear()  # the extra inputs must not claim a history the replay skipped
+            rep.memory_resets += 1
         if labeler is None:
             continue
         row, why = labeler.label(d, memory)
@@ -564,6 +580,7 @@ def _label_game(labeler: Optional[Labeler], decisions: Iterator[Decision], rep: 
         rep.note = f"skipped: the human only ended turns ({len(rows)} positions; --keep-passive-games keeps them)"
         rep.reasons = {**rep.reasons, "passive_game": len(rows)}
         return
+    rep.labelled_kinds = dict(Counter(str(r.get("kind")) for r in rows))
     for row in rows:
         row.update(value=float(outcome), unexpressed=0.0, outcome=outcome, role=HUMAN_ROLE, game=game_number(rep.key),
                    weight=rep.weight, elo=float(1500.0 if rep.elo is None else rep.elo), won=int(bool(won)),
@@ -571,6 +588,48 @@ def _label_game(labeler: Optional[Labeler], decisions: Iterator[Decision], rep: 
         if writer is not None:
             writer.add(row)
         rep.labelled += 1
+
+
+def recover_real_game(ef, pe, labeler: Optional[Labeler], key: str, files: List[str], f: dict, bot_account: str,
+                      writer, keep_passive: bool = False, report_key: Optional[str] = None):
+    """Replay one real game (its snapshot files) and label the human's decisions into `writer` (anything with
+    .add(row); None to count only). `f`: its games.jsonl facts (facts_for). Returns (GameReport, replay stats,
+    snapshots). The report's key, and the `game` number of its positions, come from `report_key` (default `key`):
+    pass a hash to keep game ids out of the outputs."""
+    rep = GameReport(report_key or key, "real_game", elo=f.get("elo"), elo_source=f.get("elo_source", "default_1500"))
+    gstats: Counter = Counter()
+    snaps = [s for s in (read_snapshot(ef, p, bot_account, f.get("human_account")) for p in files) if s]
+    if not snaps:
+        rep.note = "no readable state"
+        return rep, gstats, snaps
+    gstats["snapshots_unreadable"] += len(files) - len(snaps)
+    rep.size = snaps[0].size
+    rep.human_seat = 3 - snaps[0].bot_seat
+    if rep.size != POLICY_BOARD:
+        rep.note = f"board {rep.size}x{rep.size}: replayed, not encoded"
+    final: list = []
+    result = f.get("result")
+    decisions = replay_real_game(ef, pe, snaps, rep.human_seat, gstats, final)
+
+    def outcome_fn():
+        if result in ("win", "loss", "draw"):
+            return result == "loss"  # the bot's result: its loss is the human's win
+        for item in final:
+            if item[0] == "final_status" and item[2] > 0:
+                return item[2] == rep.human_seat
+        ended = [s.winner for s in snaps if s.status == 2 and s.winner > 0]
+        if ended:
+            return ended[-1] == rep.human_seat
+        return None
+
+    lab = labeler if rep.size == POLICY_BOARD else None
+    _label_game(lab, decisions, rep, writer, SOURCE_REAL, outcome_fn, keep_passive)
+    if not rep.decisions and not rep.note:
+        last = max(snaps, key=lambda s: s.n)
+        rep.note = (f"{len(snaps)} snapshot(s), latest at command {last.n}: no human move after the earliest "
+                    "playable snapshot")
+    rep.reasons = {**rep.reasons, **{f"replay:{k}": v for k, v in gstats.items()}}
+    return rep, gstats, snaps
 
 
 def build(args, labeler: Optional[Labeler] = None) -> dict:
@@ -621,40 +680,9 @@ def build(args, labeler: Optional[Labeler] = None) -> dict:
     games = discover_real_games(Path(args.states_dir) if args.states_dir else None,
                                 Path(args.unreadable_dir) if args.unreadable_dir else None)
     for key, files in sorted(games.items()):
-        f = facts_for(facts, key)
-        rep = GameReport(key[:8], "real_game", elo=f.get("elo"), elo_source=f.get("elo_source", "default_1500"))
+        rep, gstats, _ = recover_real_game(ef, pe, labeler, key, files, facts_for(facts, key), args.bot_account,
+                                           writer, args.keep_passive_games, report_key=key[:8])
         reports.append(rep)
-        snaps = [s for s in (read_snapshot(ef, p, args.bot_account, f.get("human_account")) for p in files) if s]
-        if not snaps:
-            rep.note = "no readable state"
-            continue
-        rep.size = snaps[0].size
-        rep.human_seat = 3 - snaps[0].bot_seat
-        if rep.size != POLICY_BOARD:
-            rep.note = f"board {rep.size}x{rep.size}: replayed, not encoded"
-        gstats: Counter = Counter()
-        final: list = []
-        result = f.get("result")
-        decisions = replay_real_game(ef, pe, snaps, rep.human_seat, gstats, final)
-
-        def outcome_fn(result=result, final=final, rep=rep, snaps=snaps):
-            if result in ("win", "loss", "draw"):
-                return result == "loss"  # the bot's result: its loss is the human's win
-            for item in final:
-                if item[0] == "final_status" and item[2] > 0:
-                    return item[2] == rep.human_seat
-            ended = [s.winner for s in snaps if s.status == 2 and s.winner > 0]
-            if ended:
-                return ended[-1] == rep.human_seat
-            return None
-
-        lab = labeler if rep.size == POLICY_BOARD else None
-        _label_game(lab, decisions, rep, writer, SOURCE_REAL, outcome_fn, args.keep_passive_games)
-        if not rep.decisions and not rep.note:
-            last = max(snaps, key=lambda s: s.n)
-            rep.note = (f"{len(snaps)} snapshot(s), latest at command {last.n}: no human move after the earliest "
-                        "playable snapshot")
-        rep.reasons = {**rep.reasons, **{f"replay:{k}": v for k, v in gstats.items()}}
         stats.update(gstats)
     if writer is not None:
         writer.flush()

@@ -1,8 +1,86 @@
 # Learning from human games, weighted by Elo
 
-Status, 11 Dec 2026. **Built:** the replay tool (`tools/human_replay.py`, copied from the other branch) and a new
-dataset and scoring tool (`tools/human_bc.py`, tested on synthetic data only). **Designed only:** the training
-loss in `ppo.py`. No human-game shard exists on this machine yet, so there is no result of any kind here.
+Status, 12 Dec 2026. **Built:** recovery of every human move from the live bot's saved states in one command
+(`tools/human_recover.py`, on top of `tools/human_replay.py`), a supervised fine-tune of a checkpoint on those moves
+(`tools/human_bc.py train`), and an opt-in auxiliary BC loss in PPO (`ppo.py --human-bc-data`, CHANGELOG 128). See
+**How to run** below.
+
+**First data and fine-tune, 12 Dec (imitation only; no win-rate result yet).** 70 saved games, 5,894 human decisions
+replayed, 5,604 labelled (95.1%) from 63 games (Elo 880-1887; 1,968 positions at 1500+), 15 MB of shards in
+`runs/human_bc/s11_recovered/`. On the 16 held-out games (1,827 positions, sigmoid weighting) coach_s11 scores BC
+loss 7.29, top-1 25.3%, top-3 45.1% (uniform top-1 11.7%). `tools/human_bc.py train` with the defaults (20 epochs,
+16 min on CPU) gives `runs/human_bc_ft/s11_bc_v1/`: held-out BC loss 3.26, top-1 27.1%, at a KL of 0.63 nats from
+s11 on those positions. Most of the gain is s11 no longer giving human moves near-zero probability; top-1 barely
+moves. Whether it plays better is open: the next step is a paired check against the champion (polybots diagnostic,
+not canonical).
+
+**Can the human moves be recovered? Yes.** Each saved state holds the whole command list from command 0, and the bot
+has saved every state it received since the fix after 4 Dec, so the first snapshot of a game comes right after
+command 0. The game is replayed from that snapshot and each recorded command is matched byte for byte to one legal
+engine move (12 Dec: about 95% of human commands replayed, about 95% of those labelled; the rest are moves our action
+space cannot express, such as roads and farms, or commands with no matching engine move). The latest snapshot alone is
+not enough: a state does not hold the initial board, and engine_fast cannot rebuild the real map. Storage and memory
+cost almost nothing: about 1.5 MB of raw states per game, about 2.6 KB per position in the shards, under 1 GB of RAM to
+train on everything.
+
+## How to run
+
+Recovery (idempotent and resumable: an unchanged game is skipped, a game with a new state is rebuilt alone, about
+10 minutes from scratch for 70 games on the throttled Mac):
+
+```bash
+PYTHONPATH=/Users/kevinlai/engine-fast-patched KEVINZ_BOT_SRC=/Users/kevinlai/repos/kevinz-bot/src \
+POLYVISION_ENGINE=polybots POLYVISION_UNIT_STATUS=1 POLYVISION_POLYBOTS_EXTRA=1 \
+POLYVISION_COMBAT_RULES_OFF=city_wall_mask,unit2_backtrack,village_capture_freeze,village_forced_moves,village_progress_moves \
+POLYVISION_COMBAT_EXTRA_ACTIONS=BUILD_ROAD,DISBAND,BURN_FOREST,DESTROY,MAKE_VETERAN,HEAL_OTHERS,CONVERT \
+nice -n 19 .venv/bin/python tools/human_recover.py --out runs/human_bc/s11_recovered
+```
+
+It reads `~/.local/state/polyai-bot/states/` and `games.jsonl` (read only) and writes `runs/human_bc/<name>/`:
+one `g_<hash>.npz` per game and `manifest.json` (per game: index, hash, snapshots, board, human seat, Elo from
+`opponent_rating_before`, won/lost, decisions, labelled, unlabelled reasons, replay counts; totals; the checkpoint and
+its environment version). Files are mode 600 in a mode 700 folder. Games are named by index (the order of their first
+saved state) and a sha256 prefix of the game id; no game id, account id or user name is written. `--model` picks the
+checkpoint whose encoder labels the positions (default coach_s11_1500k); a checkpoint with another environment
+version rebuilds everything. Board sizes other than 11x11 are replayed but not encoded.
+
+Imitation score of a checkpoint on the held-out games (by Elo bucket):
+
+```bash
+.venv/bin/python tools/human_bc.py --data runs/human_bc/s11_recovered \
+    --model runs/init/coach_s11_1500k/model_checkpoint_1500000.cleanrl_model
+```
+
+Supervised fine-tune (option A below, with a KL term against forgetting; CPU, 2 torch threads, a few minutes):
+
+```bash
+nice -n 19 .venv/bin/python tools/human_bc.py train --data runs/human_bc/s11_recovered \
+    --model runs/init/coach_s11_1500k/model_checkpoint_1500000.cleanrl_model --out runs/human_bc_ft/s11_bc
+```
+
+Loss: Elo-weighted cross-entropy on the human's move over the legal slots (`--weighting`, default sigmoid) plus
+`--kl-coef` (default 0.5) times KL(start policy || policy) on the same positions. 20% of games are held out
+(`--held-out`, the same stable split as the score above); the best epoch on the held-out objective is kept
+(`--select total|bc`, `--patience 3`). Output: the source's file name in `--out`, its `.action_interface.json` with
+`training_human_bc` (shards and their sha256, settings, start and best held-out scores) and `resumed_from`, and the
+privileged critic copied unchanged, plus `train_report.json`. The interface is unchanged, so the result loads in
+`tools/evaluate_polybots.py` and the live bot like s11.
+
+Auxiliary loss in PPO (option B below), all flags off by default:
+
+```bash
+... ppo.py ... --human-bc-data runs/human_bc/s11_recovered --human-bc-coef 0.05 \
+    --human-bc-decay-steps 2000000 --human-bc-batch 256 --human-bc-weighting sigmoid
+```
+
+Each PPO minibatch adds `coef(t) * BC loss` on `--human-bc-batch` human positions from the non-held-out games;
+`coef(t)` decays linearly to 0 over `--human-bc-decay-steps` (0: constant). The shards must match the run's interface
+(environment version without the engine marker, observation and feature sizes) or the run refuses to start. Logged as
+`losses/human_bc` and `charts/human_bc_coef`; recorded in the checkpoint sidecar as `training_human_bc`.
+With `cluster/cloud/train.sh`, pass them in `EXTRA_PPO_ARGS="--human-bc-data ... --human-bc-coef ..."`.
+
+Then judge by win rate: paired games against the champion on dev seeds (`tools/evaluate_polybots.py --learner-tribe
+oumaji`, seeds 1-100 or 5001-5200 only), labelled "polybots diagnostic, not canonical".
 
 ## Why imitation can help PPO here
 
@@ -109,7 +187,7 @@ players. Weak players matter most to turn down here, because they are where the 
 Center and scale are flags. Set the center near the 25th percentile of the opponents' ratings once there is data,
 and soften the scheme if the effective size drops below about half the position count.
 
-### 3. How to use it in training (designed, not built)
+### 3. How to use it in training (A and B built, 12 Dec; see How to run)
 
 | Option | How | For | Against |
 |---|---|---|---|
@@ -117,8 +195,8 @@ and soften the scheme if the effective size drops below about half the position 
 | **B. Auxiliary BC loss in PPO (recommended)** | `loss = ppo_loss + c(t) * bc_loss_torch(...)` on a minibatch of human positions at each update, with `c(t)` decaying linearly to 0 | PPO keeps optimising win rate; BC acts as a prior that fades; cheap (one extra forward pass on about 256 positions) | needs a hook in `ppo.py`'s update loop |
 | C. KL to a BC policy | train a BC policy first, then add `β · KL(π ‖ π_BC)` on rollout states | regularises states the humans never reached | a BC policy fitted to a few thousand positions is weak, and an extra network costs compute; worth it only with Kenzim-scale data |
 
-Proposed flags for B, all off by default: `--human-bc-data DIR` (unset: no change), `--human-bc-coef 0.0`,
-`--human-bc-decay-steps`, `--human-bc-weighting sigmoid` and `--human-bc-batch 256`. Start with `coef` about 0.05
+Flags for B (built), all off by default: `--human-bc-data DIR` (unset: no change), `--human-bc-coef 0.05`,
+`--human-bc-decay-steps 0`, `--human-bc-weighting sigmoid`, `--human-bc-batch 256` and `--human-bc-held-out 0.2`. Start with `coef` about 0.05
 to 0.1, against a policy loss of order 0.01 to 0.1 and an entropy bonus of 0.01, decaying over the first 30-50% of
 the run.
 - The loss itself is `tools.human_bc.bc_loss_torch(logits, valid, teacher, weight)`: weighted cross-entropy over
@@ -149,9 +227,17 @@ the run.
 
 ## Risks
 
-- **Too little data** is the main risk. 0 labelled positions on 4 Dec. Worth trying at about 5,000 weighted
+- **Too little data** is the main risk. 0 labelled positions on 4 Dec; about 5,600 on 12 Dec (70 games). Worth trying at about 5,000 weighted
   positions (about 40 fully saved games); below that, expect noise.
 - **Selection bias.** All real games are against our own bot, so the humans' moves are answers to its quirks.
+- **Missing move kinds.** Moves the action space cannot express are replayed but left out of the shards, so the data
+  under-represents them relative to the moves around them. 12 Dec, per kind (manifest `label_rate_by_kind`): Attack,
+  Capture, CityReward, EndTurn, ExamineRuins and Move fully labelled; Build 651 of 788 (83%; roads, farms and the like
+  are missing), Train 37 unlabelled, Swarm 20, Research 16, Explode 8, Upgrade 7, Resign 7, PeaceTreaty 5. A model
+  trained on these shards never sees a human choose one of the missing moves, only the position after it.
+- **Replay gaps.** When the replay loses a game (no matching engine move, a failed snapshot check) and restarts from a
+  later snapshot, the human decisions in between are lost. The human seat's extra-input memory is reset at the first
+  decision after such a gap (36 resets on 12 Dec), so those positions see an empty history rather than a wrong one.
 - **Privacy and terms.** States hold the whole game and player names. Keep shards and reports under `runs/`, mode
   600; never commit or upload them. Kenzim data stays off this machine until its terms are cleared.
 - **Encoding drift.** Shards encoded for one environment version are useless for another. Rebuild them whenever
@@ -165,10 +251,11 @@ the run.
 
 | Step | Effort | State |
 |---|---|---|
-| Bot saves every state | small, in the live bot's checkout | **to check** |
-| Replay into shards | none | built (other branch, copied here) |
+| Bot saves every state | small, in the live bot's checkout | done (states/<game>/<ms>_<hash>.bin) |
+| Replay into shards | none | built; one command, resumable: `tools/human_recover.py` |
 | Weighting, split and scoring (`tools/human_bc.py`) | none | built, 9 tests on synthetic data |
-| First baseline: coach_s11 top-1 agreement by bucket | 10 minutes once shards exist | waiting for data |
-| Auxiliary BC loss in `ppo.py` behind flags, with tests | about half a day | designed |
-| One run B with BC on, then a paired win-rate evaluation | overnight, plus about 1 hour of evaluation | waiting for data |
+| First baseline: coach_s11 top-1 agreement by bucket | 10 minutes | shards exist (12 Dec) |
+| Supervised fine-tune (`tools/human_bc.py train`) | none | built, tested |
+| Auxiliary BC loss in `ppo.py` behind flags, with tests | none | built (CHANGELOG 128) |
+| One run with BC on, then a paired win-rate evaluation | overnight, plus about 1 hour of evaluation | to do |
 | Kenzim route (Rust bindings, translator, terms) | several days, plus the legal question | blocked |

@@ -8,9 +8,13 @@
     .venv/bin/python tools/human_bc.py --data runs/human_bc/latest \
         --model runs/init/coach_s11_1500k/model_checkpoint_1500000.cleanrl_model --json runs/human_bc/coach_s11.json
 
-No training here. The weights are recomputed from each position's `elo` and `won` (--weighting), so the shards do
+    # supervised fine-tune of a checkpoint on the human moves (CPU, 2 torch threads); see `train --help`
+    .venv/bin/python tools/human_bc.py train --data runs/human_bc/s11_recovered --out runs/human_bc_ft/s11_bc
+
+The weights are recomputed from each position's `elo` and `won` (--weighting), so the shards do
 not need rebuilding to try another scheme. The split holds out whole games (by source and game id), so positions of
-one game never sit on both sides. `bc_loss_torch` is the loss a later PPO auxiliary term would use.
+one game never sit on both sides. `bc_loss_torch` is the loss of `train` and of the PPO auxiliary term
+(py_rl/cleanrl/cleanrl/human_bc_aux.py, `ppo.py --human-bc-data`).
 
 The shards are private derived data (they come from Kevin's real games): this tool reads them and prints only
 aggregate numbers. Keep its --json output under runs/ (git-ignored) unless it holds nothing but aggregates.
@@ -23,6 +27,7 @@ import contextlib
 import glob
 import json
 import os
+import re
 import sys
 import zlib
 from dataclasses import dataclass
@@ -316,6 +321,235 @@ def policy_logits(agent, data: HumanData, rows: np.ndarray, device="cpu", batch_
     return L, V, T
 
 
+# --- training (supervised fine-tune) ----------------------------------------------------------------------------
+
+def batch_tensors(data: HumanData, rows: np.ndarray, weight: np.ndarray, device="cpu"):
+    """padded_batch(rows) as torch tensors, plus the rows' weights."""
+    import torch
+    b = padded_batch(data, rows)
+    t = lambda a, dt=None: torch.as_tensor(a, dtype=dt).to(device)
+    return SimpleNamespace(obs=t(b.obs), ids=t(b.ids), valid=t(b.valid), feats=t(b.feats), teacher=t(b.teacher),
+                           weight=t(np.asarray(weight, np.float32)[rows]), n=len(rows))
+
+
+def policy_distribution(agent, tb):
+    """The policy's distribution over the legal slots of batch `tb` (with gradients)."""
+    import torch
+    out = agent.get_action_and_value(tb.obs, legal_global_ids=tb.ids, legal_action_valid_mask=tb.valid,
+                                     legal_action_features=tb.feats,
+                                     selected_slot=torch.zeros(tb.n, dtype=torch.long, device=tb.obs.device),
+                                     return_distribution=True)
+    return out[-1]
+
+
+def bc_objective(agent, reference, tb, kl_coef: float):
+    """(total, bc, kl, dist): weighted BC cross-entropy on the human's move, plus kl_coef * KL(reference || policy) over
+    the legal slots (reference None or kl_coef 0: no KL term)."""
+    import torch
+    dist = policy_distribution(agent, tb)
+    bc = bc_loss_torch(dist.logits.float(), tb.valid, tb.teacher, tb.weight)
+    if reference is None or kl_coef <= 0:
+        return bc, bc, torch.zeros((), device=bc.device), dist
+    from py_rl.cleanrl.cleanrl.anchor_kl import anchor_kl
+    kl = anchor_kl(reference, dist, tb.obs, tb.ids, tb.valid, tb.feats)
+    return bc + kl_coef * kl, bc, kl, dist
+
+
+def evaluate_rows(agent, reference, data: HumanData, rows: np.ndarray, weight: np.ndarray, kl_coef: float,
+                  batch_size: int = 256, device="cpu") -> dict:
+    """Weighted means over `rows` (no gradients): total, bc, kl, top-1 agreement."""
+    import torch
+    sums = {"total": 0.0, "bc": 0.0, "kl": 0.0, "top1": 0.0}
+    wsum = 0.0
+    n = 0
+    with torch.no_grad():
+        for i in range(0, len(rows), batch_size):
+            r = rows[i:i + batch_size]
+            tb = batch_tensors(data, r, weight, device)
+            total, bc, kl, dist = bc_objective(agent, reference, tb, kl_coef)
+            ws = float(tb.weight.sum())
+            top = dist.logits.masked_fill(~tb.valid, -1e9).argmax(-1)
+            agree = (tb.teacher.gather(1, top[:, None]).squeeze(1) > 0).float()
+            sums["bc"] += float(bc) * ws
+            sums["kl"] += float(kl) * len(r)  # the KL is an unweighted mean
+            sums["top1"] += float((agree * tb.weight).sum())
+            wsum += ws
+            n += len(r)
+    out = {"positions": int(n), "bc": sums["bc"] / max(wsum, 1e-12), "kl": sums["kl"] / max(n, 1),
+           "top1": sums["top1"] / max(wsum, 1e-12)}
+    out["total"] = out["bc"] + (kl_coef * out["kl"] if reference is not None else 0.0)
+    return {k: (round(v, 6) if isinstance(v, float) else v) for k, v in out.items()}
+
+
+def _sha256(path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def save_finetuned(agent, src_model: Path, out_dir: Path, training_meta: dict) -> Path:
+    """Write the fine-tuned checkpoint as the usual files: <name>.cleanrl_model, its .action_interface.json (the
+    source's, plus `training_human_bc` and `resumed_from`) and, if the source has one, its privileged critic copied
+    unchanged. The file name is the source's, in out_dir."""
+    import shutil
+    import torch
+    from py_rl.cleanrl.cleanrl.privileged_critic import privileged_critic_path
+
+    src_model = Path(src_model)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dst = out_dir / src_model.name
+    tmp = out_dir / f".{dst.name}.partial"
+    torch.save(agent.state_dict(), tmp)
+    os.replace(tmp, dst)
+    meta = json.loads(Path(str(src_model) + ".action_interface.json").read_text())
+    src_step = meta.get("global_step")
+    if src_step is None:  # the step is in the file name, model_checkpoint_<N>.cleanrl_model
+        m = re.search(r"_(\d+)\.cleanrl_model$", src_model.name)
+        src_step = int(m.group(1)) if m else None
+    meta["resumed_from"] = {"checkpoint": str(src_model), "global_step": src_step,
+                            "how": "tools/human_bc.py train (supervised, no environment steps)",
+                            "source_resumed_from": meta.get("resumed_from")}
+    meta["training_human_bc"] = training_meta
+    Path(str(dst) + ".action_interface.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
+    critic = Path(privileged_critic_path(str(src_model)))
+    if critic.exists():
+        shutil.copy2(critic, privileged_critic_path(str(dst)))
+    return dst
+
+
+def train(args) -> dict:
+    import copy
+    import time
+    import torch
+
+    torch.set_num_threads(max(1, int(args.torch_threads)))
+    torch.manual_seed(args.seed)
+    rng = np.random.default_rng(args.seed)
+    data = load_shards(args.data)
+    w = elo_weights(data.elo, data.won, args.weighting, center=args.elo_center, scale=args.elo_scale,
+                    temperature=args.temperature, loss_factor=args.loss_factor, stored=data.stored_weight)
+    held = split_games(data.game_keys(), args.held_out, args.split_salt)
+    tr_rows, va_rows = np.flatnonzero(~held), np.flatnonzero(held)
+    if len(tr_rows) == 0:
+        raise SystemExit("no training positions (every game is held out)")
+    agent = load_checkpoint(args.model, data.meta, args.device)
+    reference = None
+    if args.kl_coef > 0:
+        reference = copy.deepcopy(agent).eval()
+        for p in reference.parameters():
+            p.requires_grad_(False)
+    agent.train()
+    params = [p for p in agent.parameters() if p.requires_grad]
+    opt = torch.optim.Adam(params, lr=args.lr, weight_decay=args.weight_decay)
+    eval_rows = va_rows if len(va_rows) else tr_rows
+    start = evaluate_rows(agent.eval(), reference, data, eval_rows, w, args.kl_coef, device=args.device)
+    agent.train()
+    print(f"[bc] {len(tr_rows)} train / {len(va_rows)} held-out positions "
+          f"({len(np.unique(data.game_keys()[held]))} held-out games); start: {start}", flush=True)
+    best = {"epoch": 0, "val": start, "state": copy.deepcopy(agent.state_dict())}
+    history = [{"epoch": 0, "val": start}]
+    bad = 0
+    t0 = time.time()
+    steps = 0
+    for epoch in range(1, args.epochs + 1):
+        order = rng.permutation(tr_rows)
+        tot = {"total": 0.0, "bc": 0.0, "kl": 0.0}
+        nb = 0
+        for i in range(0, len(order), args.batch_size):
+            tb = batch_tensors(data, order[i:i + args.batch_size], w, args.device)
+            total, bc, kl, _ = bc_objective(agent, reference, tb, args.kl_coef)
+            opt.zero_grad()
+            total.backward()
+            torch.nn.utils.clip_grad_norm_(params, args.max_grad_norm)
+            opt.step()
+            steps += 1
+            for k, v in (("total", total), ("bc", bc), ("kl", kl)):
+                tot[k] += float(v.detach())
+            nb += 1
+            if args.max_steps and steps >= args.max_steps:
+                break
+        train_m = {k: round(v / max(nb, 1), 6) for k, v in tot.items()}
+        val = evaluate_rows(agent.eval(), reference, data, eval_rows, w, args.kl_coef, device=args.device)
+        agent.train()
+        history.append({"epoch": epoch, "train": train_m, "val": val, "seconds": round(time.time() - t0, 1)})
+        improved = val[args.select] < best["val"][args.select] - 1e-6
+        if improved:
+            best = {"epoch": epoch, "val": val, "state": copy.deepcopy(agent.state_dict())}
+            bad = 0
+        else:
+            bad += 1
+        print(f"[bc] epoch {epoch}: train {train_m} | held-out {val}{' *' if improved else ''} "
+              f"({time.time() - t0:.0f}s)", flush=True)
+        if bad >= args.patience or (args.max_steps and steps >= args.max_steps):
+            break
+    agent.load_state_dict(best["state"])
+    agent.eval()
+    report = {"schema": "human_bc_train_v1", "source_checkpoint": str(Path(args.model).resolve()),
+              "shards": [{"file": str(Path(f).resolve()), "sha256": _sha256(f)} for f in data.files],
+              "positions": {"train": int(len(tr_rows)), "held_out": int(len(va_rows))},
+              "games": {"train": int(len(np.unique(data.game_keys()[~held]))),
+                        "held_out": int(len(np.unique(data.game_keys()[held])))},
+              "environment_version": data.meta.get("phase1_environment_version"),
+              "settings": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()
+                           if k not in ("data", "out", "model", "func")},
+              "best_epoch": best["epoch"], "start": start, "best": best["val"], "history": history,
+              "selected_on": "held-out games" if len(va_rows) else "training positions (no held-out game)"}
+    if best["epoch"] == 0:
+        print("[bc] no epoch improved the held-out objective: the saved checkpoint equals the source", flush=True)
+    out = Path(args.out)
+    if not args.dry_run:
+        meta = {k: report[k] for k in ("schema", "source_checkpoint", "shards", "positions", "games", "settings",
+                                       "best_epoch", "start", "best")}
+        dst = save_finetuned(agent, Path(args.model), out, meta)
+        report["checkpoint"] = str(dst)
+        (out / "train_report.json").write_text(json.dumps(report, indent=2) + "\n")
+        print(f"[bc] saved {dst} (best epoch {best['epoch']})", flush=True)
+    return report
+
+
+def parse_train_args(argv=None):
+    p = argparse.ArgumentParser(prog="human_bc.py train",
+                                description="Supervised fine-tune of a checkpoint on human moves (behaviour cloning)")
+    p.add_argument("--data", nargs="+", required=True, help="shard folders (tools/human_recover.py output)")
+    p.add_argument("--model", type=Path, default=REPO_ROOT / "runs/init/coach_s11_1500k/model_checkpoint_1500000.cleanrl_model",
+                   help="checkpoint to fine-tune (default: coach_s11_1500k, the live bot's model)")
+    p.add_argument("--out", type=Path, required=True, help="output folder (under runs/: git-ignored)")
+    p.add_argument("--weighting", choices=WEIGHTINGS, default="sigmoid")
+    p.add_argument("--elo-center", type=float, default=1200.0)
+    p.add_argument("--elo-scale", type=float, default=200.0)
+    p.add_argument("--temperature", type=float, default=200.0)
+    p.add_argument("--loss-factor", type=float, default=0.5)
+    p.add_argument("--held-out", type=float, default=0.2, help="fraction of games held out for early stopping")
+    p.add_argument("--split-salt", type=int, default=0)
+    p.add_argument("--kl-coef", type=float, default=0.5,
+                   help="weight of KL(start policy || policy) on the human positions, against forgetting (0: off)")
+    p.add_argument("--lr", type=float, default=3e-5)
+    p.add_argument("--weight-decay", type=float, default=0.0)
+    p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--epochs", type=int, default=20)
+    p.add_argument("--patience", type=int, default=3, help="stop after this many epochs without improvement")
+    p.add_argument("--select", choices=("total", "bc"), default="total",
+                   help="held-out quantity that picks the best epoch (total = bc + kl_coef * kl)")
+    p.add_argument("--max-grad-norm", type=float, default=0.5)
+    p.add_argument("--max-steps", type=int, default=0, help="stop after N optimizer steps (0: no limit; smoke tests)")
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--torch-threads", type=int, default=2)
+    p.add_argument("--device", default="cpu")
+    p.add_argument("--dry-run", action="store_true", help="train and report, save nothing")
+    args = p.parse_args(argv)
+    out = args.out.resolve()
+    if REPO_ROOT in out.parents and (REPO_ROOT / "runs") not in out.parents:
+        p.error("--out inside the repository must be under runs/ (git-ignored)")
+    return args
+
+
+def train_main(argv=None):
+    return train(parse_train_args(argv))
+
+
 # --- report ---------------------------------------------------------------------------------------------------------
 
 def dataset_report(data: HumanData, w: np.ndarray, held: np.ndarray, edges=DEFAULT_BUCKETS) -> dict:
@@ -352,6 +586,9 @@ def parse_args(argv=None):
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "train":
+        return train_main(argv[1:])
     args = parse_args(argv)
     data = load_shards(args.data)
     w = elo_weights(data.elo, data.won, args.weighting, center=args.elo_center, scale=args.elo_scale,
