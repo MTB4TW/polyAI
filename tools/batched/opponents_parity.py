@@ -43,7 +43,7 @@ def run(config: str, n: int, steps: int, modes: dict, pool: bool, seed: int = 30
         from pol_env.Tribes.py.batched.opponents import champion_slots as CSL
         from pol_env.Tribes.py.batched.opponents import snapshot_exact as SE
         from pol_env.Tribes.py.batched.opponents import snapshot_pool as SP
-        for d in (CSL.STATS, SP.STACKED_STATS):
+        for d in (CSL.STATS, SP.STACKED_STATS, SE.STATS):
             for k in d:
                 d[k] = 0
         CF.STATS["gemm_states"] = 0

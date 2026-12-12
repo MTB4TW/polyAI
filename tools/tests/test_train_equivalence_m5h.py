@@ -20,7 +20,9 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from tools.tests.test_train_equivalence_batched import INIT, RUN, BatchedTrainEquivalenceTest  # noqa: E402
+from tools.tests import test_train_equivalence_batched as base  # noqa: E402  (module import: not re-collected)
+
+INIT, RUN = base.INIT, base.RUN
 
 STACKED = "--snapshot-batch=stacked --snapshot-pool"
 
@@ -33,7 +35,7 @@ def league_env() -> dict:
 
 @unittest.skipUnless(RUN and INIT.exists(), "opt-in: POLYVISION_RUN_BATCHED_EQUIV=1 and the allfeat 1M checkpoint")
 class M5hTrainEquivalenceTest(unittest.TestCase):
-    _equiv = BatchedTrainEquivalenceTest._equiv
+    _equiv = base.BatchedTrainEquivalenceTest._equiv
 
     def test_t1_league_snapshot_stacked(self):
         self._equiv(["--async-update"], batched_args=STACKED, env=league_env())

@@ -415,7 +415,8 @@ def live(config: str, n: int, steps: int, warmup: int, modes: dict, pool: bool, 
                "ms_per_row": {"machine": round(1e3 * (m.stats["seconds_total"] - t_mach0) / rows, 3),
                               "observe": round(1e3 * (m.stats.get("seconds_observe", 0.0) - obs0) / rows, 3),
                               **{k: round(1e3 * v / rows, 3) for k, v in tm.sec.items()}},
-               "opponent_calls": dict(tm.calls)}
+               "opponent_calls": dict(tm.calls),
+               "champion_batch_views_fast": list(C._GATE_STATS.get("_fast_views_ok", [0, 0]))}
         out["ms_per_row"]["opponents"] = round(sum(out["ms_per_row"][k] for k in tm.sec), 3)
         env.close()
         return out
@@ -455,8 +456,17 @@ def trainer(slots, shards, kernels, configs, iterations, batch, seed, log_dir, p
 # --- main ----------------------------------------------------------------------------------------------------------
 
 def _modes(spec: str) -> dict:
-    c, s = spec.split("/")
+    c, s = spec.split("@")[0].split("/")
     return {"champion": c, "snapshot": s}
+
+
+def _live_spec(spec: str, pool: bool):
+    """(modes, pool) for a live configuration MODES[@m2][@nopool]; @m2 switches the M5h champion code off."""
+    from pol_env.Tribes.py.batched.opponents import champion_fast, champion_slots
+    tags = spec.split("@")[1:]
+    champion_slots.STACKED[0] = "m2" not in tags
+    champion_fast.GEMM[0] = "m2" not in tags
+    return _modes(spec), pool and "nopool" not in tags
 
 
 def main(argv=None):
@@ -529,7 +539,11 @@ def main(argv=None):
             os.environ["POLYVISION_BATCHED_KERNELS"] = a.kernels
         saved = dict(os.environ)
         for spec in a.modes:
-            print(json.dumps(live(a.config, a.num_envs, a.steps, a.warmup, _modes(spec), a.pool)), flush=True)
+            os.environ["POLYVISION_COMBAT_MODE"], os.environ["POLYVISION_ENGINE"] = "1", "polybots"
+            modes, pool = _live_spec(spec, a.pool)
+            r = live(a.config, a.num_envs, a.steps, a.warmup, modes, pool)
+            r["spec"] = spec
+            print(json.dumps(r), flush=True)
             os.environ.clear()
             os.environ.update(saved)
 

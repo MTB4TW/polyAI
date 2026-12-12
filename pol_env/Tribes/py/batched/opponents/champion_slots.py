@@ -35,6 +35,43 @@ STACKED = [str(os.environ.get("POLYVISION_BATCHED_CHAMPION_STACKED", "1")).strip
            not in ("0", "false", "no", "off")]
 
 
+# M5h: every slot's EngineGame carries its own engine-names dict (equal contents), and ChampionSeat.prepare_many takes
+# its batched fast path only when all turns share ONE names object (else it runs `prepare` per item: ~10x slower per
+# state). act_many hands prepare_many shallow copies of the turns whose `names` is one canonical dict with the same
+# contents (the champion reads names by value; the slot's own turn objects are not touched).
+# POLYVISION_BATCHED_CHAMPION_SHARE_NAMES=0 turns it off (A/B).
+SHARE_NAMES = [str(os.environ.get("POLYVISION_BATCHED_CHAMPION_SHARE_NAMES", "1")).strip().lower()
+               not in ("0", "false", "no", "off")]
+_NAMES: dict = {}          # id(names) -> (names, canonical): the slot games' names objects live as long as the games
+_CANON: list = []          # the canonical names dicts (one per distinct contents)
+
+
+def _canonical_names(names):
+    hit = _NAMES.get(id(names))
+    if hit is not None and hit[0] is names:
+        return hit[1]
+    canon = next((c for c in _CANON if c == names), None)
+    if canon is None:
+        canon = names
+        _CANON.append(names)
+    if len(_NAMES) > 65536:
+        _NAMES.clear()
+    _NAMES[id(names)] = (names, canon)
+    return canon
+
+
+def _shared_names(turn):
+    if turn is None or not isinstance(getattr(turn, "names", None), dict):
+        return turn
+    canon = _canonical_names(turn.names)
+    if canon is turn.names:
+        return turn
+    from types import SimpleNamespace
+    t = SimpleNamespace(**vars(turn))
+    t.names = canon
+    return t
+
+
 def _CF():
     from pol_env.Tribes.py.batched.opponents import champion_fast
     return champion_fast
@@ -132,6 +169,8 @@ def act_many(seats: Sequence, games: Sequence, mode: Mode = "exact") -> np.ndarr
     for s, g in zip(seats, games):
         turn = g.turn()
         other = g.other_turn() if hasattr(g, "other_turn") else None
+        if SHARE_NAMES[0]:
+            turn, other = _shared_names(turn), _shared_names(other)
         items.append((s, turn, other, C.progression_row(g), C._output_row(g, "city_work")))
     prepared = C.ChampionSeat.prepare_many(items)
     rows = np.full(len(seats), -1, dtype=np.int32)
