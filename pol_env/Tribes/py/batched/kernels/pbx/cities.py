@@ -475,10 +475,22 @@ def engine_names_of(ctx) -> dict:
         except (StopIteration, AttributeError, TypeError):
             names = None
     if names is None:
+        names = _installed_engine_names()
+    return names
+
+
+_INSTALLED_NAMES: Optional[dict] = None
+
+
+def _installed_engine_names() -> dict:
+    """The installed engine's names, computed once per process (a fresh dict per tick would also add one
+    permanent _Layout._by_id entry per call)."""
+    global _INSTALLED_NAMES
+    if _INSTALLED_NAMES is None:
         from pol_env.Tribes.py import polybots_env as pe
 
-        names = pe.engine_names(pe.import_engine())
-    return names
+        _INSTALLED_NAMES = pe.engine_names(pe.import_engine())
+    return _INSTALLED_NAMES
 
 
 def _csr_rows(ctx, out, sel):
@@ -570,7 +582,13 @@ class CitiesLegacy:
                 a, b = int(legal.offsets[r]), int(legal.offsets[r + 1])
                 inv = {int(e): k for k, e in enumerate(tr.arena_index)}
                 for q in range(a, b):
-                    out.feats[q, FEAT_COLS] = res["legal"][inv[int(legal.raw_row[q])]]
+                    k = inv.get(int(legal.raw_row[q]))
+                    if k is None:
+                        # Precondition: the LegalCSR catalog is a subset of translate's legal rows. The vec kernel
+                        # would still compute values for such a row; fail loudly here rather than disagree silently.
+                        raise ValueError(f"pbx.cities legacy: slot {s} LegalCSR raw_row {int(legal.raw_row[q])} "
+                                         "is not in translate's arena_index (catalog must be a subset of tr.legal)")
+                    out.feats[q, FEAT_COLS] = res["legal"][k]
         return np.ones(len(sel), dtype=bool)
 
 

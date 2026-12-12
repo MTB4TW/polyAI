@@ -273,6 +273,9 @@ def with_own_cities(turn, n_total: int):
 # --- tests ------------------------------------------------------------------------------------------------------
 
 class TraceParity(unittest.TestCase):
+    def setUp(self):
+        C.register()   # other test files may clear K._REGISTRY (test_batched_spec.py does), so do not rely on import
+
     @classmethod
     def setUpClass(cls):
         from tools.batched import traces as T
@@ -498,6 +501,9 @@ class FuzzParity(unittest.TestCase):
 
 
 class Registration(unittest.TestCase):
+    def setUp(self):
+        C.register()   # see TraceParity.setUp: registration must not depend on test-file order
+
     def test_registered(self):
         self.assertTrue(K.registered(C.NAME, "vec"))
         self.assertTrue(K.registered(C.NAME, "legacy"))
@@ -513,6 +519,15 @@ class Registration(unittest.TestCase):
         self.assertEqual(spec.decode_legal_col(C.FEAT_COLS.start), "pbx.cities.tgt_own_city")
         self.assertEqual(spec.decode_legal_col(C.FEAT_COLS.stop - 1), "pbx.cities.enemy_city_delta")
         self.assertEqual(C.OBS_SCALARS.stop - C.OBS_SCALARS.start, 22)
+
+    def test_names_fallback_does_not_grow_layout_cache(self):
+        """Without engine_names / games, repeated calls must not add one _Layout._by_id entry per call."""
+        from types import SimpleNamespace
+
+        before = len(C._Layout._by_id)
+        for _ in range(20):
+            C._Layout.of(C.engine_names_of(K.TickContext(tick=SimpleNamespace())))
+        self.assertLessEqual(len(C._Layout._by_id) - before, 1)
 
 
 if __name__ == "__main__":

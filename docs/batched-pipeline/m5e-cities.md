@@ -99,9 +99,13 @@ On a quieter machine (load average below 10):
 - an earlier dense version gave legacy compute about 50 us per row and legacy kernel about 211 us;
 - the final sparse version gave vec about 9.9 us per row at G=1024 (`compute_batch`, 1024 fuzz states).
 
-Vec is therefore about 5x faster than the legacy group code alone at G >= 64. Counting the per-slot `translate`
-that a standalone legacy kernel needs, it is about 20x faster. At G=1, vec's fixed cost (about 80 numpy calls)
-makes it slower than legacy, so G=1 slots gain nothing.
+The fair comparison is vec against the legacy group code alone (`cities.compute`), because in production
+`translate` runs once per slot and is shared by every pbx group and the encoder. On that basis vec is about
+4-7x faster at G >= 64 (a reviewer measured 82.5 vs 22.9 us at G=64 and 85.7 vs 17.2 us at G=1024 under load
+average 25). The larger ratio against the standalone legacy kernel (which pays its own `translate` per slot) is
+not a gain the trainer will see. At G=1, vec's fixed cost (about 80 numpy calls) makes it about 6x slower than
+legacy `cities.compute` (553 vs 84 us), so small ragged ticks lose; a dispatcher may want a G threshold below
+which it uses legacy.
 
 At G=1024, the remaining cost is spread over:
 
@@ -132,3 +136,18 @@ At G=1024, the remaining cost is spread over:
 - Changelog note (for the integrator to fold into `CHANGELOG.md`): "Batched pipeline M5e: opt-in vec kernel for
   the polybots_extra cities group (`--kernels pbx.cities=vec`), bitwise equal to legacy on traces, 240k fuzzed
   decisions and perturbed states; no environment, observation or contract change."
+
+
+## Review fixes
+
+- Tests no longer depend on file order: `TraceParity` and `Registration` call `C.register()` in `setUp`
+  (test_batched_spec.py clears `K._REGISTRY`). Checked with the spec file run first.
+- `engine_names_of`'s last-resort fallback now caches the installed engine's names once per process, so the
+  `_Layout._by_id` cache no longer grows by one entry per call (new regression test).
+- `CitiesLegacy` raises a clear `ValueError` when a LegalCSR row is not in translate's `arena_index`
+  (precondition: the catalog is a subset of `tr.legal`), instead of a bare `KeyError`.
+- The speedup headline now compares against `cities.compute` only (4-7x), and states the G=1 slowdown.
+
+Still open (plan section 4 gates only partly met): L2 on the `full` traces and a 1M-decision fuzz (240k run;
+task gate 100k met), L2b ragged extremes n=1 / n=512 per slot, T0-vec and the P7 DEV-episodes check. The
+`compute_batch` signature differs from the frozen `(ctx, sel, bank) -> tuple`, as documented above.
