@@ -63,10 +63,12 @@ def run_one(scheduler: str, config: str, G: int, T: int, iterations: int, extra,
             champion_batch: str) -> dict:
     B = G * T
     flags = ["--slots", str(G), "--champion-batch", champion_batch]
-    if scheduler.startswith("ragged"):  # ragged | ragged-fixed (--ragged-minibatch fixed)
+    if scheduler.startswith("ragged"):  # ragged | ragged-fixed (--ragged-minibatch fixed) | ragged-padded
         flags += ["--scheduler", "ragged", "--rows-per-rollout", str(B)]
         if scheduler == "ragged-fixed":
             flags += ["--ragged-minibatch", "fixed"]
+        if scheduler == "ragged-padded":  # --ragged-update-rows -1: constant update shapes
+            flags += ["--ragged-update-rows", "-1"]
     args = [*flags, *BASE, "--num-envs", str(G), "--num-steps", str(T), "--total-timesteps", str(B * iterations),
             "--num-minibatches", str(minibatches), "--update-epochs", str(epochs), "--seed", "30800",
             "--exp-name", f"bench_{scheduler}", *extra]
