@@ -3,19 +3,10 @@
 vec `--kernels` itself; this launcher only prints the resolved vec components and runs ppo_batched.main.
 
     python tools/batched/ppo_batched_kernels.py --kernels all=vec [ppo_batched flags] <ppo.py args>
-"""ppo_batched.py with `--kernels` vec kernels allowed (batched-pipeline kernel wiring, docs/batched-pipeline/wiring.md).
-
-ppo_batched.py (owned by the scheduler work running in parallel) still refuses any non-legacy `--kernels`. Until
-that refusal is dropped (the 3 lines after `choice = parse_flag(ns.kernels)` in its `prepare`), this launcher takes
-`--kernels FLAG` itself, lets ppo_batched.prepare handle every other flag exactly as ppo_batched.main does, then sets
-POLYVISION_BATCHED_KERNELS=FLAG (read by slot_machine.attach_kernels in every shard) and runs ppo.py the same way.
-
-    python tools/batched/ppo_batched_kernels.py --kernels all=vec [ppo_batched flags] <ppo.py args>
 """
 from __future__ import annotations
 
 import os
-import runpy
 import sys
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))

@@ -24,15 +24,14 @@ if REPO not in sys.path:
 from tools.batched.train_equivalence import PPO_REL, _run, _scalars, compare_runs  # noqa: E402
 
 BATCHED_REL = os.path.join("py_rl", "cleanrl", "cleanrl", "ppo_batched.py")
-KERNELS_REL = os.path.join("tools", "batched", "ppo_batched_kernels.py")   # ppo_batched.py with vec kernels allowed
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--batched-args", default="", help="ppo_batched.py flags for the candidate (quoted)")
     ap.add_argument("--ignore-tags", default=None)
-    ap.add_argument("--kernels", default=None, help="candidate kernel flag (e.g. all=vec: every available vec kernel); "
-                    "runs tools/batched/ppo_batched_kernels.py")
+    ap.add_argument("--kernels", default=None, help="candidate kernel flag (e.g. all=vec: every encode vec kernel); "
+                    "passed to ppo_batched.py --kernels")
     ap.add_argument("--log-dir", default=os.path.join(REPO, "runs", "equivalence_logs"))
     ap.add_argument("ppo_args", nargs=argparse.REMAINDER)
     ns = ap.parse_args(argv)
@@ -45,7 +44,7 @@ def main(argv=None):
     extra = ns.batched_args.split() if ns.batched_args else []
     cand = BATCHED_REL
     if ns.kernels:
-        cand, extra = KERNELS_REL, ["--kernels", ns.kernels] + extra
+        extra = ["--kernels", ns.kernels] + extra
     dir_b = _run(cand, f"equiv_batched_{tag}", extra + ppo_args, os.path.join(ns.log_dir, f"batched_{tag}.log"))
     t2 = time.time()
     print(f"[EQUIV] reference ppo.py (async): {dir_a} ({t1 - t0:.0f} s)\n"

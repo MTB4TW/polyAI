@@ -124,16 +124,81 @@ class ObsRequest:
     game: Any = None                # MachineGame (other_turn() for the privileged view)
     want_priv: bool = False
     role: int = ROLE_LEARNER        # MemoryBank role of this seat (bank mode); a seat without memory gets -1
+    # False: the requester reads only the legal rows' engine moves (PolicySeat); the translation is then built only
+    # if a legacy piece (a fallback) needs it, and the answer carries a RowTranslation instead (see below)
+    need_tr: bool = True
 
 
-@dataclass
+class RowTranslation:
+    """What a PolicySeat reads of a Translation, from the legal CSR instead of `arena_bot.translate`: `legal` (one
+    placeholder per legal row: only its truth value is read) and `arena_index` (the engine row of each). The
+    matching `Encoded.id_to_raw` maps each global id to its row position here, so
+    `arena_index[id_to_raw[gid]]` is the engine row legacy plays (the catalog's rows are certified equal to the
+    translated legal actions, and the wiring raises if one is not). An empty CSR (no expressible move, or none the
+    mapping keeps) gives the heuristic move, as an empty `tr.legal` or an all-false `valid` does in legacy."""
+
+    __slots__ = ("legal", "arena_index", "unmapped")
+
+    def __init__(self, raw_rows: np.ndarray):
+        self.arena_index = [int(r) for r in raw_rows]
+        self.legal = [None] * len(self.arena_index)
+        self.unmapped = {}
+
+
 class SlotObs:
-    req: ObsRequest
-    tr: Any
-    pctx: Any = None
-    id_to_raw: Optional[dict] = None
-    queued: set = field(default_factory=set)
-    raw_idx: Optional[np.ndarray] = None   # tr.legal index of each CSR row of this slot
+    """One requesting slot of a pipeline call. The translation (`tr`) is built on first use: eagerly for requests
+    that need it, lazily (only by a legacy piece) for the others."""
+
+    def __init__(self, req: ObsRequest, stats: Optional[dict] = None, tr=None):
+        self.req = req
+        self._tr = tr
+        self._stats = stats
+        self.pctx = None
+        self._id_to_raw: Optional[dict] = None
+        self.queued: set = set()
+        self.csr_raw: Optional[np.ndarray] = None   # engine row of each CSR row of this slot (set after the catalog)
+        self.csr_gid: Optional[np.ndarray] = None
+        self._raw_idx: Optional[np.ndarray] = None
+
+    @property
+    def id_to_raw(self) -> Optional[dict]:
+        """gid -> tr.legal index, in translation order (as the wrapper builds it): the legacy catalog's own mapping,
+        or, after a vec catalog, built from the CSR rows (the legal set and engine rows are certified equal)."""
+        if self._id_to_raw is None and self.csr_raw is not None:
+            ridx = self.raw_idx
+            order = np.argsort(ridx, kind="stable")
+            self._id_to_raw = {int(self.csr_gid[k]): int(ridx[k]) for k in order}
+        return self._id_to_raw
+
+    @id_to_raw.setter
+    def id_to_raw(self, v):
+        self._id_to_raw = v
+
+    @property
+    def translated(self) -> bool:
+        return self._tr is not None
+
+    @property
+    def tr(self):
+        if self._tr is None:
+            from tools import arena_bot as ab
+            ts = time.perf_counter()
+            self._tr = ab.translate(self.req.turn, int(self.req.turns_ended))
+            if self._stats is not None:
+                self._stats["seconds_translate"] += time.perf_counter() - ts
+                self._stats["translations"] = self._stats.get("translations", 0) + 1
+        return self._tr
+
+    @property
+    def raw_idx(self) -> np.ndarray:
+        """tr.legal index of each CSR row of this slot."""
+        if self._raw_idx is None:
+            inv = {int(e): k for k, e in enumerate(self.tr.arena_index)}
+            try:
+                self._raw_idx = np.array([inv[int(x)] for x in self.csr_raw], np.int64)
+            except KeyError as e:
+                raise RuntimeError(f"wiring: catalog row {e} is not a translated legal action") from None
+        return self._raw_idx
 
     @property
     def w(self):
@@ -460,7 +525,10 @@ class ObservePipeline:
         self.names = engine_names(eb.ef)
         self._cfg: Dict[int, _WrapperConfig] = {}
         self.stats = {"calls": 0, "slots": 0, "groups": 0, "seconds": 0.0, "seconds_translate": 0.0,
-                      "seconds_kernels": {}}
+                      "translations": 0, "seconds_kernels": {}}
+        # PolicySeat requests skip translate when every encode component is vec (a fallback still builds it)
+        self.lazy_translate = os.environ.get("POLYVISION_BATCHED_LAZY_TRANSLATE", "1") != "0" and all(
+            kset.choice.get(c) == "vec" for c in ENCODE_COMPONENTS)
         # M5g memory bank (bank mode: any stateful pbx group on vec). One per shard (one pipeline per machine);
         # row (role, slot) belongs to the seat memory dict `_owner[role][slot]`: the oracle starts a game with a new
         # dict (`_pbx_memory = {}`, a new PolicySeat or `seat.reset()`), and a new dict resets the row, so the bank
@@ -516,10 +584,9 @@ class ObservePipeline:
             n_moves = int(ta.moves_off[slot + 1] - ta.moves_off[slot])
             if len(req.turn.moves) != n_moves or int(req.turn.scalars[0]) != int(ta.scalars[slot, 0]):
                 raise RuntimeError(f"wiring: slot {slot}'s request is not the batch's current state")
-            ts = time.perf_counter()
-            tr = ab.translate(req.turn, int(req.turns_ended))
-            self.stats["seconds_translate"] += time.perf_counter() - ts
-            objs[slot] = SlotObs(req, tr)
+            objs[slot] = so = SlotObs(req, self.stats)
+            if req.need_tr or not self.lazy_translate:
+                so.tr   # noqa: B018  (translate now)
             c = self.config(req.encoder.wrapper)
             cfgs[c.key] = c
             groups.setdefault(c.key, []).append(slot)
@@ -591,21 +658,17 @@ class ObservePipeline:
         kset = self.kset
         legal = self._timed("catalog", run_catalog, kset, ctx, sel, out)
         off = legal.offsets
-        # per slot: id_to_raw (in translation order, as the wrapper builds it) and each CSR row's tr.legal index
+        # per slot: the CSR rows' engine moves; for translated slots also id_to_raw (in translation order, as the
+        # wrapper builds it) and each CSR row's tr.legal index
         for j, s in enumerate(sel.tolist()):
             so = objs[s]
             a, b = int(off[j]), int(off[j + 1])
-            inv = {int(e): k for k, e in enumerate(so.tr.arena_index)}
-            try:
-                ridx = np.array([inv[int(x)] for x in legal.raw_row[a:b]], np.int64)
-            except KeyError as e:
-                raise RuntimeError(f"wiring: slot {s}: catalog row {e} is not a translated legal action") from None
-            so.raw_idx = ridx
-            if so.id_to_raw is None:   # vec catalog: the legal set and engine rows are certified equal to legacy's
-                order = np.argsort(ridx, kind="stable")
-                gids = legal.gid[a:b]
-                so.id_to_raw = {int(gids[k]): int(ridx[k]) for k in order}
-                so.queued = set()      # the vec catalog refuses every slot when a village rule could queue
+            vec_catalog = so._id_to_raw is None
+            so.csr_raw, so.csr_gid = legal.raw_row[a:b], legal.gid[a:b]
+            if vec_catalog:
+                so.queued = set()      # the vec catalog refuses every slot where a village rule could queue
+                if so.translated:
+                    so.id_to_raw   # noqa: B018  (raises now if a CSR row is not a translated legal action)
         out.feats = np.zeros((int(off[-1]), spec.LEGAL_FEAT_DIM), np.float32)
         for name in ("base_obs", "legal_features", *PBX_COMPONENTS):
             self._timed(name, kset.run, name, ctx, sel, out)
@@ -625,12 +688,18 @@ class ObservePipeline:
             valid[:n] = True
             feats = np.zeros((spec.MAX_LEGAL, spec.LEGAL_FEAT_DIM), np.float32)
             feats[:n] = out.feats[a:b]
-            enc = Encoded(out.obs[j], ids, valid, feats, so.id_to_raw, set(so.queued))
+            if so.translated:
+                tr, i2r = so.tr, so.id_to_raw
+            else:   # lazy (PolicySeat, every piece vec): engine rows from the CSR, no translate (RowTranslation)
+                tr = RowTranslation(so.csr_raw)
+                i2r = {int(g): k for k, g in enumerate(legal.gid[a:b])}
+                so.queued = set()
+            enc = Encoded(out.obs[j], ids, valid, feats, i2r, set(so.queued))
             w = so.w
             _set_wrapper_fields(w, so.req.turns_ended)
             w._queued_village_capture_unit_ids = set(so.queued)
             priv = out.priv[out.row_of_slot[s]] if so.req.want_priv else None
-            results[s] = (so.tr, enc, priv)
+            results[s] = (tr, enc, priv)
 
 
 # --- PolicySeat as a coroutine with a batched observation -----------------------------------------------------
@@ -680,7 +749,8 @@ def _move_gen(seat, turn, turns_ended, decide_snapshot, role=ROLE_OPPONENT):
             return i, "deferred_capture"
         seat.pending = None
         return pe.end_turn_index(turn), "policy"
-    tr, enc, _ = yield ("observe", ObsRequest(turn, int(turns_ended), seat.encoder, seat.memory, role=role))
+    tr, enc, _ = yield ("observe", ObsRequest(turn, int(turns_ended), seat.encoder, seat.memory, role=role,
+                                              need_tr=False))
     if not tr.legal:
         return ab.heuristic_move(turn), "heuristic"
     if not enc.valid.any():

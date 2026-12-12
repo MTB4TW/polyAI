@@ -131,6 +131,21 @@ class WiredVecEnvParityTest(unittest.TestCase):
             self.assertLessEqual(v["slots"], observes, name)
             self.assertLessEqual(v["rate"], 0.001, name)
 
+    def test_l3_league_lazy_translate(self):
+        """League snapshot seats (PolicySeat) read only the legal rows' engine moves: with every encode component
+        vec they skip translate (RowTranslation from the CSR), and L3 still holds bitwise."""
+        from tools.batched import vecenv_parity as V
+        os.environ["POLYVISION_BATCHED_KERNELS"] = "all=vec"
+        out = V.run("league", n=4, steps=int(os.environ.get("POLYVISION_WIRING_L3_STEPS", "60")), verbose=False)
+        self.assertIsNone(out["mismatch"], out["mismatch"])
+        self.assertIsNone(out["rng_leak"])
+        st = out["batched_stats"][0]
+        p = st["kernels"]["pipeline"]
+        if out["kinds"].get("snapshot"):
+            self.assertLess(p["translations"], st["observes"])
+        for name, v in st["kernels"]["fallback"].items():
+            self.assertEqual(v["fallback"], 0, name)
+
     def _forced(self, mode):
         from pol_env.Tribes.py.batched import wiring as W
         from tools.batched import forced_fallback as F
