@@ -223,6 +223,11 @@ class UpdateBatch:
     teacher_coef_now: float
     behaviour_net: Any
     env_slices: Any = None
+    # Ragged rollouts (ppo_batched --scheduler ragged, M3); both None on ppo.py's [T, N] path, which is unchanged.
+    # gae_fn(rewards, values, dones, actions, next_value, next_done) -> (advantages, returns) replaces compute_gae;
+    # forward_groups = (groups, widths) per row replaces rollout_forward_groups for the grouped recompute.
+    gae_fn: Any = None
+    forward_groups: Any = None
 
 
 class UpdateStats(NamedTuple):
@@ -266,12 +271,15 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
             next_value = privileged_critic.values(next_priv_obs).reshape(1, -1)
         else:
             next_value = agent.get_value(next_obs).reshape(1, -1)
-        step_discounts = None
-        if args.gamma_per_turn:
-            step_discounts = per_turn_discounts(actions.long(), args.gamma).to(rewards.dtype)
-        advantages, returns = compute_gae(
-            rewards, values, dones, next_value, next_done, args.gamma, args.gae_lambda, step_discounts
-        )
+        if batch.gae_fn is not None:
+            advantages, returns = batch.gae_fn(rewards, values, dones, actions, next_value, next_done)
+        else:
+            step_discounts = None
+            if args.gamma_per_turn:
+                step_discounts = per_turn_discounts(actions.long(), args.gamma).to(rewards.dtype)
+            advantages, returns = compute_gae(
+                rewards, values, dones, next_value, next_done, args.gamma, args.gae_lambda, step_discounts
+            )
         if privileged_critic is not None:
             # Value normalisation: move the return statistics to this rollout (outputs preserved) before training.
             privileged_critic.update_return_stats(returns)
@@ -341,8 +349,11 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
                         f"> tol={float(args.old_logprob_recompute_tol):.8f}"
                     )
             else:
-                groups, widths = rollout_forward_groups(
-                    args.num_steps, args.num_envs, R["legal_width"], batch.env_slices)
+                if batch.forward_groups is not None:
+                    groups, widths = batch.forward_groups
+                else:
+                    groups, widths = rollout_forward_groups(
+                        args.num_steps, args.num_envs, R["legal_width"], batch.env_slices)
                 every = int(getattr(args, "recompute_sample_every", 1))
                 n_groups = int(groups.max()) + 1
                 sampled = sampled_group_ids(n_groups, every, offset=it)
