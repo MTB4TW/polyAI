@@ -101,7 +101,6 @@ def run_kernel(group: str, impl: str, tick, states, sel, memory, names, kset=Non
     """Run pbx.<group> (impl) on `sel` through KernelSet.run; returns (planes [g,C,11,11], scalars [g,S],
     legal per selected slot, ok)."""
     K, C = _imports()
-    from pol_env.Tribes.py import polybots_extra as pbx
     import importlib
 
     m = importlib.import_module(f"pol_env.Tribes.py.polybots_extra.{group}")
@@ -457,6 +456,7 @@ def hygiene(samples, groups=GROUPS, G_big: int = 1024, seed: int = 0) -> dict:
     itself equals the legacy code (checked here too)."""
     rng = np.random.default_rng(seed)
     tally = Tally()
+    _reset_cover(groups)
     n = len(samples)
     for g in groups:
         def single(i, rows=None):
@@ -531,9 +531,20 @@ def hygiene(samples, groups=GROUPS, G_big: int = 1024, seed: int = 0) -> dict:
                 tally.cmp(g, "cities_scalars", leg["scalars"], r[1][k])
                 tally.cmp(g, "cities_legal", leg["legal"], r[2][k])
             tally.count(g, decisions=len(cities))
+        # synthetic: no capital (territory's reference falls back to own territory, own units, the board centre)
+        nocap = [no_capital(samples[i][0], lvl) for i in picks[:9] for lvl in (1, 2, 3)]
+        mems = [copy.deepcopy(samples[i][1]) for i in picks[:9] for _ in (1, 2, 3)]
+        expect = [legacy_group(g, st, copy.deepcopy(m)) for st, m in zip(nocap, mems)]
+        r = _run_states(g, nocap, mems)
+        for k, leg in enumerate(expect):
+            tally.cmp(g, "nocap_planes", leg["planes"], r[0][k])
+            tally.cmp(g, "nocap_scalars", leg["scalars"], r[1][k])
+            tally.cmp(g, "nocap_legal", leg["legal"], r[2][k])
+        tally.count(g, decisions=len(nocap))
     out = tally.summary()
     out["samples"] = n
     out["synthetic_city_states"] = len(cities) if groups else 0
+    out["cover"] = _cover(groups)
     out["zero_enemy_samples"] = int(sum(1 for st, _ in samples if not _has_enemy(st)))
     out["max_rows"] = int(max(len(st.rows) for st, _ in samples))
     out["max_own_cities"] = int(max(_own_cities(st) for st, _ in samples))
@@ -562,6 +573,30 @@ def many_cities(st: State, n: int, seed: int) -> Optional[State]:
     tiles[ix["improvement_level"], pick] = 1
     tiles[ix["capital_of"], pick] = 0
     tiles[ix["capital_of"], pick[0]] = me
+    turn = SimpleNamespace(**{k: v for k, v in vars(st.turn).items() if not k.startswith("_")})
+    turn.tiles = tiles
+    return State(turn, ab.translate(turn, st.te), st.te)
+
+
+def no_capital(st: State, level: int) -> State:
+    """A copy of a real state without our capital (level 1), also without our territory (2), also without our units
+    (3): the reference-tile fallbacks of territory.py, which games that end when a capital falls never reach."""
+    from types import SimpleNamespace
+    from tools import arena_bot as ab
+
+    names = list(st.turn.names["tile_planes"])
+    tiles = np.array(st.turn.tiles, copy=True)
+    me = int(st.turn.scalars[0])
+    cap = names.index("capital_of")
+    tiles[cap][tiles[cap] == me] = 0
+    if level >= 2:
+        own = names.index("owner")
+        tiles[own][tiles[own] == me] = 0
+    if level >= 3:
+        uo, uk = names.index("unit_owner"), names.index("unit_kind")
+        mine = tiles[uo] == me
+        tiles[uk][mine] = 0
+        tiles[uo][mine] = 0
     turn = SimpleNamespace(**{k: v for k, v in vars(st.turn).items() if not k.startswith("_")})
     turn.tiles = tiles
     return State(turn, ab.translate(turn, st.te), st.te)
@@ -713,6 +748,28 @@ class PbxKernelTestMixin:
         self.assertEqual(t["digest_mismatch"], 0)
 
 
+def golden_samples(trace_dirs: Sequence, groups=GROUPS) -> list:
+    """(State, memory snapshot before the call) for every attach point of the traces (the memory replayed in order
+    with the legacy code), for hygiene / bench on recorded mid-game states."""
+    from tools import arena_bot as ab
+    from tools.batched import traces as T
+    from tools.batched.replay_parity import TurnCache
+
+    out = []
+    for d in trace_dirs:
+        for tr in T.iter_traces(d):
+            cache = TurnCache(tr)
+            mem = {0: {}, 1: {}}
+            for k in range(len(tr["a_state"])):
+                s, role, te = int(tr["a_state"][k]), int(tr["a_role"][k]), int(tr["a_turns"][k])
+                turn = cache.turn(s)
+                st = State(turn, ab.translate(turn, te), te)
+                out.append((st, copy.deepcopy(mem[role])))
+                for g in groups:
+                    legacy_group(g, st, mem[role])
+    return out
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=("golden", "fuzz", "hygiene", "bench"))
@@ -722,11 +779,16 @@ def main(argv=None):
     ap.add_argument("--G", type=int, default=48)
     ap.add_argument("--samples", type=int, default=600)
     ap.add_argument("--json", default=None)
+    ap.add_argument("--source", choices=("fuzz", "golden"), default="fuzz", help="hygiene / bench states")
     args = ap.parse_args(argv)
     if args.mode == "golden":
         res = golden(args.traces)
     elif args.mode == "fuzz":
         res = fuzz(args.decisions, args.seed0, args.G, progress=True)
+    elif args.source == "golden":
+        samples = golden_samples(args.traces)
+        res = hygiene(samples) if args.mode == "hygiene" else bench(samples)
+        res["source"] = {"traces": args.traces, "states": len(samples)}
     else:
         f = fuzz(max(args.samples * 12, 480), args.seed0, args.G, collect=args.samples, nomem_every=0)
         samples = f.pop("samples")

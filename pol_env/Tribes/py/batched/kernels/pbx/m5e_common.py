@@ -24,7 +24,7 @@ the decoder does not know makes its slot `ok=False` (the dispatcher's legacy ker
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import List, Optional, Sequence
+from typing import Sequence
 
 import numpy as np
 

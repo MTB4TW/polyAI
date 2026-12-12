@@ -22,7 +22,6 @@ from functools import lru_cache
 
 import numpy as np
 
-from pol_env.Tribes.py import polybots_extra as _pbx  # noqa: F401  (package import before the group module)
 from pol_env.Tribes.py.batched import spec
 from pol_env.Tribes.py.batched.kernels.pbx import m5e_common as C
 from pol_env.Tribes.py.polybots_extra import opponent as O
