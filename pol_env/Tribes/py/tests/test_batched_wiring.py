@@ -28,6 +28,22 @@ def _engine_ok():
 
 
 class ResolveTest(unittest.TestCase):
+    """Leaves the kernel registry and the imported kernel modules as it found them (test_batched_spec clears the
+    registry, and the kernel modules' tests expect their own import-time registration)."""
+
+    def setUp(self):
+        from pol_env.Tribes.py.batched import kernels as K
+        self._reg = dict(K._REGISTRY)
+        self._mods = {m for m in sys.modules if m.startswith("pol_env.Tribes.py.batched.kernels.")}
+
+    def tearDown(self):
+        from pol_env.Tribes.py.batched import kernels as K
+        K._REGISTRY.clear()
+        K._REGISTRY.update(self._reg)
+        for m in [m for m in sys.modules if m.startswith("pol_env.Tribes.py.batched.kernels.")]:
+            if m not in self._mods:
+                del sys.modules[m]
+
     def test_all_vec_downgrades_missing_kernels(self):
         from pol_env.Tribes.py.batched import wiring as W
         r = W.resolve("all=vec")

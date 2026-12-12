@@ -64,9 +64,12 @@ LEGAL_BASE51 = slice(0, spec.LEGAL_PBX.start)
 def load_vec_kernels() -> None:
     # kernels/legacy.py first: each vec module registers its own stand-in legacy kernel when none is registered,
     # and M2's legacy kernels must keep owning the registry's legacy entries (the pipeline uses WIRED_LEGACY anyway)
-    importlib.import_module("pol_env.Tribes.py.batched.kernels.legacy")
-    for mod in VEC_MODULES.values():
-        importlib.import_module(mod)
+    legacy = importlib.import_module("pol_env.Tribes.py.batched.kernels.legacy")
+    legacy.register_all()
+    for comp, mod in VEC_MODULES.items():
+        m = importlib.import_module(mod)
+        if not K.registered(comp, "vec"):   # the registry was cleared after the import (tests): register again
+            importlib.reload(m)
 
 
 # --- the flag ----------------------------------------------------------------------------------------------------
