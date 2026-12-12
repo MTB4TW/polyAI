@@ -81,8 +81,12 @@ def wrap_slot(shim: gym.Env) -> gym.Env:
 class isolated_global_rngs:
     """Run env work without touching the trainer process's global random streams (python `random`, numpy's
     global RandomState, torch's default generator). With AsyncVectorEnv the legacy envs run in worker processes,
-    so whatever they draw from those streams never reaches the trainer; in-process slots must behave the same, or
-    the trainer's resume bundle (python RNG state) differs from the async run's (T0)."""
+    so whatever they draw from those streams never reaches the trainer; in-process slots must behave the same.
+
+    Used around shard construction only (the trainer is single-threaded then). Not around step/reset: with
+    --async-update the learner thread shuffles minibatches with np.random concurrently with the rollout, and a
+    save/restore on the rollout thread would clobber those draws. The slot code draws only from its own seeded
+    generators (LegacyRng), which T0/T1 verify: the trainer's global streams end bitwise equal to the async run's."""
 
     def __enter__(self):
         import random
@@ -158,14 +162,13 @@ class BatchedPolybotsVecEnv(gym.vector.VectorEnv):
     # -- per-slot primitives (shards.py batches several shards' results itself) ------------------------------------
     def reset_per_slot(self, seeds, options=None):
         """Per-slot (obs list, info list) of a reset with explicit per-slot seeds."""
-        with isolated_global_rngs():
-            res = self.sched.reset_slots(range(self.num_envs), list(seeds), [options] * self.num_envs)
-            obs, infos = [], []
-            for i in range(self.num_envs):
-                self._shims[i].next_reset = res[i]
-                o, info = self._chains[i].reset(seed=seeds[i], options=options)
-                obs.append(o)
-                infos.append(info)
+        res = self.sched.reset_slots(range(self.num_envs), list(seeds), [options] * self.num_envs)
+        obs, infos = [], []
+        for i in range(self.num_envs):
+            self._shims[i].next_reset = res[i]
+            o, info = self._chains[i].reset(seed=seeds[i], options=options)
+            obs.append(o)
+            infos.append(info)
         return obs, infos
 
     def step_per_slot(self, actions):
@@ -175,24 +178,23 @@ class BatchedPolybotsVecEnv(gym.vector.VectorEnv):
         acts = np.asarray(actions).reshape(-1)
         if acts.shape[0] != self.num_envs:
             raise ValueError(f"expected {self.num_envs} actions, got {acts.shape[0]}")
-        with isolated_global_rngs():
-            res = self.sched.step_slots(acts)
-            done = [i for i in range(self.num_envs) if res[i][2] or res[i][3]]
-            rst = self.sched.reset_slots(done) if done else {}
-            obs, rewards, terms, truncs, infos = [], [], [], [], []
-            for i in range(self.num_envs):
-                self._shims[i].next_step = res[i]
-                o, r, te, tr, info = self._chains[i].step(acts[i])
-                if te or tr:
-                    self._shims[i].next_reset = rst[i]
-                    ro, rinfo = self._chains[i].reset()
-                    info = {"final_info": info, "final_obs": o, **rinfo}
-                    o = ro
-                obs.append(o)
-                rewards.append(r)
-                terms.append(te)
-                truncs.append(tr)
-                infos.append(info)
+        res = self.sched.step_slots(acts)
+        done = [i for i in range(self.num_envs) if res[i][2] or res[i][3]]
+        rst = self.sched.reset_slots(done) if done else {}
+        obs, rewards, terms, truncs, infos = [], [], [], [], []
+        for i in range(self.num_envs):
+            self._shims[i].next_step = res[i]
+            o, r, te, tr, info = self._chains[i].step(acts[i])
+            if te or tr:
+                self._shims[i].next_reset = rst[i]
+                ro, rinfo = self._chains[i].reset()
+                info = {"final_info": info, "final_obs": o, **rinfo}
+                o = ro
+            obs.append(o)
+            rewards.append(r)
+            terms.append(te)
+            truncs.append(tr)
+            infos.append(info)
         return obs, rewards, terms, truncs, infos
 
     def _stack(self, obs: List[np.ndarray]) -> np.ndarray:
@@ -204,10 +206,9 @@ class BatchedPolybotsVecEnv(gym.vector.VectorEnv):
 
     def call(self, name: str, *args, **kwargs):
         out = []
-        with isolated_global_rngs():
-            for chain in self._chains:
-                attr = chain.get_wrapper_attr(name) if hasattr(chain, "get_wrapper_attr") else getattr(chain, name)
-                out.append(attr(*args, **kwargs) if callable(attr) else attr)
+        for chain in self._chains:
+            attr = chain.get_wrapper_attr(name) if hasattr(chain, "get_wrapper_attr") else getattr(chain, name)
+            out.append(attr(*args, **kwargs) if callable(attr) else attr)
         return tuple(out)
 
     def get_attr(self, name: str):
@@ -256,6 +257,12 @@ def build_from_args(args, env_fns):
     o = batched_options(args)
     modes = {"champion": o["champion"], "snapshot": o["snapshot"]}
     n = len(env_fns)
+    # AsyncVectorEnv builds (and closes) one dummy env in the trainer process to read the spaces: ppo.make_env's
+    # thunk draws its startup jitter from the global python `random` there (one uniform = one random()). Draw the
+    # same, so the trainer's python RNG stream (saved in resume bundles) is the async run's (T0).
+    if n:
+        import random
+        random.random()
     if o["shards"] > 1:
         from pol_env.Tribes.py.batched.shards import ShardedVecEnv
         return ShardedVecEnv(n, shards=o["shards"], workers=o["engine_workers"], modes=modes,
