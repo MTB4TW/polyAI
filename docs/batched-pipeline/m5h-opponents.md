@@ -205,7 +205,7 @@ python tools/batched/bench_opponents.py trainer --slots 128 512 --kernels all=ve
     --configs exact/batch1@nopool pairsafe/grouped@m2 pairsafe/stacked
 ```
 
-## Changelog note (to fold into CHANGELOG.md)
+## Changelog note (folded into CHANGELOG.md, entry 139)
 
 > Batched pipeline M5h, opponent cost: `--snapshot-batch stacked` runs one batched league-snapshot forward per
 > snapshot per round that is bitwise equal to the batch-1 forward: im2col by copies + one addmm per conv, small

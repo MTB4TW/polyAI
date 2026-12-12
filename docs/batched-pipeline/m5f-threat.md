@@ -169,7 +169,8 @@ Memory and `turns_ended` are not read (the group is stateless).
 
 ## Incomplete / open
 
-- T0-vec and the P7 DEV episodes gate need the kernel wired into M2's batched env.
+- T0-vec and the P7 DEV episodes gate need the kernel wired into M2's batched env. (Later status: done in the
+  wiring milestone, wiring.md.)
 - `exposed_units_batch` is not yet called by any reward path (the close-time `unit_exposed` / `exposed_loss` terms
   still call `tools/unit_safety.exposed_units` per slot).
 - Slots with more than 9 own city tiles fall back to legacy (rare: fuzz games reach at most 7).

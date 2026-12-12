@@ -2,18 +2,73 @@
 
 All notable changes to this project are documented in this file.
 
+## [Batched-M3-Ragged_Follow_Ups-140] - (2026-12-12)
+
+- **Ragged scheduler follow-ups (opt-in, `ppo_batched.py --scheduler ragged`).** Observation requests are answered
+  by one vec-kernel `ObservePipeline` call per tick (`--kernels ...=vec`; `--ragged-observe-min F`, default 0,
+  can hold them for wider batches; not gated or benchmarked). `--shards S > 1` runs `ShardedRaggedScheduler`
+  (shard processes, shared-memory observations, no cross-shard barrier). `--ragged-update-rows N` pads every update
+  to N rows with masked rows (`UpdateBatch.real_rows`, default None = unchanged). `--resume` works under ragged
+  (`resume.py` `BATCHED_STRUCTURAL_ARGS` / `BATCHED_INFORMATIONAL_ARGS`; slot episode counters in the bundle,
+  cached at the end of each collect so a SIGTERM save mid-collect works with shards; a resumed run restarts games
+  with fresh episode counters, so no sampler key is reused).
+- Gates: T3 ragged vs lockstep with `all=vec` (1 and 2 shards; rush, champion:sample, league mix) 0 mismatches and
+  0 fallbacks; P8 padded rows bitwise equal to unpadded (parameters, critic, PopArt, observation normalizers);
+  ragged trainer end to end incl. 2 shards + all=vec + padded update, stop / resume and SIGTERM with shards.
+- Speed (diagnostic, shared Mac): at 16 slots ragged is about 0.8x lockstep; at 128 slots 1.05-1.08x in one run per
+  variant, within noise. The 1.3x gate is not met on the Mac; lockstep stays the default and M3-AB (T4) is still
+  not run.
+- No change to the environment, observation, action space, reward or network; no contract bump.
+
+## [Batched-M5h-Opponents_Stacked_Pairsafe-139] - (2026-12-12)
+
+- **`--snapshot-batch stacked`** (new, opt-in): one batched league-snapshot forward per snapshot per round,
+  bitwise equal to the batch-1 forward (im2col by copies + one addmm per conv, small layers per state, scorer on
+  the valid legal rows packed in blocks of the legacy 512 width; `opponents/snapshot_exact.py`). It selftests each
+  model and verifies the first live decisions, and falls back to batch 1 when either fails.
+- **`--champion-batch pairsafe` is faster**: the champion trunk runs as one GEMM per conv over blocks of states,
+  pooled / global / critic and heads as stacked matmuls (each selftested; `opponents/champion_fast.py`), and turns
+  share one engine-names dict so the champion's batched view builder is used. A/B switches
+  `POLYVISION_BATCHED_CHAMPION_STACKED`, `_GEMM`, `_SHARE_NAMES` (default 1).
+- Both modes are bitwise equal to the exact modes: L3 league and champion, T1 league (legacy and vec kernels) and
+  champion, E1 on 14,504 states, replay of 4,212 snapshot decisions.
+- Exactness rests on BLAS selftests that pass on the Mac (Accelerate) and decide at run time elsewhere; they have
+  not been run on Linux / the L4. Not gated: `stacked` / `pairsafe` with `--shards > 1` or the ragged scheduler.
+  Defaults stay `exact` / `batch1`.
+- No change to the environment, observation, action space, reward or network; no contract bump.
+
+## [Batched-Wiring-All_Components_Vec-138] - (2026-12-12)
+
+- **`--kernels all=vec` now covers every encode component** (catalog, base_obs, legal features 47 + 4, pbx units /
+  cities / territory / terrain / threat / memory / opponent / actions, privileged), over every waiting slot of a
+  shard, with per-slot legacy fallback. Each shard's `ObservePipeline` owns one M5g `MemoryBank`; fallback slots
+  of the stateful groups run a bank-aware legacy kernel. `AutoLegacy` (`kernels/legacy.py`) makes the legacy
+  registry independent of import order.
+- `ppo_batched.py --kernels all=vec` works directly (the refusal from entry 137 is gone;
+  `tools/batched/ppo_batched_kernels.py` is now a thin alias). League snapshot seats skip translate when every
+  component is vec (`POLYVISION_BATCHED_LAZY_TRANSLATE=0` turns that off). With village rules ON, the catalog
+  refuses per slot instead of every slot (23-32% catalog fallback on `rush_villages`; coach v1 has these rules off).
+- New tool `tools/batched/forced_fallback.py` (every vec kernel refuses half or all slots; L3 must stay equal).
+- Bitwise equal to legacy: L1, L3 (1 and 2 shards), forced-fallback L3, T0/T1 (incl. 2 shards and champion
+  pairsafe), P7 DEV episodes (allfeat 1M and s11 1.5M, 80/80 rows each), with 0 fallbacks on every coach-v1 gate.
+- The learner still translates per slot (its step and reward read the translated dicts). Speed numbers in
+  `docs/batched-pipeline/wiring.md` are diagnostic (vec ahead of legacy in every pair, about 2x at N=512, inside
+  ~2x machine noise for the small ratios).
+- No change to the environment, observation, action space, reward or network; no contract bump.
+
 ## [Batched-Wiring-Vec_Kernels_In_Slot_Machine-137] - (2026-12-12)
 
 - **Opt-in wiring of the vec kernels into the batched slot machine** (`--kernels` / `POLYVISION_BATCHED_KERNELS`,
   default `all=legacy`, which runs the oracle's per-slot `_observe` exactly as before). With `all=vec`, the vec
   kernels (catalog, base_obs, privileged, pbx units / cities / territory / terrain / opponent / actions) run over
   every waiting slot of a shard per tick, with per-slot legacy fallback (`pol_env/Tribes/py/batched/wiring.py`).
-  Legal features 47 + 4, threat and memory stay legacy.
+  At this entry, legal features 47 + 4, threat and memory stayed legacy (entry 138 made them vec).
 - Bitwise equal to legacy with every available vec kernel on (L1, L3, T0/T1, P7 DEV episodes), with 0 fallbacks on
   every gate.
-- Not done: `ppo_batched.py` itself still refuses vec kernels; `tools/batched/ppo_batched_kernels.py` is the
-  launcher for them. The `--snapshot-batch grouped` + vec combination was not gated separately. Small
-  observation batches lose much of the gain. Speed numbers in `docs/batched-pipeline/wiring.md` are diagnostic.
+- Not done at this entry: `ppo_batched.py` refused vec kernels and `tools/batched/ppo_batched_kernels.py` was the
+  launcher for them (entry 138: `ppo_batched.py --kernels all=vec` works directly; the launcher is a thin alias).
+  The `--snapshot-batch grouped` + vec combination was not gated separately. Small observation batches lose much
+  of the gain. Speed numbers in `docs/batched-pipeline/wiring.md` are diagnostic.
 - No change to the environment, observation, action space, reward or network; no contract bump.
 
 ## [Batched-M5g-Memory_Bank-136] - (2026-12-12)
@@ -26,8 +81,8 @@ All notable changes to this project are documented in this file.
   traces, a 500k-decision fuzz and synthetic states. The bank's once-per-tick guard is per (group, role, slot),
   like the legacy `turn_obj`. The stateful groups' legacy kernel is bank-aware whatever the import order. Bank mode
   requires explicit per-slot roles.
-- Not done: the slot machine does not own a bank yet, so nothing in the training or evaluation path imports
-  these modules; T0-vec and the P7 DEV episodes check wait on that. Only the smoke trace set was replayed. The
+- Not done at this entry: the slot machine did not own a bank yet (entry 138 wired one bank per shard and ran
+  T0-vec and the P7 DEV episodes check with it). Only the smoke trace set was replayed. The
   turn-boundary excess fix, unseen kills, ghost trimming at the cap, territory clears and temple destroy / back
   are covered by synthetic states, not organic play.
 - No change to any default path, observation, action interface or contract version.
@@ -40,8 +95,8 @@ All notable changes to this project are documented in this file.
   `tools/unit_safety.py` on the golden traces and over 1M fuzzed decisions. Default stays `all=legacy`.
 - Slots with more than 9 own city tiles fall back to legacy. The BLAS residue model is calibrated at run time per
   legal list length and was verified on Apple Accelerate only.
-- Not done: T0-vec and the P7 DEV episodes gate (the kernel is not wired into the batched env), and
-  `exposed_units_batch` is not called by any reward path yet.
+- Not done at this entry: T0-vec and the P7 DEV episodes gate (entry 138 wired the kernel and ran both).
+  `exposed_units_batch` is still not called by any reward path.
 - No change to any default path, observation, action interface, reward or contract version.
 
 ## [Batched-M5d-Legal_Features_Kernel-134] - (2026-12-12)
@@ -53,7 +108,7 @@ All notable changes to this project are documented in this file.
   states and 1,000,348 live decisions of both seats against random / rush / champion. A slot falls back to legacy
   when the viewer has more than 9 cities.
 - New tools: `tools/batched/fuzz_legal_features.py`, `tools/batched/bench_legal_features.py`.
-- Not done: T0-vec and the P7-style DEV episodes check (the slot machine does not dispatch this kernel). CONVERT,
+- Not done at this entry: T0-vec and the P7-style DEV episodes check (entry 138 wired the kernel and ran both). CONVERT,
   HEAL_OTHERS and BREAK_PEACE rows are rare in played games and are covered by synthetic fuzz.
 - No change to any observation, legal feature, interface string or contract version; nothing on the default path
   imports it.
@@ -71,7 +126,8 @@ All notable changes to this project are documented in this file.
 - Lockstep stays the default, and ragged stays opt-in: on the Mac with one in-process shard it measured 0.87x
   lockstep (about 0.9x on the league mix, 0.8-0.9x on rush), not faster, so the plan's 1.3x gate is not met.
   Diagnostic.
-- Limits: one in-process shard only; `--resume`, `--async-update`, `--overlap-rollout`, `--teacher`,
+- Limits at this entry: one in-process shard only and no vec kernels (entry 140 added `--shards S`, vec-kernel
+  observations and `--resume` under ragged); `--async-update`, `--overlap-rollout`, `--teacher`,
   `--norm-returns` and `--track` are refused; `--stagger-resets` and `--old-logprob-source` are not implemented;
   the M3-AB 1M-step A/B (T4) has not been run, so ragged must not become a default before it passes.
 - No change to the environment, observation, action space, reward or network, and no contract version bump.

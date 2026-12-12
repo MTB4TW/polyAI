@@ -220,11 +220,11 @@ scheduler should widen them.
   vec modules. `AutoLegacy` (kernels/legacy.py) now owns the legacy entry of every encode component whatever the
   import order, so the old order hazard (`test_legacy_kernels_reproduce_the_slot_encoding`, the base_obs dispatch
   tests after `test_batched_spec`, `test_batched_pbx_threat` in a shared process) is gone.
-- The ragged scheduler (M3, merged) does **not** go through `SlotMachine.run`: `RaggedScheduler._loop` serves only
-  `decide` / `learner` / `play`, so the pipeline's `("observe", ObsRequest)` yields would stall it (it crashed in
-  `settle`). `ppo_batched.prepare` therefore refuses `--scheduler ragged` with any vec encode kernel
-  (`RaggedFlagTest` in tools/tests/test_ragged_trainer.py). Wiring ragged means answering `observe` in
-  scheduler.py with `machine.observer` (H3's files).
+- The ragged scheduler does not go through `SlotMachine.run`. At the H1 commit its loop served only `decide` /
+  `learner` / `play`, so H1 made `ppo_batched.prepare` refuse `--scheduler ragged` with vec encode kernels. The
+  integration merge resolved this in favour of H3 (m3.md, "Follow-ups (H3)"): the ragged scheduler now answers
+  `("observe", ObsRequest)` with one `machine.observer` call per tick, the refusal is gone, and `RaggedFlagTest`
+  (tools/tests/test_ragged_trainer.py) checks that ragged accepts vec and legacy kernels.
 - Every vec run prints `[BATCHED] kernel pipeline: flag=... observer_on=k/G vec=...` per shard at start and
   `[BATCHED] kernel report: component_slots=... fallbacks=... observes=... translations=...` at close; the T0/T1
   vec tests read these from the candidate log and require every slot on the pipeline and 0 fallbacks.
@@ -233,7 +233,7 @@ scheduler should widen them.
 - `AutoLegacy`'s stand-in branch now uses each slot's own encoder (one call per encoder) when the context has none,
   and leaves the tick's extras as it found them (it used to keep slot `sel[0]`'s encoder for the whole tick).
 
-## Changelog note (to fold into CHANGELOG.md)
+## Changelog note (folded into CHANGELOG.md, entry 138)
 
 > Batched pipeline kernel wiring: `--kernels all=vec` (ppo_batched.py, POLYVISION_BATCHED_KERNELS) now runs a vec
 > kernel for every encode component (catalog, base_obs, legal features 47 + 4, pbx units / cities / territory /
@@ -242,7 +242,8 @@ scheduler should widen them.
 > every component is vec. The catalog's village / backtrack refusal is per slot. Opt-in, default `all=legacy`
 > (unchanged path). Bitwise equal to legacy (L1, L3 1/2 shards, forced-fallback L3, T0/T1, P7), 0 fallbacks on
 > coach v1. No change to the environment, observation, action space, reward or network; no contract bump.
-> `--scheduler ragged` with vec encode kernels is refused (the ragged scheduler does not serve observe requests).
+> (Folded into CHANGELOG.md as entry 138. Its original last sentence, that `--scheduler ragged` with vec encode
+> kernels is refused, is stale since the H3 merge: ragged now serves observe requests, entry 140.)
 
 ## Incomplete
 

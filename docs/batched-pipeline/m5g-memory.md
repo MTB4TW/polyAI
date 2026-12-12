@@ -196,6 +196,8 @@ The machine is the shared 10-core Mac, one process, with two fuzz processes and 
 
 ## Incomplete / open
 
+- (Later status: done in the wiring milestone, wiring.md: each shard's ObservePipeline owns one bank, and T0-vec /
+  P7 pass with it. The next two sentences describe the state at M5g.)
 - The slot machine (M2) does not own a bank yet. Wiring the bank into `SlotEnv` / the batched scheduler and its
   observation points, and running T0-vec and the P7 DEV episodes check with it, belongs to the integration step.
   See the integration note above for the legacy-fallback registration.

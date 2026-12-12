@@ -1,0 +1,235 @@
+# Batched training pipeline: overview
+
+This is the entry point for reviewing `feat/batched-pipeline`. It explains what the pipeline is, how the pieces fit,
+every flag and its default, what is proven equal to the old path and by which gate, how to run the gates, what is
+done and what is open. The milestone documents listed at the end hold the details and the evidence.
+
+## What it is
+
+Coach-v1 training (Phase 2 combat on the Rust polybots engine, `engine_fast`) used to run one Python env per game
+in AsyncVectorEnv workers. Each env encoded its own observation (translate + `polybots_extra` + the wrapper
+encoder), and the opponents (the numpy champion, league snapshots) decided one state at a time. The env side was
+the bottleneck.
+
+The batched pipeline plays many games as **slots** of one `engine_fast.Batch` per process (a **shard**), and
+computes the observation for every waiting slot at once with array **kernels**. It is a new, opt-in trainer:
+
+    python py_rl/cleanrl/cleanrl/ppo_batched.py [batched flags] [every ppo.py flag]
+
+The rule for the whole branch: **nothing changes unless you opt in, and nothing a checkpoint sees changes at
+all.** Every default path is bitwise the old path. Every opt-in path that claims exactness is gated bitwise against
+the old one. There is no contract version bump, because the observation, legal rows, features, action ids and
+sidecar strings are unchanged. Phase 1 is untouched; every new path is combat-only (`POLYVISION_COMBAT_MODE=1`,
+`POLYVISION_ENGINE=polybots`).
+
+## Architecture
+
+```
+ppo_batched.py ──► ppo.py (lockstep, --env-backend batched)    or    ppo_ragged.py (--scheduler ragged)
+                        │                                              │
+                 batched/vector_env.py                           batched/scheduler.py
+                 (LockstepScheduler)                             (RaggedScheduler / ShardedRaggedScheduler)
+                        │                                              │
+                        └──────────────► shard(s): batched/slot_machine.py ◄──┘
+                                          │  one engine_fast.Batch, G slots
+                                          │  per-slot SlotEnv = the legacy env's step, as a generator
+                                          ├─ observe requests ──► batched/wiring.py ObservePipeline
+                                          │                        └─ kernels/ (vec, per-slot legacy fallback)
+                                          │                        └─ MemoryBank (pbx memory, one per shard)
+                                          └─ decide requests ──► batched/opponents/ (champion, league snapshots)
+```
+
+**Slot machine** (`pol_env/Tribes/py/batched/slot_machine.py`, M2). Each slot runs the legacy env's own reset and
+step code, rewritten as generators. Where the legacy code would call the engine, ask an opponent or encode an
+observation, the generator yields a request instead. `SlotMachine.run` collects the requests of all slots, plays
+every engine move in one `EngineBatch.step`, answers opponent decisions in batches, and answers observations through
+the pipeline. The oracle code it reuses is pinned by source hashes (`ORACLE_SOURCE_SHA256`,
+`POLICY_SEAT_MOVE_SHA256`), so a silent edit to the legacy env fails the tests. Each slot keeps the legacy env's
+random streams (`rng.py`, `--rng legacy`), so a slot is the legacy env, step for step. `--shards S` runs S slot
+machines in worker processes (`shards.py`), with observations in shared memory.
+
+**Kernel contract** (`kernels/__init__.py`, M0b). The observation is split into 12 encode components: `catalog`
+(the legal list and its order), `base_obs`, `legal_features` (47 + 4 columns), eight `pbx.*` groups (units, cities,
+actions, terrain, territory, opponent, threat, memory) and `privileged`. Each component has a `legacy` kernel (the
+old per-slot code) and may have a `vec` kernel. A vec kernel gets the selected slots and returns its output plus an
+`ok` mask. **Every slot whose `ok` is false is recomputed by the legacy kernel**, so a vec kernel may refuse any case
+it does not reproduce exactly (for example more than 9 own cities, or the village rules being able to act). Fallbacks
+are counted per component; the gates require 0 fallbacks on coach v1 (the plan allows at most 0.1%).
+
+**Wiring** (`batched/wiring.py`, wave 3 and H1). `--kernels` chooses legacy or vec per component. With any vec
+component, each shard owns one `ObservePipeline`. Per tick it fetches the engine state once, groups the waiting
+slots by encoder settings, runs catalog, base_obs, legal features, the pbx groups and privileged through
+`KernelSet.run`, and rebuilds exactly what the legacy `_observe` would have left: the `Encoded` arrays, the wrapper
+fields, the privileged vector. `AutoLegacy` (`kernels/legacy.py`) makes the legacy fallback independent of import
+order. The learner still runs translate per slot, because its step and reward read the translated dicts; league
+snapshot seats skip translate when every component is vec (lazy translate).
+
+**Memory bank** (`kernels/pbx/memory_bank.py`, M5g). Four pbx groups carry state across turns (memory, and the
+stateful parts of terrain, territory, opponent). The bank holds that state for every slot as arrays, in rows
+(role, slot): role 0 is the learner, role 1 a league snapshot seat. A row resets exactly when the legacy memory dict
+would be replaced. A fallback slot exports its row, runs the legacy code and imports the result, so the bank and the
+legacy memory never diverge.
+
+**Schedulers** (`batched/scheduler.py`). *Lockstep* (default, M2): all N slots act together, as AsyncVectorEnv does,
+so ppo.py's own training loop runs unchanged over the batched vector env. *Ragged* (M3, H3): every tick each slot
+plays one engine decision, whoever is to move. Learner rows open and close per slot, learner actions are sampled by
+Gumbel-max from a counter-based Philox stream keyed by (slot, episode, decision) (`CounterRng`), so the result does
+not depend on scheduling. Ragged runs its own loop (`ppo_ragged.py`) with the same `run_ppo_update`.
+
+**CSR rollout store** (`py_rl/cleanrl/cleanrl/rollout_store.py`, M3). Ragged rows store legal actions as CSR
+(offsets, global ids, feature rows) instead of `[T, N, 512, 161]` padded tensors. The update densifies on the
+device only the rows of the current minibatch or forward group, at the width the padded path would trim to.
+Advantages come from `gae.compute_gae_ragged` (per-slot segments, gamma per turn).
+
+**Opponents** (`batched/opponents/`, M2, M5h). The champion decides in batches through `champion_slots.py`;
+`pairsafe` is bitwise equal to the per-state champion, using `champion_fast.py` (one GEMM per conv over blocks of
+states, each piece selftested at start). League snapshots go through `snapshot_pool.py`; `stacked` runs one batched
+forward per snapshot per round that is bitwise equal to batch 1 (`snapshot_exact.py`: im2col by copies and one
+addmm per conv, the scorer in blocks of the legacy 512 width), with a per-model selftest and live verification of
+the first decisions, falling back to batch 1 if either fails.
+
+**Trainer pieces from M0a.** The PPO update moved out of `ppo.py` into `ppo_update.run_ppo_update` (unchanged
+arithmetic; T0-extract proves it). `vector_env_factory.register_backend` lets backends plug in without editing
+ppo.py. `precision.no_tf32()` is the thread-safe TF32 guard.
+
+## Flags and defaults
+
+`ppo_batched.py` flags (all optional; `--batched-help` prints them):
+
+| flag | default | meaning |
+|---|---|---|
+| `--slots G` | `--num-envs` | slots; must equal `--num-envs` under lockstep |
+| `--shards S` | 1 | shard processes; G must divide by S |
+| `--scheduler` | `lockstep` | `lockstep` (ppo.py's loop) or `ragged` (`ppo_ragged.py`) |
+| `--rng` | `legacy` (lockstep), `counter` (ragged) | per-slot legacy streams, or the counter sampler |
+| `--kernels` | `all=legacy` | per-component kernel choice, e.g. `all=vec`, `all=legacy,pbx.threat=vec` (env `POLYVISION_BATCHED_KERNELS`) |
+| `--champion-batch` | `exact` | `exact`, `pairsafe` (bitwise, faster), `batched` (not bitwise) |
+| `--snapshot-batch` | `batch1` | `batch1`, `stacked` (bitwise, faster), `grouped` (not bitwise) |
+| `--snapshot-pool` | off | one model per league snapshot shared by every slot |
+| `--engine-workers W` | 1 | engine_fast worker threads per shard |
+| `--rows-per-rollout B` | num_envs x num_steps | ragged: learner rows per rollout before the drain |
+| `--per-row-forward` | off | ragged: batch-1 forwards (batch-invariant logits; parity runs only, slow) |
+| `--ragged-minibatch` | `ceil` | ragged: `ceil` or `fixed` (constant minibatch shapes) |
+| `--ragged-update-rows N` | 0 (off) | ragged: pad each update to N rows with masked rows; -1 = rows_per_rollout + slots |
+| `--ragged-observe-min F` | 0 | ragged: hold observe requests until a fraction F of the shard waits (not gated) |
+
+Other switches:
+
+| variable / flag | default | meaning |
+|---|---|---|
+| `ppo.py --env-backend` | `async` | `async`, `multigame` (M1, with `--games-per-worker M`), `batched` (M2; use `ppo_batched.py`) |
+| `ppo.py --old-logprob-recompute-mode` | `legacy` | `grouped` recomputes in the rollout's own shapes (M0a); `--old-logprob-recompute-tol`, `--recompute-sample-every` |
+| `POLYVISION_FAST_ENCODER_EXTRA` | 0 | 1: the fast encoder also encodes the coach-v1 interface (M5a) |
+| `POLYVISION_BATCHED_LAZY_TRANSLATE` | 1 | 0: snapshot seats translate even when every component is vec |
+| `POLYVISION_BATCHED_CHAMPION_STACKED` / `_GEMM` / `_SHARE_NAMES` | 1 | 0 turns off one `pairsafe` speedup (A/B only) |
+| `tools/run_core_ci_checks.py --skip-java-build` | off | run CI checks without recompiling `pol_env/Tribes/out` |
+
+## Parity guarantees and the gates that prove them
+
+| guarantee | gate | where |
+|---|---|---|
+| ppo.py with default flags trains bitwise as before the extraction | T0-extract (`tools/batched/train_equivalence.py` at `c200dd6c` vs the branch) | m0a.md |
+| `multigame` backend: env outputs and training bitwise equal to async | P1, T0 | m1.md |
+| Slot machine env outputs equal the legacy envs' (obs, rewards, flags, whole info dict, no global RNG leak) | L1 (replay of recorded legacy episodes), L3 (`vecenv_parity.py`, 1 and 2 shards) | m2.md, wiring.md |
+| Batched lockstep trainer bitwise equal to ppo.py (checkpoints, Adam state, RNG states, sidecar, every scalar) | T0 (sync), T1 (async, 2 shards, champion pairsafe), with legacy and with `all=vec` | `tools/tests/test_train_equivalence_batched.py` |
+| Each vec kernel bitwise equal to its legacy code | L2 golden traces + fuzz (1M decisions for legal features and threat; 500k for memory) | m5b-m5g docs |
+| Per-slot fallback is exact | forced-fallback L3 (`forced_fallback.py`: vec refuses half or all slots) | wiring.md |
+| Evaluator path equal with all kernels vec | P7 DEV episodes (`eval_slots.py`, 80/80 rows, allfeat 1M and s11 1.5M; diagnostic seeds) | wiring.md |
+| Ragged rows equal lockstep rows per slot | T3 (`ragged_invariance.py`; 1 and 2 shards; legacy and vec) | m3.md |
+| CSR update equals the padded update | P8 (`test_ragged_update.py`), GAE and store tests | m3.md |
+| `stacked` / `pairsafe` equal batch 1 / exact | E1 (14,504 champion states), snapshot replay (4,212 decisions), L3, M5h T1 | m5h-opponents.md |
+
+What is **not** claimed bitwise: training with the league on against ppo.py (the legacy league rng is unseeded, so
+only env outputs are compared), ragged vs lockstep training (different sampler by design; T3 compares rows with
+batch-1 forwards, and M3-AB is the statistical check), `--champion-batch batched` and `--snapshot-batch grouped`.
+
+## Running the gates
+
+```
+tools/batched/run_suite.sh            # both groups below
+tools/batched/run_suite.sh combat     # batched / combat suite
+tools/batched/run_suite.sh phase1     # Phase 1 tests without the combat variables
+RUN_EQUIV=0 tools/batched/run_suite.sh  # skip the trainer equivalence gates (much faster)
+```
+
+The script sets a JDK 11 (`JDK11_HOME`, else `.runtime/jdk-11*`), `POLYVISION_RUN_JAVA_TESTS=1`,
+`POLYVISION_RUN_BATCHED_EQUIV=1` and the champion weights if found, and deselects the two failures that also exist
+on the base branch (`test_polybots_env.py::...test_league_snapshot_plays_the_opponent_seat`,
+`::test_default_interface`). It never recompiles `pol_env/Tribes/out`.
+
+Do not export `POLYVISION_COMBAT_MODE=1` for the whole test run: Phase 1 tests such as
+`test_vectorized_legal_features.py` then build a combat wrapper on a Phase 1 map pool and fail ("Combat training
+requires a two-player map pool"), on this branch and on `claude/coach-v1` alike. The script runs them in a separate
+process with the combat variables cleared.
+
+Test modules must not change `os.environ` at import time: pytest imports every module of `tools/tests` at
+collection, even ones that `-k` deselects, so such a change holds for the whole session.
+`test_v3_turn_economy_and_fishing_mask.py` used to set `POLYVISION_INFO_MODE=debug` that way, which turned the fast
+encoder off and failed `test_fast_encoder.py::test_games_on_data_seeds` in full-suite runs only; it now sets its
+variables in `setUpModule` and restores them in `tearDownModule`.
+
+Opt-in test switches: `POLYVISION_RUN_JAVA_TESTS=1` (JVM / engine tests), `POLYVISION_RUN_BATCHED_EQUIV=1` (T0/T1,
+M5h T1, ragged trainer; minutes), `KEVINZ_CHAMPION_WEIGHTS` (champion tests), `POLYVISION_BATCHED_TRACES=dir,...`
+(extra trace sets for the golden replays). CI runs none of the JVM or equivalence gates.
+
+The standalone gate tools (`vecenv_parity.py`, `forced_fallback.py`, `slot_replay.py`, `eval_slots.py`,
+`ragged_invariance.py`, `opponents_parity.py`) and their command lines are in wiring.md ("Rerun") and the
+milestone docs.
+
+## Status
+
+| milestone | what | status |
+|---|---|---|
+| M0a | update extraction, grouped recompute, backend hook, T0 harness | done |
+| M0b | spec, engine batch, kernel contract, golden traces, replay tools | done |
+| M1 | multigame backend | done |
+| M2 | slot machine, lockstep batched env, shards, batched opponents | done (L1 on 624 games, not 2000) |
+| M3 | ragged scheduler, CSR store, ragged GAE | done, opt-in; not faster on the Mac; M3-AB (T4) not run |
+| M3 follow-ups (H3) | ragged + vec observations, sharded ragged, padded updates, resume | done |
+| M4 | update throughput knobs (flat head, bf16 A/Bs, compile) | not started |
+| M5a | fast encoder for the coach interface | done (`fast_encode.py` kernel wrapper and `check_fast_paths` gate not built) |
+| M5b-M5g | catalog, base obs, privileged, legal features, pbx groups, threat, memory bank | done |
+| Wiring (wave 3 + H1) | every component vec in the slot machine, bank per shard, lazy translate | done |
+| M5h | opponents: `stacked` snapshots, faster `pairsafe` champion | done |
+| M6 | opponent / transport ports (torch champion, reward SoA, sparse obs) | not started (optional) |
+| M7 | acceptance replay (L7) and default switch | not started; defaults stay legacy |
+
+## Known risks and open items
+
+- **BLAS-dependent selftests.** `pairsafe` and `stacked` are exact only if one GEMM over many states gives the same
+  bits as many small ones on the machine at hand. The selftests decide this at run time and fall back to per-state
+  code if not; the threat kernel's residue model is calibrated at run time too. All of this passed on the Mac
+  (Accelerate). **None of it has been run on Linux or the L4** (OpenBLAS / MKL, oneDNN convolutions). Before using
+  the batched path there, run the suite on that machine and check the startup logs for selftest fallbacks.
+- **Village rules ON** still fall back in the catalog on 23-32% of calls (early game, fewer than 2 cities with a
+  village in sight). Coach v1 runs with these rules off, so this costs nothing there, but a recipe with them on
+  would lose part of the catalog gain (results stay exact).
+- **Ragged is not faster on the Mac.** About 0.8x lockstep at 16 slots, 1.05-1.08x at 128 slots (one run each,
+  within noise). The Mac is learner-bound; ragged should pay off with many cores per learner (the L4), which is not
+  measured.
+- **Speed numbers are diagnostic.** All were measured on a shared MacBook with other jobs running (noise up to 2x).
+  Vec was ahead of legacy in every pair (about 2x at N=512), but the plan's 1.3x gates are not firmly established.
+- **Not run:** M3-AB (the 1M-step A/B that must pass before ragged can be a default), M4, M6, M7 (L7 acceptance
+  replay and the default switch). Not gated: `stacked` / `pairsafe` with `--shards > 1` or with ragged; `grouped`
+  + vec kernels.
+- The learner still translates per slot (the largest remaining piece of the observation step at N=512).
+
+## Milestone documents
+
+- [m0a.md](m0a.md), [m0a-benchmark.md](m0a-benchmark.md): trainer extraction, recompute, update benchmark
+- [m1.md](m1.md): multigame backend
+- [m2.md](m2.md): slot machine, lockstep batched env
+- [m3.md](m3.md): ragged scheduler, CSR store, ragged GAE, and the H3 follow-ups
+- [m5a-encoder.md](m5a-encoder.md): fast encoder for the coach interface
+- [m5b-catalog.md](m5b-catalog.md): legal list catalog
+- [m5c-base-obs.md](m5c-base-obs.md): base and privileged observation
+- [m5d-legal-features.md](m5d-legal-features.md): legal features 47 + 4
+- [m5e-units.md](m5e-units.md), [m5e-cities.md](m5e-cities.md), [m5e-pbx-actions.md](m5e-pbx-actions.md),
+  [m5e-f6.md](m5e-f6.md): pbx groups (terrain, territory, opponent in m5e-f6)
+- [m5f-threat.md](m5f-threat.md): threat flood fill and unit safety
+- [m5g-memory.md](m5g-memory.md): memory bank
+- [wiring.md](wiring.md): kernels in the slot machine, ObservePipeline, gates and speed
+- [m5h-opponents.md](m5h-opponents.md): stacked snapshots and the faster pairsafe champion
+
+The milestone documents describe the state at each merge; where a later milestone changed something, a short
+"Later status" note points to it. CHANGELOG entries 123-140 summarise each step.

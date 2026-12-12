@@ -175,6 +175,8 @@ cores; the two runs agree within 2%).
 
 ## Open items
 
+- (Later status: done in the wiring milestone, wiring.md; the slot machine now dispatches `legal_features=vec`
+  and T0-vec / P7 pass with every component vec. The rest of this item describes the state at M5d.)
 - **T0-vec and the P7-style DEV episodes check** are not run. M2's slot machine still runs the oracle's per-slot
   encoder and does not dispatch vec kernels (`ppo_batched.py` refuses any `--kernels` other than `all=legacy`).
   When the slot machine routes `legal_features` through `KernelSet`, rerun both with `legal_features=vec`.
