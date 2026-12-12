@@ -26,7 +26,7 @@ if str(REPO) not in sys.path:
 D, F, N_ACT, G = 64, 12, 600, 6
 
 
-def _rollout(seed=30020, B_target=90):
+def _rollout(seed=30020, B_target=90, d=D, priv=False, norm_obs=False):
     import gymnasium as gym
     import torch
 
@@ -45,12 +45,16 @@ def _rollout(seed=30020, B_target=90):
 
     rng = np.random.default_rng(seed)
     torch.manual_seed(seed)
-    spaces = SimpleNamespace(single_observation_space=gym.spaces.Box(-1, 1, (D,), np.float32),
+    spaces = SimpleNamespace(single_observation_space=gym.spaces.Box(-1, 1, (d,), np.float32),
                              single_action_space=gym.spaces.Discrete(N_ACT))
+    norm = None
+    if norm_obs:
+        from py_rl.cleanrl.cleanrl.obs_normalization import OBS_NORMALIZATION_VERSION
+        norm = OBS_NORMALIZATION_VERSION
     agent = make_agent(spaces, network_arch="mlp", actor_mode="legal_features", max_legal_actions=512,
-                       legal_action_feature_dim=F)
+                       legal_action_feature_dim=F, observation_normalization=norm)
     sampler = GumbelSampler(_Rng(seed + 1))
-    store = RolloutStore(D, F, priv=False)
+    store = RolloutStore(d, F, priv=priv)
     padded = {}  # row -> (ids512, valid512, feats512)
     open_row = {}
     done_flag = np.zeros(G, bool)
@@ -68,13 +72,14 @@ def _rollout(seed=30020, B_target=90):
                 valid[k, :c] = True
                 feats[k, :c] = rng.normal(size=(c, F))
             w = round_legal_width(int(cnt.max()), 32, 512)
-            obs = rng.normal(size=(len(ready), D)).astype(np.float32)
+            obs = rng.normal(size=(len(ready), d)).astype(np.float32)
+            pobs = (obs + rng.normal(size=obs.shape).astype(np.float32)) if priv else None
             out = policy_act(agent, torch.as_tensor(obs), torch.as_tensor(ids[:, :w]), torch.as_tensor(valid[:, :w]),
                              torch.as_tensor(feats[:, :w]), sampler, np.array(ready), np.zeros(len(ready)),
                              np.zeros(len(ready)))
             off, gid, f = LearnerRows.legal_csr(ids, valid, feats)
             L = len(ready)
-            idx = store.append(LearnerRows(obs=obs, legal_offsets=off, legal_gid=gid, legal_feats=f,
+            idx = store.append(LearnerRows(obs=obs, priv_obs=pobs, legal_offsets=off, legal_gid=gid, legal_feats=f,
                                            selected_slot=out.slot.numpy(), action=out.gid.numpy(),
                                            logprob=out.logprob.numpy(), value=out.value.numpy(),
                                            done=done_flag[ready].copy(), turn_count=np.zeros(L), slot=np.array(ready),
@@ -90,8 +95,9 @@ def _rollout(seed=30020, B_target=90):
                 end = bool(rng.random() < 0.1)
                 store.set_reward([open_row.pop(s)], [rng.normal()], [end])
                 done_flag[s] = end
-    batch = SimpleNamespace(store=store, boot_obs=rng.normal(size=(G, D)).astype(np.float32), boot_priv=None,
-                            boot_done=done_flag.copy())
+    boot_obs = rng.normal(size=(G, d)).astype(np.float32)
+    boot_priv = (boot_obs + rng.normal(size=boot_obs.shape).astype(np.float32)) if priv else None
+    batch = SimpleNamespace(store=store, boot_obs=boot_obs, boot_priv=boot_priv, boot_done=done_flag.copy())
     return agent, batch, padded
 
 
@@ -106,13 +112,19 @@ def _args():
 
 
 def _update(agent, R, boot, gae_fn, groups, B, width, args, seed=7, legal_csr=None, mb_fn=None, mb=None,
-            real_rows=None):
+            real_rows=None, critic=None):
     import torch
 
     from py_rl.cleanrl.cleanrl.ppo_update import UpdateBatch, UpdateState, run_ppo_update
 
     agent = copy.deepcopy(agent)
-    opt = torch.optim.Adam(agent.parameters(), lr=1e-3, eps=1e-5)
+    critic = copy.deepcopy(critic)
+    params = list(agent.parameters()) + (list(critic.parameters()) if critic is not None else [])
+    opt = torch.optim.Adam(params, lr=1e-3, eps=1e-5)
+    guard = None
+    if critic is not None:
+        from py_rl.cleanrl.cleanrl.privileged_critic import FlatCriticGuard
+        guard = FlatCriticGuard(1000)
 
     class _S:
         def scale(self, l):
@@ -131,10 +143,13 @@ def _update(agent, R, boot, gae_fn, groups, B, width, args, seed=7, legal_csr=No
         def add(self, *a):
             pass
 
-    st = UpdateState(agent=agent, optimizer=opt, device=torch.device("cpu"), obs_shape=(D,), action_shape=(),
+    obs_dim = int(R["obs"].shape[-1])
+    non_critic = ([p for n, p in agent.named_parameters() if ".critic." not in "." + n] if critic is None
+                  else list(agent.parameters()))
+    st = UpdateState(agent=agent, optimizer=opt, device=torch.device("cpu"), obs_shape=(obs_dim,), action_shape=(),
                      action_n=N_ACT, legal_trim=32, grad_scaler=_S(), update_autocast_dtype=None,
-                     non_critic_params=[p for n, p in agent.named_parameters() if ".critic." not in "." + n],
-                     profiler=_P())
+                     non_critic_params=non_critic, profiler=_P(), privileged_critic=critic,
+                     privileged_critic_guard=guard)
     a = copy.copy(args)
     from py_rl.cleanrl.cleanrl.ppo_ragged import minibatch_size_for
     a.num_steps, a.num_envs, a.batch_size, a.max_legal_actions = B, 1, B, width
@@ -144,6 +159,8 @@ def _update(agent, R, boot, gae_fn, groups, B, width, args, seed=7, legal_csr=No
     stats = run_ppo_update(st, UpdateBatch(R=R, boot=boot, it=1, rollout_step=B, teacher_coef_now=0.0,
                                            behaviour_net=agent, gae_fn=gae_fn, forward_groups=groups,
                                            legal_csr=legal_csr, minibatch_indices=mb_fn, real_rows=real_rows), a)
+    if critic is not None:
+        agent.privileged_critic_after = critic  # for the comparison
     return agent, dict(stats.logs)
 
 
@@ -273,9 +290,48 @@ class RaggedUpdateP8Test(unittest.TestCase):
                              boot["next_done"].view(1, -1))
             self.assertTrue(torch.equal(adv[:n], adv0))
             self.assertTrue(bool((adv[n:] == 0).all()) and bool((ret[n:] == 0).all()))
+        self._padded_privileged_critic_norm_obs()
         # real_rows without minibatch_indices is refused (padding rows would enter minibatches)
         with self.assertRaises(ValueError):
             _update(agent, RP, bootp, gae_p, groups_p, BP, width, args, legal_csr=csr_p, real_rows=n)
+
+    def _padded_privileged_critic_norm_obs(self):
+        # the trainer's configuration: privileged critic (full-batch value forward over the padded rows, return
+        # statistics, normalizer update and diagnostics on the real rows only) and --norm-obs (the agent's and the
+        # critic's observation normalizers updated from the real rows only): padded == unpadded, bitwise
+        import torch
+
+        from py_rl.cleanrl.cleanrl.ppo_ragged import fixed_minibatches, ragged_update_inputs
+        from py_rl.cleanrl.cleanrl.privileged_critic import PrivilegedCritic
+        from py_rl.cleanrl.cleanrl.spatial_agent import observation_sizes
+
+        ch, sc = observation_sizes()
+        d = ch * 11 * 11 + sc
+        agent, batch, _padded = _rollout(seed=30024, B_target=60, d=d, priv=True, norm_obs=True)
+        torch.manual_seed(30025)
+        critic = PrivilegedCritic(d, norm_obs=True, hidden_channels=8)
+        args = _args()
+        args.norm_obs, args.privileged_critic = True, True
+        args.update_epochs = 2
+        R, boot, gae_fn, groups, B, width, csr, n = ragged_update_inputs(batch, torch.device("cpu"), args, 32)
+        self.assertIsNotNone(R["priv_obs"])
+        RP, bootp, gae_p, groups_p, BP, _w, csr_p, _n = ragged_update_inputs(batch, torch.device("cpu"), args, 32,
+                                                                            pad_rows=n + 11)
+        mb = n // 4
+        a_agent, a_logs = _update(agent, R, boot, gae_fn, groups, B, width, args, legal_csr=csr,
+                                  mb_fn=fixed_minibatches(n, mb, 4), mb=mb, critic=critic)
+        b_agent, b_logs = _update(agent, RP, bootp, gae_p, groups_p, BP, width, args, legal_csr=csr_p,
+                                  mb_fn=fixed_minibatches(n, mb, 4), mb=mb, real_rows=n, critic=critic)
+        keys = sorted(k for k in a_logs if k.startswith("privileged_critic/") or k in (
+            "losses/policy_loss", "losses/value_loss", "losses/approx_kl", "losses/entropy", "losses/clipfrac",
+            "losses/explained_variance"))
+        self.assertTrue(any(k.startswith("privileged_critic/") for k in keys), sorted(a_logs))
+        _assert_same(self, a_agent, b_agent, a_logs, b_logs, keys=keys)
+        ca, cb = a_agent.privileged_critic_after, b_agent.privileged_critic_after
+        for (k, va), (_, vb) in zip(ca.state_dict().items(), cb.state_dict().items()):
+            self.assertTrue(torch.equal(va, vb), k)  # weights, PopArt return stats and the obs normalizer
+        self.assertIsNotNone(a_agent.obs_normalizer)
+        self.assertAlmostEqual(float(ca.obs_normalizer.count), 1e-4 + n, places=2)  # updated from the n real rows
 
     def test_csr_legacy_recompute(self):
         import torch

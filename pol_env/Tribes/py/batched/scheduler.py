@@ -367,6 +367,7 @@ class RaggedScheduler(_RaggedRows):
         self.observation_space, self.action_space = first.observation_space, first.action_space
         self._final: List[tuple] = []
         self._episode_base = None
+        self._state_cache = None
 
     # read-only views kept from the M3 API
     @property
@@ -392,6 +393,7 @@ class RaggedScheduler(_RaggedRows):
         self.core.reset(seeds, options, episode_base=self._episode_base)
         self._episode_base = None
         self.open_row[:] = -1
+        self._state_cache = self.core.state()
 
     def load_state(self, state: dict) -> None:
         """Resume (call before reset()): games in progress when the run stopped are not continued, so each slot's
@@ -445,6 +447,7 @@ class RaggedScheduler(_RaggedRows):
             boot_priv = np.stack([np.asarray(cur[i][1][PRIVILEGED_OBS_INFO_KEY], dtype=np.float32)
                                   for i in range(self.G)])
         boot_done = np.array([cur[i][2] for i in range(self.G)], dtype=bool)
+        self._state_cache = self.core.state()
         self.rstats["seconds_total"] += time.perf_counter() - t_start
         return RaggedBatch(self.store, boot_obs, boot_priv, boot_done, dict(self.stats), list(self._final))
 
@@ -467,8 +470,13 @@ class RaggedScheduler(_RaggedRows):
             core.step(draining=draining)
 
     def state(self) -> dict:
-        """The per-slot counters a resume needs with CounterRng (the games themselves are not resumable)."""
-        return self.core.state()
+        """The per-slot counters a resume needs with CounterRng (the games themselves are not resumable), as of the
+        end of the last reset() or collect(): safe to call from a signal handler mid-collect (see
+        ShardedRaggedScheduler.state)."""
+        cache = getattr(self, "_state_cache", None)
+        if cache is None:
+            return self.core.state()
+        return {k: v.copy() for k, v in cache.items()}
 
     def close(self) -> None:
         pass
@@ -521,9 +529,18 @@ def _ragged_shard_main(pipe, shard: int, G: int, offset: int, obs_name: str, pri
     """Shard process of ShardedRaggedScheduler: G slots (global offset + k), one engine Batch, its own drivers.
     Observations (and privileged observations) of slots that become ready are written to shared memory; their legal
     rows, keys and flags, the closed steps and the finished games go through the pipe."""
+    import signal
     import traceback
     from multiprocessing import shared_memory
 
+    # The trainer process owns stop/terminate signals (SLURM signals the whole process group): a shard keeps serving
+    # until the trainer has saved and sends "close", and exits on EOF if the trainer is gone.
+    for _sig in (signal.SIGTERM, getattr(signal, "SIGUSR1", None)):
+        if _sig is not None:
+            try:
+                signal.signal(_sig, signal.SIG_IGN)
+            except (ValueError, OSError):  # pragma: no cover
+                pass
     try:
         machine, _encoder = build_ragged_machine(G, offset, spec)
         core = _RaggedSlots(machine, observe_min=float(spec.get("observe_min", 0.0)))
@@ -652,11 +669,19 @@ class ShardedRaggedScheduler(_RaggedRows):
             b.close()
             self._pipes.append(a)
             self._procs.append(p)
+        # Shards ignore SIGTERM (the trainer owns it), so multiprocessing's exit handler (terminate + join of daemon
+        # children) would wait on them forever if the trainer exits without close(): kill them at exit instead
+        # (registered after multiprocessing's handler, so it runs first).
+        import atexit
+        import weakref
+        _ref = weakref.ref(self)
+        atexit.register(lambda: _ref() is not None and _ref().close(terminate=True))
         spaces = [self._recv(s) for s in range(self.S)]
         self.observation_space, self.action_space = spaces[0]
         self.waiting: List[list] = [[] for _ in range(self.S)]  # per shard: ready-slot payloads not yet served
         self.cur_done = np.zeros(self.G, dtype=bool)
         self._episode_base = None
+        self._state_cache = None
         self._final: List[tuple] = []
         self._reset_infos: List[dict] = []
         self.mstats = {"shard_replies": 0, "seconds_wait": 0.0, "max_ready_shards": 0}
@@ -705,6 +730,7 @@ class ShardedRaggedScheduler(_RaggedRows):
             reply = self._recv(s)
             self._ingest(s, reply)
             self._reset_infos.append(reply[3])
+        self._state_cache = self._fetch_state()
 
     def settle(self) -> List[dict]:
         """The shards settle inside reset(); returns slot 0's reset info of every shard (interface checks)."""
@@ -774,6 +800,7 @@ class ShardedRaggedScheduler(_RaggedRows):
         boot_obs = self._obs.copy()
         boot_priv = self._priv.copy() if self.priv else None
         self.rstats["seconds_total"] += time.perf_counter() - t_start
+        self._state_cache = self._fetch_state()
         stats = dict(self.stats)
         for st in self.shard_stats():  # the shards' tick counters, summed (one round trip per rollout)
             for k, v in st.items():
@@ -781,15 +808,26 @@ class ShardedRaggedScheduler(_RaggedRows):
                     stats[k] = stats.get(k, 0) + v
         return RaggedBatch(self.store, boot_obs, boot_priv, self.cur_done.copy(), stats, list(self._final))
 
-    def state(self) -> dict:
+    def _fetch_state(self) -> dict:
+        """Ask every shard for its counters. Only valid when no shard has a reply in flight (end of reset/collect)."""
         for p in self._pipes:
             p.send(("state", None))
         st = [self._recv(s) for s in range(self.S)]
         return {"episode": np.concatenate([x["episode"] for x in st]),
                 "decision": np.concatenate([x["decision"] for x in st])}
 
+    def state(self) -> dict:
+        """The counters cached at the end of the last reset() or collect(). Never talks to the shards: a SIGTERM
+        save calls this from a signal handler, possibly while shards still owe a tick reply (asking them then would
+        read that reply as the state) or after SLURM has signalled them too. Rows of a collect cut short by the
+        signal are never trained on, so restarting from these (older) counters + 1 reuses no key of a trained row."""
+        cache = getattr(self, "_state_cache", None)
+        if cache is None:
+            raise RuntimeError("ShardedRaggedScheduler.state before reset()")
+        return {k: v.copy() for k, v in cache.items()}
+
     def close(self, terminate: bool = False) -> None:
-        if getattr(self, "closed", True) and not terminate:
+        if getattr(self, "closed", True) and (not terminate or not any(p.is_alive() for p in self._procs)):
             return
         self.closed = True
         for p in self._pipes:
@@ -800,9 +838,10 @@ class ShardedRaggedScheduler(_RaggedRows):
             except Exception:
                 pass
         for p in self._procs:
-            p.join(timeout=10)
+            p.join(timeout=0.5 if terminate else 10)
             if p.is_alive():
-                p.terminate()
+                p.kill()  # shards ignore SIGTERM (the trainer owns it), so terminate() would not stop them
+                p.join(timeout=5)
         for shm in (self._shm_o, self._shm_p):
             if shm is None:
                 continue

@@ -141,7 +141,45 @@ def lockstep_inputs(batch, device, G: int, B: int):
     return R, boot, T
 
 
-def run_mode(mode: str, batches, state0, args0, device, G: int, B: int, minibatches: int):
+class PhaseTimer:
+    """--phases: synchronised timers around the update's parts (patched in for one mode, then removed). The syncs
+    stop MPS from overlapping the parts, so the phase sum is above the plain update time; use it for shares."""
+
+    def __init__(self, device):
+        self.device, self.t, self.n, self._undo = device, {}, {}, []
+
+    def wrap(self, obj, name: str, label: str):
+        orig = getattr(obj, name)
+        had_own = name in getattr(obj, "__dict__", {})
+        timer = self
+
+        def timed(*a, **k):
+            _sync(timer.device)
+            t0 = time.perf_counter()
+            out = orig(*a, **k)
+            _sync(timer.device)
+            timer.t[label] = timer.t.get(label, 0.0) + time.perf_counter() - t0
+            timer.n[label] = timer.n.get(label, 0) + 1
+            return out
+
+        setattr(obj, name, timed)
+        self._undo.append((obj, name, orig, had_own))
+
+    def undo(self):
+        for obj, name, orig, had_own in reversed(self._undo):
+            if had_own or isinstance(obj, type):
+                setattr(obj, name, orig)
+            else:
+                delattr(obj, name)
+        self._undo = []
+
+    def take(self):
+        out = {k: (round(v, 3), self.n[k]) for k, v in sorted(self.t.items())}
+        self.t, self.n = {}, {}
+        return out
+
+
+def run_mode(mode: str, batches, state0, args0, device, G: int, B: int, minibatches: int, phases: bool = False):
     import torch
 
     from py_rl.cleanrl.cleanrl import ppo_ragged as PR
@@ -154,6 +192,19 @@ def run_mode(mode: str, batches, state0, args0, device, G: int, B: int, minibatc
                                        lr=2.5e-4, eps=1e-5)
     state.non_critic_params = list(state.agent.parameters())
     behaviour = state0.agent  # the weights that collected every rollout (the recompute check uses them)
+    timer = None
+    if phases:
+        import torch
+        from py_rl.cleanrl.cleanrl import ppo_update as PU
+        timer = PhaseTimer(device)
+        timer.wrap(state.agent, "get_action_and_value", "train_forward")
+        timer.wrap(behaviour, "get_action_and_value", "recompute_forward")
+        timer.wrap(state.privileged_critic, "values", "critic_full_batch_values")
+        timer.wrap(state.privileged_critic, "forward", "critic_minibatch_forward")
+        timer.wrap(state.optimizer, "step", "optimizer_step")
+        timer.wrap(torch.Tensor, "backward", "backward")
+        timer.wrap(PU, "compute_gae", "gae")
+        timer.wrap(PR.CSRLegalOnDevice, "padded", "csr_densify")
     res = []
     for k, batch in enumerate(batches):
         np.random.seed(30000 + k)
@@ -180,6 +231,17 @@ def run_mode(mode: str, batches, state0, args0, device, G: int, B: int, minibatc
                 mb_fn = PR.fixed_minibatches(n_real, a.minibatch_size, minibatches)
             else:
                 a.minibatch_size = PR.minibatch_size_for(rows, minibatches)
+            if timer is not None:
+                gae_inner = gae_fn
+
+                def gae_fn(*a_, **k_):
+                    _sync(device)
+                    t_ = time.perf_counter()
+                    o_ = gae_inner(*a_, **k_)
+                    _sync(device)
+                    timer.t["gae"] = timer.t.get("gae", 0.0) + time.perf_counter() - t_
+                    timer.n["gae"] = timer.n.get("gae", 0) + 1
+                    return o_
             ub = UpdateBatch(R=R, boot=boot, it=k + 1, rollout_step=B * (k + 1), teacher_coef_now=0.0,
                              behaviour_net=behaviour, gae_fn=gae_fn, forward_groups=groups, legal_csr=csr,
                              minibatch_indices=mb_fn, **({"real_rows": n_real} if mode == "padded" else {}))
@@ -190,8 +252,16 @@ def run_mode(mode: str, batches, state0, args0, device, G: int, B: int, minibatc
         _sync(device)
         t2 = time.perf_counter()
         res.append({"rows": int(rows), "inputs_s": round(t1 - t0, 3), "update_s": round(t2 - t1, 3)})
+        if timer is not None:
+            res[-1]["phases"] = timer.take()
+    if timer is not None:
+        timer.undo()
     use = res[1:] if len(res) > 1 else res
-    return {"mode": mode, "update_s_median": round(statistics.median(x["update_s"] for x in use), 3),
+    if timer is not None:
+        keys = sorted({k for x in use for k in x["phases"]})
+        phase_med = {k: round(statistics.median(x["phases"].get(k, (0.0, 0))[0] for x in use), 3) for k in keys}
+        calls = {k: use[-1]["phases"].get(k, (0, 0))[1] for k in keys}
+    return {"mode": mode, **({"phases_median_s": phase_med, "phase_calls": calls} if timer is not None else {}), "update_s_median": round(statistics.median(x["update_s"] for x in use), 3),
             "inputs_s_median": round(statistics.median(x["inputs_s"] for x in use), 3), "per_rollout": res}
 
 
@@ -205,10 +275,14 @@ def main(argv=None):
     p.add_argument("--device", default="mps")
     p.add_argument("--modes", nargs="+", default=["lockstep", "ceil", "fixed", "padded"])
     p.add_argument("--repeat", type=int, default=1, help="run the mode list this many times (interleaved)")
+    p.add_argument("--phases", action="store_true", help="after the plain timings, one more pass per mode with "
+                   "synchronised timers around the update's parts (forwards, backward, optimizer, GAE, CSR densify)")
+    p.add_argument("--max-turns", default="20")
+    p.add_argument("--out", default=None, help="write the JSON result here")
     a = p.parse_args(argv)
     import torch
 
-    batches, meta, obs_space, act_space = collect(a.slots, a.rows, a.rollouts)
+    batches, meta, obs_space, act_space = collect(a.slots, a.rows, a.rollouts, max_turns=a.max_turns)
     device = torch.device(a.device)
     state0 = make_state(meta, obs_space, act_space, device)
     args0 = base_args(a.epochs, a.minibatches)
@@ -220,6 +294,15 @@ def main(argv=None):
             print(f"[PROFILE] {mode}: update_s={r['update_s_median']} inputs_s={r['inputs_s_median']} "
                   f"{[x['update_s'] for x in r['per_rollout']]}", flush=True)
             out["results"].append(r)
+    if a.phases:
+        for mode in a.modes:
+            r = run_mode(mode, batches, state0, args0, device, a.slots, a.rows, a.minibatches, phases=True)
+            print(f"[PHASES] {mode}: update_s={r['update_s_median']} {r['phases_median_s']} calls={r['phase_calls']}",
+                  flush=True)
+            out.setdefault("phases", []).append(r)
+    if a.out:
+        with open(a.out, "w") as f:
+            json.dump(out, f, indent=1)
     print(json.dumps(out, indent=1))
 
 

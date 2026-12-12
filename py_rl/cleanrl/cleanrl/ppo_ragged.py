@@ -331,6 +331,7 @@ def main(ppo_argv, opts):
     check_args(args)
     G = int(opts["slots"])
     B_target = int(opts.get("rows_per_rollout") or (args.num_envs * args.num_steps))
+    opts = dict(opts, rows_per_rollout=B_target)  # the bundle records the derived size, not None for the default
     args.num_iterations = max(1, int(args.total_timesteps) // B_target)  # an estimate; the loop runs by step
     mb_mode = str(opts.get("minibatch", "ceil"))
     if mb_mode not in ("ceil", "fixed"):
@@ -359,6 +360,10 @@ def main(ppo_argv, opts):
         for w in resume_lib.check_resume_args(resume_state["args"], args):
             print(f"[RESUME] warning: schedule setting changed: {w}")
         saved_batched = (resume_state.get("extras") or {}).get("batched")
+        if saved_batched is not None and saved_batched.get("rows_per_rollout") is None:
+            sa = resume_state.get("args") or {}  # an older bundle recorded None for the derived default
+            if sa.get("num_envs") is not None and sa.get("num_steps") is not None:
+                saved_batched = dict(saved_batched, rows_per_rollout=int(sa["num_envs"]) * int(sa["num_steps"]))
         for w in resume_lib.check_batched_resume_args(saved_batched, opts):
             print(f"[RESUME] note: {w}")
         if int(resume_state["global_step"]) >= int(args.total_timesteps):
@@ -511,13 +516,14 @@ def main(ppo_argv, opts):
         return out
 
     def save(path, completed_it, step, reason="periodic"):
+        extras = resume_extras()  # first: a failure here must not leave new weights beside an older bundle
         torch.save(agent.state_dict(), path)
         if privileged_critic is not None:
             torch.save(privileged_critic.state_dict(), privileged_critic_path(path))
         with open(path + ".action_interface.json", "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=2, sort_keys=True, default=str)
         resume_lib.save_resume_bundle(path, global_step=step, iteration=completed_it, optimizer=optimizer, args=args,
-                                      extras=resume_extras(), reason=reason)
+                                      extras=extras, reason=reason)
         print(f"checkpoint_saved={path}", flush=True)
 
     resume_point = {"completed": start_it, "global_step": start_step}
@@ -526,6 +532,11 @@ def main(ppo_argv, opts):
         if args.save_model:
             p = os.path.join(run_dir, f"model_checkpoint_{resume_point['global_step']}.cleanrl_model")
             save(p, resume_point["completed"], resume_point["global_step"], "SIGTERM")
+        try:  # shard processes ignore SIGTERM and may owe a tick reply: stop them without talking to them
+            if hasattr(sched, "_procs"):
+                sched.close(terminate=True)
+        except Exception:
+            pass
 
     stop_requests = resume_lib.StopRequests(run_dir, on_terminate=_save_on_terminate)
     stopped_early = None

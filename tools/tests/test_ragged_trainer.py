@@ -167,12 +167,79 @@ class RaggedTrainerTest(unittest.TestCase):
             ck2 = sorted(glob.glob(os.path.join(run_dir, "model_checkpoint_*.cleanrl_model")),
                          key=lambda s: int(re.search(r"_(\d+)\.cleanrl_model$", s).group(1)))[-1]
             b2 = torch.load(ck2 + ".resume.pt", map_location="cpu", weights_only=False)
+            # load_state was applied (this holds by construction: it is not a proof that no key is reused)
             self.assertTrue((np.asarray(b2["extras"]["scheduler"]["episode"]) > ep1).all())
             # a structural difference (rows per rollout keys the rollout) is refused
             bad = [("256" if x == "128" else x) for x in cmd]
             p = subprocess.run(bad, cwd=tmp, env=_env(), capture_output=True, text=True)
             self.assertNotEqual(p.returncode, 0)
             self.assertIn("rows_per_rollout", p.stdout + p.stderr)
+
+    def test_ragged_sigterm_save_with_shards_and_resume(self):
+        # SIGTERM while two shards are mid-collect (tick replies in flight): the save must use the scheduler
+        # counters cached at the end of the last collect (never ask the shards), write weights + bundle with the
+        # same step, exit 143 without orphan shards; the bundle then resumes under --shards 2
+        # (ShardedRaggedScheduler.load_state, per-shard episode bases)
+        import signal
+        import time
+
+        import torch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = ["--scheduler", "ragged", "--slots", "8", "--rows-per-rollout", "128", "--shards", "2"]
+            args = list(ARGS)
+            args[args.index("--total-timesteps") + 1] = "100000"
+            cmd = [sys.executable, "-W", "ignore", "-u", str(REPO / "py_rl/cleanrl/cleanrl/ppo_batched.py"), *argv,
+                   *args, "--seed", "30614", "--exp-name", "m3_ragged_sigterm"]
+            p = subprocess.Popen(cmd, cwd=tmp, env=_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 text=True)
+            lines = []
+            try:
+                for line in p.stdout:
+                    lines.append(line)
+                    if line.startswith("[RAGGED] it=3 "):
+                        break
+                time.sleep(1.0)  # past the save bookkeeping, into the next collect
+                p.send_signal(signal.SIGTERM)
+                rest, _ = p.communicate(timeout=300)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+            out = "".join(lines) + rest
+            self.assertEqual(p.returncode, 143, out[-3000:])
+            self.assertIn("SIGTERM received", out)
+            self.assertNotIn("Traceback", out, out[-3000:])
+            ckpts = sorted(glob.glob(os.path.join(tmp, "runs", "*__m3_ragged_sigterm__*",
+                                                  "model_checkpoint_*.cleanrl_model")),
+                           key=lambda s: int(re.search(r"_(\d+)\.cleanrl_model$", s).group(1)))
+            ck = ckpts[-1]
+            step = int(re.search(r"_(\d+)\.cleanrl_model$", ck).group(1))
+            self.assertIn(f"checkpoint_saved={os.path.relpath(ck, tmp)}", out)
+            b = torch.load(ck + ".resume.pt", map_location="cpu", weights_only=False)
+            self.assertEqual(b.get("reason"), "SIGTERM", {k: b[k] for k in b if k != "optimizer"}.keys())
+            self.assertEqual(int(b["global_step"]), step)
+            self.assertGreaterEqual(int(b["iteration"]), 3)
+            ep = np.asarray(b["extras"]["scheduler"]["episode"])
+            self.assertEqual(ep.shape, (8,))
+            self.assertEqual(b["extras"]["batched"]["rows_per_rollout"], 128)
+            # resume under two shards for two more iterations
+            res = list(args)
+            res[res.index("--total-timesteps") + 1] = str(step + 256)
+            i = res.index("--init-from")
+            del res[i:i + 2]
+            run_dir = os.path.dirname(ck)
+            cmd = [sys.executable, "-W", "ignore", str(REPO / "py_rl/cleanrl/cleanrl/ppo_batched.py"), *argv, *res,
+                   "--seed", "30614", "--exp-name", "m3_ragged_sigterm", "--resume", run_dir]
+            q = subprocess.run(cmd, cwd=tmp, env=_env(), capture_output=True, text=True)
+            self.assertEqual(q.returncode, 0, q.stdout[-3000:] + q.stderr[-3000:])
+            its = re.findall(r"\[RAGGED\] it=(\d+) global_step=(\d+)", q.stdout)
+            self.assertEqual(int(its[0][0]), int(b["iteration"]) + 1, its)
+            self.assertIn("2 shard(s)", q.stdout)
+            ck2 = sorted(glob.glob(os.path.join(run_dir, "model_checkpoint_*.cleanrl_model")),
+                         key=lambda s: int(re.search(r"_(\d+)\.cleanrl_model$", s).group(1)))[-1]
+            b2 = torch.load(ck2 + ".resume.pt", map_location="cpu", weights_only=False)
+            # load_state was applied per shard: every slot's counter is past the saved one
+            self.assertTrue((np.asarray(b2["extras"]["scheduler"]["episode"]) > ep).all())
 
 
 if __name__ == "__main__":

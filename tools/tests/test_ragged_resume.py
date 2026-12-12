@@ -73,6 +73,41 @@ class RaggedSchedulerStateTest(unittest.TestCase):
         self.assertEqual(sched.state()["episode"].tolist(), [5, 1, 8])
         self.assertIsInstance(sched.core, _RaggedSlots)
 
+    def test_state_is_cached_at_the_end_of_collect(self):
+        # a SIGTERM save calls state() from the signal handler, possibly mid-collect: it must return the counters
+        # cached at the end of the last reset/collect (not the mid-collect ones, not by talking to the shards)
+        try:
+            from pol_env.Tribes.py.batched.scheduler import ShardedRaggedScheduler
+        except ImportError as e:
+            self.skipTest(str(e))
+
+        class _NoTalk:
+            def send(self, _m):
+                raise AssertionError("state() must not talk to a shard (a tick reply may be in flight)")
+
+            def recv(self):
+                raise AssertionError("state() must not talk to a shard")
+
+        sched = ShardedRaggedScheduler.__new__(ShardedRaggedScheduler)
+        sched._pipes, sched.S, sched._state_cache = [_NoTalk(), _NoTalk()], 2, None
+        with self.assertRaises(RuntimeError):
+            sched.state()
+        sched._state_cache = {"episode": np.array([2, 3, 4, 5]), "decision": np.array([0, 1, 2, 3])}
+        st = sched.state()
+        self.assertEqual(st["episode"].tolist(), [2, 3, 4, 5])
+        st["episode"][0] = 99  # a copy
+        self.assertEqual(sched.state()["episode"].tolist(), [2, 3, 4, 5])
+
+
+class BatchedResumeRowsDefaultTest(unittest.TestCase):
+    def test_derived_rows_per_rollout_is_recorded(self):
+        # ppo_ragged records the derived rows_per_rollout (num_envs * num_steps), so resuming with the explicit
+        # flag equal to the default is accepted
+        from py_rl.cleanrl.cleanrl import resume as R
+
+        saved = R.batched_resume_opts(dict(OPTS, rows_per_rollout=128))
+        self.assertEqual(R.check_batched_resume_args(saved, dict(OPTS, rows_per_rollout=128)), [])
+
 
 if __name__ == "__main__":
     unittest.main()
