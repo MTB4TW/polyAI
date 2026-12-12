@@ -308,7 +308,8 @@ def main(ppo_argv, opts):
                         profiler=_Prof(), privileged_critic=privileged_critic, privileged_critic_guard=guard)
     policy = TorchRowPolicy(agent, device, GumbelSampler(CounterRng(args.seed)),
                             features=args.actor_mode == "legal_features", per_row=bool(opts.get("per_row")),
-                            no_tf32=args.old_logprob_recompute_mode == "grouped")
+                            no_tf32=args.old_logprob_recompute_mode == "grouped",
+                            bucket_rows=device.type != "cpu" and args.old_logprob_recompute_mode != "grouped")
 
     def save(path):
         torch.save(agent.state_dict(), path)

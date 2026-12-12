@@ -85,14 +85,28 @@ class TorchRowPolicy:
     when `features` (actor_mode legal_features)."""
 
     def __init__(self, agent, device, sampler: GumbelSampler, features: bool = True, per_row: bool = False,
-                 no_tf32: bool = False):
+                 no_tf32: bool = False, bucket_rows: bool = False):
         self.agent, self.device, self.sampler = agent, torch.device(device), sampler
         self.features, self.per_row, self.no_tf32 = bool(features), bool(per_row), bool(no_tf32)
+        # bucket_rows: pad each forward to the next power of two rows (copies of the last row, dropped after), so a
+        # GPU/MPS backend sees a handful of batch shapes instead of one per group size (MPS compiles per shape).
+        # Rows are independent in the network, so the real rows' outputs only change by batch-size effects.
+        self.bucket_rows = bool(bucket_rows) and not self.per_row
 
     def __call__(self, obs, legal, keys):
         from py_rl.cleanrl.cleanrl.precision import no_tf32 as _no_tf32
 
         ids, valid, feats = legal
+        L = int(np.asarray(obs).shape[0])
+        if self.bucket_rows and L > 1:
+            P = 1 << (L - 1).bit_length()
+            if P > L:
+                rep = np.concatenate([np.arange(L), np.full(P - L, L - 1)])
+                obs, ids, valid = np.asarray(obs)[rep], np.asarray(ids)[rep], np.asarray(valid)[rep]
+                feats = None if feats is None else np.asarray(feats)[rep]
+                keys = tuple(np.asarray(k)[rep] for k in keys)
+                out = self.__class__.__call__(self._unbucketed(), obs, (ids, valid, feats), keys)
+                return tuple(np.asarray(x)[:L] for x in out)
         dev = self.device
         o = torch.as_tensor(np.asarray(obs, dtype=np.float32)).to(dev)
         i = torch.as_tensor(ids, dtype=torch.long).to(dev)
@@ -102,3 +116,13 @@ class TorchRowPolicy:
             out = policy_act(self.agent, o, i, v, f, self.sampler, *keys, per_row=self.per_row)
         return (out.slot.cpu().numpy(), out.gid.cpu().numpy(), out.logprob.float().cpu().numpy(),
                 out.value.float().cpu().numpy())
+
+
+def _unbucketed_policy(p: TorchRowPolicy) -> TorchRowPolicy:
+    q = TorchRowPolicy.__new__(TorchRowPolicy)
+    q.__dict__.update(p.__dict__)
+    q.bucket_rows = False
+    return q
+
+
+TorchRowPolicy._unbucketed = lambda self: _unbucketed_policy(self)
