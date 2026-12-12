@@ -105,7 +105,8 @@ def _args():
     return a
 
 
-def _update(agent, R, boot, gae_fn, groups, B, width, args, seed=7, legal_csr=None, mb_fn=None, mb=None):
+def _update(agent, R, boot, gae_fn, groups, B, width, args, seed=7, legal_csr=None, mb_fn=None, mb=None,
+            real_rows=None):
     import torch
 
     from py_rl.cleanrl.cleanrl.ppo_update import UpdateBatch, UpdateState, run_ppo_update
@@ -142,7 +143,7 @@ def _update(agent, R, boot, gae_fn, groups, B, width, args, seed=7, legal_csr=No
     torch.manual_seed(seed)
     stats = run_ppo_update(st, UpdateBatch(R=R, boot=boot, it=1, rollout_step=B, teacher_coef_now=0.0,
                                            behaviour_net=agent, gae_fn=gae_fn, forward_groups=groups,
-                                           legal_csr=legal_csr, minibatch_indices=mb_fn), a)
+                                           legal_csr=legal_csr, minibatch_indices=mb_fn, real_rows=real_rows), a)
     return agent, dict(stats.logs)
 
 
@@ -174,7 +175,7 @@ class RaggedUpdateP8Test(unittest.TestCase):
 
         agent, batch, padded = _rollout()
         args = _args()
-        R, boot, gae_fn, groups, B, width, csr = ragged_update_inputs(batch, torch.device("cpu"), args, 32)
+        R, boot, gae_fn, groups, B, width, csr, _n = ragged_update_inputs(batch, torch.device("cpu"), args, 32)
         self.assertGreaterEqual(B, 90)
         self.assertLess(width, 512 + 1)
         self.assertIsNotNone(csr)
@@ -195,7 +196,7 @@ class RaggedUpdateP8Test(unittest.TestCase):
         _assert_same(self, a_agent, b_agent, a_logs, b_logs)
         self.assertEqual(a_logs["losses/old_logprob_recompute_max"], 0.0)
         # the pre-fix path (whole rollout densified at the rollout width) gives the same update too
-        RD, _, _, _, _, _, none = ragged_update_inputs(batch, torch.device("cpu"), args, 32, dense_legal=True)
+        RD, _, _, _, _, _, none, _ = ragged_update_inputs(batch, torch.device("cpu"), args, 32, dense_legal=True)
         self.assertIsNone(none)
         d_agent, d_logs = _update(agent, RD, boot, gae_fn, groups, B, width, args)
         _assert_same(self, a_agent, d_agent, a_logs, d_logs)
@@ -214,7 +215,7 @@ class RaggedUpdateP8Test(unittest.TestCase):
         agent, batch, padded = _rollout(seed=30021)
         args = _args()
         args.trim_legal_padding = False
-        R, boot, gae_fn, groups, B, width, csr = ragged_update_inputs(batch, torch.device("cpu"), args, 0)
+        R, boot, gae_fn, groups, B, width, csr, _n = ragged_update_inputs(batch, torch.device("cpu"), args, 0)
         self.assertEqual(width, 512)
         RB = _padded_R(R, batch, padded, B)
         mb = 90 // 4
@@ -231,6 +232,51 @@ class RaggedUpdateP8Test(unittest.TestCase):
         self.assertEqual([len(m) for m in mbs], [mb] * 4)
         self.assertEqual(len(np.unique(np.concatenate(mbs))), 4 * mb)
 
+    def test_padded_rows_equal_unpadded(self):
+        # --ragged-update-rows: the same rollout padded to a constant row count with masked rows (UpdateBatch.
+        # real_rows) gives the same update as unpadded, bitwise, with fixed minibatches drawn from the real rows;
+        # in both recompute modes (grouped: padding rows skipped; legacy: chunks over the padded rows, diff over the
+        # real ones), with and without the privileged critic's full-batch value forward
+        import torch
+
+        from py_rl.cleanrl.cleanrl.ppo_ragged import fixed_minibatches, ragged_update_inputs
+
+        agent, batch, padded = _rollout(seed=30023)
+        for mode in ("grouped", "legacy"):
+            args = _args()
+            args.old_logprob_recompute_mode = mode
+            args.old_logprob_recompute_tol = 1e-4
+            R, boot, gae_fn, groups, B, width, csr, n = ragged_update_inputs(batch, torch.device("cpu"), args, 32)
+            self.assertEqual(B, n)
+            P = n + 13
+            RP, bootp, gae_p, groups_p, BP, width_p, csr_p, n_p = ragged_update_inputs(
+                batch, torch.device("cpu"), args, 32, pad_rows=P)
+            self.assertEqual((BP, n_p, width_p), (P, n, width))
+            self.assertEqual(tuple(RP["obs"].shape[:2]), (P, 1))
+            self.assertTrue((groups_p[0][n:] == -1).all())
+            mb = n // 4
+            a_agent, a_logs = _update(agent, R, boot, gae_fn, groups, B, width, args, legal_csr=csr,
+                                      mb_fn=fixed_minibatches(n, mb, 4), mb=mb)
+            b_agent, b_logs = _update(agent, RP, bootp, gae_p, groups_p, BP, width, args, legal_csr=csr_p,
+                                      mb_fn=fixed_minibatches(n, mb, 4), mb=mb, real_rows=n)
+            keys = ("losses/policy_loss", "losses/value_loss", "losses/approx_kl", "losses/entropy",
+                    "losses/clipfrac", "losses/explained_variance", "losses/value_mean", "losses/value_std",
+                    "losses/return_std")
+            _assert_same(self, a_agent, b_agent, a_logs, b_logs, keys=keys)
+            if mode == "grouped":
+                self.assertEqual(b_logs["losses/old_logprob_recompute_max"], 0.0)
+            self.assertLess(b_logs["losses/old_logprob_recompute_max_abs_diff"], 1e-4)
+            # GAE of the padding rows is zero and the real rows' equals the unpadded
+            adv, ret = gae_p(RP["rewards"], RP["values"], RP["dones"], RP["actions"], torch.zeros(1, G),
+                             bootp["next_done"].view(1, -1))
+            adv0, _ = gae_fn(R["rewards"], R["values"], R["dones"], R["actions"], torch.zeros(1, G),
+                             boot["next_done"].view(1, -1))
+            self.assertTrue(torch.equal(adv[:n], adv0))
+            self.assertTrue(bool((adv[n:] == 0).all()) and bool((ret[n:] == 0).all()))
+        # real_rows without minibatch_indices is refused (padding rows would enter minibatches)
+        with self.assertRaises(ValueError):
+            _update(agent, RP, bootp, gae_p, groups_p, BP, width, args, legal_csr=csr_p, real_rows=n)
+
     def test_csr_legacy_recompute(self):
         import torch
 
@@ -240,7 +286,7 @@ class RaggedUpdateP8Test(unittest.TestCase):
         args = _args()
         args.old_logprob_recompute_mode = "legacy"
         args.old_logprob_recompute_tol = 1e-4
-        R, boot, gae_fn, groups, B, width, csr = ragged_update_inputs(batch, torch.device("cpu"), args, 32)
+        R, boot, gae_fn, groups, B, width, csr, _n = ragged_update_inputs(batch, torch.device("cpu"), args, 32)
         _, logs = _update(agent, R, boot, gae_fn, groups, B, width, args, legal_csr=csr)
         self.assertLess(logs["losses/old_logprob_recompute_max_abs_diff"], 1e-4)
 

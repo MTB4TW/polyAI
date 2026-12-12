@@ -242,6 +242,11 @@ class UpdateBatch:
     legal_csr: Any = None
     # minibatch_indices(epoch) -> list of np index arrays replaces the shuffle-and-slice of range(batch_size).
     minibatch_indices: Any = None
+    # real_rows: rows >= real_rows are padding (ppo_batched --ragged-update-rows: a constant row count, so the
+    # full-batch forwards keep one shape). Padding rows are computed in the full-batch forwards but excluded from
+    # the old-logprob check, the return statistics, the observation statistics and the logged value statistics;
+    # minibatch_indices must draw only real rows, and gae_fn must give them zero advantages.
+    real_rows: Any = None
 
 
 class UpdateStats(NamedTuple):
@@ -296,7 +301,8 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
             )
         if privileged_critic is not None:
             # Value normalisation: move the return statistics to this rollout (outputs preserved) before training.
-            privileged_critic.update_return_stats(returns)
+            privileged_critic.update_return_stats(
+                returns if batch.real_rows is None else returns.reshape(-1)[: int(batch.real_rows)])
 
     # flatten the batch
     b_obs = obs.reshape((-1,) + obs_shape)
@@ -316,6 +322,9 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
     # Both losses go through teacher_ce: the modes are exclusive (an anchor run has no teacher_mode / labels).
     assert not (use_anchor_loss and use_teacher_loss), "--teacher checkpoint: and a kickstart teacher are exclusive"
     teacher_ce_sum, teacher_ce_n, teacher_argmax_agree, teacher_argmax_n = 0.0, 0, 0, 0
+    n_real = int(b_obs.shape[0]) if batch.real_rows is None else int(batch.real_rows)
+    if batch.real_rows is not None and batch.minibatch_indices is None:
+        raise ValueError("UpdateBatch.real_rows needs minibatch_indices (minibatches of real rows only)")
     csr = batch.legal_csr
     b_legal_global_ids = b_legal_action_valid_mask = b_legal_action_features = None
     if csr is None:
@@ -388,7 +397,7 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
                             legal_action_features=c_feats, selected_slot=b_selected_slots[lo:lo + len(ci)])
                         parts.append(lp)
                     recomputed_old_logprob = torch.cat(parts)
-                max_abs_diff = float(torch.max(torch.abs(recomputed_old_logprob - b_logprobs)).item())
+                max_abs_diff = float(torch.max(torch.abs(recomputed_old_logprob[:n_real] - b_logprobs[:n_real])).item())
                 out.append(("losses/old_logprob_recompute_max_abs_diff", max_abs_diff))
                 if max_abs_diff > float(args.old_logprob_recompute_tol):
                     raise RuntimeError(
@@ -568,11 +577,11 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
     # Observation statistics change only here, after the update, so each rollout and its PPO
     # update (including the old-logprob recompute check) see one fixed normalisation.
     if args.norm_obs:
-        agent.obs_normalizer.update(b_obs)
+        agent.obs_normalizer.update(b_obs[:n_real])
         if privileged_critic is not None:
-            privileged_critic.update_normalizer(b_priv_obs)
+            privileged_critic.update_normalizer(b_priv_obs[:n_real])
 
-    y_pred, y_true = b_values.cpu().numpy(), b_returns.cpu().numpy()
+    y_pred, y_true = b_values[:n_real].cpu().numpy(), b_returns[:n_real].cpu().numpy()
     var_y = np.var(y_true)
     explained_var = np.nan if var_y == 0 else 1 - np.var(y_true - y_pred) / var_y
 
@@ -599,7 +608,7 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
     out.append(("losses/return_std", float(np.std(y_true))))
     if privileged_critic is not None:
         # Critic health (CHANGELOG 080): feature spread, tanh saturation, grad norm, return statistics.
-        pc_diag = privileged_critic.diagnostics(b_priv_obs[: min(4096, b_priv_obs.shape[0])])
+        pc_diag = privileged_critic.diagnostics(b_priv_obs[: min(4096, n_real)])
         for k, v in pc_diag.items():
             out.append((f"privileged_critic/{k}", v))
         if pcritic_grad_norms:

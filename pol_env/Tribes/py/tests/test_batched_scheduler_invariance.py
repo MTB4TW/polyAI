@@ -43,10 +43,19 @@ class SchedulerInvarianceT3Test(unittest.TestCase):
         os.environ.update(self._environ)
         os.chdir(self._cwd)
 
-    def _run(self, config, min_compared=400, min_gae=100):
+    def _run(self, config, min_compared=400, min_gae=100, kernels=None, shards=1):
         from tools.batched import ragged_invariance as RI
-        r = RI.run(config, n=6, rows=150, rollouts=3, verbose=False)
+        r = RI.run(config, n=6, rows=150, rollouts=3, verbose=False, kernels=kernels, shards=shards)
         self.assertIsNone(r["mismatch"], r)
+        if kernels == "all=vec":
+            # the observations really went through the vec pipeline (one call per tick), with no fallback
+            reps = r["ragged_kernel_report"] if shards > 1 else [r["ragged_kernel_report"]]
+            for rep in reps:
+                self.assertTrue(rep and rep["vec"], r)
+                slots = sum(v["slots"] for v in rep["fallback"].values())
+                self.assertGreater(slots, 0, r)
+                self.assertEqual(sum(v["fallback"] for v in rep["fallback"].values()), 0, r)
+            self.assertGreater(r["ragged_stats"]["observe_calls"], 0, r)
         self.assertGreaterEqual(r["compared"], min_compared, r)
         self.assertGreaterEqual(r["gae_rows_checked"], min_gae, r)
         # the drain really cut rollouts with games in flight (otherwise ragged == lockstep trivially)
@@ -55,6 +64,20 @@ class SchedulerInvarianceT3Test(unittest.TestCase):
 
     def test_rush(self):
         self._run("rush")
+
+    def test_rush_vec_kernels(self):
+        self._run("rush", kernels="all=vec")
+
+    def test_rush_vec_kernels_two_shards(self):
+        self._run("rush", kernels="all=vec", shards=2)
+
+    @unittest.skipUnless(CHAMPION, "needs KEVINZ_CHAMPION_WEIGHTS")
+    def test_champion_vec_kernels_two_shards(self):
+        self._run("champion", kernels="all=vec", shards=2)
+
+    @unittest.skipUnless(CHAMPION, "needs KEVINZ_CHAMPION_WEIGHTS")
+    def test_league_mix_vec_kernels_two_shards(self):
+        self._run("league", min_gae=20, kernels="all=vec", shards=2)
 
     @unittest.skipUnless(CHAMPION, "needs KEVINZ_CHAMPION_WEIGHTS")
     def test_champion_sample(self):
