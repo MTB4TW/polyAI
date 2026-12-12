@@ -61,8 +61,11 @@ ORACLE_SOURCE_SHA256: Dict[str, str] = {
     "_start_game": "d010142df6b7c067fc97a807456227cf1f02ece5b6ee0a46714f7c186907d2c5",
     "step": "b9b57b27043b2da9204629bea4dfbaef57b4263c1b9a164fec312d2aaf0a4f62",
     "_play_opponent": "c0276f5b4a8c69618cdaff0247b95b0c4c3488bf7aa33e25ff7bfa7d259020a9",
+    # re-expressed by the kernel wiring (SlotEnv._observe_gen, SlotEnv._info; batched/wiring.py)
+    "_observe": "dc8a31eba5bb1e3bee4a36ed28c54aab490ee9d82a96735e0431ae2cc00d6d1b",
+    "_info": "2876d8be5ff5162f3eaa36f639d6054c8aa9d752556a60449bcb5bdf3a7f1473",
 }
-ORACLE_METHODS = ("reset", "_start_game", "step", "_play_opponent")
+ORACLE_METHODS = ("reset", "_start_game", "step", "_play_opponent", "_observe", "_info")
 
 
 def oracle_source_hashes() -> Dict[str, str]:
@@ -147,6 +150,7 @@ def slot_env_class():
             slot: int = 0
             machine_modes: Dict[str, str] = {}
             observe_hook: Optional[Callable] = None  # tests (fault injection); called after every _observe
+            observer_on: bool = False                # kernel wiring (batched/wiring.py): observations batched
             move_log: Optional[list] = None          # tests: (seat, row, source) of every engine decision
 
             # -- engine moves --------------------------------------------------------------------------------------
@@ -163,6 +167,52 @@ def slot_env_class():
                 super()._observe()
                 if self.observe_hook is not None:
                     self.observe_hook(self)
+
+            def _observe_gen(self):
+                """`_observe`. With kernel wiring on (`observer_on`, batched/wiring.py) the translate + extras +
+                encode of this observation point is answered by the machine's ObservePipeline over every waiting
+                slot (yield ("observe", ObsRequest)); the fields set are the oracle `_observe`'s, in its order."""
+                if not self.observer_on:
+                    self._observe()
+                    return
+                from pol_env.Tribes.py.batched.wiring import ObsRequest
+                turns = self.game.turns_ended[self.learner_seat]
+                turn = self.game.turn()
+                tr, enc, priv = yield ("observe", ObsRequest(turn, int(turns), self.encoder, self._pbx_memory,
+                                                             self.game, bool(self.privileged_obs)))
+                self._turn = turn
+                self._tr = tr
+                for k, v in self._tr.unmapped.items():
+                    self.unmapped[k] = self.unmapped.get(k, 0) + v
+                self._enc = enc
+                self._obs_vec = self._enc.vec
+                if self._first_contact < 0 and any(u["tribeId"] == 1 for u in self._tr.obs["unit"].values()):
+                    self._first_contact = turns
+                self._priv_pre = (turn, priv) if priv is not None else None
+                if self.observe_hook is not None:
+                    self.observe_hook(self)
+
+            def _info(self, reset: bool = False) -> dict:
+                """The oracle `_info`; with kernel wiring, the privileged vector the pipeline computed at the last
+                observation point is used when the oracle would compute it at that same state (learner to move,
+                nothing played since), instead of merge_views + translate + array again. Same keys, same order."""
+                pre = self.__dict__.pop("_priv_pre", None)
+                if pre is None or not self.privileged_obs:
+                    return super()._info(reset)
+                if self.game.playing() and self.game.mover() == self.learner_seat:
+                    if pre[0] is not self._turn:
+                        return super()._info(reset)
+                    self._priv_vec = pre[1]
+                from pol_env.Tribes.py.environment_contract import PRIVILEGED_OBS_INFO_KEY
+                self.privileged_obs = False
+                try:
+                    info = super()._info(False)
+                finally:
+                    self.privileged_obs = True
+                info[PRIVILEGED_OBS_INFO_KEY] = getattr(self, "_priv_vec", self._obs_vec)
+                if reset:
+                    info.update(self.episode_info)
+                return info
 
             # -- reset ----------------------------------------------------------------------------------------------
             def reset(self, seed=None, options=None):  # pragma: no cover
@@ -199,7 +249,7 @@ def slot_env_class():
                     raise RuntimeError(f"polybots game did not start for the learner: {self.stop_reason} "
                                        f"({self.episode_info})")
                 self.episode_info["polybots_reset_attempts"] = attempt + 1
-                self._observe()
+                yield from self._observe_gen()
                 self.game.snapshot_ids()
                 self._state = self._combat_state()
                 self.reward.reset(self._state)
@@ -281,7 +331,7 @@ def slot_env_class():
                     self.decisions_this_turn = 0
                 yield from self._play_opponent_gen()
                 while self.game.playing() and self.game.mover() == self.learner_seat:
-                    self._observe()
+                    yield from self._observe_gen()
                     if self._enc.valid.any() or self._turn_limit_reached():
                         break
                     yield from self._play(pe.end_turn_index(self.game.turn()), "learner_auto_end_turn")
@@ -343,6 +393,10 @@ def slot_env_class():
 
             def _snapshot_move(self, turn, turns_ended: int):
                 mode = self.machine_modes.get("snapshot", "batch1")
+                if self.observer_on:  # kernel wiring: the seat's encode joins the machine's observation batch
+                    from pol_env.Tribes.py.batched.wiring import policy_seat_move_gen as wired_gen
+                    return (yield from wired_gen(self.opponent_seat_policy, turn, turns_ended,
+                                                 decide_snapshot=mode != "batch1"))
                 if mode == "batch1":
                     return self.opponent_seat_policy.move(turn, turns_ended)
                 from pol_env.Tribes.py.batched.opponents.snapshot_pool import policy_seat_move_gen
@@ -472,8 +526,10 @@ class SlotMachine:
         self.G = len(slots)
         self.state = SS.SlotState(self.G)
         self.deciders = dict(deciders or {})
+        self.observer: Optional[Callable] = None   # batched/wiring.ObservePipeline when vec kernels are on
         self.stats = {"rounds": 0, "engine_steps": 0, "plays": 0, "decide_calls": 0, "decides": 0,
-                      "seconds_engine": 0.0, "seconds_total": 0.0}
+                      "seconds_engine": 0.0, "seconds_total": 0.0, "observe_calls": 0, "observes": 0,
+                      "seconds_observe": 0.0}
 
     def run(self, gens: Dict[int, SlotGen]) -> Dict[int, Any]:
         """Run every generator to its return value; one batched engine step per round."""
@@ -502,17 +558,36 @@ class SlotMachine:
                     for i, row in zip(idx, rows):
                         advance(i, int(row))
                 continue
+            plays = [i for i, r in pending.items() if r[0] == "play"]
+            if not plays:
+                # only observation requests are left: answer them all with one pipeline call (kernel wiring). They
+                # wait while any slot still has an engine move to play, so the vec kernels see the widest batch.
+                waiting = [i for i, r in pending.items() if r[0] == "observe"]
+                if len(waiting) != len(pending) or self.observer is None:
+                    bad = next(r[0] for r in pending.values() if r[0] != "observe") if len(waiting) != len(pending) \
+                        else "observe (no observer)"
+                    raise RuntimeError(f"unknown request {bad!r}")
+                to = time.perf_counter()
+                answers = self.observer([(i, pending[i][1]) for i in waiting])
+                self.stats["seconds_observe"] += time.perf_counter() - to
+                self.stats["observe_calls"] += 1
+                self.stats["observes"] += len(waiting)
+                self.stats["kernels"] = self.observer.report()
+                for i, ans in zip(waiting, answers):
+                    advance(i, ans)
+                continue
             rows = np.full(self.G, EB.SKIP, dtype=np.int64)
+            for i in plays:
+                rows[i] = int(pending[i][1])
             for i, r in pending.items():
-                if r[0] != "play":
+                if r[0] not in ("play", "observe"):
                     raise RuntimeError(f"slot {i}: unknown request {r[0]!r}")
-                rows[i] = int(r[1])
             te = time.perf_counter()
             applied = self.eb.step(rows)
             self.stats["seconds_engine"] += time.perf_counter() - te
             self.stats["engine_steps"] += 1
-            self.stats["plays"] += len(pending)
-            for i in list(pending):
+            self.stats["plays"] += len(plays)
+            for i in plays:
                 advance(i, int(applied[i]))
         self.sync_state(results.keys())
         self.stats["seconds_total"] += time.perf_counter() - t0
@@ -560,7 +635,7 @@ def base_encoder(max_turns: Optional[int] = None):
 
 def build_shard(G: int, workers: int = 1, encoder=None, leagues=None, privileged_obs=None, modes=None,
                 config_factory=None, reward_weights=None, share_champion: bool = True, deciders=None,
-                share_encoder: bool = False, snapshot_pool: bool = False):
+                share_encoder: bool = False, snapshot_pool: bool = False, kernels: Optional[str] = None):
     """An in-process shard: one EngineBatch(G), one base encoder, G SlotEnvs (each with its own encoder copy and,
     optionally, its own league), and the SlotMachine over them. `leagues`: None, "auto" (what the legacy env
     builds from POLYVISION_COMBAT_LEAGUE), a list or a callable(i). `share_encoder=True` gives every slot the same
@@ -590,4 +665,24 @@ def build_shard(G: int, workers: int = 1, encoder=None, leagues=None, privileged
                                    snapshot_pool=pool))
     machine = SlotMachine(eb, slots, deciders=deciders)
     machine.snapshot_pool = pool
+    attach_kernels(machine, kernels)
     return machine, encoder
+
+
+def attach_kernels(machine: SlotMachine, kernels: Optional[str] = None):
+    """Kernel wiring (batched/wiring.py): with any vec encode kernel in `kernels` (default: the
+    POLYVISION_BATCHED_KERNELS environment variable, else all=legacy), the slots' observations are computed by an
+    ObservePipeline over the shard. Slots whose encoder the pipeline does not cover keep the oracle path. Returns
+    the pipeline, or None (all legacy: nothing changes)."""
+    from pol_env.Tribes.py.batched import wiring
+
+    flag = kernels if kernels is not None else wiring.flag_from_env()
+    pipe = wiring.ObservePipeline.from_flag(machine.eb, flag)
+    machine.observer = pipe
+    machine.kernels = pipe.resolved if pipe is not None else wiring.resolve("all=legacy")
+    if pipe is not None:
+        for env in machine.slots:
+            env.observer_on = wiring.wrapper_eligible(env.encoder.wrapper)
+        if not any(env.observer_on for env in machine.slots):
+            print(f"[BATCHED] --kernels {flag}: no slot encoder has the coach-v1 layout; legacy path", flush=True)
+    return pipe

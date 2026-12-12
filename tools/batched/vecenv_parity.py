@@ -330,7 +330,11 @@ def main(argv=None):
     p.add_argument("--steps", type=int, default=200)
     p.add_argument("--seed", type=int, default=30400)
     p.add_argument("--shards", type=int, default=1, help="batched side in S shard processes (shards.py)")
+    p.add_argument("--kernels", default=None, help="batched side's kernel flag (POLYVISION_BATCHED_KERNELS), e.g. "
+                   "all=vec: every available vec kernel (batched/wiring.py)")
     a = p.parse_args(argv)
+    if a.kernels is not None:
+        os.environ["POLYVISION_BATCHED_KERNELS"] = a.kernels
     saved = dict(os.environ)
     bad = 0
     for c in a.config:
