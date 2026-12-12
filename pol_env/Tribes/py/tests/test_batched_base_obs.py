@@ -228,6 +228,7 @@ class BaseObsTest(unittest.TestCase):
         K.reset_stats()
         ks = K.KernelSet.from_flag("base_obs=vec")
         self.assertEqual(ks.get("base_obs").impl, "vec")
+        compared = dispatched = 0
         for tr, ta, _other, o_s, o_t in self.golden:
             G = int(len(ta.scalars))
             state = SlotState(G)
@@ -238,9 +239,14 @@ class BaseObsTest(unittest.TestCase):
             ks.run("base_obs", ctx, sel, out)
             for r, s in enumerate(sel):
                 o = int(np.flatnonzero(o_s == s)[0])
+                dispatched += 1
                 if int(o_t[o]) == int(state.turns_ended[s, ta.scalars[s, 0]]):
                     self.assertTrue(bits_equal(tr.sparse_vec("o_obs", o, spec.OBS_DIM)[MASK], out.obs[r, MASK]))
+                    compared += 1
         self.assertEqual(K.fallback_rate("base_obs"), 0.0)
+        # not vacuous: almost every dispatched row is compared against the env's own vector
+        self.assertGreater(compared, 500)
+        self.assertGreaterEqual(compared, int(0.95 * dispatched))
         self.assertGreater(K.STATS["base_obs"]["slots"], 500)
         # fallback: an 11-city state among ordinary ones
         ta, turns = self.states, self.turns
@@ -256,6 +262,36 @@ class BaseObsTest(unittest.TestCase):
         self.assertEqual(K.STATS["base_obs"]["fallback"], 1)
         ref = legacy_rows(self.enc, t8, sel, turns[:8][sel], self.names)
         self.assertTrue(bits_equal(ref[:, MASK], out.obs[:, MASK]))
+
+    def test_viewer_without_player_row_falls_back(self):
+        """Third fallback: a viewer seat with no player row is ok=False; the other rows are unaffected and exact."""
+        ta, turns = self.states, self.turns
+        n = 12
+        players = ta.players[:n].copy()
+        blank = np.array([1, 4, 9])
+        for i in blank:
+            me = int(ta.scalars[i, 0])
+            players[i, players[i, :, 0] == me] = -1
+            self.assertFalse((players[i, :, 0] == me).any())
+        t = SimpleNamespace(tiles=ta.tiles[:n], scalars=ta.scalars[:n], players=players, tech=ta.tech[:n])
+        sel = np.arange(n)
+        out, ok = run_vec(t, sel, turns[:n])
+        self.assertEqual(np.flatnonzero(~ok).tolist(), blank.tolist())
+        ref = legacy_rows(self.enc, ta, sel, turns[:n], self.names)
+        for i in np.flatnonzero(ok):
+            self.assertTrue(bits_equal(ref[i, MASK], out[i, MASK]), f"state {i}")
+        pout = np.zeros((n, spec.OBS_DIM), np.float32)
+        pok = PV.privileged(t, self.others, sel, pout, turns[:n])
+        self.assertEqual(np.flatnonzero(~pok).tolist(), blank.tolist())
+        # through the dispatcher: each blanked slot is counted as a fallback and handed to the legacy kernel
+        K.reset_stats()
+        ks = K.KernelSet.from_flag("base_obs=vec")
+        ctx = K.TickContext(tick=t, extras={"names": self.names, "encoder": self.enc, "turns": turns[:n]})
+        kout = K.KernelOut.for_selection(n, sel, obs=np.zeros((n, spec.OBS_DIM), np.float32))
+        ks.run("base_obs", ctx, sel, kout)
+        self.assertEqual(K.STATS["base_obs"]["fallback"], len(blank))
+        lref = legacy_rows(self.enc, t, sel, turns[:n], self.names)       # legacy handles the missing row itself
+        self.assertTrue(bits_equal(lref[:, MASK], kout.obs[:, MASK]))
 
     @unittest.skipUnless(RUN_JAVA, "POLYVISION_RUN_JAVA_TESTS=1 starts the legacy env (JVM)")
     def test_live_fuzz_short(self):

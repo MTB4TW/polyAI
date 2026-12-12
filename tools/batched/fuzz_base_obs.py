@@ -7,6 +7,9 @@ Two kinds of point are compared:
 - every engine decision of either seat (a tap on this env's EngineGame.play): the mover's own view against
   translate + WrapperEncoder.array, and the merged view against merge_views + translate + array;
 - every observation the env returns to the learner: its own obs vector (base columns) and info["privileged_obs"].
+  The learner's state at such a point is also a decision point (the tap sees its next play), so env points are
+  re-checks of decisions against the env's real vectors, not extra decisions. The distinct-decision count is
+  "decision_points"; "decision_checked" / "env_checked" count the points compared (both kernels ok) per kind.
 
 The kernels run in batches of --batch points, in the order collected, as rows of one tick. Comparisons use
 np.array_equal and equal bytes. Every slot the kernel reports not ok counts as a fallback and is not compared.
@@ -57,7 +60,7 @@ class Fuzzer:
         self.buf = []
         self.max_report = max_report
         self.stats = dict(points=0, base_checked=0, base_mismatch=0, priv_checked=0, priv_mismatch=0, fallback=0,
-                          env_points=0, decision_points=0, games=0, by_opponent={}, by_seat={1: 0, 2: 0},
+                          env_points=0, decision_points=0, decision_checked=0, env_checked=0, games=0, by_opponent={}, by_seat={1: 0, 2: 0},
                           max_viewer_city_tiles=0, max_units=0)
         self.reports = []
         self._install_tap()
@@ -129,6 +132,8 @@ class Fuzzer:
             own = int(((ta.tiles[i, 4] == 1) & (ta.tiles[i, 6] == ta.scalars[i, 0]) & (ta.tiles[i, 0] == 1)).sum())
             st["max_viewer_city_tiles"] = max(st["max_viewer_city_tiles"], own)
             st["max_units"] = max(st["max_units"], int(((ta.tiles[i, 13] > 0) & (ta.tiles[i, 0] == 1)).sum()))
+            if ok[i] and pok[i]:
+                st["decision_checked" if cols[11][i].startswith("decision") else "env_checked"] += 1
             if not ok[i]:
                 st["fallback"] += 1
             else:
@@ -196,7 +201,11 @@ class Fuzzer:
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--decisions", type=int, default=50000, help="stop after this many compared points")
+    ap.add_argument("--decisions", type=int, default=50000,
+                    help="stop after this many compared points (decision points plus env re-checks)")
+    ap.add_argument("--decision-points", type=int, default=0,
+                    help="if > 0, stop instead after this many distinct engine decisions (env re-checks of the "
+                         "learner's own decisions are not counted)")
     ap.add_argument("--seed", type=int, default=31000, help="first data seed (>= 30000)")
     ap.add_argument("--batch", type=int, default=256)
     ap.add_argument("--opponents", default="random,rush,champion")
@@ -210,7 +219,12 @@ def main(argv=None):
     t0 = time.time()
     seed = args.seed
     k = 0
-    while fz.stats["points"] + len(fz.buf) < args.decisions:
+    def more():
+        if args.decision_points > 0:
+            return fz.stats["decision_points"] < args.decision_points
+        return fz.stats["points"] + len(fz.buf) < args.decisions
+
+    while more():
         fz.play_game(seed, 1 + (k // len(opps)) % 2, opps[k % len(opps)], rng)
         seed += 1
         k += 1
