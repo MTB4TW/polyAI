@@ -36,6 +36,7 @@ def league_env() -> dict:
 @unittest.skipUnless(RUN and INIT.exists(), "opt-in: POLYVISION_RUN_BATCHED_EQUIV=1 and the allfeat 1M checkpoint")
 class M5hTrainEquivalenceTest(unittest.TestCase):
     _equiv = base.BatchedTrainEquivalenceTest._equiv
+    _check_kernels_ran = base.BatchedTrainEquivalenceTest._check_kernels_ran
 
     def test_t1_league_snapshot_stacked(self):
         self._equiv(["--async-update"], batched_args=STACKED, env=league_env())
