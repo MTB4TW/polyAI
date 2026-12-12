@@ -78,16 +78,45 @@ def wrap_slot(shim: gym.Env) -> gym.Env:
     return env
 
 
+class isolated_global_rngs:
+    """Run env work without touching the trainer process's global random streams (python `random`, numpy's
+    global RandomState, torch's default generator). With AsyncVectorEnv the legacy envs run in worker processes,
+    so whatever they draw from those streams never reaches the trainer; in-process slots must behave the same, or
+    the trainer's resume bundle (python RNG state) differs from the async run's (T0)."""
+
+    def __enter__(self):
+        import random
+        self._py = random.getstate()
+        self._np = np.random.get_state()
+        try:
+            import torch
+            self._torch = torch.random.get_rng_state()
+        except ImportError:  # pragma: no cover
+            self._torch = None
+        return self
+
+    def __exit__(self, *exc):
+        import random
+        random.setstate(self._py)
+        np.random.set_state(self._np)
+        if self._torch is not None:
+            import torch
+            torch.random.set_rng_state(self._torch)
+        return False
+
+
 class BatchedPolybotsVecEnv(gym.vector.VectorEnv):
     def __init__(self, num_envs: int, workers: int = 1, modes: Optional[dict] = None, leagues="auto",
                  league_rngs: Optional[Sequence] = None, deciders: Optional[Dict[str, Callable]] = None,
                  machine: Optional[SM.SlotMachine] = None, encoder=None, privileged_obs=None,
-                 wrappers: bool = True):
+                 wrappers: bool = True, snapshot_pool: bool = False):
         if machine is None:
             if league_rngs is not None:
                 leagues = [("auto", r) for r in league_rngs]
-            machine, encoder = SM.build_shard(int(num_envs), workers=workers, encoder=encoder, leagues=leagues,
-                                              privileged_obs=privileged_obs, modes=modes, deciders=deciders)
+            with isolated_global_rngs():
+                machine, encoder = SM.build_shard(int(num_envs), workers=workers, encoder=encoder, leagues=leagues,
+                                                  privileged_obs=privileged_obs, modes=modes, deciders=deciders,
+                                                  snapshot_pool=snapshot_pool)
         self.machine = machine
         self.encoder = encoder
         self.sched = LockstepScheduler(machine)
@@ -101,7 +130,8 @@ class BatchedPolybotsVecEnv(gym.vector.VectorEnv):
         self.render_mode = None
         self.closed = False
         self._shims = [_SlotShim(e) for e in machine.slots]
-        self._chains = [wrap_slot(s) if wrappers else s for s in self._shims]
+        with isolated_global_rngs():
+            self._chains = [wrap_slot(s) if wrappers else s for s in self._shims]
 
     # -- gymnasium VectorEnv API ---------------------------------------------------------------------------------
     def reset(self, *, seed=None, options=None):
@@ -111,39 +141,59 @@ class BatchedPolybotsVecEnv(gym.vector.VectorEnv):
             seeds = [seed + i for i in range(self.num_envs)]
         else:
             seeds = list(seed)
-        res = self.sched.reset_slots(range(self.num_envs), seeds, [options] * self.num_envs)
+        obs, infos_list = self.reset_per_slot(seeds, options)
         infos: dict = {}
-        obs = []
-        for i in range(self.num_envs):
-            self._shims[i].next_reset = res[i]
-            o, info = self._chains[i].reset(seed=seeds[i], options=options)
-            obs.append(o)
+        for i, info in enumerate(infos_list):
             infos = self._add_info(infos, info, i)
         return self._stack(obs), infos
 
     def step(self, actions):
-        acts = np.asarray(actions).reshape(-1)
-        if acts.shape[0] != self.num_envs:
-            raise ValueError(f"expected {self.num_envs} actions, got {acts.shape[0]}")
-        res = self.sched.step_slots(acts)
-        done = [i for i in range(self.num_envs) if res[i][2] or res[i][3]]
-        rst = self.sched.reset_slots(done) if done else {}
-        obs, rewards, terms, truncs, infos = [], [], [], [], {}
-        for i in range(self.num_envs):
-            self._shims[i].next_step = res[i]
-            o, r, te, tr, info = self._chains[i].step(acts[i])
-            if te or tr:
-                self._shims[i].next_reset = rst[i]
-                ro, rinfo = self._chains[i].reset()
-                info = {"final_info": info, "final_obs": o, **rinfo}
-                o = ro
-            obs.append(o)
-            rewards.append(r)
-            terms.append(te)
-            truncs.append(tr)
+        obs, rewards, terms, truncs, infos_list = self.step_per_slot(actions)
+        infos: dict = {}
+        for i, info in enumerate(infos_list):
             infos = self._add_info(infos, info, i)
         return (self._stack(obs), np.array(rewards, dtype=np.float64), np.array(terms, dtype=np.bool_),
                 np.array(truncs, dtype=np.bool_), infos)
+
+    # -- per-slot primitives (shards.py batches several shards' results itself) ------------------------------------
+    def reset_per_slot(self, seeds, options=None):
+        """Per-slot (obs list, info list) of a reset with explicit per-slot seeds."""
+        with isolated_global_rngs():
+            res = self.sched.reset_slots(range(self.num_envs), list(seeds), [options] * self.num_envs)
+            obs, infos = [], []
+            for i in range(self.num_envs):
+                self._shims[i].next_reset = res[i]
+                o, info = self._chains[i].reset(seed=seeds[i], options=options)
+                obs.append(o)
+                infos.append(info)
+        return obs, infos
+
+    def step_per_slot(self, actions):
+        """Per-slot lists (obs, reward, terminated, truncated, info) of one SAME_STEP vector step: every slot's
+        legacy step through the slot machine, then the resets of finished games (batched the same way), then the
+        wrapper chain and the SAME_STEP merge slot by slot."""
+        acts = np.asarray(actions).reshape(-1)
+        if acts.shape[0] != self.num_envs:
+            raise ValueError(f"expected {self.num_envs} actions, got {acts.shape[0]}")
+        with isolated_global_rngs():
+            res = self.sched.step_slots(acts)
+            done = [i for i in range(self.num_envs) if res[i][2] or res[i][3]]
+            rst = self.sched.reset_slots(done) if done else {}
+            obs, rewards, terms, truncs, infos = [], [], [], [], []
+            for i in range(self.num_envs):
+                self._shims[i].next_step = res[i]
+                o, r, te, tr, info = self._chains[i].step(acts[i])
+                if te or tr:
+                    self._shims[i].next_reset = rst[i]
+                    ro, rinfo = self._chains[i].reset()
+                    info = {"final_info": info, "final_obs": o, **rinfo}
+                    o = ro
+                obs.append(o)
+                rewards.append(r)
+                terms.append(te)
+                truncs.append(tr)
+                infos.append(info)
+        return obs, rewards, terms, truncs, infos
 
     def _stack(self, obs: List[np.ndarray]) -> np.ndarray:
         out = np.empty((self.num_envs,) + tuple(self.single_observation_space.shape),
@@ -154,9 +204,10 @@ class BatchedPolybotsVecEnv(gym.vector.VectorEnv):
 
     def call(self, name: str, *args, **kwargs):
         out = []
-        for chain in self._chains:
-            attr = chain.get_wrapper_attr(name) if hasattr(chain, "get_wrapper_attr") else getattr(chain, name)
-            out.append(attr(*args, **kwargs) if callable(attr) else attr)
+        with isolated_global_rngs():
+            for chain in self._chains:
+                attr = chain.get_wrapper_attr(name) if hasattr(chain, "get_wrapper_attr") else getattr(chain, name)
+                out.append(attr(*args, **kwargs) if callable(attr) else attr)
         return tuple(out)
 
     def get_attr(self, name: str):
@@ -188,13 +239,36 @@ class BatchedPolybotsVecEnv(gym.vector.VectorEnv):
         self.close()
 
 
+def batched_options(args=None) -> dict:
+    """ppo_batched.py's flags (environment variables it sets; ppo.py's args do not carry them)."""
+    e = os.environ
+    get = lambda name, env, default: str(getattr(args, name, None) or e.get(env) or default)  # noqa: E731
+    return {"champion": get("champion_batch", "POLYVISION_BATCHED_CHAMPION_BATCH", "exact"),
+            "snapshot": get("snapshot_batch", "POLYVISION_BATCHED_SNAPSHOT_BATCH", "batch1"),
+            "snapshot_pool": get("snapshot_pool", "POLYVISION_BATCHED_SNAPSHOT_POOL", "0") in ("1", "true", "True"),
+            "engine_workers": int(get("engine_workers", "POLYVISION_BATCHED_ENGINE_WORKERS", "1")),
+            "shards": int(get("shards", "POLYVISION_BATCHED_SHARDS", "1"))}
+
+
 def build_from_args(args, env_fns):
-    """vector_env_factory builder: one in-process shard of len(env_fns) slots (the env fns are not called)."""
-    modes = {"champion": str(getattr(args, "champion_batch", "exact") or "exact"),
-             "snapshot": str(getattr(args, "snapshot_batch", "batch1") or "batch1")}
-    workers = int(getattr(args, "engine_workers", 1) or 1)
+    """vector_env_factory builder: len(env_fns) slots (the env fns are not called), in one in-process shard or,
+    with --shards S > 1, in S shard processes (shards.py)."""
+    o = batched_options(args)
+    modes = {"champion": o["champion"], "snapshot": o["snapshot"]}
+    n = len(env_fns)
+    if o["shards"] > 1:
+        from pol_env.Tribes.py.batched.shards import ShardedVecEnv
+        return ShardedVecEnv(n, shards=o["shards"], workers=o["engine_workers"], modes=modes,
+                             snapshot_pool=o["snapshot_pool"])
+    return make_vec_env(n, workers=o["engine_workers"], modes=modes, snapshot_pool=o["snapshot_pool"])
+
+
+def make_vec_env(n: int, workers: int = 1, modes: Optional[dict] = None, snapshot_pool: bool = False,
+                 league_rngs=None, wrappers: bool = True) -> BatchedPolybotsVecEnv:
+    modes = dict(modes or {"champion": "exact", "snapshot": "batch1"})
     deciders = None
-    if modes["champion"] != "exact" or modes["snapshot"] != "batch1":
+    if modes.get("champion", "exact") != "exact" or modes.get("snapshot", "batch1") != "batch1":
         from pol_env.Tribes.py.batched.opponents import deciders as make_deciders
         deciders = make_deciders(modes)
-    return BatchedPolybotsVecEnv(len(env_fns), workers=workers, modes=modes, deciders=deciders)
+    return BatchedPolybotsVecEnv(int(n), workers=workers, modes=modes, league_rngs=league_rngs, deciders=deciders,
+                                 wrappers=wrappers, snapshot_pool=snapshot_pool)

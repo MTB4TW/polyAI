@@ -62,7 +62,7 @@ class SlotReplay:
     """A shard of G slots set up like record_traces.Session, one GameSpec per slot."""
 
     def __init__(self, G: int, workers: int = 1, modes: Optional[dict] = None, encoder=None,
-                 share_encoder: bool = False, deciders=None):
+                 share_encoder: bool = False, deciders=None, snapshot_pool: bool = False):
         from tools.batched import record_traces as RT
         from pol_env.Tribes.py.batched import slot_machine as SM
         from pol_env.Tribes.py.batched.scheduler import LockstepScheduler
@@ -71,7 +71,7 @@ class SlotReplay:
         self.leagues = [RT.ForcedLeague() for _ in range(G)]
         self.machine, self.encoder = SM.build_shard(G, workers=workers, encoder=encoder, leagues=self.leagues,
                                                     privileged_obs=True, modes=modes, deciders=deciders,
-                                                    share_encoder=share_encoder)
+                                                    share_encoder=share_encoder, snapshot_pool=snapshot_pool)
         self.sched = LockstepScheduler(self.machine)
         self.G = G
         c = self.machine.slots[0].config
@@ -97,7 +97,9 @@ class SlotReplay:
         elif spec.opponent == "snapshot":
             key = (i, spec.snapshot)
             if key not in self.snapshots:
-                self.snapshots[key] = pe.load_snapshot(spec.snapshot, env.encoder, memo=False)
+                pool = getattr(self.machine, "snapshot_pool", None)
+                self.snapshots[key] = (pool.slot_copy(spec.snapshot) if pool is not None
+                                       else pe.load_snapshot(spec.snapshot, env.encoder, memo=False))
             league.next_snapshot = self.snapshots[key]
         elif spec.opponent != "rush":
             raise ValueError(f"opponent {spec.opponent!r}")
