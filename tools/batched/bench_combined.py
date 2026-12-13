@@ -103,11 +103,17 @@ def _epochs(run_glob: str):
         return []
 
 
+DEVICE = "mps"  # --device: mps (this Mac), cuda (ppo.py's default when CUDA is present), cpu
+
+
 def recipe(cpu: bool = False, fixed_epochs: int = 0) -> list:
-    """RECIPE, without --mps for a CPU learner, and with exactly fixed_epochs epochs (no target_kl) if > 0."""
+    """RECIPE, without --mps for a CPU learner (adding --no-cuda) or on CUDA (--device cuda: ppo.py uses CUDA by
+    default), and with exactly fixed_epochs epochs (no target_kl) if > 0."""
     r = list(RECIPE)
-    if cpu:
+    if cpu or DEVICE != "mps":
         r.remove("--mps")
+    if cpu or DEVICE == "cpu":
+        r.append("--no-cuda")
     if fixed_epochs:
         i = r.index("--target-kl")
         del r[i:i + 2]
@@ -243,7 +249,7 @@ def summarize(paths, warmup: int = 2, exclude=()) -> str:
         eps = [it["epochs"] for it in st if it.get("epochs") is not None]
         tw = sum(it["rows"] for it in st) / max(sum(it["rows"] / it["sps"] for it in st if it["sps"] > 0), 1e-9)
         cfg = k[0].removesuffix("_cpu")
-        out.append(f"| {cfg} | {'cpu' if k[0].endswith('_cpu') else 'mps'} | {k[1]} | {k[2] or '-'} | "
+        out.append(f"| {cfg} | {'cpu' if k[0].endswith('_cpu') else rs[0].get('device', 'mps')} | {k[1]} | {k[2] or '-'} | "
                    f"{k[3] or 'target_kl'} | {len(rs)} ({sum(r['returncode'] != 0 for r in rs)}) | "
                    f"{_med(meds):.0f} ({min(meds, default=float('nan')):.0f}-{max(meds, default=float('nan')):.0f}) | "
                    f"{tw:.0f} | {m('rollout_s')} | {m('update_s')} | "
@@ -281,6 +287,8 @@ def main(argv=None):
     ap.add_argument("--log-dir", type=Path, default=REPO / "runs" / "bench_combined")
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--interleave", action="store_true", help="repeat-major order (each repeat runs every config)")
+    ap.add_argument("--device", choices=("mps", "cuda", "cpu"), default="mps",
+                    help="the learner device of the non-_cpu configurations (cuda: e.g. the L4 on Modal)")
     ap.add_argument("--fixed-epochs", type=int, default=0, help="> 0: no target_kl, exactly this many epochs")
     ap.add_argument("--cells", nargs="+", default=None, metavar="CONFIG:N:S",
                     help="explicit cells instead of --configs x --slots x --shards, e.g. lockstep:512:1 "
@@ -288,6 +296,8 @@ def main(argv=None):
     ap.add_argument("--exclude", nargs="*", default=[], metavar="SEED:CONFIG", help="--summarize: runs to drop")
     ap.add_argument("--summarize", type=Path, nargs="+", default=None, help="print the table of these JSONL files")
     a = ap.parse_args(argv)
+    global DEVICE
+    DEVICE = a.device
     if a.summarize:
         print(summarize(a.summarize, a.warmup, set(a.exclude)))
         return
@@ -309,6 +319,7 @@ def main(argv=None):
         before = wait_quiet(a.load_limit)
         res = run_one(c, n, s, a.iterations, a.warmup, a.seed + r, a.log_dir, fixed_epochs=a.fixed_epochs)
         res["repeat"], res["load_before"], res["load_after"] = r, round(before, 2), round(load_avg(), 2)
+        res["device"] = "cpu" if c.endswith("_cpu") else a.device
         line = json.dumps(res)
         print(line, flush=True)
         if a.out:

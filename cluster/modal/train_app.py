@@ -137,6 +137,7 @@ image = (
     .add_local_dir(REPO / "tools/engine_patches", "/opt/engine_patches", copy=True)
     .run_commands(_engine_build)
     .run_commands(_champion_fetch)
+    .pip_install("pytest")  # the batched gates in l4bench
     .run_commands("python -m venv --system-site-packages /opt/venv")
     .env({"KEVINZ_CHAMPION_WEIGHTS": f"{CHAMPION_DIR}/final.npz", "KEVINZ_BOT_SRC": REMOTE_KEVINZ,
           "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "PYTHONUNBUFFERED": "1",
@@ -281,6 +282,66 @@ def benchmark(env: dict, seconds: float = 120) -> dict:
     return result
 
 
+@app.function(cpu=CPU, memory=MEMORY_MIB, gpu=GPU, timeout=55 * 60, volumes={REMOTE_RUNS: runs_volume})
+def batched_bench(cells: list, epochs: list, iterations: int, warmup: int, tests: bool, name: str,
+                  budget_s: float) -> dict:
+    """The batched pipeline on this container's GPU (docs/batched-pipeline/benchmark.md): first the CPU-exact gates
+    of tools/tests/test_batched_combined.py and test_ragged_async.py (run-time selftests on Linux BLAS), then
+    tools/batched/bench_combined.py --device cuda over `cells` once per epochs setting (0 = the recipe's target_kl).
+    Results go to the Volume under bench_l4/; cells that would start after budget_s seconds are skipped."""
+    t0 = time.time()
+    _machine_report()
+    for cmd in (["nvidia-smi"], ["python", "-c", "import torch; print('torch', torch.__version__, 'cuda',"
+                                 " torch.cuda.is_available(), torch.cuda.get_device_name(0))"]):
+        r = subprocess.run(cmd, capture_output=True, text=True, cwd=REMOTE_REPO)
+        print(f"[L4BENCH] $ {' '.join(cmd[:2])}\n{(r.stdout + r.stderr).strip()}", flush=True)
+    out_dir = Path(REMOTE_RUNS) / "bench_l4" / name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env.update(FORCED_ENV)
+    result = {"name": name, "tests": None, "runs": [], "skipped": []}
+    if tests:
+        tenv = dict(env, POLYVISION_COMBAT_MODE="1", POLYVISION_ENGINE="polybots", POLYVISION_RUN_JAVA_TESTS="1",
+                    POLYVISION_RUN_BATCHED_EQUIV="1", CUDA_VISIBLE_DEVICES="")  # the gates are CPU-exact
+        r = subprocess.run(["python", "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider",
+                            "tools/tests/test_batched_combined.py", "tools/tests/test_ragged_async.py"],
+                           cwd=REMOTE_REPO, env=tenv, capture_output=True, text=True, timeout=20 * 60)
+        (out_dir / "gates.log").write_text(r.stdout + "\n--- stderr ---\n" + r.stderr[-20000:])
+        tail = "\n".join((r.stdout or "").strip().splitlines()[-25:])
+        print(f"[L4BENCH] gates rc={r.returncode} ({time.time() - t0:.0f}s)\n{tail}", flush=True)
+        result["tests"] = {"returncode": r.returncode, "tail": tail}
+        runs_volume.commit()
+    jsonl = out_dir / "results.jsonl"
+    for e in epochs:
+        for cell in cells:
+            if time.time() - t0 > budget_s:
+                result["skipped"].append(f"{cell}@E{e}")
+                continue
+            argv = ["python", "tools/batched/bench_combined.py", "--device", "cuda", "--cells", cell, "--repeats", "1",
+                    "--iterations", str(iterations), "--warmup", str(warmup), "--load-limit", "1000",
+                    "--out", str(jsonl), "--log-dir", str(out_dir / "logs")]
+            if int(e):
+                argv += ["--fixed-epochs", str(int(e))]
+            t1 = time.time()
+            r = subprocess.run(argv, cwd=REMOTE_REPO, env=env, capture_output=True, text=True, timeout=20 * 60)
+            line = (r.stdout.strip().splitlines() or [""])[-1]
+            print(f"[L4BENCH] {cell} epochs={e or 'target_kl'} rc={r.returncode} {time.time() - t1:.0f}s "
+                  f"{line[:600]}{r.stderr[-1500:] if r.returncode else ''}", flush=True)
+            result["runs"].append({"cell": cell, "epochs": e, "returncode": r.returncode, "s": round(time.time() - t1)})
+            runs_volume.commit()
+    if jsonl.exists():
+        s = subprocess.run(["python", "tools/batched/bench_combined.py", "--summarize", str(jsonl), "--warmup",
+                            str(warmup)], cwd=REMOTE_REPO, capture_output=True, text=True)
+        result["summary"] = s.stdout + s.stderr
+        (out_dir / "summary.md").write_text(result["summary"])
+        print("[L4BENCH] summary\n" + result["summary"], flush=True)
+    hours = (time.time() - t0) / 3600
+    result["hours"], result["est_cost_usd"] = round(hours, 3), round(hours * PRICE_PER_HOUR, 3)
+    runs_volume.commit()
+    print(f"[L4BENCH] done in {hours:.2f} h, about ${result['est_cost_usd']:.2f}", flush=True)
+    return result
+
+
 # --- local entrypoints ----------------------------------------------------------------------------------------------
 
 INIT_1M = "runs/init/allfeat_1m/model_checkpoint_1000000.cleanrl_model"
@@ -368,3 +429,18 @@ def smoke(num_envs: int = 4, seconds: int = 150):
     env = _launch_env("modal_smoke", 100_000_000_000, 1, "cluster/cloud/recipes/champion_polybots.env",
                       "cluster/modal/allfeat_base.env", "", num_envs, 100_000_000_000, INIT_1M, 2)
     print(train.remote(env, budget_s=seconds))
+
+
+@app.local_entrypoint()
+def l4bench(cells: str = "async:32:1,lockstep:512:1,ragged:512:8,ragged_async:512:4,ragged_async:512:8",
+            epochs: str = "3,0", iterations: int = 6, warmup: int = 2, tests: bool = True, name: str = "",
+            minutes: float = 45):
+    """The batched pipeline on a GPU: POLYAI_MODAL_GPU=L4 bash cluster/modal/run.sh l4bench (see batched_bench)."""
+    if not GPU:
+        raise SystemExit("set POLYAI_MODAL_GPU (e.g. L4) for l4bench")
+    name = name or f"{GPU.lower()}_{_stamp()}"
+    print(f"[MODAL] l4bench {name} on {GPU} at about ${PRICE_PER_HOUR:.2f}/h, at most {minutes} min of cells")
+    res = batched_bench.remote([c for c in cells.split(",") if c], [int(e) for e in epochs.split(",")], iterations,
+                               warmup, tests, name, minutes * 60)
+    print({k: v for k, v in res.items() if k != "summary"})
+    print(res.get("summary", ""))
