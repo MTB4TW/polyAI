@@ -166,6 +166,36 @@ class SnapshotExactTest(unittest.TestCase):
                 for r in range(b - a):
                     self.assertTrue(self.torch.equal(p[r], ref[a + r]), (name, a, b, r))
 
+    def test_every_conv_mode_is_exact_when_its_layer_check_passes(self):
+        """CHANGELOG 144: each conv batching mode forced alone. state_module (the module on each [1, C, H, W] state)
+        is the reference's own call and must pass everywhere; wide / state_gemm pass where their BLAS allows (all
+        of them on the Mac) and must then give batch-1 rows bit for bit. The default candidate list always passes."""
+        from pol_env.Tribes.py.batched.opponents import snapshot_exact as SE
+        vecs, idss, valids, featss = self._states(20, seed=11)
+        saved = SE.CONV_MODES
+        try:
+            for name, agent in self.agents.items():
+                ref = None
+                for modes in [(m,) for m in SE.CONV_MODES_ALL] + [SE.CONV_MODES_ALL]:
+                    SE.CONV_MODES = modes
+                    fw = SE.ExactForward(agent)
+                    fw._rec = {"ok": None, "verified": 0}
+                    ok = fw.selftest(22423, 512, 161)
+                    if modes in (("state_module",), SE.CONV_MODES_ALL):
+                        self.assertTrue(ok, (name, modes))
+                    if not ok:
+                        continue
+                    self.assertEqual(len(fw.conv_modes), len(fw.convs()))
+                    self.assertTrue(set(fw.conv_modes) <= set(modes), (name, modes, fw.conv_modes))
+                    if ref is None:
+                        ref = [fw.batch1(vecs[j], idss[j], valids[j], featss[j]) for j in range(20)]
+                    for a, b in ((0, 1), (0, 20), (3, 7)):
+                        p = fw.probs(vecs[a:b], idss[a:b], valids[a:b], featss[a:b])
+                        for r in range(b - a):
+                            self.assertTrue(self.torch.equal(p[r], ref[a + r]), (name, modes, a, b, r))
+        finally:
+            SE.CONV_MODES = saved
+
     def test_ineligible_agent_keeps_batch1(self):
         from pol_env.Tribes.py.batched.opponents import snapshot_exact as SE
         from py_rl.cleanrl.cleanrl.spatial_agent import SpatialResNetAgent

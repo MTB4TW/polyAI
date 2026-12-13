@@ -41,6 +41,9 @@ PYTHON_VERSION = "3.11"
 CPU = float(os.environ.get("POLYAI_MODAL_CPU", "16"))
 MEMORY_MIB = int(float(os.environ.get("POLYAI_MODAL_MEM_GIB", "32")) * 1024)
 GPU = os.environ.get("POLYAI_MODAL_GPU") or None
+# The torch wheel index of the image: cu121 with a GPU, else cpu. POLYAI_MODAL_TORCH_INDEX=cu121 gives a CPU-only call
+# the GPU image's torch (2.5.1+cu121, what the L4 runs use) and its cached layers (`dev` below).
+TORCH_INDEX = os.environ.get("POLYAI_MODAL_TORCH_INDEX") or ("cu121" if GPU else "cpu")
 GPU_PRICE_PER_HOUR = {"T4": 0.59, "L4": 0.80, "A10G": 1.10, "A100": 2.10, "L40S": 1.95}
 TIMEOUT_S = 6 * 3600  # Modal's hard limit per call; the trainer is stopped (and saves) before it
 STOP_MARGIN_S = 15 * 60  # SIGTERM this long before the timeout: ppo.py saves, then the Volume is committed
@@ -131,7 +134,7 @@ image = (
                   " | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path")
     .env({"PATH": f"/root/.cargo/bin:{JAVA_HOME}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
           "JAVA_HOME": JAVA_HOME})
-    .pip_install("torch", index_url="https://download.pytorch.org/whl/" + ("cu121" if GPU else "cpu"))
+    .pip_install("torch", index_url="https://download.pytorch.org/whl/" + TORCH_INDEX)
     .pip_install_from_requirements(str(REPO / "cluster/requirements-linux.txt"))
     .pip_install("maturin>=1.16,<2")
     .add_local_dir(REPO / "tools/engine_patches", "/opt/engine_patches", copy=True)
@@ -142,12 +145,21 @@ image = (
     .env({"KEVINZ_CHAMPION_WEIGHTS": f"{CHAMPION_DIR}/final.npz", "KEVINZ_BOT_SRC": REMOTE_KEVINZ,
           "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "PYTHONUNBUFFERED": "1",
           "TRACK": "0", "WANDB_MODE": "disabled", "WANDB_DISABLED": "true"})
+)
+base_image = image  # everything but this repository (the `dev` image mounts the tree instead of building it in)
+image = (
+    image
     .add_local_dir(REPO, REMOTE_REPO, copy=True, ignore=REPO_IGNORE)
     .run_commands(_java_compile)
 )
+DEV_SRC = "/root/devsrc"
+# `dev`: the same layers without the repository layer and the Java build; the tree is mounted when the container
+# starts (no image build per edit) and copied next to the runs Volume, Java compiled only when asked.
+dev_image = base_image.add_local_dir(REPO, DEV_SRC, ignore=REPO_IGNORE)
 if not modal.is_local() or KEVINZ_LOCAL.is_dir():
     # Their code without weights or rule files (the polybots champion needs only the weights fetched above).
     image = image.add_local_dir(KEVINZ_LOCAL, REMOTE_KEVINZ, ignore=KEVINZ_IGNORE)
+    dev_image = dev_image.add_local_dir(KEVINZ_LOCAL, REMOTE_KEVINZ, ignore=KEVINZ_IGNORE)
 
 app = modal.App(APP_NAME, image=image)
 runs_volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
@@ -346,6 +358,46 @@ def batched_bench(cells: list, epochs: list, iterations: int, warmup: int, tests
     return result
 
 
+# CPU only, small and short: a command (a pytest selection, a probe) on Linux x86 for the exactness dev loop.
+DEV_CPU = float(os.environ.get("POLYAI_MODAL_DEV_CPU", "4"))
+DEV_MEMORY_MIB = int(float(os.environ.get("POLYAI_MODAL_DEV_MEM_GIB", "8")) * 1024)
+DEV_TIMEOUT_S = 20 * 60
+DEV_PRICE_PER_HOUR = DEV_CPU * 0.0473 + (DEV_MEMORY_MIB / 1024) * 0.008
+
+
+# A separate app: `modal run` builds the images of every function of the app it runs, and this one never needs the
+# repository layer or the Java build of `image`.
+dev_app = modal.App(APP_NAME + "-dev", image=dev_image)
+
+
+@dev_app.function(cpu=DEV_CPU, memory=DEV_MEMORY_MIB, timeout=DEV_TIMEOUT_S, volumes={REMOTE_RUNS: runs_volume})
+def dev_command(cmd: str, java: bool, budget_s: float, extra_env: dict) -> dict:
+    """`cmd` (bash) in REMOTE_REPO on a copy of the mounted tree; runs/ is the Volume (no explicit commit, but Modal
+    may persist writes at exit).
+    java=True compiles pol_env/Tribes/out first (as the image build does)."""
+    t0 = time.time()
+    _machine_report()
+    subprocess.run(f"cp -a {DEV_SRC}/. {REMOTE_REPO}/ && ln -sfn /opt/venv {REMOTE_REPO}/.venv", shell=True,
+                   check=True)
+    env = dict(os.environ)
+    env.update(FORCED_ENV)
+    env.setdefault("POLYVISION_JVM_OPTS", "-XX:-UsePerfData")
+    env.update(extra_env)
+    if java:
+        j = _java_compile.split(" && ", 2)[2].split(" && test -f")[0]  # mkdir + javac
+        r = subprocess.run(j, shell=True, cwd=REMOTE_REPO, capture_output=True, text=True)
+        print(f"[DEV] javac rc={r.returncode} ({time.time() - t0:.0f}s) {r.stderr[-2000:]}", flush=True)
+    try:
+        r = subprocess.run(["bash", "-c", cmd], cwd=REMOTE_REPO, env=env, capture_output=True, text=True,
+                           timeout=max(30.0, budget_s - (time.time() - t0)))
+        out, rc = r.stdout + "\n--- stderr ---\n" + r.stderr[-20000:], r.returncode
+    except subprocess.TimeoutExpired as e:
+        out, rc = f"TIMEOUT after {budget_s}s\n{(e.stdout or b'')[-20000:]!r}", -9
+    hours = (time.time() - t0) / 3600
+    print(f"[DEV] rc={rc} {hours * 60:.1f} min, about ${hours * DEV_PRICE_PER_HOUR:.3f}", flush=True)
+    return {"returncode": rc, "output": out[-60000:], "minutes": round(hours * 60, 2)}
+
+
 # --- local entrypoints ----------------------------------------------------------------------------------------------
 
 INIT_1M = "runs/init/allfeat_1m/model_checkpoint_1000000.cleanrl_model"
@@ -448,3 +500,17 @@ def l4bench(cells: str = "async:32:1,lockstep:512:1,ragged:512:8,ragged_async:51
                                warmup, tests, name, minutes * 60, PRICE_PER_HOUR)
     print({k: v for k, v in res.items() if k != "summary"})
     print(res.get("summary", ""))
+
+
+@dev_app.local_entrypoint()
+def dev(cmd: str, java: bool = False, minutes: float = 10, env: str = ""):
+    """A command on a small CPU container (POLYAI_MODAL_DEV_CPU cores, default 4; at most 20 min), e.g.
+    POLYAI_MODAL_TORCH_INDEX=cu121 bash cluster/modal/run.sh dev --cmd "python -m pytest -q ..." [--java]."""
+    if GPU:
+        raise SystemExit("dev is CPU only: unset POLYAI_MODAL_GPU")
+    minutes = min(float(minutes), DEV_TIMEOUT_S / 60 - 1)
+    print(f"[MODAL] dev on cpu={DEV_CPU:g} torch index {TORCH_INDEX}, at most {minutes:g} min "
+          f"(about ${DEV_PRICE_PER_HOUR * minutes / 60:.3f})")
+    res = dev_command.remote(cmd, java, minutes * 60, _check_env(parse_sets(env)))
+    print(res["output"])
+    print(f"[MODAL] dev rc={res['returncode']} in {res['minutes']} min")

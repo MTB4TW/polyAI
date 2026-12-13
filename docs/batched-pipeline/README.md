@@ -125,6 +125,7 @@ Other switches:
 | `POLYVISION_FAST_ENCODER_EXTRA` | 0 | 1: the fast encoder also encodes the coach-v1 interface (M5a) |
 | `POLYVISION_BATCHED_LAZY_TRANSLATE` | 1 | 0: snapshot seats translate even when every component is vec |
 | `POLYVISION_BATCHED_CHAMPION_STACKED` / `_GEMM` / `_SHARE_NAMES` | 1 | 0 turns off one `pairsafe` speedup (A/B only) |
+| `POLYVISION_BATCHED_SNAPSHOT_CONV_MODES` | `wide,stacked,state_gemm,state_module` | `stacked` snapshot: per-conv batching candidates, the first exact one per conv is used ([linux-exact-opponents.md](linux-exact-opponents.md), CHANGELOG 144); `wide` alone = before 144 |
 | `tools/run_core_ci_checks.py --skip-java-build` | off | run CI checks without recompiling `pol_env/Tribes/out` |
 
 ## Parity guarantees and the gates that prove them
@@ -263,10 +264,13 @@ milestone docs.
 - **BLAS-dependent selftests.** `pairsafe` and `stacked` are exact only if one GEMM over many states gives the same
   bits as many small ones on the machine at hand. The selftests decide this at run time and fall back to per-state
   code if not; the threat kernel's residue model is calibrated at run time too. All of this passed on the Mac
-  (Accelerate). **On Linux (the L4 container, benchmark.md section 4) the `stacked` snapshot selftest and the
-  champion trunk-GEMM selftest fail**, so those paths fall back to the exact per-game code. Pairsafe batching and the
-  vec kernels ran, and every bitwise comparison that ran passed. 8 of the 9 gate failures there are the tests that
-  assert the stacked path ran; the 9th is a JVM launch race in the container (fix: `POLYVISION_JVM_OPTS=-XX:-UsePerfData`).
+  (Accelerate). On the first L4 run (benchmark.md section 4) the `stacked` snapshot selftest and the champion
+  trunk-GEMM selftest failed on Linux. **The stacked snapshot is exact on Linux since CHANGELOG 144**
+  ([linux-exact-opponents.md](linux-exact-opponents.md)). The batch-1 stem conv goes to oneDNN there, and each
+  conv now picks its own exact batching. All 25 gates of `test_batched_combined.py` and `test_ragged_async.py` pass on a
+  Modal CPU container. **The champion trunk GEMM still falls back on Linux, by design:** the per-board-row reference
+  runs in OpenBLAS's small-matrix kernel, and no larger GEMM reproduces its bits. Single-threaded, a larger GEMM is
+  also no faster on an AVX-512 host. Pairsafe batching itself runs.
 - **Village rules ON** still fall back in the catalog on 23-32% of calls (early game, fewer than 2 cities with a
   village in sight). Coach v1 runs with these rules off, so this costs nothing there, but a recipe with them on
   would lose part of the catalog gain (results stay exact).
@@ -295,6 +299,9 @@ milestone docs.
 - The learner still translates per slot (the largest remaining piece of the observation step at N=512).
 
 ## Milestone documents
+
+- [linux-exact-opponents.md](linux-exact-opponents.md): why the two exact opponent selftests failed on Linux, the
+  per-conv modes that make the stacked snapshot exact there, and why the champion trunk GEMM cannot be
 
 - [m0a.md](m0a.md), [m0a-benchmark.md](m0a-benchmark.md): trainer extraction, recompute, update benchmark
 - [m1.md](m1.md): multigame backend
