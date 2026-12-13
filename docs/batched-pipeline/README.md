@@ -137,6 +137,7 @@ Other switches:
 | Evaluator path equal with all kernels vec | P7 DEV episodes (`eval_slots.py`, 80/80 rows, allfeat 1M and s11 1.5M; diagnostic seeds) | wiring.md |
 | Ragged rows equal lockstep rows per slot | T3 (`ragged_invariance.py`; 1 and 2 shards; legacy and vec) | m3.md |
 | CSR update equals the padded update | P8 (`test_ragged_update.py`), GAE and store tests | m3.md |
+| Ragged `--async-update` (policy lag 1) equals its serial reference | threaded vs `POLYVISION_RAGGED_ASYNC_SERIAL=1`, bitwise (checkpoints, resume bundle, sidecar, scalars); 1 and 2 shards (2 shards under `POLYVISION_RAGGED_SHARD_BARRIER=1`: sharded runs are otherwise not reproducible); all-on with champion and league, 1 and 2 shards; STOP and SIGTERM checkpoints equal the reference's | `tools/tests/test_ragged_async.py` |
 | `stacked` / `pairsafe` equal batch 1 / exact | E1 (14,504 champion states), snapshot replay (4,212 decisions), L3, M5h T1 | m5h-opponents.md |
 | Everything on together (all=vec, pairsafe, stacked + pool, FE=1) | L3 and T1 (1 and 2 shards), T3 ragged vs the reference lockstep (1 and 2 shards), P7 80/80 for both checkpoints; `test_batched_combined.py` | benchmark.md |
 
@@ -162,10 +163,10 @@ POLYVISION_FAST_ENCODER_EXTRA=1 python py_rl/cleanrl/cleanrl/ppo_batched.py \
     whole-window runs ranged 291-640 with a median of 468, below 1 shard.)
   - At 8 epochs every configuration is learner-bound (about 260-350 SPS); 1 shard gives 304 against 239 (1.27x).
 - **Ragged** (`--scheduler ragged --slots 512 --rows-per-rollout 4096 --shards 4`) has the fastest env side: 1.95k
-  rows/s, policy forwards included. Its update is synchronous, though, so it trains slower than lockstep today
-  (429 SPS). Part of that gap is epochs: under the same `target_kl` ragged ran about 6 epochs per update against
-  about 4.5 for lockstep; at equal epoch counts the two are close (benchmark.md). Use it once it gets an overlapped
-  update.
+  rows/s, policy forwards included. Its update was synchronous in the measured runs, so it trained slower than
+  lockstep (429 SPS); `--async-update` now overlaps it (CHANGELOG 141), not yet benchmarked. Part of that gap is epochs: under the same `target_kl` ragged ran about 6 epochs per update against
+  about 4.5 for lockstep; at equal epoch counts the two are close (benchmark.md). Benchmark it with
+  `--async-update` before using it.
 - **L4 / Linux:** not measured. Run `tools/batched/run_suite.sh` there first and check the startup logs for selftest
   fallbacks (pairsafe, stacked, threat). The projection in benchmark.md is about 1.5-2.3k SPS with ragged all-on and
   about 14 shards (6-10x today's 233). The env side (about 2-2.3k rows/s) is the likelier bound, but the measured L4

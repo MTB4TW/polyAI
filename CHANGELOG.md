@@ -2,6 +2,35 @@
 
 All notable changes to this project are documented in this file.
 
+## [Batched-M3-Ragged_Async_Update-141] - (2026-12-12)
+
+- **`--scheduler ragged --async-update`** (opt-in; was refused): the update of rollout k runs in a learner thread
+  (CUDA: its own stream) while rollout k+1 is collected, with ppo.py's semantics (policy lag 1). The rollout acts
+  with a copy of the policy (`policy_net`) refreshed after each update; the update recomputes its old logprobs with
+  `behaviour_net` (the parameters that collected its rollout); its `--anneal-lr` rate is the one the serial loop sets
+  (by the step before its rollout), set inside the job; its scalars are logged at its rollout's step and its
+  `[RAGGED]` line (now with `wait_s`) is printed when it finishes. Checkpoints that fall due while it runs are written
+  once it finishes; a STOP file / SIGUSR1 finishes it first; a SIGTERM save waits for it under a lock the job holds,
+  and the job advances the resume point inside that lock, so a bundle always holds the weights after update k with
+  rollout k's step. The update inputs no longer share memory with the scheduler's reused `RolloutStore` in this mode
+  (`CSRLegalOnDevice(own=True)`). `POLYVISION_RAGGED_ASYNC_SERIAL=1` runs the same schedule with the update inline
+  (the reference; it also checks every collect leaves the python / numpy / torch global RNG streams untouched).
+  Sidecar: `training_async_update` (informational, as ppo.py). A `[RAGGED] batched paths` line at the end of every
+  ragged run reports the opponent-path counters and kernel fallbacks per shard (informational).
+- **Finding: a sharded ragged run is not reproducible run to run** (sync too): `ShardedRaggedScheduler` serves shards
+  in reply-arrival order, so the forward groups and the drain point depend on timing (seen: two sync 2-shard runs with
+  the same seed diverged at iteration 4). Per-slot rows stay what T3 checks. New gate-only knob
+  `POLYVISION_RAGGED_SHARD_BARRIER=1`: each collect step waits for every shard in flight and serves them in shard
+  order, which makes 2-shard runs reproducible (4 runs bitwise equal); off by default (unchanged).
+- Gate (`tools/tests/test_ragged_async.py`, opt-in): threaded bitwise equal to the serial reference (checkpoints,
+  resume bundle, sidecar, every non-timing scalar) on the CPU with 1 shard, 2 shards (fixed minibatches, padded
+  update rows; 2-shard runs under the barrier), all-on (all=vec, pairsafe, stacked + pool, FE=1) against champion:sample and the snapshot league, 1 and
+  2 shards each; STOP-file and 2-shard SIGTERM checkpoints equal the reference's checkpoint at the same step. With
+  `--async-update` off nothing changes (sync ragged runs bitwise equal to the previous code, 1 shard and 2 shards +
+  all=vec + padded rows). Speed not benchmarked yet.
+- No change to the environment, observation, action space, reward or network; no contract bump (what a checkpoint
+  sees is unchanged).
+
 ## [Batched-M3-Ragged_Follow_Ups-140] - (2026-12-12)
 
 - **Ragged scheduler follow-ups (opt-in, `ppo_batched.py --scheduler ragged`).** Observation requests are answered

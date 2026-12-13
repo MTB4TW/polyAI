@@ -623,6 +623,10 @@ def _ragged_shard_main(pipe, shard: int, G: int, offset: int, obs_name: str, pri
             pass
 
 
+# Gates only: ShardedRaggedScheduler waits for every shard in flight (reproducible runs; see its docstring).
+SHARD_BARRIER_ENV = "POLYVISION_RAGGED_SHARD_BARRIER"
+
+
 class ShardedRaggedScheduler(_RaggedRows):
     """The ragged scheduler over S shard processes of G / S slots each (global slot = s * G / S + k).
 
@@ -636,7 +640,12 @@ class ShardedRaggedScheduler(_RaggedRows):
     Per slot the rows are what the in-process scheduler (and lockstep) gives: the slot's sequence depends only on its
     own game and its (slot, episode, decision) sampler keys (gate T3 with --shards > 1). Seeds: slot i gets seed + i,
     as gymnasium's vector reset. Observations travel through shared memory float32 [G, D] (and privileged ones
-    through a second block)."""
+    through a second block).
+
+    Which shards a forward group holds, and so when the drain starts, depends on the order the replies arrive: a
+    sharded run is not reproducible run to run (its rows per slot are, up to the drain point). With
+    POLYVISION_RAGGED_SHARD_BARRIER=1 (gates only: tools/tests/test_ragged_async.py) each collect step waits for
+    every shard in flight and serves them in shard order, so a run is reproducible; off by default (unchanged)."""
 
     def __init__(self, num_slots: int, shards: int, spec: Optional[dict] = None, legal_trim: int = 32,
                  max_legal: int = 512, priv: bool = False, feat_dim: Optional[int] = None, store=None,
@@ -687,6 +696,8 @@ class ShardedRaggedScheduler(_RaggedRows):
         self._final: List[tuple] = []
         self._reset_infos: List[dict] = []
         self.mstats = {"shard_replies": 0, "seconds_wait": 0.0, "max_ready_shards": 0}
+        import os
+        self.barrier = os.environ.get(SHARD_BARRIER_ENV) == "1"
 
     def _recv(self, s: int):
         tag, data = self._pipes[s].recv()
@@ -781,7 +792,10 @@ class ShardedRaggedScheduler(_RaggedRows):
             elif not inflight:  # pragma: no cover - every shard with a slot in a game reports back
                 raise RuntimeError("ragged scheduler: no shard can move")
             tw = time.perf_counter()
-            conns = wait([self._pipes[s] for s in inflight])
+            if self.barrier:  # every shard in flight, in shard order (reproducible; gates only)
+                conns = [self._pipes[s] for s in sorted(inflight)]
+            else:
+                conns = wait([self._pipes[s] for s in inflight])
             self.mstats["seconds_wait"] += time.perf_counter() - tw
             got = []
             for c in conns:

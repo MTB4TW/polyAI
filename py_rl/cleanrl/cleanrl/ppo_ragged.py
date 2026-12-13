@@ -20,11 +20,24 @@ closed rows, then a drain". That needs its own loop, which is this module. Every
 Learner actions are sampled by Gumbel-max keyed by (slot, episode, decision) from a CounterRng seeded with --seed
 (batched_sampler.py), with one forward per tick over the slots whose learner is to move.
 
-Not supported here (refused): --async-update, --overlap-rollout, --teacher, --norm-returns, --track, actor mode
-dense_debug. --resume works as in ppo.py (resume.py): weights, critic, optimizer, step and iteration, RNG states and
-the critic guard are restored, games in progress are not continued (each slot starts a new game, with the episode
-counter after the saved one, so no sampler key is reused); the batched structural settings (resume.py
-BATCHED_STRUCTURAL_ARGS) must match. --shards S > 1 runs the slots in S shard processes (ShardedRaggedScheduler);
+--async-update (opt-in) overlaps the update with collection, with ppo.py's semantics (policy lag 1): while the
+learner thread updates on rollout k, rollout k+1 is collected by a copy of the policy (policy_net) holding the
+parameters from before that update; the update of rollout k recomputes its old logprobs with behaviour_net (the
+parameters that collected rollout k), uses the --anneal-lr rate the serial loop would set for it, and its scalars are
+logged at rollout k's step (its [RAGGED] line is printed when it finishes, during the next rollout). Checkpoints that
+fall due while an update is in flight are written once it finishes; a stop (STOP file / SIGUSR1) finishes it first; a
+SIGTERM save waits for it (the bundle always holds the weights after update k with the step and iteration of rollout
+k). Learner actions come from the CounterRng (not np.random), so the rollout is a function of the acting parameters
+alone and the learner's np.random minibatch draws cannot interleave with it. POLYVISION_RAGGED_ASYNC_SERIAL=1 runs
+the same lag-1 schedule with the update inline in the main thread (the reference the threaded run must equal bitwise,
+tools/tests/test_ragged_async.py); it also checks that every collect leaves the python, numpy and torch global RNG
+streams untouched. Sidecar: training_async_update (informational, as ppo.py).
+
+Not supported here (refused): --overlap-rollout, --teacher, --norm-returns, --track, actor mode dense_debug.
+--resume works as in ppo.py (resume.py): weights, critic, optimizer, step and iteration, RNG states and the critic
+guard are restored, games in progress are not continued (each slot starts a new game, with the episode counter after
+the saved one, so no sampler key is reused); the batched structural settings (resume.py BATCHED_STRUCTURAL_ARGS)
+must match. --shards S > 1 runs the slots in S shard processes (ShardedRaggedScheduler);
 --kernels ...=vec computes the observations with the vec kernels (one pipeline call per tick per shard). A rollout holds B to B + G rows (the drain closes the
 open ones), so the update's batch size varies by up to G rows. Minibatches (--ragged-minibatch):
 - ceil (default): size ceil(rows / num_minibatches) (minibatch_size_for), every row once per epoch; the last
@@ -44,6 +57,7 @@ import copy
 import json
 import os
 import random
+import threading
 import time
 from collections import deque
 from types import SimpleNamespace
@@ -74,8 +88,7 @@ def build_args(ppo_argv):
         args.legal_action_feature_dim = int(args.legal_action_feature_dim) + len(polybots_extra.legal_names())
     os.environ["POLYVISION_MAX_LEGAL_ACTIONS"] = str(int(args.max_legal_actions))
     P._configure_polybots_engine(args)
-    for flag, what in (("async_update", "--async-update"),
-                       ("overlap_rollout", "--overlap-rollout"), ("teacher", "--teacher"),
+    for flag, what in (("overlap_rollout", "--overlap-rollout"), ("teacher", "--teacher"),
                        ("norm_returns", "--norm-returns"), ("track", "--track"), ("capture_video", "--capture-video")):
         if getattr(args, flag, None):
             raise SystemExit(f"{what} is not supported with --scheduler ragged (M3)")
@@ -121,6 +134,43 @@ def interface_meta(args, infos, obs_space, act_space) -> dict:
     return meta
 
 
+# --async-update reference mode: the same lag-1 schedule, the update run inline in the main thread (no learner thread).
+ASYNC_SERIAL_ENV = "POLYVISION_RAGGED_ASYNC_SERIAL"
+ASYNC_UPDATE_META = {"version": "async_update_v1", "policy_lag_updates": 1}
+
+
+def global_rng_states():
+    """The python, numpy and torch (CPU) global generator states (async_serial checks a collect leaves them alone)."""
+    return random.getstate(), np.random.get_state(), torch.get_rng_state()
+
+
+def check_global_rngs_untouched(before, where: str) -> None:
+    """Raise if any global generator moved since `before` (global_rng_states()). Under --async-update the learner
+    thread draws its minibatch permutations from np.random while the main thread collects, so the rollout must not
+    draw from any global stream (it would interleave nondeterministically with the learner's draws)."""
+    py, npst, th = global_rng_states()
+    moved = []
+    if py != before[0]:
+        moved.append("python random")
+    b = before[1]
+    if not (npst[0] == b[0] and np.array_equal(npst[1], b[1]) and tuple(npst[2:]) == tuple(b[2:])):
+        moved.append("numpy")
+    if not torch.equal(th, before[2]):
+        moved.append("torch")
+    if moved:
+        raise RuntimeError(f"{where} drew from the global RNG stream(s): {', '.join(moved)}")
+
+
+def batched_path_report(sched) -> list:
+    """Per shard: (batched opponent counters, kernel report or None), read once at the end of a run (no tick in
+    flight). Informational: lets a test check that the batched opponent paths and the vec kernels really ran."""
+    from pol_env.Tribes.py.batched.shards import _opponent_path_stats
+
+    if hasattr(sched, "shard_stats"):
+        return [(x.get("opponent_paths") or {}, x.get("kernels")) for x in sched.shard_stats()]
+    return [(_opponent_path_stats(), sched.stats.get("kernels"))]
+
+
 def update_rows_for(B_target: int, slots: int) -> int:
     """The largest rollout the drain can give (B_target - 1 closed rows, then at most one more row per slot), so
     --ragged-update-rows -1 pads every update to this constant."""
@@ -140,14 +190,21 @@ class CSRLegalOnDevice:
     """UpdateBatch.legal_csr for a RolloutStore: the rollout's CSR legal rows (gid, features) uploaded once in
     compact form; `padded(rows, k)` densifies batch rows `rows` (positions in `order`) on the device to exactly
     what RolloutStore.legal_padded / pad_csr give (ids int64, valid bool, features float32, zero past each row's
-    count)."""
+    count).
 
-    def __init__(self, store, order, device, cap: int, features: bool, pad_rows: int = 0):
+    own=True detaches it from the store: the store's legal arrays are reused by the next collect (RolloutStore.clear),
+    and without a copy the numpy gid view (slot_gid) and, on the CPU, the tensors themselves share their memory. The
+    serial loop finishes the update before the next collect; --async-update does not, so it passes own=True."""
+
+    def __init__(self, store, order, device, cap: int, features: bool, pad_rows: int = 0, own: bool = False):
         order = np.asarray(order, dtype=np.int64)
         start = store.legal_offsets[order]
         self.counts = (store.legal_offsets[order + 1] - start).astype(np.int64)
         gid_np = store.legal_gid[: store.r]
         feats_np = store.legal_feats[: store.r] if (features and store.legal_feats is not None) else None
+        if own:  # a host copy on every device: the upload is not relied on to finish reading before the next collect
+            gid_np = gid_np.copy()
+            feats_np = feats_np.copy() if feats_np is not None else None
         if pad_rows:
             # padding rows: one legal entry (gid END_TURN = 0, zero features) after the rollout's entries, selected
             # slot 0, so every invariant holds for them; their outputs are never used (UpdateBatch.real_rows)
@@ -236,7 +293,8 @@ def build_scheduler(args, opts, legal_trim: int):
     return sched, encoder
 
 
-def ragged_update_inputs(batch, device, args, legal_trim: int, dense_legal: bool = False, pad_rows: int = 0):
+def ragged_update_inputs(batch, device, args, legal_trim: int, dense_legal: bool = False, pad_rows: int = 0,
+                         own: bool = False):
     """(R, boot, gae_fn, forward_groups, B, width, legal_csr, real_rows) for run_ppo_update from a RaggedBatch: rows
     in segment order (one time-ordered segment per slot) as [B, 1] buffers. Legal rows stay CSR (legal_csr, R holds
     no legal tensors); `width` is the rollout's widest trimmed width (logged only). dense_legal=True (tests and
@@ -244,7 +302,10 @@ def ragged_update_inputs(batch, device, args, legal_trim: int, dense_legal: bool
 
     pad_rows=P > rows: the buffers hold P rows, the rollout's `real_rows` first, then padding rows (zero
     observations, one legal entry, slot 0, reward 0, value 0, their own forward group -1 so the grouped recompute
-    skips them); gae_fn gives them zero advantages and returns. B is then P (pass real_rows to UpdateBatch)."""
+    skips them); gae_fn gives them zero advantages and returns. B is then P (pass real_rows to UpdateBatch).
+
+    own=True: nothing returned shares memory with the batch's RolloutStore (--async-update: the next collect reuses
+    the store while the learner still reads these inputs). Every other input is a fresh array already."""
     from py_rl.cleanrl.cleanrl.gae import compute_gae_ragged
 
     st = batch.store
@@ -290,7 +351,7 @@ def ragged_update_inputs(batch, device, args, legal_trim: int, dense_legal: bool
             R["legal_action_features"] = t(feats).view(B, 1, width, -1)
     else:
         legal_csr = CSRLegalOnDevice(st, order, device, cap, features=args.actor_mode == "legal_features",
-                                     pad_rows=pad)
+                                     pad_rows=pad, own=own)
     boot = {"next_obs": t(batch.boot_obs), "next_done": t(batch.boot_done.astype(np.float32)),
             "next_priv_obs": t(batch.boot_priv) if batch.boot_priv is not None else None}
     ended = st.col("ended_turn")[order].copy()  # action == END_TURN_GLOBAL_ID, set by RolloutStore.append
@@ -458,6 +519,11 @@ def main(ppo_argv, opts):
         meta["training_batched_scheduler"]["shards"] = int(opts["shards"])
     if update_rows:
         meta["training_batched_scheduler"]["update_rows"] = update_rows
+    async_update = bool(args.async_update)
+    async_serial = async_update and os.environ.get(ASYNC_SERIAL_ENV) == "1"
+    if async_update:
+        # informational (training only): rollout k+1 is collected with the parameters from before update k
+        meta["training_async_update"] = dict(ASYNC_UPDATE_META)
     if resume_state is not None:
         meta["resumed_from"] = {"checkpoint": os.path.basename(resume_checkpoint), "global_step": start_step}
     writer.add_text("meta/action_interface", json.dumps(meta, sort_keys=True, default=str))
@@ -482,14 +548,14 @@ def main(ppo_argv, opts):
         def add(self, *_a, **_k):
             pass
 
+    learner_stream = None
+    if async_update and not async_serial and device.type == "cuda":
+        learner_stream = torch.cuda.Stream()  # the learner's kernels on their own stream (as ppo.py)
     state = UpdateState(agent=agent, optimizer=optimizer, device=device, obs_shape=obs_space.shape,
                         action_shape=act_space.shape, action_n=act_space.n, legal_trim=legal_trim,
                         grad_scaler=scaler, update_autocast_dtype=autocast, non_critic_params=non_critic,
-                        profiler=_Prof(), privileged_critic=privileged_critic, privileged_critic_guard=guard)
-    policy = TorchRowPolicy(agent, device, GumbelSampler(CounterRng(args.seed)),
-                            features=args.actor_mode == "legal_features", per_row=bool(opts.get("per_row")),
-                            no_tf32=args.old_logprob_recompute_mode == "grouped",
-                            bucket_rows=device.type != "cpu" and args.old_logprob_recompute_mode != "grouped")
+                        profiler=_Prof(), privileged_critic=privileged_critic, privileged_critic_guard=guard,
+                        learner_stream=learner_stream)
 
     if resume_state is not None:
         agent.load_state_dict(torch.load(resume_checkpoint, map_location=device, weights_only=True))
@@ -504,6 +570,26 @@ def main(ppo_argv, opts):
             guard.flat_updates = int(extras.get("privileged_critic_flat_updates", 0))
             state.privileged_critic_reinits = int(extras.get("privileged_critic_reinits", 0))
         resume_lib.restore_rng(resume_state["rng"])
+
+    # --async-update (as ppo.py): the rollout acts with policy_net, a copy refreshed from the learner's agent after
+    # each update; behaviour_net holds the parameters that collected the rollout being updated (old-logprob check).
+    # The main thread never touches agent, the optimizer or the critic while an update is in flight.
+    policy_net, behaviour_net = agent, agent
+    learner_pool = None
+    if async_update:
+        from concurrent.futures import ThreadPoolExecutor
+
+        policy_net, behaviour_net = copy.deepcopy(agent), copy.deepcopy(agent)
+        for _net in (policy_net, behaviour_net):
+            _net.requires_grad_(False)
+        if not async_serial:
+            learner_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ragged-learner")
+        print(f"[RAGGED] --async-update: rollouts act with the parameters one update behind the learner"
+              f"{' (serial reference: the update runs inline)' if async_serial else ''}", flush=True)
+    policy = TorchRowPolicy(policy_net, device, GumbelSampler(CounterRng(args.seed)),
+                            features=args.actor_mode == "legal_features", per_row=bool(opts.get("per_row")),
+                            no_tf32=args.old_logprob_recompute_mode == "grouped",
+                            bucket_rows=device.type != "cpu" and args.old_logprob_recompute_mode != "grouped")
 
     def resume_extras() -> dict:
         sst = sched.state()
@@ -527,16 +613,84 @@ def main(ppo_argv, opts):
         print(f"checkpoint_saved={path}", flush=True)
 
     resume_point = {"completed": start_it, "global_step": start_step}
+    # --async-update: the update in flight (its future and what its [RAGGED] line prints), the checkpoints that fell
+    # due while it ran (written once it finishes, when its weights are stable), and a lock the learner job holds for
+    # the whole update. The job advances resume_point inside the lock, so a save that takes the lock (SIGTERM) always
+    # writes weights and a step that belong together, even if the signal lands between a submit and its bookkeeping.
+    pending = {"future": None, "info": None}
+    deferred_checkpoints = []
+    learner_lock = threading.RLock()
 
     def _save_on_terminate():
         if args.save_model:
-            p = os.path.join(run_dir, f"model_checkpoint_{resume_point['global_step']}.cleanrl_model")
-            save(p, resume_point["completed"], resume_point["global_step"], "SIGTERM")
+            ok = True
+            if async_update:
+                try:
+                    finish_pending()  # never save weights the learner thread is still changing
+                except BaseException as e:
+                    ok = False
+                    print(f"warning: the in-flight update failed while stopping ({e!r}); no SIGTERM checkpoint (its "
+                          f"weights may be part-way through that update)", flush=True)
+            if ok:
+                with learner_lock:
+                    p = os.path.join(run_dir, f"model_checkpoint_{resume_point['global_step']}.cleanrl_model")
+                    save(p, resume_point["completed"], resume_point["global_step"], "SIGTERM")
+        if learner_pool is not None:
+            learner_pool.shutdown(wait=False, cancel_futures=True)
         try:  # shard processes ignore SIGTERM and may owe a tick reply: stop them without talking to them
             if hasattr(sched, "_procs"):
                 sched.close(terminate=True)
         except Exception:
             pass
+
+    def learner_job(ub, a, lr_now, it_k, step_k, ready=None):
+        """--async-update: the update of rollout it_k, in the learner thread (or inline under the serial reference).
+        lr_now is the --anneal-lr rate the serial loop sets for this update (computed by the main thread from the
+        step before rollout it_k); only this job touches the optimizer while it is in flight."""
+        with learner_lock:
+            if lr_now is not None:
+                optimizer.param_groups[0]["lr"] = lr_now
+            if learner_stream is not None:
+                with torch.cuda.stream(learner_stream):
+                    learner_stream.wait_event(ready)  # after the main thread's uploads and parameter copies
+                    stats = run_ppo_update(state, ub, a)
+            else:
+                stats = run_ppo_update(state, ub, a)
+            resume_point["completed"], resume_point["global_step"] = it_k, step_k
+        return stats
+
+    def print_line(info, logs, update_s, extra=""):
+        g = lambda k: info.get(k, 0)  # noqa: E731  (a SIGTERM may finish an update before its info is complete)
+        print(f"[RAGGED] it={g('it')} global_step={g('global_step')} rows={g('B')} width={g('width')} sps={g('sps')} "
+              f"sps_now={g('sps_now')} rollout_s={g('t_roll'):.2f} update_s={update_s:.2f} inputs_s={g('t_in'):.2f} "
+              f"{extra}epochs={int(logs.get('losses/epochs_completed', 0))} policy_s={g('policy_s'):.1f} "
+              f"ticks={g('ticks')} games={g('games')} "
+              f"approx_kl={logs.get('losses/approx_kl', float('nan')):.4f} "
+              f"recompute_max={logs.get('losses/old_logprob_recompute_max_abs_diff', float('nan')):.2e}",
+              flush=True)
+
+    def finish_pending():
+        """--async-update: wait for the update in flight, log its scalars at its rollout's step and print its line,
+        then write the checkpoints it deferred (resume_point is already advanced by the job)."""
+        nonlocal last_saved
+        fut = pending["future"]
+        if fut is not None:
+            t_w = time.perf_counter()
+            stats = fut.result()
+            t_w = time.perf_counter() - t_w
+            if pending["future"] is fut:  # not already taken by a SIGTERM save that interrupted this call
+                pending["future"] = None
+                info = pending["info"] or {}
+                logs = dict(stats.logs)
+                for name, value in stats.logs:
+                    writer.add_scalar(name, value, info.get("global_step", 0))
+                writer.add_scalar("perf/learner_wait_s", t_w, info.get("global_step", 0))
+                print_line(info, logs, float(logs.get("perf/update_s", 0.0)), extra=f"wait_s={t_w:.2f} ")
+        while deferred_checkpoints:
+            step = deferred_checkpoints.pop(0)
+            save(os.path.join(run_dir, f"model_checkpoint_{step}.cleanrl_model"), resume_point["completed"],
+                 resume_point["global_step"])
+            last_saved = step
 
     stop_requests = resume_lib.StopRequests(run_dir, on_terminate=_save_on_terminate)
     stopped_early = None
@@ -556,11 +710,15 @@ def main(ppo_argv, opts):
     while global_step < int(args.total_timesteps):
         it += 1
         t_it = time.perf_counter()
+        rng0 = global_rng_states() if async_serial else None
         batch = sched.collect(policy, B_target)
         t_roll = time.perf_counter() - t_it
+        if rng0 is not None:
+            check_global_rngs_untouched(rng0, f"collect of iteration {it}")
         t_in = time.perf_counter()
         R, boot, gae_fn, groups, B_buf, width, legal_csr, B = ragged_update_inputs(batch, device, args, legal_trim,
-                                                                                   pad_rows=update_rows)
+                                                                                   pad_rows=update_rows,
+                                                                                   own=async_update)
         t_in = time.perf_counter() - t_in
         rollout_step = global_step + B
         a = copy.copy(args)
@@ -571,19 +729,42 @@ def main(ppo_argv, opts):
             mb_fn = fixed_minibatches(B, mb_fixed, args.num_minibatches)
         else:
             a.minibatch_size = minibatch_size_for(B, args.num_minibatches)
+        lr_now = None
         if args.anneal_lr:  # by step (ppo.py's schedule when every rollout has B_target rows)
             a.anneal_lr = False
-            optimizer.param_groups[0]["lr"] = (1.0 - global_step / float(args.total_timesteps)) * lr0
+            lr_now = (1.0 - global_step / float(args.total_timesteps)) * lr0
+            if not async_update:
+                optimizer.param_groups[0]["lr"] = lr_now
+        ub = UpdateBatch(R=R, boot=boot, it=it, rollout_step=rollout_step, teacher_coef_now=0.0, behaviour_net=agent,
+                         gae_fn=gae_fn, forward_groups=groups, legal_csr=legal_csr, minibatch_indices=mb_fn,
+                         real_rows=B if B_buf != B else None)
+        stats = None
         t_up = time.perf_counter()
-        stats = run_ppo_update(state, UpdateBatch(R=R, boot=boot, it=it, rollout_step=rollout_step,
-                                                  teacher_coef_now=0.0, behaviour_net=agent, gae_fn=gae_fn,
-                                                  forward_groups=groups, legal_csr=legal_csr,
-                                                  minibatch_indices=mb_fn,
-                                                  real_rows=B if B_buf != B else None), a)
-        t_up = time.perf_counter() - t_up
+        if async_update:
+            finish_pending()  # the update of the previous rollout (logs, line, deferred checkpoints)
+            behaviour_net.load_state_dict(policy_net.state_dict())  # the parameters that collected this rollout
+            policy_net.load_state_dict(agent.state_dict())  # the next rollout acts with them: one update behind
+            ub.behaviour_net = behaviour_net
+            pending["info"] = {"it": it, "global_step": rollout_step}
+            if async_serial:
+                from concurrent.futures import Future
+
+                fut = Future()
+                fut.set_result(learner_job(ub, a, lr_now, it, rollout_step))
+            elif learner_stream is not None:
+                ready = torch.cuda.Event()
+                ready.record()
+                fut = learner_pool.submit(learner_job, ub, a, lr_now, it, rollout_step, ready)
+            else:
+                fut = learner_pool.submit(learner_job, ub, a, lr_now, it, rollout_step)
+            pending["future"] = fut
+        else:
+            stats = run_ppo_update(state, ub, a)
+        t_up = time.perf_counter() - t_up  # async: the wait for the previous update plus the hand-off
         global_step = rollout_step
-        for name, value in stats.logs:
-            writer.add_scalar(name, value, global_step)
+        if stats is not None:
+            for name, value in stats.logs:
+                writer.add_scalar(name, value, global_step)
         # episode bookkeeping from the closed rows (raw rewards), per slot in time order
         st = batch.store
         order, off, seg_slots = st.segment_order()
@@ -604,7 +785,7 @@ def main(ppo_argv, opts):
         sps_now = int(B / max(time.perf_counter() - t_it, 1e-9))
         writer.add_scalar("charts/SPS", sps, global_step)
         writer.add_scalar("perf/rollout_s", t_roll, global_step)
-        writer.add_scalar("perf/update_s", t_up, global_step)
+        writer.add_scalar("perf/update_s" if stats is not None else "perf/main_update_s", t_up, global_step)
         writer.add_scalar("perf/update_inputs_s", t_in, global_step)
         writer.add_scalar("charts/rollout_rows", B, global_step)
         writer.add_scalar("charts/rollout_legal_width", width, global_step)
@@ -615,23 +796,28 @@ def main(ppo_argv, opts):
             for o in ("win", "loss", "timeout"):
                 writer.add_scalar(f"combat/{o}_rate_last100", outcomes.count(o) / len(outcomes), global_step)
             writer.add_scalar("combat/games_completed", games, global_step)
-        logs = dict(stats.logs)
-        print(f"[RAGGED] it={it} global_step={global_step} rows={B} width={width} sps={sps} sps_now={sps_now} "
-              f"rollout_s={t_roll:.2f} update_s={t_up:.2f} inputs_s={t_in:.2f} "
-              f"epochs={int(logs.get('losses/epochs_completed', 0))} policy_s={batch.stats['seconds_policy']:.1f} "
-              f"ticks={batch.stats.get('ticks', 0) - prev_ticks} games={games} "
-              f"approx_kl={logs.get('losses/approx_kl', float('nan')):.4f} "
-              f"recompute_max={logs.get('losses/old_logprob_recompute_max_abs_diff', float('nan')):.2e}",
-              flush=True)
+        info = {"it": it, "global_step": global_step, "B": B, "width": width, "sps": sps, "sps_now": sps_now,
+                "t_roll": t_roll, "t_in": t_in, "policy_s": batch.stats["seconds_policy"],
+                "ticks": batch.stats.get("ticks", 0) - prev_ticks, "games": games}
+        if stats is not None:
+            print_line(info, dict(stats.logs), t_up)
+        else:
+            pending["info"] = info  # printed with the update's scalars when it finishes
         prev_ticks = batch.stats.get("ticks", 0)
-        resume_point["completed"], resume_point["global_step"] = it, global_step
+        if not async_update:
+            resume_point["completed"], resume_point["global_step"] = it, global_step
         if args.save_model and global_step >= next_save:
-            save(os.path.join(run_dir, f"model_checkpoint_{global_step}.cleanrl_model"), it, global_step)
-            last_saved = global_step
+            if async_update:
+                deferred_checkpoints.append(global_step)  # written once this rollout's update has finished
+            else:
+                save(os.path.join(run_dir, f"model_checkpoint_{global_step}.cleanrl_model"), it, global_step)
+                last_saved = global_step
             while next_save <= global_step:
                 next_save += int(args.save_frequency)
         stop_reason = stop_requests.requested()
         if stop_reason is not None and global_step < int(args.total_timesteps):
+            if async_update:
+                finish_pending()  # this rollout's update: the resume point is then (it, global_step)
             if args.save_model and last_saved != global_step:
                 save(os.path.join(run_dir, f"model_checkpoint_{global_step}.cleanrl_model"), it, global_step,
                      stop_reason)
@@ -645,10 +831,25 @@ def main(ppo_argv, opts):
                     pass
             stopped_early = stop_reason
             break
+    if async_update:
+        finish_pending()  # the last rollout's update (and its deferred checkpoints)
+        if learner_pool is not None:
+            learner_pool.shutdown()
     stop_requests.restore()
     if args.save_model and last_saved != global_step:
         save(os.path.join(run_dir, f"model_checkpoint_{global_step}.cleanrl_model"), it, global_step, "final")
     writer.close()
+    try:
+        for s_i, (paths, kern) in enumerate(batched_path_report(sched)):
+            fb = (kern or {}).get("fallback") if isinstance(kern, dict) else None
+            fb = fb if isinstance(fb, dict) else {}
+            print(f"[RAGGED] batched paths: shard={s_i} "
+                  f"champion_states={int(paths.get('champion_slots', {}).get('states', 0))} "
+                  f"stacked_snapshot_decisions={int(paths.get('snapshot_pool', {}).get('decisions', 0))} "
+                  f"kernel_slots={sum(int(v.get('slots', 0)) for v in fb.values())} "
+                  f"kernel_fallbacks={sum(int(v.get('fallback', 0)) for v in fb.values())}", flush=True)
+    except Exception as exc:  # informational only: never let the report break the shutdown
+        print(f"[RAGGED] batched paths unavailable: {exc!r}", flush=True)
     try:
         sched.close()
     except Exception:

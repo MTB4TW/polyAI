@@ -6,7 +6,7 @@
 # Two groups, each in its own pytest process, because they need different environments:
 #
 #   combat  The batched / combat suite: POLYVISION_COMBAT_MODE=1 POLYVISION_ENGINE=polybots, JVM tests and the
-#           trainer equivalence gates (T0/T1, M5h T1, ragged trainer) on. Champion tests run when the champion
+#           trainer equivalence gates (T0/T1, M5h T1, ragged trainer, ragged --async-update) on. Champion tests run when the champion
 #           weights are found (KEVINZ_CHAMPION_WEIGHTS, default ~/repos/kevinz-bot/src/weights/champion/final.npz).
 #   phase1  Phase 1 tests that the selection above also matches, run WITHOUT the combat variables. They build a
 #           Phase 1 TribesGymWrapper, which refuses a Phase 1 map pool when POLYVISION_COMBAT_MODE=1 is set in the

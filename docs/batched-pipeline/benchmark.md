@@ -272,8 +272,9 @@ POLYVISION_FAST_ENCODER_EXTRA=1 python tools/batched/bench_vecenv.py --config le
 
 ## Incomplete
 
-- **Ragged has no overlapped update.** It is the measured gap between ragged's env side (1.95k rows/s) and its trainer
-  SPS (429), and the most valuable next change. It is not built (`ppo_ragged.py` refuses `--async-update`).
+- **Ragged's overlapped update is not benchmarked.** It is the measured gap between ragged's env side (1.95k rows/s)
+  and its trainer SPS (429). `--scheduler ragged --async-update` now exists (CHANGELOG 141; threaded bitwise equal to
+  its serial reference, `tools/tests/test_ragged_async.py`), but these numbers were taken without it.
 - **No L4 / Linux run.** The L4 numbers are a projection (about 1.5-2.3k SPS, with the measured L4 learner at
   3.4-4.4k close to co-binding), and the BLAS-dependent selftests are untested there.
 - **Ragged vs lockstep is confounded by epochs.** Ragged ran about 6 epochs per update against about 4.5 for
