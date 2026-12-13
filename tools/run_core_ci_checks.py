@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""Compile the Tribes engine and run PolyVision's cheap Phase 1 CI gate."""
+"""Compile the Tribes engine and run PolyVision's cheap Phase 1 CI gate.
+
+--skip-java-build (or POLYVISION_SKIP_JAVA_BUILD=1) runs the tests against the existing pol_env/Tribes/out
+without recompiling it, for worktrees whose out/ is a prebuilt Java 11 copy that must not be rebuilt with
+whatever javac is on PATH. The default (and CI) still compiles."""
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -20,6 +25,14 @@ TEST_FILES = (
     "pol_env/Tribes/py/tests/test_parity_002_human_information_parity.py",
     "pol_env/Tribes/py/tests/test_rules_version.py",
 )
+# The batched-pipeline parity harness (combat only, opt-in code paths): the comparator, trace format and spec run
+# everywhere; the engine replays skip when engine_fast is not installed (as on CI), the JVM replays without
+# POLYVISION_RUN_JAVA_TESTS=1.
+BATCHED_TEST_FILES = (
+    "pol_env/Tribes/py/tests/test_batched_spec.py",
+    "pol_env/Tribes/py/tests/test_batched_engine_determinism.py",
+    "tools/tests/test_batched_traces.py",
+)
 
 
 def run_stage(name: str, command: list[str]) -> None:
@@ -28,7 +41,21 @@ def run_stage(name: str, command: list[str]) -> None:
     subprocess.run(command, cwd=REPOSITORY_ROOT, check=True)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    skip_build = "--skip-java-build" in argv or os.environ.get("POLYVISION_SKIP_JAVA_BUILD") == "1"
+    if skip_build:
+        if not any(OUTPUT_ROOT.rglob("*.class")):
+            print(f"ERROR: --skip-java-build needs compiled classes under {OUTPUT_ROOT}", file=sys.stderr)
+            return 1
+        print(f"==> Skipping the Java build; using the existing {OUTPUT_ROOT}")
+        try:
+            run_stage("Running Phase 1 environment and parity tests", [sys.executable, "-m", "unittest", *TEST_FILES])
+        except subprocess.CalledProcessError as error:
+            print(f"ERROR: {error.cmd[0]} exited with status {error.returncode}.", file=sys.stderr)
+            return error.returncode or 1
+        return 0
+
     if shutil.which("javac") is None:
         print("ERROR: javac is unavailable. Install JDK 11 and ensure javac is on PATH.", file=sys.stderr)
         return 1
@@ -59,6 +86,7 @@ def main() -> int:
     try:
         run_stage("Compiling Tribes Java engine", compile_command)
         run_stage("Running Phase 1 environment and parity tests", [sys.executable, "-m", "unittest", *TEST_FILES])
+        run_stage("Running batched-pipeline harness tests", [sys.executable, "-m", "unittest", *BATCHED_TEST_FILES])
     except subprocess.CalledProcessError as error:
         print(f"ERROR: {error.cmd[0]} exited with status {error.returncode}.", file=sys.stderr)
         return error.returncode or 1

@@ -54,6 +54,49 @@ STRUCTURAL_ARGS = ("env_id", "network_arch", "actor_mode", "num_envs", "num_step
 # Settings that only change the schedule: allowed, with a warning.
 SCHEDULE_ARGS = ("learning_rate", "total_timesteps", "anneal_lr", "teacher", "teacher_coef", "teacher_decay_frac",
                  "num_minibatches", "update_epochs", "ent_coef", "vf_coef", "clip_coef", "target_kl")
+# Settings that only change how the rollout is scheduled, not what it contains (batched pipeline M1): allowed,
+# reported as information. num_envs stays structural (the rollout's shape).
+INFORMATIONAL_ARGS = ("env_backend", "games_per_worker")
+# A bundle saved before these flags existed ran the default async backend.
+_INFO_DEFAULTS = {"env_backend": "async", "games_per_worker": 0}
+
+# Batched trainer (ppo_batched.py --scheduler ragged, plan M3): options that change what a rollout is or how its
+# rows are keyed: resuming with different values is refused. `slots` and `rng` key the counter sampler
+# (slot, episode, decision); `rows_per_rollout` is the rollout's size; `scheduler` the training loop. The bundle
+# keeps them in extras["batched"] (batched_resume_opts).
+BATCHED_STRUCTURAL_ARGS = ("scheduler", "slots", "rows_per_rollout", "rng")
+# Batched options that only change how the rows are produced or scheduled (shards, kernels certified bitwise,
+# opponent batching modes, update padding, minibatch mode): allowed, reported.
+BATCHED_INFORMATIONAL_ARGS = ("shards", "kernels", "champion_batch", "snapshot_batch", "snapshot_pool",
+                              "engine_workers", "minibatch", "update_rows", "observe_min", "per_row")
+
+
+def batched_resume_opts(opts: Optional[dict]) -> Dict[str, Any]:
+    """The batched options a resume bundle records (JSON-able)."""
+    opts = dict(opts or {})
+    out = {}
+    for k in BATCHED_STRUCTURAL_ARGS + BATCHED_INFORMATIONAL_ARGS:
+        if k in opts:
+            v = opts[k]
+            out[k] = v if isinstance(v, (str, int, float, bool)) or v is None else str(v)
+    return out
+
+
+def check_batched_resume_args(saved: Optional[Dict[str, Any]], opts: Optional[dict]) -> list:
+    """Raise on a batched structural difference; return notes for informational ones. A bundle without batched
+    options (ppo.py or the lockstep trainer) cannot be resumed by the ragged scheduler."""
+    now = batched_resume_opts(opts)
+    if saved is None:
+        if now.get("scheduler") == "ragged":
+            raise SystemExit("--resume: this bundle was not written by the ragged scheduler (no batched options); "
+                             "use --init-from for a warm start")
+        return []
+    bad = [f"{k}: run {saved.get(k)!r} -> now {now.get(k)!r}" for k in BATCHED_STRUCTURAL_ARGS
+           if saved.get(k) != now.get(k)]
+    if bad:
+        raise SystemExit("--resume: these batched settings differ from the run being resumed:\n  " + "\n  ".join(bad))
+    return [f"{k}: {saved.get(k)!r} -> {now.get(k)!r} (informational: scheduling only)"
+            for k in BATCHED_INFORMATIONAL_ARGS if k in saved and saved.get(k) != now.get(k)]
 
 
 def resume_path(checkpoint_path: str) -> str:
@@ -143,7 +186,10 @@ def check_resume_args(saved: Dict[str, Any], args) -> list:
     if bad:
         raise SystemExit("--resume: these settings differ from the run being resumed:\n  " + "\n  ".join(bad))
     return [f"{k}: {saved.get(k)!r} -> {now.get(k)!r}" for k in SCHEDULE_ARGS
-            if k in saved and k in now and saved.get(k) != now.get(k)]
+            if k in saved and k in now and saved.get(k) != now.get(k)] + [
+        f"{k}: {saved.get(k, _INFO_DEFAULTS.get(k))!r} -> {now.get(k)!r} (informational: scheduling only)"
+        for k in INFORMATIONAL_ARGS
+        if k in now and saved.get(k, _INFO_DEFAULTS.get(k)) != now.get(k)]
 
 
 def restore_rng(rng: dict):

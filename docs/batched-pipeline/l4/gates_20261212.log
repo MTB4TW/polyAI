@@ -1,0 +1,251 @@
+F.FF..FF..FF..FF.........                                                [100%]
+=================================== FAILURES ===================================
+__________________ CombinedL3Test.test_champion_shm_one_shard __________________
+
+self = <test_batched_combined.CombinedL3Test testMethod=test_champion_shm_one_shard>
+
+    def test_champion_shm_one_shard(self):
+>       self._l3("champion_shm", 1)
+
+tools/tests/test_batched_combined.py:108: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tools/tests/test_batched_combined.py:85: in _l3
+    r = OP.run(config, 8, steps, {"champion": "pairsafe", "snapshot": "stacked"}, True, shards=shards)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tools/batched/opponents_parity.py:52: in run
+    out = V.run(config, n, steps, seed=seed, league_seed=seed + 1, verbose=False, shards=int(shards),
+tools/batched/vecenv_parity.py:250: in run
+    legacy = make_legacy(n, league_seed)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tools/batched/vecenv_parity.py:81: in make_legacy
+    return make_async_vector_env([_LegacyThunk(i, league_seed) for i in range(n)])
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+py_rl/cleanrl/cleanrl/vector_env_factory.py:25: in make_async_vector_env
+    return gym.vector.AsyncVectorEnv(
+/usr/local/lib/python3.11/site-packages/gymnasium/vector/async_vector_env.py:238: in __init__
+    self._check_spaces()
+/usr/local/lib/python3.11/site-packages/gymnasium/vector/async_vector_env.py:661: in _check_spaces
+    pipe.send(
+/usr/local/lib/python3.11/multiprocessing/connection.py:206: in send
+    self._send_bytes(_ForkingPickler.dumps(obj))
+/usr/local/lib/python3.11/multiprocessing/connection.py:421: in _send_bytes
+    self._send(buf)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <multiprocessing.connection.Connection object at 0x2ae942b33850>
+buf = <memory at 0x2ae942e41900>, write = <built-in function write>
+
+    def _send(self, buf, write=_write):
+        remaining = len(buf)
+        while True:
+>           n = write(self._handle, buf)
+                ^^^^^^^^^^^^^^^^^^^^^^^^
+E           BrokenPipeError: [Errno 32] Broken pipe
+
+/usr/local/lib/python3.11/multiprocessing/connection.py:384: BrokenPipeError
+----------------------------- Captured stdout call -----------------------------
+[POLYBOTS] interface from the checkpoint: POLYVISION_UNIT_STATUS=1, POLYVISION_POLYBOTS_EXTRA=1, POLYVISION_COMBAT_RULES_OFF=city_wall_mask,unit2_backtrack,village_capture_freeze,village_forced_moves,village_progress_moves, POLYVISION_COMBAT_EXTRA_ACTIONS=BUILD_ROAD,DISBAND,BURN_FOREST,DESTROY,MAKE_VETERAN,HEAL_OTHERS,CONVERT
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+----------------------------- Captured stderr call -----------------------------
+Process Worker<AsyncVectorEnv>-0:
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.11/multiprocessing/process.py", line 314, in _bootstrap
+    self.run()
+  File "/usr/local/lib/python3.11/multiprocessing/process.py", line 108, in run
+    self._target(*self._args, **self._kwargs)
+  File "/usr/local/lib/python3.11/site-packages/gymnasium/vector/async_vector_env.py", line 737, in _async_worker
+    env = env_fn()
+          ^^^^^^^^
+  File "/usr/local/lib/python3.11/site-packages/gymnasium/vector/utils/misc.py", line 35, in __call__
+    return self.fn()
+           ^^^^^^^^^
+  File "/root/polyAI/tools/batched/vecenv_parity.py", line 70, in __call__
+    env = ppo.make_env(ppo.POLYBOTS_ENV_ID, self.i, False, "l3", 0.0, 0.01)()
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/polyAI/py_rl/cleanrl/cleanrl/ppo.py", line 612, in thunk
+    env = gym.make(env_id)
+          ^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.11/site-packages/gymnasium/envs/registration.py", line 735, in make
+    env = env_creator(**env_spec_kwargs)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/polyAI/pol_env/Tribes/py/polybots_env.py", line 1430, in __init__
+    self.encoder = encoder or WrapperEncoder(start_tribes_wrapper(max_turns=self.config.max_turns))
+                                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/polyAI/pol_env/Tribes/py/polybots_env.py", line 1251, in start_tribes_wrapper
+    wrapper = TribesGymWrapper()
+              ^^^^^^^^^^^^^^^^^^
+  File "/root/polyAI/pol_env/Tribes/py/register_env.py", line 512, in __init__
+    self.tribes_env = make_default_env()
+                      ^^^^^^^^^^^^^^^^^^
+  File "/root/polyAI/pol_env/Tribes/py/gym_env.py", line 532, in make_default_env
+    return TribesGymEnv(classpath_out=out_dir, json_jar=json_jar)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/polyAI/pol_env/Tribes/py/gym_env.py", line 30, in __init__
+    port = launch_gateway(classpath=classpath, javaopts=javaopts, die_on_exit=True, cwd=tribes_dir)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.11/site-packages/py4j/java_gateway.py", line 337, in launch_gateway
+    _port = int(proc.stdout.readline())
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+ValueError: invalid literal for int() with base 10: b'[0.004s][warning][perf,memops] Cannot use file /tmp/hsperfdata_root/216 because it is locked by another process (errno = 11)\n'
+_____________________ CombinedL3Test.test_league_one_shard _____________________
+
+self = <test_batched_combined.CombinedL3Test testMethod=test_league_one_shard>
+
+    def test_league_one_shard(self):
+>       self._l3("league", 1)
+
+tools/tests/test_batched_combined.py:102: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tools/tests/test_batched_combined.py:98: in _l3
+    self.assertGreater(dec, 0, f"stacked snapshots never ran: {paths}")
+E   AssertionError: 0 not greater than 0 : stacked snapshots never ran: [{'champion_slots': {'calls': 1074, 'states': 1453, 'fallback_rows': 15, 'stacked_heads': 1438}, 'champion_gemm_states': 0, 'champion_gemm_selftest': False, 'snapshot_stacked': {'decisions': 0, 'groups': 0, 'ineligible': 675, 'checked': 0, 'bitwise': 0}, 'snapshot_exact': {'selftest_pass': 0, 'selftest_fail': 1, 'verified': 0, 'verify_fail': 0, 'states': 37, 'calls': 1, 'scorer_blocks': 16, 'scorer_rows': 7951}}]
+----------------------------- Captured stdout call -----------------------------
+[POLYBOTS] interface from the checkpoint: POLYVISION_UNIT_STATUS=1, POLYVISION_POLYBOTS_EXTRA=1, POLYVISION_COMBAT_RULES_OFF=city_wall_mask,unit2_backtrack,village_capture_freeze,village_forced_moves,village_progress_moves, POLYVISION_COMBAT_EXTRA_ACTIONS=BUILD_ROAD,DISBAND,BURN_FOREST,DESTROY,MAKE_VETERAN,HEAL_OTHERS,CONVERT
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[BATCHED] kernel pipeline: flag=all=vec observer_on=8/8 vec=catalog,base_obs,legal_features,pbx.units,pbx.cities,pbx.territory,pbx.terrain,pbx.threat,pbx.memory,pbx.opponent,pbx.actions,privileged
+[BATCHED] kernel report: component_slots=22089 fallbacks=0 observes=1898 translations=1211
+[BATCHED] opponent paths: champion_states=1453 stacked_snapshot_decisions=0
+____________________ CombinedL3Test.test_league_two_shards _____________________
+
+self = <test_batched_combined.CombinedL3Test testMethod=test_league_two_shards>
+
+    def test_league_two_shards(self):
+>       self._l3("league", 2)
+
+tools/tests/test_batched_combined.py:105: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tools/tests/test_batched_combined.py:98: in _l3
+    self.assertGreater(dec, 0, f"stacked snapshots never ran: {paths}")
+E   AssertionError: 0 not greater than 0 : stacked snapshots never ran: [{'champion_slots': {'calls': 557, 'states': 605, 'fallback_rows': 5, 'stacked_heads': 600}, 'champion_fast': {'stacked_calls': 0, 'stacked_states': 0, 'selftest': True, 'gemm_selftest': False, 'gemm_states': 0}, 'snapshot_pool': {'decisions': 0, 'groups': 0, 'ineligible': 578, 'checked': 0, 'bitwise': 0}, 'snapshot_exact': {'selftest_pass': 0, 'selftest_fail': 1, 'verified': 0, 'verify_fail': 0, 'states': 37, 'calls': 1, 'scorer_blocks': 16, 'scorer_rows': 7951}}, {'champion_slots': {'calls': 709, 'states': 848, 'fallback_rows': 10, 'stacked_heads': 838}, 'champion_fast': {'stacked_calls': 0, 'stacked_states': 0, 'selftest': True, 'gemm_selftest': False, 'gemm_states': 0}, 'snapshot_pool': {'decisions': 0, 'groups': 0, 'ineligible': 97, 'checked': 0, 'bitwise': 0}, 'snapshot_exact': {'selftest_pass': 0, 'selftest_fail': 1, 'verified': 0, 'verify_fail': 0, 'states': 37, 'calls': 1, 'scorer_blocks': 16, 'scorer_rows': 7951}}]
+----------------------------- Captured stdout call -----------------------------
+[POLYBOTS] interface from the checkpoint: POLYVISION_UNIT_STATUS=1, POLYVISION_POLYBOTS_EXTRA=1, POLYVISION_COMBAT_RULES_OFF=city_wall_mask,unit2_backtrack,village_capture_freeze,village_forced_moves,village_progress_moves, POLYVISION_COMBAT_EXTRA_ACTIONS=BUILD_ROAD,DISBAND,BURN_FOREST,DESTROY,MAKE_VETERAN,HEAL_OTHERS,CONVERT
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[BATCHED] kernel pipeline: flag=all=vec observer_on=4/4 vec=catalog,base_obs,legal_features,pbx.units,pbx.cities,pbx.territory,pbx.terrain,pbx.threat,pbx.memory,pbx.opponent,pbx.actions,privileged
+[BATCHED] kernel pipeline: flag=all=vec observer_on=4/4 vec=catalog,base_obs,legal_features,pbx.units,pbx.cities,pbx.territory,pbx.terrain,pbx.threat,pbx.memory,pbx.opponent,pbx.actions,privileged
+[BATCHED] kernel report: component_slots=13717 fallbacks=0 observes=1192 translations=605
+[BATCHED] opponent paths: champion_states=605 stacked_snapshot_decisions=0
+[BATCHED] kernel report: component_slots=8372 fallbacks=0 observes=706 translations=606
+[BATCHED] opponent paths: champion_states=848 stacked_snapshot_decisions=0
+__________________ CombinedRaggedT3Test.test_league_one_shard __________________
+
+self = <test_batched_combined.CombinedRaggedT3Test testMethod=test_league_one_shard>
+
+    def test_league_one_shard(self):
+>       self._t3("league", 1, 20)
+
+tools/tests/test_batched_combined.py:142: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tools/tests/test_batched_combined.py:138: in _t3
+    self.assertGreater(dec, 0, f"stacked snapshots never ran: {paths}")
+E   AssertionError: 0 not greater than 0 : stacked snapshots never ran: [{'champion_slots': {'calls': 126, 'states': 252, 'fallback_rows': 0, 'stacked_heads': 252}, 'snapshot_pool': {'decisions': 0, 'groups': 0, 'ineligible': 143, 'checked': 0, 'bitwise': 0}, 'snapshot_exact': {'selftest_pass': 0, 'selftest_fail': 0, 'verified': 0, 'verify_fail': 0, 'states': 0, 'calls': 0, 'scorer_blocks': 0, 'scorer_rows': 0}, 'champion_fast': {'stacked_calls': 0, 'stacked_states': 0, 'selftest': True, 'gemm_selftest': False, 'gemm_states': 0}}]
+----------------------------- Captured stdout call -----------------------------
+[POLYBOTS] interface from the checkpoint: POLYVISION_UNIT_STATUS=1, POLYVISION_POLYBOTS_EXTRA=1, POLYVISION_COMBAT_RULES_OFF=city_wall_mask,unit2_backtrack,village_capture_freeze,village_forced_moves,village_progress_moves, POLYVISION_COMBAT_EXTRA_ACTIONS=BUILD_ROAD,DISBAND,BURN_FOREST,DESTROY,MAKE_VETERAN,HEAL_OTHERS,CONVERT
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[BATCHED] kernel pipeline: flag=all=vec observer_on=6/6 vec=catalog,base_obs,legal_features,pbx.units,pbx.cities,pbx.territory,pbx.terrain,pbx.threat,pbx.memory,pbx.opponent,pbx.actions,privileged
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+_________________ CombinedRaggedT3Test.test_league_two_shards __________________
+
+self = <test_batched_combined.CombinedRaggedT3Test testMethod=test_league_two_shards>
+
+    def test_league_two_shards(self):
+>       self._t3("league", 2, 20)
+
+tools/tests/test_batched_combined.py:145: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tools/tests/test_batched_combined.py:138: in _t3
+    self.assertGreater(dec, 0, f"stacked snapshots never ran: {paths}")
+E   AssertionError: 0 not greater than 0 : stacked snapshots never ran: [{'champion_slots': {'calls': 0, 'states': 0, 'fallback_rows': 0, 'stacked_heads': 0}, 'snapshot_pool': {'decisions': 0, 'groups': 0, 'ineligible': 121, 'checked': 0, 'bitwise': 0}, 'snapshot_exact': {'selftest_pass': 0, 'selftest_fail': 1, 'verified': 0, 'verify_fail': 0, 'states': 37, 'calls': 1, 'scorer_blocks': 16, 'scorer_rows': 7951}}, {'champion_slots': {'calls': 148, 'states': 281, 'fallback_rows': 0, 'stacked_heads': 281}, 'champion_fast': {'stacked_calls': 0, 'stacked_states': 0, 'selftest': True, 'gemm_selftest': False, 'gemm_states': 0}, 'snapshot_pool': {'decisions': 0, 'groups': 0, 'ineligible': 0, 'checked': 0, 'bitwise': 0}}]
+----------------------------- Captured stdout call -----------------------------
+[POLYBOTS] interface from the checkpoint: POLYVISION_UNIT_STATUS=1, POLYVISION_POLYBOTS_EXTRA=1, POLYVISION_COMBAT_RULES_OFF=city_wall_mask,unit2_backtrack,village_capture_freeze,village_forced_moves,village_progress_moves, POLYVISION_COMBAT_EXTRA_ACTIONS=BUILD_ROAD,DISBAND,BURN_FOREST,DESTROY,MAKE_VETERAN,HEAL_OTHERS,CONVERT
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[BATCHED] kernel pipeline: flag=all=vec observer_on=3/3 vec=catalog,base_obs,legal_features,pbx.units,pbx.cities,pbx.territory,pbx.terrain,pbx.threat,pbx.memory,pbx.opponent,pbx.actions,privileged
+[BATCHED] kernel pipeline: flag=all=vec observer_on=3/3 vec=catalog,base_obs,legal_features,pbx.units,pbx.cities,pbx.territory,pbx.terrain,pbx.threat,pbx.memory,pbx.opponent,pbx.actions,privileged
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+____________ CombinedLockstepT1Test.test_t1_league_snapshot_all_on _____________
+
+self = <test_batched_combined.CombinedLockstepT1Test testMethod=test_t1_league_snapshot_all_on>
+
+    def test_t1_league_snapshot_all_on(self):
+        self._want_paths = ("stacked",)
+>       self._equiv(self.LEAGUE_ARGS, batched_args=ALL_ON_FLAGS, env=self._league(), kernels="all=vec")
+
+tools/tests/test_batched_combined.py:190: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tools/tests/test_train_equivalence_batched.py:61: in _equiv
+    self._check_kernels_ran(p.stdout, batched_args)
+tools/tests/test_batched_combined.py:176: in _check_kernels_ran
+    self.assertGreater(stacked, 0, f"stacked snapshots never ran: {lines}")
+E   AssertionError: 0 not greater than 0 : stacked snapshots never ran: [('0', '0')]
+_______ CombinedLockstepT1Test.test_t1_league_snapshot_all_on_two_shards _______
+
+self = <test_batched_combined.CombinedLockstepT1Test testMethod=test_t1_league_snapshot_all_on_two_shards>
+
+    def test_t1_league_snapshot_all_on_two_shards(self):
+        self._want_paths = ("stacked",)
+>       self._equiv(self.LEAGUE_ARGS, batched_args=f"--shards=2 {ALL_ON_FLAGS}", env=self._league(),
+                    kernels="all=vec")
+
+tools/tests/test_batched_combined.py:194: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tools/tests/test_train_equivalence_batched.py:61: in _equiv
+    self._check_kernels_ran(p.stdout, batched_args)
+tools/tests/test_batched_combined.py:176: in _check_kernels_ran
+    self.assertGreater(stacked, 0, f"stacked snapshots never ran: {lines}")
+E   AssertionError: 0 not greater than 0 : stacked snapshots never ran: [('0', '0'), ('0', '0')]
+_______________ RaggedAsyncGateTest.test_all_on_league_one_shard _______________
+
+self = <test_ragged_async.RaggedAsyncGateTest testMethod=test_all_on_league_one_shard>
+
+    @unittest.skipUnless(CHAMPION, "needs KEVINZ_CHAMPION_WEIGHTS (the pairsafe flag)")
+    def test_all_on_league_one_shard(self):
+>       self._gate(ALL_ON, self._league(), 1, ("vec", "stacked"))
+
+tools/tests/test_ragged_async.py:206: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tools/tests/test_ragged_async.py:169: in _gate
+    self.assertTrue(all(int(d) > 0 for _, _, d, *_ in rep), f"stacked snapshots did not run: {rep}")
+E   AssertionError: False is not true : stacked snapshots did not run: [('0', '0', '0', '11412', '0')]
+______________ RaggedAsyncGateTest.test_all_on_league_two_shards _______________
+
+self = <test_ragged_async.RaggedAsyncGateTest testMethod=test_all_on_league_two_shards>
+
+    @unittest.skipUnless(CHAMPION, "needs KEVINZ_CHAMPION_WEIGHTS (the pairsafe flag)")
+    def test_all_on_league_two_shards(self):
+>       self._gate(["--shards", "2", *ALL_ON], self._league(), 2, ("vec", "stacked"))
+
+tools/tests/test_ragged_async.py:210: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tools/tests/test_ragged_async.py:169: in _gate
+    self.assertTrue(all(int(d) > 0 for _, _, d, *_ in rep), f"stacked snapshots did not run: {rep}")
+E   AssertionError: False is not true : stacked snapshots did not run: [('0', '0', '0', '5464', '0'), ('1', '0', '0', '5849', '0')]
+9 failed, 16 passed in 821.28s (0:13:41)
+
+--- stderr ---
