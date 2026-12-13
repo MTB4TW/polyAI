@@ -32,6 +32,15 @@ Batched flags (all optional):
                             0 = off (default); -1 = rows_per_rollout + slots (the largest rollout the drain can give)
   --ragged-observe-min F    ragged: answer observation requests once a fraction F of a shard's slots wait for one
                             (wider vec-kernel batches; default 0 = every tick)
+  --ragged-pipeline K       ragged: each shard process runs its slots as K lanes, so it keeps stepping some games
+                            while the trainer runs the policy forward for others (pipelined inference; per-slot
+                            rows unchanged). 1 = off (default); K > 1 also runs --shards 1 in a shard process
+  --ragged-pipeline-min-lanes M  with --ragged-pipeline: a forward waits until M lanes have reported (or no other
+                            lane is stepping); fewer, larger forwards. Default 1
+  --rollout-pin-memory      ragged, CUDA: rollout forward inputs go through pinned host buffers with non_blocking
+                            copies (exact; ignored on CPU / MPS)
+  --rollout-autocast bf16   ragged: the rollout forward runs under bf16 autocast (NOT exact: the stored logprobs
+                            differ from the learner's fp32 recompute; see --old-logprob-recompute-tol). off (default)
   --kernels all=legacy      kernels/__init__.py flag syntax (batched/wiring.py): all=legacy runs the oracle's per-slot
                             code; all=vec runs every available vec kernel through the shard's observation pipeline
   --champion-batch exact    exact | batched | pairsafe (opponents/champion_slots.py; exact for evaluation and parity)
@@ -73,6 +82,10 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--ragged-minibatch", default=None, choices=("ceil", "fixed"))
     p.add_argument("--ragged-update-rows", type=int, default=None)
     p.add_argument("--ragged-observe-min", type=float, default=None)
+    p.add_argument("--ragged-pipeline", type=int, default=None)
+    p.add_argument("--ragged-pipeline-min-lanes", type=int, default=None)
+    p.add_argument("--rollout-pin-memory", action="store_true")
+    p.add_argument("--rollout-autocast", default=None, choices=("off", "bf16"))
     p.add_argument("--kernels", default="all=legacy")
     p.add_argument("--champion-batch", default="exact", choices=("exact", "batched", "pairsafe"))
     p.add_argument("--snapshot-batch", default="batch1", choices=("batch1", "stacked", "grouped"))
@@ -111,6 +124,14 @@ def prepare(argv):
                        or ns.ragged_update_rows is not None or ns.ragged_observe_min is not None):
         raise SystemExit("--rows-per-rollout / --per-row-forward / --ragged-minibatch / --ragged-update-rows / "
                          "--ragged-observe-min need --scheduler ragged")
+    if not ragged and (ns.ragged_pipeline is not None or ns.rollout_pin_memory or ns.rollout_autocast is not None):
+        raise SystemExit("--ragged-pipeline / --rollout-pin-memory / --rollout-autocast need --scheduler ragged")
+    pipeline = 1 if ns.ragged_pipeline is None else int(ns.ragged_pipeline)
+    if pipeline < 1:
+        raise SystemExit(f"--ragged-pipeline {pipeline}: 1 (off) or more lanes per shard")
+    min_lanes = 1 if ns.ragged_pipeline_min_lanes is None else int(ns.ragged_pipeline_min_lanes)
+    if min_lanes != 1 and (pipeline < 2 or min_lanes < 1):
+        raise SystemExit("--ragged-pipeline-min-lanes M >= 1 needs --ragged-pipeline K > 1")
     from pol_env.Tribes.py.batched.kernels import parse_flag  # noqa: E402  (also checks combat on polybots)
 
     parse_flag(ns.kernels)
@@ -123,6 +144,11 @@ def prepare(argv):
         raise SystemExit(f"--slots {slots} must equal --num-envs {n} under the lockstep scheduler")
     if ns.shards < 1 or slots % ns.shards:
         raise SystemExit(f"--shards {ns.shards} must divide --slots {slots}")
+    if pipeline > 1 and (slots // ns.shards) % pipeline:
+        raise SystemExit(f"--ragged-pipeline {pipeline} must divide the {slots // ns.shards} slots of each shard")
+    if min_lanes > ns.shards * pipeline:
+        raise SystemExit(f"--ragged-pipeline-min-lanes {min_lanes} > the {ns.shards * pipeline} lanes "
+                         f"(--shards x --ragged-pipeline)")
     opts = {"champion_batch": ns.champion_batch, "snapshot_batch": ns.snapshot_batch,
             "snapshot_pool": "1" if ns.snapshot_pool else "0", "engine_workers": str(int(ns.engine_workers)),
             "shards": str(int(ns.shards)), "kernels": ns.kernels, "rng": ns.rng}
@@ -136,6 +162,16 @@ def prepare(argv):
                  "update_rows": int(ns.ragged_update_rows or 0),
                  "observe_min": float(ns.ragged_observe_min or 0.0),
                  "scheduler": "ragged", "rng": ns.rng}
+        # opt-in only: the keys exist only when the flags are given, so the default options (and the resume bundle
+        # and sidecar written from them) stay exactly as before
+        if pipeline > 1:
+            ropts["pipeline"] = pipeline
+        if min_lanes > 1:
+            ropts["pipeline_min_lanes"] = min_lanes
+        if ns.rollout_pin_memory:
+            ropts["rollout_pin_memory"] = True
+        if ns.rollout_autocast not in (None, "off"):
+            ropts["rollout_autocast"] = ns.rollout_autocast
         return list(rest), ropts
     return list(rest) + ["--env-backend", "batched"], opts
 

@@ -178,6 +178,20 @@ def batched_path_report(sched) -> list:
     return [(_opponent_path_stats(), sched.stats.get("kernels"))]
 
 
+ROLLOUT_AUTOCAST_MIN_TOL = 0.15
+
+
+def rollout_forward_options(opts, device) -> dict:
+    """TorchRowPolicy keyword options from the opt-in rollout-forward flags (empty by default, so the default policy
+    is constructed exactly as before). --rollout-pin-memory only acts on CUDA (pinned host memory needs it)."""
+    out = {}
+    if opts.get("rollout_pin_memory") and torch.device(device).type == "cuda":
+        out["pin_memory"] = True
+    if opts.get("rollout_autocast"):
+        out["autocast"] = str(opts["rollout_autocast"])
+    return out
+
+
 def update_rows_for(B_target: int, slots: int) -> int:
     """The largest rollout the drain can give (B_target - 1 closed rows, then at most one more row per slot), so
     --ragged-update-rows -1 pads every update to this constant."""
@@ -290,6 +304,14 @@ def build_scheduler(args, opts, legal_trim: int):
     from pol_env.Tribes.py.batched.scheduler import RaggedScheduler, ShardedRaggedScheduler
 
     S = int(opts.get("shards", 1) or 1)
+    K = int(opts.get("pipeline", 1) or 1)
+    if K > 1:  # --ragged-pipeline K: K lanes per shard process (also with --shards 1)
+        from pol_env.Tribes.py.batched.scheduler import PipelinedShardedRaggedScheduler
+        sched = PipelinedShardedRaggedScheduler(int(opts["slots"]), S, K, shard_spec(args, opts),
+                                                legal_trim=legal_trim, max_legal=int(args.max_legal_actions),
+                                                priv=bool(args.privileged_critic),
+                                                min_lanes=int(opts.get("pipeline_min_lanes", 1) or 1))
+        return sched, None
     if S > 1:
         sched = ShardedRaggedScheduler(int(opts["slots"]), S, shard_spec(args, opts), legal_trim=legal_trim,
                                        max_legal=int(args.max_legal_actions), priv=bool(args.privileged_critic))
@@ -416,6 +438,18 @@ def main(ppo_argv, opts):
         raise SystemExit(f"--old-logprob-recompute-mode must be one of {RECOMPUTE_MODES}")
     if args.update_precision not in ("fp32", "bf16", "fp16"):
         raise SystemExit("--update-precision must be fp32, bf16 or fp16")
+    if opts.get("rollout_autocast") and float(args.old_logprob_recompute_tol) < ROLLOUT_AUTOCAST_MIN_TOL:
+        # measured (CHANGELOG 144): bf16 rollout logprobs differ from the fp32 recompute by up to 0.05-0.08 per
+        # 4.5k-row rollout, so the default tolerance would stop the run at its first update
+        raise SystemExit(f"--rollout-autocast {opts['rollout_autocast']} needs --old-logprob-recompute-tol >= "
+                         f"{ROLLOUT_AUTOCAST_MIN_TOL} (now {args.old_logprob_recompute_tol})")
+    if opts.get("rollout_autocast"):
+        # the PPO ratio uses the fp32 recompute as the old logprobs (not the bf16 rollout's), and a recompute
+        # difference over tol only warns unless it exceeds 10 x tol (ppo_update.py; CHANGELOG 144). Needs every row.
+        if args.old_logprob_recompute_mode == "grouped" and int(getattr(args, "recompute_sample_every", 1)) != 1:
+            raise SystemExit("--rollout-autocast needs --recompute-sample-every 1 (the fp32 recompute of every row "
+                             "becomes the old logprobs)")
+        args.old_logprob_from_recompute = True
     legal_trim = int(args.trim_legal_padding_multiple) if args.trim_legal_padding else 0
     run_name = f"{args.env_id}__{args.exp_name}__{args.seed}__{int(time.time())}"
     run_dir = os.path.join("runs", run_name)
@@ -524,6 +558,10 @@ def main(ppo_argv, opts):
                                           "slots": G, "rows_per_rollout": B_target, "minibatch": mb_mode}
     if int(opts.get("shards", 1) or 1) > 1:
         meta["training_batched_scheduler"]["shards"] = int(opts["shards"])
+    if int(opts.get("pipeline", 1) or 1) > 1:
+        meta["training_batched_scheduler"]["pipeline"] = int(opts["pipeline"])
+    if opts.get("rollout_autocast"):
+        meta["training_batched_scheduler"]["rollout_autocast"] = str(opts["rollout_autocast"])
     if update_rows:
         meta["training_batched_scheduler"]["update_rows"] = update_rows
     async_update = bool(args.async_update)
@@ -601,7 +639,8 @@ def main(ppo_argv, opts):
     policy = TorchRowPolicy(policy_net, device, GumbelSampler(CounterRng(args.seed)),
                             features=args.actor_mode == "legal_features", per_row=bool(opts.get("per_row")),
                             no_tf32=args.old_logprob_recompute_mode == "grouped",
-                            bucket_rows=device.type != "cpu" and args.old_logprob_recompute_mode != "grouped")
+                            bucket_rows=device.type != "cpu" and args.old_logprob_recompute_mode != "grouped",
+                            **rollout_forward_options(opts, device))
 
     def resume_extras() -> dict:
         sst = sched.state()

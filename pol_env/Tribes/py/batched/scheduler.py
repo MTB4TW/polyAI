@@ -123,6 +123,7 @@ class _RaggedSlots:
         self.machine = machine
         self.G = machine.G
         self.observe_min = int(np.ceil(float(observe_min) * self.G)) if observe_min and observe_min > 0 else 0
+        self.observe_frac = float(observe_min) if observe_min and observe_min > 0 else 0.0
         self.gens: Dict[int, Any] = {}
         self.pending: Dict[int, tuple] = {}
         self.cur: List[Any] = [None] * self.G
@@ -172,12 +173,24 @@ class _RaggedSlots:
         for i in range(self.G):
             self._advance(i, None)
 
-    def resolve(self) -> None:
+    def _items(self, subset):
+        """The pending requests, all of them (subset None) or only those of the slots where subset (bool [G]) holds."""
+        if subset is None:
+            return self.pending.items()
+        return [(i, r) for i, r in self.pending.items() if subset[i]]
+
+    def resolve(self, subset=None) -> None:
         """Answer decide and observe requests until every slot waits at a learner decision or an engine move
-        (observe requests may stay pending under observe_min while engine moves are left)."""
+        (observe requests may stay pending under observe_min while engine moves are left).
+
+        subset (bool [G], --ragged-pipeline only): resolve only those slots; the others keep their pending requests.
+        observe_min then counts against the subset's size. None (the default) is the unchanged whole-shard path."""
         machine = self.machine
+        observe_min = self.observe_min
+        if subset is not None and self.observe_frac > 0:
+            observe_min = int(np.ceil(self.observe_frac * int(np.count_nonzero(subset))))
         while True:
-            decide = [i for i, r in self.pending.items() if r[0] == "decide"]
+            decide = [i for i, r in self._items(subset) if r[0] == "decide"]
             if decide:
                 by_kind: Dict[str, List[int]] = {}
                 for i in decide:
@@ -190,8 +203,8 @@ class _RaggedSlots:
                         self._advance(i, int(row))
                 self.stats["seconds_decide"] += time.perf_counter() - td
                 continue
-            waiting = [i for i, r in self.pending.items() if r[0] == "observe"]
-            if waiting and (len(waiting) >= self.observe_min or not self.plays()):
+            waiting = [i for i, r in self._items(subset) if r[0] == "observe"]
+            if waiting and (len(waiting) >= observe_min or not self.plays(subset)):
                 if machine.observer is None:
                     raise RuntimeError("ragged scheduler: an observe request without an observer (kernel wiring)")
                 waiting.sort()
@@ -208,7 +221,7 @@ class _RaggedSlots:
                 for i, ans in zip(waiting, answers):
                     self._advance(i, ans)
                 continue
-            for i, r in self.pending.items():
+            for i, r in self._items(subset):
                 if r[0] not in ("learner", "play", "observe"):
                     raise RuntimeError(f"slot {i}: unknown request {r[0]!r}")
             return
@@ -216,8 +229,8 @@ class _RaggedSlots:
     def ready(self) -> List[int]:
         return sorted(i for i, r in self.pending.items() if r[0] == "learner")
 
-    def plays(self) -> List[int]:
-        return [i for i, r in self.pending.items() if r[0] == "play"]
+    def plays(self, subset=None) -> List[int]:
+        return [i for i, r in self._items(subset) if r[0] == "play"]
 
     def act(self, slots: Sequence[int], actions) -> None:
         for i, a in zip(slots, np.asarray(actions).reshape(-1)):
@@ -225,11 +238,12 @@ class _RaggedSlots:
                 raise RuntimeError(f"slot {i}: an action without a pending learner decision")
             self._advance(int(i), int(a))
 
-    def step(self, draining: bool = False) -> int:
-        """One EngineBatch.step over every slot with an engine move pending; returns the number of moves."""
+    def step(self, draining: bool = False, subset=None) -> int:
+        """One EngineBatch.step over every slot with an engine move pending (subset: only those slots; the others
+        are SKIPped); returns the number of moves."""
         from pol_env.Tribes.py.batched import engine_batch as EB
 
-        plays = self.plays()
+        plays = self.plays(subset)
         if not plays:
             return 0
         rows = np.full(self.G, EB.SKIP, dtype=np.int64)
@@ -555,6 +569,10 @@ def _ragged_shard_main(pipe, shard: int, G: int, offset: int, obs_name: str, pri
         if int(np.prod(first.observation_space.shape)) != int(obs_dim):
             raise RuntimeError(f"observation shape {first.observation_space.shape} != ({obs_dim},)")
         pipe.send(("ready", (first.observation_space, first.action_space)))
+        if int(spec.get("pipeline", 1) or 1) > 1:  # --ragged-pipeline K (PipelinedShardedRaggedScheduler)
+            _pipelined_shard_loop(pipe, core, machine, mine, mine_p, shm_o, shm_p, offset, G,
+                                  int(spec["pipeline"]))
+            return
         announced = np.zeros(G, dtype=bool)
 
         def payload():
@@ -621,6 +639,121 @@ def _ragged_shard_main(pipe, shard: int, G: int, offset: int, obs_name: str, pri
             pipe.send(("error", traceback.format_exc()))
         except Exception:
             pass
+
+
+def _pipelined_shard_loop(pipe, core, machine, mine, mine_p, shm_o, shm_p, offset: int, G: int, lanes: int) -> None:
+    """The shard side of PipelinedShardedRaggedScheduler (--ragged-pipeline K): the shard's G slots form K lanes of
+    G / K contiguous slots, each lane served like one shard of ShardedRaggedScheduler (it reports as soon as one of
+    its slots waits at a learner decision, then waits for its actions; a drain plays it until no engine move is
+    left). While one lane waits for the trainer's forward, the shard keeps stepping the others. The lanes that are
+    running at the same moment share one observation pipeline call and one EngineBatch.step per tick, so the batch
+    width is only lost while a lane waits.
+
+    Per slot nothing changes: a lane's tick resolves and steps exactly its slots, whichever other lanes run beside
+    it, and each slot's sequence depends only on its own game and its sampler keys. Replies carry the lane id:
+    ("ok", (lane, closed, final, payload, reset_info)). Commands: ("tick", (lane, slots, actions, drain)), "reset"
+    (every lane settles; one reply per lane, slot 0's reset info in lane 0's), "state", "stats", "close" (sent
+    only while every lane waits)."""
+    PRIV = None
+    if mine_p is not None:
+        from pol_env.Tribes.py.environment_contract import PRIVILEGED_OBS_INFO_KEY as PRIV
+    Gl = G // lanes
+    lane_of = np.arange(G) // Gl
+    masks = [lane_of == l for l in range(lanes)]
+    announced = np.zeros(G, dtype=bool)
+    running: Dict[int, bool] = {}  # lane -> draining
+
+    def payload(lane: int, ready: List[int]):
+        out = []
+        for i in ready:
+            if lane_of[i] != lane or announced[i]:
+                continue
+            announced[i] = True
+            o, info, done = core.cur[i]
+            mine[i] = o
+            if mine_p is not None:
+                mine_p[i] = np.asarray(info[PRIV], dtype=np.float32)
+            n, ids, feats = slot_legal(info)
+            out.append((i, n, ids, feats, bool(done), int(info.get("turn_count", 0)), int(core.episode[i]),
+                        int(core.decision[i])))
+        return out
+
+    def reply(lane: int, ready: List[int], info=None) -> None:
+        closed = [(offset + i, r, d) for i, r, d in core.closed if lane_of[i] == lane]
+        final = [(offset + i, _small_info(inf)) for i, inf in core.final if lane_of[i] == lane]
+        core.closed = [e for e in core.closed if lane_of[e[0]] != lane]
+        core.final = [e for e in core.final if lane_of[e[0]] != lane]
+        pipe.send(("ok", (lane, closed, final, payload(lane, ready), info)))
+
+    while True:
+        block = not running
+        while block or pipe.poll():
+            cmd, data = pipe.recv()
+            block = False
+            if cmd == "tick":
+                lane, slots, actions, drain = data
+                core.act(slots, actions)
+                announced[np.asarray(slots, dtype=np.int64)] = False
+                running[int(lane)] = bool(drain)
+            elif cmd == "reset":
+                seeds, options, base = data
+                core.reset(seeds, options, episode_base=base)
+                announced[:] = False
+                while True:  # every slot settles at its first learner decision (the unpipelined run(True))
+                    core.resolve()
+                    if not core.plays():
+                        break
+                    core.step(draining=True)
+                ready = core.ready()
+                for lane in range(lanes):
+                    reply(lane, ready, core.cur[0][1] if lane == 0 else None)
+            elif cmd == "state":
+                pipe.send(("ok", core.state()))
+            elif cmd == "stats":
+                from pol_env.Tribes.py.batched.shards import _opponent_path_stats   # read-only counters
+                pipe.send(("ok", {**dict(core.stats), "machine": dict(machine.stats),
+                                  "opponent_paths": _opponent_path_stats()}))
+            elif cmd == "close":
+                del mine, mine_p
+                shm_o.close()
+                if shm_p is not None:
+                    shm_p.close()
+                pipe.send(("ok", None))
+                return
+            else:  # pragma: no cover
+                raise RuntimeError(f"pipelined shard: unknown command {cmd!r}")
+        if not running:
+            continue
+        subset = np.logical_or.reduce([masks[l] for l in running]) if len(running) > 1 else masks[next(iter(running))]
+        core.resolve(subset)
+        ready = core.ready()
+        # A lane is busy while any of its slots waits at an engine move or at an observe request that observe_min
+        # holds back (resolve() holds observes only while another running slot still has a move, so the held ones
+        # are answered by a later tick). A busy lane must not reply as drained: its held slots are inside step_gen
+        # with their learner rows still open, and a drained lane is never ticked again.
+        busy_slots = [i for i, r in core._items(subset) if r[0] in ("play", "observe")]
+        busy = np.zeros(lanes, dtype=bool)
+        if busy_slots:
+            busy[np.unique(lane_of[busy_slots])] = True
+        fresh = np.zeros(lanes, dtype=bool)
+        new = [i for i in ready if not announced[i]]
+        if new:
+            fresh[np.unique(lane_of[new])] = True
+        for lane in sorted(running):
+            drain = running[lane]
+            if (not busy[lane]) if drain else (fresh[lane] or not busy[lane]):
+                reply(lane, ready)
+                del running[lane]
+        if running:
+            subset = (np.logical_or.reduce([masks[l] for l in running]) if len(running) > 1
+                      else masks[next(iter(running))])
+            draining = any(running.values())
+            moved = core.step(draining=draining, subset=subset)
+            # the overlap itself: an engine step while at least one other lane waited for the trainer's forward.
+            # Only ticks with no lane draining count (once a lane has drained it waits for nothing, so a tick after
+            # it would count even if nothing ever overlapped a forward).
+            if moved and not draining and len(running) < lanes:
+                core.stats["pipeline_partial_ticks"] = core.stats.get("pipeline_partial_ticks", 0) + 1
 
 
 # Gates only: ShardedRaggedScheduler waits for every shard in flight (reproducible runs; see its docstring).
@@ -867,6 +1000,192 @@ class ShardedRaggedScheduler(_RaggedRows):
             except Exception:
                 pass
         self._obs = self._priv = None
+
+
+class PipelinedShardedRaggedScheduler(ShardedRaggedScheduler):
+    """--ragged-pipeline K: ShardedRaggedScheduler whose shards each run their slots as K lanes, so a shard keeps
+    stepping some of its games while the trainer runs the policy forward for others (pipelined inference, as in
+    AlphaStar's dynamically batched inference that never stalls the games).
+
+    The main process treats every lane as a virtual shard: V = S x K of them, G / V contiguous slots each (global
+    slot = v x G / V + k, the same numbering as S x K plain shards). A lane reports as soon as one of its slots
+    waits at a learner decision; the trainer serves every lane that has reported (one forward group) and sends each
+    its actions, exactly as ShardedRaggedScheduler does with shards. The drain is per lane.
+
+    Per slot the rows are what ShardedRaggedScheduler (and RaggedScheduler and lockstep) give: a slot's sequence
+    depends only on its own game and its (slot, episode, decision) sampler keys (gate T3 with --ragged-pipeline).
+    Like any sharded run, which lanes a forward group holds depends on reply timing, so runs are not reproducible
+    run to run; with POLYVISION_RAGGED_SHARD_BARRIER=1 (gates only) each collect step waits for every lane in flight
+    and serves them in lane order. Works with --shards 1 (one shard process, K lanes): the in-process
+    RaggedScheduler cannot overlap anything.
+
+    min_lanes M (--ragged-pipeline-min-lanes, default 1): a forward waits until at least M lanes have reported (or
+    no other lane is still stepping), so a forward group is not split into more, smaller forwards than the
+    unpipelined scheduler runs (each forward has a fixed cost). Per slot nothing changes; ignored under the
+    barrier."""
+
+    def __init__(self, num_slots: int, shards: int, lanes: int, spec: Optional[dict] = None, legal_trim: int = 32,
+                 max_legal: int = 512, priv: bool = False, feat_dim: Optional[int] = None, store=None,
+                 context: str = "spawn", min_lanes: int = 1):
+        lanes = int(lanes)
+        if lanes < 2:
+            raise ValueError(f"--ragged-pipeline {lanes}: use ShardedRaggedScheduler for 1 lane")
+        if shards < 1 or num_slots % shards or (num_slots // shards) % lanes:
+            raise ValueError(f"{shards} shards x {lanes} lanes must divide {num_slots} slots")
+        if int(min_lanes) > int(shards) * lanes:
+            raise ValueError(f"min_lanes {min_lanes} > the {int(shards) * lanes} lanes")
+        super().__init__(num_slots, shards, dict(spec or {}, pipeline=lanes), legal_trim=legal_trim,
+                         max_legal=max_legal, priv=priv, feat_dim=feat_dim, store=store, context=context)
+        self.K = lanes
+        self.V = self.S * self.K
+        self.Gv = self.Gs // self.K
+        self.waiting = [[] for _ in range(self.V)]
+        self._stash: List[Dict[int, tuple]] = [{} for _ in range(self.S)]  # barrier mode: replies read early
+        self.min_lanes = max(1, int(min_lanes))
+        self.mstats["lanes"] = self.K
+        # forwards that started while at least one other lane was still stepping its games (the overlap the pipeline
+        # exists for; 0 under the barrier or with min_lanes = V, where every forward waits for all lanes)
+        self.mstats["overlapped_forwards"] = 0
+
+    def _recv_lane(self, s: int):
+        lane, closed, final, payload, info = self._recv(s)
+        return int(lane), (closed, final, payload, info)
+
+    def _get(self, v: int):
+        """Lane v's next reply (blocking), keeping replies of the shard's other lanes for later (barrier mode)."""
+        s, lane = divmod(v, self.K)
+        stash = self._stash[s]
+        while lane not in stash:
+            l2, rep = self._recv_lane(s)
+            if l2 in stash:  # pragma: no cover - one reply in flight per lane
+                raise RuntimeError(f"shard {s} lane {l2}: two replies in flight")
+            stash[l2] = rep
+        return stash.pop(lane)
+
+    def _ingest(self, v: int, reply) -> None:
+        closed, final, payload, _info = reply
+        self._close_rows(closed)
+        self._final += final
+        base = (v // self.K) * self.Gs
+        for item in payload:
+            self.cur_done[base + item[0]] = item[4]
+        self.waiting[v] += payload
+
+    def reset(self, seed: Optional[int] = None, options: Optional[dict] = None) -> None:
+        if self.store is None:
+            self._new_store()
+        self.open_row[:] = -1
+        base = self._episode_base
+        for s, p in enumerate(self._pipes):
+            seeds = [None if seed is None else int(seed) + s * self.Gs + k for k in range(self.Gs)]
+            b = None if base is None else base[s * self.Gs:(s + 1) * self.Gs]
+            p.send(("reset", (seeds, options, b)))
+        self._episode_base = None
+        self.waiting = [[] for _ in range(self.V)]
+        self._reset_infos = []
+        for s in range(self.S):
+            for lane in range(self.K):
+                rep = self._get(s * self.K + lane)
+                self._ingest(s * self.K + lane, rep)
+                if lane == 0:
+                    self._reset_infos.append(rep[3])
+        self._state_cache = self._fetch_state()
+
+    def _serve(self, lanes: List[int], policy) -> None:
+        items = [(v, it) for v in lanes for it in self.waiting[v]]
+        acts = np.zeros(0, dtype=np.int64)
+        if items:
+            g = np.array([(v // self.K) * self.Gs + it[0] for v, it in items], dtype=np.int64)
+            obs = self._obs[g]
+            priv = self._priv[g] if self.priv else None
+            acts = self._act_rows(policy, g, obs, priv, [(it[1], it[2], it[3]) for _v, it in items],
+                                  [it[4] for _v, it in items], [it[5] for _v, it in items],
+                                  [it[6] for _v, it in items], [it[7] for _v, it in items])
+        k = 0
+        for v in lanes:
+            n = len(self.waiting[v])
+            s, lane = divmod(v, self.K)
+            self._pipes[s].send(("tick", (lane, [it[0] for it in self.waiting[v]], acts[k:k + n], False)))
+            k += n
+            self.waiting[v] = []
+
+    def collect(self, policy, budget_rows: int) -> RaggedBatch:
+        from multiprocessing.connection import wait
+
+        t_start = time.perf_counter()
+        self._new_store()
+        self.group = 0
+        self._final = []
+        draining = self.store.closed_count >= int(budget_rows)
+        inflight, drained = set(), set()
+        held: List[int] = []  # lanes that reported and wait for a forward (min_lanes)
+        min_lanes = 1 if self.barrier else self.min_lanes
+        if not draining:
+            first = [v for v in range(self.V) if self.waiting[v]]
+            self._serve(first, policy)
+            inflight.update(first)
+        by_conn = {id(p): s for s, p in enumerate(self._pipes)}
+        while True:
+            if draining:
+                held = []  # their drain ticks go out below
+                for v in range(self.V):
+                    if v not in inflight and v not in drained:
+                        s, lane = divmod(v, self.K)
+                        self._pipes[s].send(("tick", (lane, [], np.zeros(0, dtype=np.int64), True)))
+                        inflight.add(v)
+                        drained.add(v)  # its reply is the drained state
+                if not inflight:
+                    break
+            elif not inflight:
+                if held:  # pragma: no cover - served below as soon as nothing else is in flight
+                    raise RuntimeError("ragged scheduler: held lanes with nothing in flight")
+                raise RuntimeError("ragged scheduler: no lane can move")  # pragma: no cover
+            tw = time.perf_counter()
+            replies = []
+            if self.barrier:  # every lane in flight, in lane order (reproducible; gates only)
+                replies = [(v, self._get(v)) for v in sorted(inflight)]
+            else:
+                shards = sorted({v // self.K for v in inflight})
+                for c in wait([self._pipes[s] for s in shards]):
+                    s = by_conn[id(c)]
+                    while True:  # every reply this shard has sent so far
+                        lane, rep = self._recv_lane(s)
+                        replies.append((s * self.K + lane, rep))
+                        if not c.poll():
+                            break
+            self.mstats["seconds_wait"] += time.perf_counter() - tw
+            got = []
+            for v, rep in replies:
+                if v not in inflight:  # pragma: no cover
+                    raise RuntimeError(f"lane {v}: a reply that was not asked for")
+                self._ingest(v, rep)
+                inflight.discard(v)
+                self.mstats["shard_replies"] += 1
+                got.append(v)
+            self.mstats["max_ready_shards"] = max(self.mstats["max_ready_shards"], len(got))
+            if not draining and self.store.closed_count >= int(budget_rows):
+                draining = True
+            if not draining:
+                held += got
+                if len(held) >= min_lanes or not inflight:
+                    held.sort()
+                    if inflight and any(self.waiting[v] for v in held):
+                        self.mstats["overlapped_forwards"] += 1
+                    self._serve(held, policy)
+                    inflight.update(held)
+                    held = []
+        if (self.open_row >= 0).any():  # pragma: no cover - guaranteed by the drain
+            raise RuntimeError("ragged scheduler: rows still open after the drain")
+        boot_obs = self._obs.copy()
+        boot_priv = self._priv.copy() if self.priv else None
+        self.rstats["seconds_total"] += time.perf_counter() - t_start
+        self._state_cache = self._fetch_state()
+        stats = dict(self.stats)
+        for st in self.shard_stats():
+            for k, v in st.items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    stats[k] = stats.get(k, 0) + v
+        return RaggedBatch(self.store, boot_obs, boot_priv, self.cur_done.copy(), stats, list(self._final))
 
 
 def lockstep_rows(sched: LockstepScheduler, policy, steps: int, seed: int, legal_trim: int = 32,

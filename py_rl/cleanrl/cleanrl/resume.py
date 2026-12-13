@@ -68,7 +68,8 @@ BATCHED_STRUCTURAL_ARGS = ("scheduler", "slots", "rows_per_rollout", "rng")
 # Batched options that only change how the rows are produced or scheduled (shards, kernels certified bitwise,
 # opponent batching modes, update padding, minibatch mode): allowed, reported.
 BATCHED_INFORMATIONAL_ARGS = ("shards", "kernels", "champion_batch", "snapshot_batch", "snapshot_pool",
-                              "engine_workers", "minibatch", "update_rows", "observe_min", "per_row")
+                              "engine_workers", "minibatch", "update_rows", "observe_min", "per_row",
+                              "pipeline", "pipeline_min_lanes", "rollout_pin_memory", "rollout_autocast")
 
 
 def batched_resume_opts(opts: Optional[dict]) -> Dict[str, Any]:
