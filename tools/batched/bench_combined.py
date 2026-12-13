@@ -20,7 +20,8 @@ Configurations (`--configs`):
   ragged_async     ragged with --async-update (CHANGELOG 141: the update of rollout k runs in a learner thread while
                    rollout k+1 is collected, policy lag 1)
   <config>_p<K>    a ragged config with --ragged-pipeline K (pipelined inference: K lanes per shard), e.g.
-                   ragged_async_p2; combines with _cpu as ragged_async_p2_cpu
+                   ragged_async_p2; _p<K>m<M> adds --ragged-pipeline-min-lanes M (ragged_p2m2); combines with
+                   _cpu as ragged_async_p2_cpu
   <config>_cpu     any of the above without --mps (learner and rollout forwards on the CPU), e.g. ragged_async_cpu
 
 --fixed-epochs E drops --target-kl and runs exactly E epochs per update (the epoch-matched comparison: under
@@ -129,12 +130,14 @@ def run_one(config: str, slots: int, shards: int, iterations: int, warmup: int, 
     tag = f"{config}_N{slots}_S{shards}{f'_E{fixed_epochs}' if fixed_epochs else ''}_seed{seed}"
     exp = f"bench_combined_{tag}_{int(time.time())}"
     base, cpu = (config[:-4], True) if config.endswith("_cpu") else (config, False)
-    pipe = re.search(r"_p(\d+)$", base)
+    pipe = re.search(r"_p(\d+)(?:m(\d+))?$", base)
     if pipe:
         base = base[:pipe.start()]
         if not base.startswith("ragged"):
             raise SystemExit(f"{config}: --ragged-pipeline needs a ragged config")
         extra = ["--ragged-pipeline", pipe.group(1), *extra]
+        if pipe.group(2):
+            extra = ["--ragged-pipeline-min-lanes", pipe.group(2), *extra]
     rec = recipe(cpu, fixed_epochs)
     if base == "async":
         T = BATCH // slots

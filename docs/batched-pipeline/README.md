@@ -113,8 +113,9 @@ ppo.py. `precision.no_tf32()` is the thread-safe TF32 guard.
 | `--ragged-update-rows N` | 0 (off) | ragged: pad each update to N rows with masked rows; -1 = rows_per_rollout + slots |
 | `--ragged-observe-min F` | 0 | ragged: hold observe requests until a fraction F of the shard waits (not gated) |
 | `--ragged-pipeline K` | 1 (off) | ragged: each shard runs its slots as K lanes and keeps stepping some lanes while the trainer runs the forward for others (pipelined inference, CHANGELOG 144); K > 1 with `--shards 1` runs one shard process |
+| `--ragged-pipeline-min-lanes M` | 1 | with `--ragged-pipeline`: a forward waits until M lanes have reported (or nothing else is stepping), so forwards stay as large as without the pipeline |
 | `--rollout-pin-memory` | off | ragged, CUDA only: rollout forward inputs through reused pinned host buffers, `non_blocking` uploads (exact; ignored on CPU / MPS) |
-| `--rollout-autocast bf16` | off | ragged: rollout forward under bf16 autocast. **Not exact**: needs `--old-logprob-recompute-tol` >= about 0.1 (measured drift below) |
+| `--rollout-autocast bf16` | off | ragged: rollout forward under bf16 autocast. **Not exact**: refused unless `--old-logprob-recompute-tol` >= 0.15 (measured drift: "Pipelined inference" below) |
 
 Other switches:
 
@@ -208,6 +209,78 @@ POLYVISION_FAST_ENCODER_EXTRA=1 python py_rl/cleanrl/cleanrl/ppo_batched.py \
     per-game code. Results stay exact; that speed is lost.
 - Evaluation and parity runs keep the exact modes (`--champion-batch exact --snapshot-batch batch1`, rule E1).
 
+## Pipelined inference (`--ragged-pipeline K`, CHANGELOG 144)
+
+**What it does.** `PipelinedShardedRaggedScheduler` (`batched/scheduler.py`) runs each shard's slots as K **lanes** of
+G / (S x K) contiguous slots. A lane behaves like one shard of `ShardedRaggedScheduler`: it reports as soon as one of
+its slots waits at a learner decision, then waits for its actions; the drain is per lane. While one lane waits for the
+trainer's forward, the shard process keeps stepping its other lanes (AlphaStar-style inference that does not stall
+the games). Lanes that run at the same moment share one observation pipeline call and one `EngineBatch.step` per
+tick, so batch width is only lost while a lane waits. The trainer treats the S x K lanes as virtual shards, numbered
+like S x K plain shards. `--ragged-pipeline-min-lanes M` makes a forward wait until M lanes have reported (or nothing
+else is stepping), so forwards do not get smaller than without the pipeline. `--shards 1 --ragged-pipeline K` runs one
+shard process (the in-process scheduler cannot overlap anything).
+
+**Exactness.** Per slot nothing changes: a lane's tick resolves and steps exactly its own slots, and a slot's sequence
+depends only on its game and its (slot, episode, decision) sampler keys.
+- T3 with the pipeline: pipelined rows equal the lockstep reference rows, and hence the unpipelined ragged rows, field
+  by field. Covered: all-on league and champion at 1 x 2 and 2 x 2, champion 2 x 2 with min lanes 3, and rush legacy
+  at 2 x 3. Each run must show real overlap (`pipeline_partial_ticks > 0`).
+- Trainer gate: `--shards S --ragged-pipeline K` is bitwise equal to `--shards S*K` under
+  `POLYVISION_RAGGED_SHARD_BARRIER=1`, comparing every checkpoint, the resume bundle and every non-timing scalar. Only
+  the recorded `shards` / `pipeline` options differ. Covered: plain 1 x 2 vs 2, and all-on champion 2 x 2 vs 4.
+- Without the barrier a pipelined run is, like any sharded run, not reproducible run to run.
+- `tools/tests/test_ragged_pipeline.py`. With the flag off, the scheduler code path is the old one.
+
+**Speed on the Mac (diagnostic).** Measured with `tools/batched/bench_pipeline.py`, a collect-only A/B. It keeps
+every layout alive and alternates one 4096-row collect per layout, round after round. Setup: coach mix, all-on,
+512 slots, MPS policy, no learner, 9 collects per layout after 1 warm-up, two sessions. The machine was shared and
+overloaded during both sessions (1-minute load 8-15 on 10 cores). Paired medians of rows/s against the same round's
+plain layout:
+
+| layout | session 1 | session 2 | forwards / collect |
+|---|---|---|---|
+| 4 shards x 2 lanes vs 4 x 1 | 1.00 | 0.97 | 95-98 vs 52 |
+| 4 x 2, min lanes 2 vs 4 x 1 | 1.02 | 1.05 | 53-54 |
+| 2 x 2 vs 2 x 1 | 1.02 | 1.07 | 54-55 vs 27-28 |
+| 8 x 1 vs 4 x 1 (more processes, for scale) | - | 1.09 | 57 |
+
+- **No clear gain on this Mac.** Every effect is within the noise of these sessions (single-collect ratios range from
+  0.74 to 1.27).
+- **Why: on the Mac the main process is the bound.** Two lanes per shard double the number of forwards and halve
+  their size. The policy time per collect goes from about 1.5 s to 2.1 s; a forward costs about 12 ms on MPS even for
+  32 rows. That extra time eats the overlap.
+- **`--ragged-pipeline-min-lanes`** keeps the forward count where it was without the pipeline. That variant was at
+  1.02-1.05.
+- **End-to-end trainer runs agreed** (`bench_combined.py` cells `ragged_p2` and `ragged_async_p2`, one clean round
+  before the load rose; diagnostic). With 4 shards and 1 minimum lane:
+  - synchronous: 1,495 rows/s with the pipeline against 1,938 without;
+  - `--async-update`: 1,198 against 1,278.
+- **Where it could pay: the L4.** There the shards are the bound, cores are free, and the forward is about 27% of a
+  rollout (benchmark.md section 4).
+- **Not measured on Linux.** Next step: `bench_pipeline.py --device cuda --layouts 8x1 8x2 8x2m2 12x1` on one L4
+  container.
+
+**Rollout forward flags (`--rollout-pin-memory`, `--rollout-autocast bf16`).** These were evaluated with a forward
+micro-benchmark on real rollout rows, 165 rows per forward, allfeat 1M agent:
+- **The forward itself is not what dominates on the Mac.** Uncontended MPS: 13 ms per forward. The profiler's 58-62 ms
+  under `--async-update` is MPS contention with the learner.
+- **bf16 autocast is slower on this Mac:** MPS 21-23 ms against 13-15 ms, and CPU 308 ms against 26 ms. It is also not
+  exact:
+  - against the fp32 forward on the same rows: |logprob diff| median 5e-4, p99 0.029, max 0.044; |value diff| max
+    0.0096; 99.7% of actions the same under the same Gumbel noise;
+  - in a short trainer run, the learner's recompute check reported `recompute_max` 0.050-0.080 per 4.5k-row update,
+    above the recipe's tolerance of 0.02. So the flag is refused unless `--old-logprob-recompute-tol >= 0.15`.
+- **bf16 is kept as an opt-in for CUDA** (L4 tensor cores, not measured).
+- **`--rollout-pin-memory`** stages the inputs in reused page-locked buffers and uploads them `non_blocking`. It acts
+  on CUDA only. The staging is bitwise the default inputs (unit test on the CPU); not measured on a GPU.
+- **`torch.compile` was not added as a flag:**
+  - compiling `get_action_and_value` gave 11.9 against 13.1 ms on MPS (warm-up 2.3 s) and was within noise on the
+    CPU;
+  - it is not bitwise;
+  - it recompiles per shape.
+- **CUDA graphs were not tried** (no GPU here).
+
 ## Running the gates
 
 ```
@@ -254,6 +327,7 @@ milestone docs.
 | M3 | ragged scheduler, CSR store, ragged GAE | done, opt-in; with `--async-update` the fastest Mac configuration (benchmark.md section 3); M3-AB (T4) not run |
 | M3 follow-ups (H3) | ragged + vec observations, sharded ragged, padded updates, resume | done |
 | Ragged `--async-update` | overlapped update (policy lag 1), serial reference and bitwise gate, Mac benchmark | done (CHANGELOG 141, 142) |
+| Pipelined inference | `--ragged-pipeline K` lanes per shard, min lanes, rollout forward flags | done, opt-in (CHANGELOG 144); exact (T3, trainer gate); no measurable gain on the Mac, L4 not measured |
 | M4 | update throughput knobs (flat head, bf16 A/Bs, compile) | not started |
 | M5a | fast encoder for the coach interface | done (`fast_encode.py` kernel wrapper and `check_fast_paths` gate not built) |
 | M5b-M5g | catalog, base obs, privileged, legal features, pbx groups, threat, memory bank | done |

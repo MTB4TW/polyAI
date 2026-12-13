@@ -70,15 +70,16 @@ class _EnvRestore(unittest.TestCase):
 class PipelineT3Test(_EnvRestore):
     """Pipelined ragged rows == lockstep reference rows, per slot."""
 
-    def _t3(self, config, shards, lanes, all_on=True, n=6, min_compared=350, min_gae=20):
+    def _t3(self, config, shards, lanes, all_on=True, n=6, min_compared=350, min_gae=20, min_lanes=1):
         from tools.batched import ragged_invariance as RI
         if all_on:
             os.environ.update(FE)
             r = RI.run(config, n=n, rows=150, rollouts=3, verbose=False, kernels="all=vec", shards=shards,
-                       lock_kernels="all=legacy", opp=dict(ALL_ON_OPP), lock_opp={}, pipeline=lanes)
+                       lock_kernels="all=legacy", opp=dict(ALL_ON_OPP), lock_opp={}, pipeline=lanes,
+                       pipeline_min_lanes=min_lanes)
         else:
             r = RI.run(config, n=n, rows=120, rollouts=3, verbose=False, kernels="all=legacy", shards=shards,
-                       pipeline=lanes)
+                       pipeline=lanes, pipeline_min_lanes=min_lanes)
         self.assertIsNone(r["mismatch"], r)
         self.assertEqual(r["pipeline"], lanes, r)
         self.assertGreaterEqual(r["compared"], min_compared, r)
@@ -120,6 +121,10 @@ class PipelineT3Test(_EnvRestore):
 
     def test_rush_legacy_two_shards_three_lanes(self):
         self._t3("rush", 2, 3, all_on=False, n=12, min_gae=50)
+
+    @unittest.skipUnless(CHAMPION, "needs KEVINZ_CHAMPION_WEIGHTS")
+    def test_champion_all_on_two_shards_two_lanes_min_lanes_three(self):
+        self._t3("champion", 2, 2, n=8, min_gae=100, min_lanes=3)
 
 
 # --- trainer gate ---------------------------------------------------------------------------------------------------
@@ -201,11 +206,12 @@ class PipelineFlagTest(_EnvRestore):
 
     def test_off_by_default(self):
         _rest, opts = self._prepare(["--scheduler", "ragged", "--num-envs", "8", "--shards", "2"])
-        for k in ("pipeline", "rollout_pin_memory", "rollout_autocast"):
+        keys = ("pipeline", "pipeline_min_lanes", "rollout_pin_memory", "rollout_autocast")
+        for k in keys:
             self.assertNotIn(k, opts)
         from py_rl.cleanrl.cleanrl import resume
         rec = resume.batched_resume_opts(opts)
-        for k in ("pipeline", "rollout_pin_memory", "rollout_autocast"):
+        for k in keys:
             self.assertNotIn(k, rec)
         _rest, opts1 = self._prepare(["--scheduler", "ragged", "--num-envs", "8", "--ragged-pipeline", "1",
                                       "--rollout-autocast", "off"])
@@ -214,8 +220,10 @@ class PipelineFlagTest(_EnvRestore):
 
     def test_flags(self):
         _rest, opts = self._prepare(["--scheduler", "ragged", "--num-envs", "8", "--shards", "2",
-                                     "--ragged-pipeline", "2", "--rollout-pin-memory", "--rollout-autocast", "bf16"])
-        self.assertEqual((opts["pipeline"], opts["rollout_pin_memory"], opts["rollout_autocast"]), (2, True, "bf16"))
+                                     "--ragged-pipeline", "2", "--ragged-pipeline-min-lanes", "3",
+                                     "--rollout-pin-memory", "--rollout-autocast", "bf16"])
+        self.assertEqual((opts["pipeline"], opts["pipeline_min_lanes"], opts["rollout_pin_memory"],
+                          opts["rollout_autocast"]), (2, 3, True, "bf16"))
         from py_rl.cleanrl.cleanrl import resume
         notes = resume.check_batched_resume_args(resume.batched_resume_opts(opts),
                                                  dict(opts, pipeline=4))
@@ -225,7 +233,8 @@ class PipelineFlagTest(_EnvRestore):
         for argv in (["--num-envs", "8", "--ragged-pipeline", "2"],              # lockstep
                      ["--num-envs", "8", "--rollout-pin-memory"],
                      ["--scheduler", "ragged", "--num-envs", "8", "--shards", "2", "--ragged-pipeline", "3"],
-                     ["--scheduler", "ragged", "--num-envs", "8", "--ragged-pipeline", "0"]):
+                     ["--scheduler", "ragged", "--num-envs", "8", "--ragged-pipeline", "0"],
+                     ["--scheduler", "ragged", "--num-envs", "8", "--ragged-pipeline-min-lanes", "2"]):
             with self.assertRaises(SystemExit, msg=argv):
                 self._prepare(argv)
 

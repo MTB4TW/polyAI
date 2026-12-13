@@ -2,6 +2,41 @@
 
 All notable changes to this project are documented in this file.
 
+## [Batched-Ragged-Pipelined_Inference-144] - (2026-12-13)
+
+Opt-in. With the new flags off the scheduler and trainer code paths are the old ones, and the options, resume bundle
+and sidecar of a default run gain no key. No change to the environment, reward, observation, action space or network,
+and no contract bump (per-slot rows are unchanged).
+
+- **`ppo_batched.py --scheduler ragged --ragged-pipeline K`** (pipelined inference): `PipelinedShardedRaggedScheduler`
+  runs each shard's slots as K lanes. A lane reports as soon as one of its slots waits at a learner decision, and the
+  shard keeps stepping its other lanes while the trainer runs the forward for it. Running lanes share one observation
+  pipeline call and one engine step per tick. The trainer treats lanes as virtual shards. With `--shards 1`, K > 1
+  runs one shard process.
+  - `--ragged-pipeline-min-lanes M`: a forward waits until M lanes have reported.
+  - Sidecar `training_batched_scheduler.pipeline`; the resume options `pipeline` / `pipeline_min_lanes` are
+    informational.
+- **Gates** (`tools/tests/test_ragged_pipeline.py`):
+  - T3 with the pipeline (`ragged_invariance.py --pipeline K [--pipeline-min-lanes M]`): per slot, pipelined rows
+    equal the lockstep reference rows (so the unpipelined ragged rows). Covered: all-on league and champion at 1 x 2
+    and 2 x 2, champion with min lanes 3, rush legacy at 2 x 3. Each run must actually overlap.
+  - Trainer: `--shards S --ragged-pipeline K` is bitwise equal to `--shards S*K` under the shard barrier (plain 1 x 2
+    vs 2, all-on champion 2 x 2 vs 4).
+  - A run without the barrier trains to the end.
+- **`--rollout-pin-memory`** (CUDA only, exact): rollout forward inputs go through reused pinned host buffers with
+  `non_blocking` uploads.
+- **`--rollout-autocast bf16`** (not exact): the rollout forward runs under bf16 autocast. Measured `recompute_max` is
+  0.05-0.08 per update, so the flag is refused unless `--old-logprob-recompute-tol >= 0.15`.
+- **Tools.** `tools/batched/bench_pipeline.py`: a collect-only A/B that alternates layouts per collect.
+  `bench_combined.py` gains the `<config>_p<K>[m<M>]` cells.
+- **Measured on the Mac (diagnostic, overloaded shared machine; README "Pipelined inference"):**
+  - no clear gain. Paired rows/s ratios: 4 x 2 vs 4 x 1 0.97-1.00; with min lanes 2, 1.02-1.05; 2 x 2 vs 2 x 1
+    1.02-1.07.
+  - Two lanes double the forwards, and the trainer process is the bound on MPS.
+  - bf16 autocast is slower on MPS and CPU.
+  - `torch.compile` gained under 10% on MPS and was not added.
+  - The L4, where the shards are the bound, is not measured.
+
 ## [Batched-L4-Benchmark-143] - (2026-12-12)
 
 Tooling and documentation only. No change to the environment, reward, observation, action space, network or

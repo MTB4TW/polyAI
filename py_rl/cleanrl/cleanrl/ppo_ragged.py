@@ -178,6 +178,9 @@ def batched_path_report(sched) -> list:
     return [(_opponent_path_stats(), sched.stats.get("kernels"))]
 
 
+ROLLOUT_AUTOCAST_MIN_TOL = 0.15
+
+
 def rollout_forward_options(opts, device) -> dict:
     """TorchRowPolicy keyword options from the opt-in rollout-forward flags (empty by default, so the default policy
     is constructed exactly as before). --rollout-pin-memory only acts on CUDA (pinned host memory needs it)."""
@@ -306,7 +309,8 @@ def build_scheduler(args, opts, legal_trim: int):
         from pol_env.Tribes.py.batched.scheduler import PipelinedShardedRaggedScheduler
         sched = PipelinedShardedRaggedScheduler(int(opts["slots"]), S, K, shard_spec(args, opts),
                                                 legal_trim=legal_trim, max_legal=int(args.max_legal_actions),
-                                                priv=bool(args.privileged_critic))
+                                                priv=bool(args.privileged_critic),
+                                                min_lanes=int(opts.get("pipeline_min_lanes", 1) or 1))
         return sched, None
     if S > 1:
         sched = ShardedRaggedScheduler(int(opts["slots"]), S, shard_spec(args, opts), legal_trim=legal_trim,
@@ -434,6 +438,11 @@ def main(ppo_argv, opts):
         raise SystemExit(f"--old-logprob-recompute-mode must be one of {RECOMPUTE_MODES}")
     if args.update_precision not in ("fp32", "bf16", "fp16"):
         raise SystemExit("--update-precision must be fp32, bf16 or fp16")
+    if opts.get("rollout_autocast") and float(args.old_logprob_recompute_tol) < ROLLOUT_AUTOCAST_MIN_TOL:
+        # measured (CHANGELOG 144): bf16 rollout logprobs differ from the fp32 recompute by up to 0.05-0.08 per
+        # 4.5k-row rollout, so the default tolerance would stop the run at its first update
+        raise SystemExit(f"--rollout-autocast {opts['rollout_autocast']} needs --old-logprob-recompute-tol >= "
+                         f"{ROLLOUT_AUTOCAST_MIN_TOL} (now {args.old_logprob_recompute_tol})")
     legal_trim = int(args.trim_legal_padding_multiple) if args.trim_legal_padding else 0
     run_name = f"{args.env_id}__{args.exp_name}__{args.seed}__{int(time.time())}"
     run_dir = os.path.join("runs", run_name)

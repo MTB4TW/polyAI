@@ -141,7 +141,7 @@ def compare_rows(a, ia, b, ib, where):
 def run(config: str = "rush", n: int = 6, rows: int = 120, rollouts: int = 3, seed: int = 30500,
         run_seed: int = 30501, league_seed: int = 30502, per_row: bool = True, verbose: bool = True,
         policy_path=None, kernels=None, shards: int = 1, lock_kernels=None, observe_min: float = 0.0,
-        opp: dict | None = None, lock_opp: dict | None = None, pipeline: int = 1) -> dict:
+        opp: dict | None = None, lock_opp: dict | None = None, pipeline: int = 1, pipeline_min_lanes: int = 1) -> dict:
     """kernels: the ragged side's --kernels flag (default: POLYVISION_BATCHED_KERNELS, else all=legacy);
     lock_kernels: the lockstep side's (default: the same). shards > 1: the ragged side runs
     ShardedRaggedScheduler over that many shard processes. opp / lock_opp: the ragged / lockstep side's opponent
@@ -171,7 +171,8 @@ def run(config: str = "rush", n: int = 6, rows: int = 120, rollouts: int = 3, se
         spec = {"kernels": kernels, "league_seed": league_seed if config == "league" else None,
                 "observe_min": observe_min, **dict(opp or {})}
         if int(pipeline) > 1:
-            ragged = PipelinedShardedRaggedScheduler(n, int(shards), int(pipeline), spec, legal_trim=32, priv=True)
+            ragged = PipelinedShardedRaggedScheduler(n, int(shards), int(pipeline), spec, legal_trim=32, priv=True,
+                                                     min_lanes=int(pipeline_min_lanes))
         else:
             ragged = ShardedRaggedScheduler(n, int(shards), spec, legal_trim=32, priv=True)
         obs_space, act_space = ragged.observation_space, ragged.action_space
@@ -300,6 +301,7 @@ def main(argv=None):
     p.add_argument("--shards", type=int, default=1, help="ragged side: ShardedRaggedScheduler over S processes")
     p.add_argument("--observe-min", type=float, default=0.0)
     p.add_argument("--pipeline", type=int, default=1, help="ragged side: --ragged-pipeline K lanes per shard")
+    p.add_argument("--pipeline-min-lanes", type=int, default=1, help="ragged side: --ragged-pipeline-min-lanes")
     p.add_argument("--champion-batch", default="exact", help="ragged side (and lockstep side unless --lock-plain)")
     p.add_argument("--snapshot-batch", default="batch1")
     p.add_argument("--snapshot-pool", action="store_true")
@@ -309,7 +311,7 @@ def main(argv=None):
     opp = {"champion_batch": a.champion_batch, "snapshot_batch": a.snapshot_batch, "snapshot_pool": a.snapshot_pool}
     r = run(a.config, a.slots, a.rows, a.rollouts, a.seed, per_row=not a.batched_forward, kernels=a.kernels,
             shards=a.shards, lock_kernels=a.lock_kernels, observe_min=a.observe_min, opp=opp,
-            lock_opp={} if a.lock_plain else None, pipeline=a.pipeline)
+            lock_opp={} if a.lock_plain else None, pipeline=a.pipeline, pipeline_min_lanes=a.pipeline_min_lanes)
     print("[T3]", "PASS" if r["mismatch"] is None else "FAIL " + r["mismatch"], f"compared={r['compared']}",
           f"gae_rows={r.get('gae_rows_checked')}")
     return 0 if r["mismatch"] is None else 1

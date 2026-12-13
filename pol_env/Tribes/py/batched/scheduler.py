@@ -1009,11 +1009,16 @@ class PipelinedShardedRaggedScheduler(ShardedRaggedScheduler):
     Like any sharded run, which lanes a forward group holds depends on reply timing, so runs are not reproducible
     run to run; with POLYVISION_RAGGED_SHARD_BARRIER=1 (gates only) each collect step waits for every lane in flight
     and serves them in lane order. Works with --shards 1 (one shard process, K lanes): the in-process
-    RaggedScheduler cannot overlap anything."""
+    RaggedScheduler cannot overlap anything.
+
+    min_lanes M (--ragged-pipeline-min-lanes, default 1): a forward waits until at least M lanes have reported (or
+    no other lane is still stepping), so a forward group is not split into more, smaller forwards than the
+    unpipelined scheduler runs (each forward has a fixed cost). Per slot nothing changes; ignored under the
+    barrier."""
 
     def __init__(self, num_slots: int, shards: int, lanes: int, spec: Optional[dict] = None, legal_trim: int = 32,
                  max_legal: int = 512, priv: bool = False, feat_dim: Optional[int] = None, store=None,
-                 context: str = "spawn"):
+                 context: str = "spawn", min_lanes: int = 1):
         lanes = int(lanes)
         if lanes < 2:
             raise ValueError(f"--ragged-pipeline {lanes}: use ShardedRaggedScheduler for 1 lane")
@@ -1026,6 +1031,7 @@ class PipelinedShardedRaggedScheduler(ShardedRaggedScheduler):
         self.Gv = self.Gs // self.K
         self.waiting = [[] for _ in range(self.V)]
         self._stash: List[Dict[int, tuple]] = [{} for _ in range(self.S)]  # barrier mode: replies read early
+        self.min_lanes = max(1, int(min_lanes))
         self.mstats["lanes"] = self.K
 
     def _recv_lane(self, s: int):
@@ -1099,6 +1105,8 @@ class PipelinedShardedRaggedScheduler(ShardedRaggedScheduler):
         self._final = []
         draining = self.store.closed_count >= int(budget_rows)
         inflight, drained = set(), set()
+        held: List[int] = []  # lanes that reported and wait for a forward (min_lanes)
+        min_lanes = 1 if self.barrier else self.min_lanes
         if not draining:
             first = [v for v in range(self.V) if self.waiting[v]]
             self._serve(first, policy)
@@ -1106,6 +1114,7 @@ class PipelinedShardedRaggedScheduler(ShardedRaggedScheduler):
         by_conn = {id(p): s for s, p in enumerate(self._pipes)}
         while True:
             if draining:
+                held = []  # their drain ticks go out below
                 for v in range(self.V):
                     if v not in inflight and v not in drained:
                         s, lane = divmod(v, self.K)
@@ -1114,8 +1123,10 @@ class PipelinedShardedRaggedScheduler(ShardedRaggedScheduler):
                         drained.add(v)  # its reply is the drained state
                 if not inflight:
                     break
-            elif not inflight:  # pragma: no cover - every lane with a slot in a game reports back
-                raise RuntimeError("ragged scheduler: no lane can move")
+            elif not inflight:
+                if held:  # pragma: no cover - served below as soon as nothing else is in flight
+                    raise RuntimeError("ragged scheduler: held lanes with nothing in flight")
+                raise RuntimeError("ragged scheduler: no lane can move")  # pragma: no cover
             tw = time.perf_counter()
             replies = []
             if self.barrier:  # every lane in flight, in lane order (reproducible; gates only)
@@ -1142,9 +1153,12 @@ class PipelinedShardedRaggedScheduler(ShardedRaggedScheduler):
             if not draining and self.store.closed_count >= int(budget_rows):
                 draining = True
             if not draining:
-                got.sort()
-                self._serve(got, policy)
-                inflight.update(got)
+                held += got
+                if len(held) >= min_lanes or not inflight:
+                    held.sort()
+                    self._serve(held, policy)
+                    inflight.update(held)
+                    held = []
         if (self.open_row >= 0).any():  # pragma: no cover - guaranteed by the drain
             raise RuntimeError("ragged scheduler: rows still open after the drain")
         boot_obs = self._obs.copy()

@@ -35,6 +35,8 @@ Batched flags (all optional):
   --ragged-pipeline K       ragged: each shard process runs its slots as K lanes, so it keeps stepping some games
                             while the trainer runs the policy forward for others (pipelined inference; per-slot
                             rows unchanged). 1 = off (default); K > 1 also runs --shards 1 in a shard process
+  --ragged-pipeline-min-lanes M  with --ragged-pipeline: a forward waits until M lanes have reported (or no other
+                            lane is stepping); fewer, larger forwards. Default 1
   --rollout-pin-memory      ragged, CUDA: rollout forward inputs go through pinned host buffers with non_blocking
                             copies (exact; ignored on CPU / MPS)
   --rollout-autocast bf16   ragged: the rollout forward runs under bf16 autocast (NOT exact: the stored logprobs
@@ -81,6 +83,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--ragged-update-rows", type=int, default=None)
     p.add_argument("--ragged-observe-min", type=float, default=None)
     p.add_argument("--ragged-pipeline", type=int, default=None)
+    p.add_argument("--ragged-pipeline-min-lanes", type=int, default=None)
     p.add_argument("--rollout-pin-memory", action="store_true")
     p.add_argument("--rollout-autocast", default=None, choices=("off", "bf16"))
     p.add_argument("--kernels", default="all=legacy")
@@ -126,6 +129,9 @@ def prepare(argv):
     pipeline = 1 if ns.ragged_pipeline is None else int(ns.ragged_pipeline)
     if pipeline < 1:
         raise SystemExit(f"--ragged-pipeline {pipeline}: 1 (off) or more lanes per shard")
+    min_lanes = 1 if ns.ragged_pipeline_min_lanes is None else int(ns.ragged_pipeline_min_lanes)
+    if min_lanes != 1 and (pipeline < 2 or min_lanes < 1):
+        raise SystemExit("--ragged-pipeline-min-lanes M >= 1 needs --ragged-pipeline K > 1")
     from pol_env.Tribes.py.batched.kernels import parse_flag  # noqa: E402  (also checks combat on polybots)
 
     parse_flag(ns.kernels)
@@ -157,6 +163,8 @@ def prepare(argv):
         # and sidecar written from them) stay exactly as before
         if pipeline > 1:
             ropts["pipeline"] = pipeline
+        if min_lanes > 1:
+            ropts["pipeline_min_lanes"] = min_lanes
         if ns.rollout_pin_memory:
             ropts["rollout_pin_memory"] = True
         if ns.rollout_autocast not in (None, "off"):
