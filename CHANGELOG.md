@@ -2,6 +2,58 @@
 
 All notable changes to this project are documented in this file.
 
+## [Batched-Ragged-Decoupled_Learner_VTrace-144] - (2026-12-12)
+
+Opt-in training-loop change on the ragged trainer (`ppo_batched.py --scheduler ragged`). The default path and
+`--async-update` without the new flags are unchanged, bitwise. No observation, action or network change, and no
+contract bump: the new sidecar keys are informational.
+
+- **Decoupled actor-learner** (`py_rl/cleanrl/cleanrl/async_schedule.py`, `ppo_ragged.py`), with `--async-update`:
+  - `--rollout-queue Q`: after collecting rollout k, the main thread waits only for update k-Q. Up to Q updates
+    queue on the learner thread.
+  - `--actor-param-refresh-updates K`: rollout k acts with the parameters after update k-1-Q, rounded down to a
+    multiple of K, so the policy lag is at most Q + K - 1. The lag is fixed by the schedule, not by timing, and the
+    threaded run equals the serial reference (`POLYVISION_RAGGED_ASYNC_SERIAL=1`) bitwise.
+  - `--actor-param-refresh-seconds T`: refresh to the newest finished update at rollout boundaries every T seconds.
+    Not reproducible; the serial reference refuses it.
+  - Every queued update keeps the parameter copy that collected its rollout (`ActingNets`; its old-logprob check stays
+    exact). With Q > 1:
+    - checkpoints come from a learner snapshot taken right after their update (weights, critic, Adam, RNG states);
+    - `resume.save_resume_bundle` takes optional pre-captured `rng` (`resume.capture_rng`);
+    - the new options are informational resume arguments.
+  - Logs `async/policy_lag` and `async/behaviour_version`, and appends `lag=` to the `[RAGGED]` line.
+  - Sidecar `training_async_update` = `async_update_v2_decoupled` (Q, K or T, maximum lag). Q = K = 1 keeps
+    `async_update_v1`, and spelling those flags out records nothing new.
+- **`--vtrace`** (any ragged run), with `--vtrace-rho-bar 1`, `--vtrace-c-bar 1` and `--vtrace-ratio target|behaviour`:
+  - `gae.compute_vtrace_ragged` implements V-trace over the per-slot segments, with the same bootstraps and
+    gamma-per-turn discounts as `compute_gae_ragged`. It uses rho = min(rho_bar, pi/mu) and
+    c = lambda min(c_bar, pi/mu), and gives policy-gradient advantages rho_s (r_s + gamma v_{s+1} - V(x_s)).
+  - It plugs into `run_ppo_update` through `UpdateBatch.vtrace_fn` (default `None`: nothing changes). Before the
+    epochs, the update runs one no-grad forward of the current agent over the batch for pi and V. Without a
+    privileged critic, V replaces the stored behaviour values.
+  - PPO's clipped surrogate stays. With `target`, its ratio is taken against pi at the start of the update.
+  - Sidecar `training_vtrace`.
+  - Scalars: `vtrace/rho_mean`, `rho_clipped_frac`, `abs_log_rho_mean`, `abs_log_rho_max`.
+- **Gates.**
+  - `tools/tests/test_vtrace.py` (always on):
+    - on-policy V-trace targets are bitwise `compute_gae_ragged`'s returns (TD(lambda));
+    - with lambda = 1 the advantages equal GAE's;
+    - off-policy results match the paper's sum in float64;
+    - schedule properties, `ActingNets`, and the flag checks.
+  - `tools/tests/test_ragged_decoupled.py` (opt-in `POLYVISION_RUN_BATCHED_EQUIV=1`, about 2.5 min):
+    - Q = K = 1 spelled out equals today's serial reference bitwise;
+    - Q = 2, K = 2 (8 rollouts, checkpoints written from snapshots) threaded equals serial bitwise, with each
+      update's lag as scheduled and recompute 0;
+    - Q = 3 + V-trace, all-on with 2 shards against the champion: threaded equals serial bitwise.
+  - Q = K = 1 was also compared with runs of the unmodified branch (threaded, serial, all-on 2 shards): equal.
+  - `run_suite.sh` selects `vtrace`.
+- **Learning sanity (diagnostic, Mac, one seed, 200k steps; README section "Decoupled actor-learner and V-trace").**
+  - Lag 4 without V-trace makes PPO's ratio start far from 1 (clip fraction 0.31-0.34), so `target_kl` stops updates
+    after 1-2 epochs.
+  - With V-trace, lag 4 trains like lag 1 (3.5 -> 7.2 epochs, clip fraction 0.14 -> 0.11).
+  - Win rate: no difference that can be separated from noise.
+  - No throughput gain from the queue on the learner-bound Mac. On the L4 the update is already hidden.
+
 ## [Batched-L4-Benchmark-143] - (2026-12-12)
 
 Tooling and documentation only. No change to the environment, reward, observation, action space, network or

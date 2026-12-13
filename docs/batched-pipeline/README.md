@@ -112,6 +112,10 @@ ppo.py. `precision.no_tf32()` is the thread-safe TF32 guard.
 | `--ragged-minibatch` | `ceil` | ragged: `ceil` or `fixed` (constant minibatch shapes) |
 | `--ragged-update-rows N` | 0 (off) | ragged: pad each update to N rows with masked rows; -1 = rows_per_rollout + slots |
 | `--ragged-observe-min F` | 0 | ragged: hold observe requests until a fraction F of the shard waits (not gated) |
+| `--rollout-queue Q` | 1 | ragged `--async-update`: rollouts the collector may run ahead of the learner; lag fixed at Q (+ K - 1) by the schedule (CHANGELOG 144) |
+| `--actor-param-refresh-updates K` | 1 | ragged `--async-update`: refresh the acting parameters every K updates; policy lag <= Q + K - 1 |
+| `--actor-param-refresh-seconds T` | off | ragged `--async-update`: refresh to the newest finished update every T s at rollout boundaries (not reproducible) |
+| `--vtrace` | off | ragged: V-trace advantages and value targets instead of GAE (`--vtrace-rho-bar 1`, `--vtrace-c-bar 1`, `--vtrace-ratio target`) |
 
 Other switches:
 
@@ -140,6 +144,7 @@ Other switches:
 | Evaluator path equal with all kernels vec | P7 DEV episodes (`eval_slots.py`, 80/80 rows, allfeat 1M and s11 1.5M; diagnostic seeds) | wiring.md |
 | Ragged rows equal lockstep rows per slot | T3 (`ragged_invariance.py`; 1 and 2 shards; legacy and vec) | m3.md |
 | CSR update equals the padded update | P8 (`test_ragged_update.py`), GAE and store tests | m3.md |
+| Decoupled `--rollout-queue` / `--actor-param-refresh-updates` / `--vtrace` | Q = K = 1 spelled out equals today's serial reference bitwise; Q = 2, K = 2 (8 rollouts, deferred checkpoints from learner snapshots) and Q = 3 + V-trace all-on 2 shards: threaded equals serial bitwise; on-policy V-trace equals the GAE returns bitwise, off-policy matches the paper's sum | `tools/tests/test_ragged_decoupled.py`, `tools/tests/test_vtrace.py` |
 | Ragged `--async-update` (policy lag 1) equals its serial reference | threaded vs `POLYVISION_RAGGED_ASYNC_SERIAL=1`, bitwise (checkpoints, resume bundle, sidecar, scalars); 1 and 2 shards (2 shards under `POLYVISION_RAGGED_SHARD_BARRIER=1`: sharded runs are otherwise not reproducible); all-on with champion and league, 1 and 2 shards; STOP and SIGTERM checkpoints equal the reference's; every threaded update but the last overlaps the next collect. CPU only (CUDA grouped recompute flips TF32 flags process-wide, so threaded CUDA runs are not bitwise reproducible) | `tools/tests/test_ragged_async.py` |
 | `stacked` / `pairsafe` equal batch 1 / exact | E1 (14,504 champion states), snapshot replay (4,212 decisions), L3, M5h T1 | m5h-opponents.md |
 | Everything on together (all=vec, pairsafe, stacked + pool, FE=1) | L3 and T1 (1 and 2 shards), T3 ragged vs the reference lockstep (1 and 2 shards), P7 80/80 for both checkpoints; `test_batched_combined.py` | benchmark.md |
@@ -204,6 +209,84 @@ POLYVISION_FAST_ENCODER_EXTRA=1 python py_rl/cleanrl/cleanrl/ppo_batched.py \
     per-game code. Results stay exact; that speed is lost.
 - Evaluation and parity runs keep the exact modes (`--champion-batch exact --snapshot-batch batch1`, rule E1).
 
+## Decoupled actor-learner and V-trace (opt-in, CHANGELOG 144)
+
+`--async-update` on the ragged trainer is policy lag 1: after collecting rollout k the main thread waits for update
+k-1, then collects rollout k+1 while update k runs. The decoupled flags generalise it (IMPALA-style, but
+reproducible):
+
+- **`--rollout-queue Q`**: after collecting rollout k the main thread waits only for update k-Q; updates k-Q+1 .. k
+  queue on the one learner thread. The collector waits only when the learner falls more than Q updates behind.
+- **`--actor-param-refresh-updates K`**: rollout k acts with the parameters after update k-1-Q, rounded down to a
+  multiple of K (`async_schedule.acting_version`). The policy lag is at most Q + K - 1. It is set by the schedule,
+  not by timing, so the threaded run equals the serial reference (`POLYVISION_RAGGED_ASYNC_SERIAL=1`) bitwise.
+  The price: the lag is Q even when the learner keeps up.
+- **`--actor-param-refresh-seconds T`**: at each rollout boundary, refresh to the newest finished update once T
+  seconds have passed. The lag adapts to the learner's speed, but runs are not reproducible, so the serial reference
+  refuses this flag.
+- **Mechanics.**
+  - Every queued update keeps the copy of the parameters that collected its rollout (`ActingNets`), so its
+    old-logprob check stays exact (recompute 0 on the CPU).
+  - With Q > 1 the learner keeps a copy of each version that will act. For a checkpoint due at rollout k it also
+    snapshots weights, critic, Adam and RNG states right after update k. The main thread writes that checkpoint when
+    it reaches update k, after collecting rollout k+Q, with the scheduler counters of that moment.
+  - SIGTERM saves the last finished update; queued updates are dropped.
+  - The behaviour version is recorded per rollout: the acting parameters change only at rollout boundaries, so every
+    row of a rollout shares one. It is logged as `async/policy_lag`, `async/behaviour_version` and `lag=` on the
+    `[RAGGED]` line.
+  - The drain at the end of each rollout is kept: it cost 0.07 s of a 3.4 s collect in the profile.
+- **`--vtrace`** (Espeholt et al. 2018; `gae.compute_vtrace_ragged`):
+  - Before the epochs, the update runs one no-grad forward of the learner's current agent over the batch. Without a
+    privileged critic, its values replace the stored behaviour values.
+  - V-trace targets and policy-gradient advantages rho_s (r_s + gamma v_{s+1} - V(x_s)) replace GAE. They use
+    rho = min(rho_bar, pi/mu) and c = lambda min(c_bar, pi/mu) over the same per-slot segments, bootstraps and
+    gamma-per-turn discounts.
+  - PPO's clipped surrogate stays. With `--vtrace-ratio target` (the default), its ratio is taken against the
+    learner's policy at the start of the update (decoupled PPO). `behaviour` takes it against the stored logprobs,
+    which compounds two importance weights.
+  - On-policy the targets are bitwise the GAE returns (TD(lambda)).
+  - Scalars: `vtrace/rho_mean`, `rho_clipped_frac`, `abs_log_rho_mean`, `abs_log_rho_max`.
+- **What is exact.**
+  - Q = K = 1 with V-trace off is today's `--async-update`, bitwise. The flags spelled out record nothing new.
+  - Checked against runs of the unmodified branch, comparing checkpoints, resume bundle and scalars: threaded 1 shard,
+    serial 1 shard, and threaded all-on 2 shards against the champion.
+  - The decoupled schedules are exact threaded against serial: `tools/tests/test_ragged_decoupled.py`.
+
+**Learning sanity (diagnostic, Mac; one seed, 200k steps).** Coach-v1 recipe, ragged all-on 512/4 on MPS, warm start
+from allfeat 1M, `target_kl` 0.02, seed 30650, 4096 rows per rollout. The machine was shared (load 5-11). Each cell
+gives the first half -> second half of the updates.
+
+| run | lag | epochs | approx_kl | clipfrac | first-minibatch \|log ratio\| | V-trace \|log rho\| (rho mean) | value loss | win rate last 100 at 55k / 105k / 155k / 200k | SPS (run) |
+|---|---|---|---|---|---|---|---|---|---|
+| Q=1, GAE (today) | 1 | 2.1 -> 6.7 | 0.027 -> 0.016 | 0.23 -> 0.16 | 0.14 -> 0.09 | - | 74 -> 82 | 0.38 / 0.47 / 0.39 / 0.42 | 384 |
+| Q=4, GAE | 4 | 1.1 -> 2.0 | 0.039 -> 0.058 | 0.31 -> 0.34 | 0.20 -> 0.27 | - | 83 -> 110 | 0.39 / 0.46 / 0.43 / 0.38 | 600 |
+| Q=1, V-trace | 1 | 3.3 -> 7.4 | 0.029 -> 0.016 | 0.13 -> 0.11 | 0 (ratio vs pi) | 0.10 -> 0.08 (0.95-0.96) | 44 -> 51 | 0.41 / 0.35 / 0.32 / 0.35 | 308 |
+| Q=4, V-trace | 4 | 3.5 -> 7.2 | 0.024 -> 0.017 | 0.14 -> 0.11 | 0 (ratio vs pi) | 0.20 -> 0.17 (0.90-0.92) | 33 -> 39 | 0.31 / 0.42 / 0.35 / 0.45 | 361 |
+
+- **Lag 4 without V-trace breaks the update.**
+  - PPO's ratio is taken against the 4-updates-old behaviour policy, so it starts far from 1: first-minibatch
+    |log ratio| is 0.20-0.27 and clip fraction 0.31-0.34.
+  - `target_kl` then stops almost every update after 1-2 epochs, and the value loss grows (83 -> 110).
+  - Its higher SPS comes from those short updates, not from the queue.
+- **With V-trace, lag 4 trains like lag 1.**
+  - The ratio is taken against the learner's own policy, so `target_kl` sees only the update's own movement:
+    3.5 -> 7.2 epochs and approx_kl 0.024 -> 0.017, against 3.3 -> 7.4 and 0.029 -> 0.016 at lag 1.
+  - The off-policy gap goes into the importance weights instead: |log pi/mu| 0.20 -> 0.17 at lag 4 against
+    0.10 -> 0.08 at lag 1, mean rho 0.90-0.92 against 0.95-0.96.
+  - Value losses are not comparable between GAE and V-trace: the targets differ, and V-trace uses the learner's
+    current values.
+- **Win rate.** About 1,600 games per run; all four stay within 0.31-0.47 with no trend that can be separated from
+  noise in 200k steps (a last-100 rate moves by about +-0.1).
+- **Throughput.**
+  - The queue gave no measurable speed-up here. With 7 epochs the Mac is learner-bound (update 13-14.5 s against
+    rollout 11-12.5 s), so the queue fills and the collector waits anyway (median wait 2.2 s at Q=4 with V-trace).
+  - On the L4 the update is already hidden (1.2-1.6 s against a 4 s rollout, benchmark.md section 4), so Q > 1
+    would not raise SPS there either.
+  - The queue pays only when update times swing around the rollout time.
+  - V-trace adds one no-grad forward over the batch per update. Estimate: about one legacy recompute pass, a few
+    percent of a 7-epoch update; not measured in isolation.
+- **No recommendation change.** The defaults stay Q = K = 1 without V-trace. If a run needs lag > 1, use `--vtrace`.
+
 ## Running the gates
 
 ```
@@ -250,6 +333,7 @@ milestone docs.
 | M3 | ragged scheduler, CSR store, ragged GAE | done, opt-in; with `--async-update` the fastest Mac configuration (benchmark.md section 3); M3-AB (T4) not run |
 | M3 follow-ups (H3) | ragged + vec observations, sharded ragged, padded updates, resume | done |
 | Ragged `--async-update` | overlapped update (policy lag 1), serial reference and bitwise gate, Mac benchmark | done (CHANGELOG 141, 142) |
+| Decoupled learner + V-trace | `--rollout-queue`, `--actor-param-refresh-updates` / `-seconds`, `--vtrace`; bitwise gates, Mac learning sanity | done, opt-in (CHANGELOG 144); not on the L4, no A/B |
 | M4 | update throughput knobs (flat head, bf16 A/Bs, compile) | not started |
 | M5a | fast encoder for the coach interface | done (`fast_encode.py` kernel wrapper and `check_fast_paths` gate not built) |
 | M5b-M5g | catalog, base obs, privileged, legal features, pbx groups, threat, memory bank | done |
@@ -293,6 +377,14 @@ milestone docs.
   games until now, so the league rejected the horizon-20 snapshot and never played it; they now run 20-turn games.
   A T1 with the league plus the scripted champion diverges already on the plain batched path (open, benchmark.md).
 - The learner still translates per slot (the largest remaining piece of the observation step at N=512).
+- **Decoupled learner (CHANGELOG 144).**
+  - Device memory: each queued rollout keeps its update inputs on the device, about 0.4 GB of observations per
+    4.5k-row rollout plus its CSR legal rows, so Q = 4 holds roughly 2 GB more.
+  - The lag is Q even when the learner keeps up; only `--actor-param-refresh-seconds` adapts, and it is not
+    reproducible.
+  - V-trace with `--vtrace-ratio behaviour` weights by pi/mu twice.
+  - CUDA (learner stream plus snapshot copies) and MPS have not been run with Q > 1 beyond the Mac sanity runs, and
+    there is no A/B.
 
 ## Milestone documents
 
@@ -313,4 +405,4 @@ milestone docs.
 - [benchmark.md](benchmark.md): combined gates (everything on) and the quiet-machine trainer benchmark
 
 The milestone documents describe the state at each merge; where a later milestone changed something, a short
-"Later status" note points to it. CHANGELOG entries 123-142 summarise each step.
+"Later status" note points to it. CHANGELOG entries 123-144 summarise each step.
