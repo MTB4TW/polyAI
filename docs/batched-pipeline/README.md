@@ -196,12 +196,12 @@ POLYVISION_FAST_ENCODER_EXTRA=1 python py_rl/cleanrl/cleanrl/ppo_batched.py \
   - M3-AB, the statistical A/B, has not been run.
   - Sharded ragged runs are not reproducible run to run (CHANGELOG 141).
   - For a run that must match `ppo.py`, use the conservative command.
-- **L4 / Linux:** not measured. Run `tools/batched/run_suite.sh` there first and check the startup logs for selftest
-  fallbacks (pairsafe, stacked, threat).
-  - The projection in benchmark.md is about 1.5-2.3k SPS with ragged all-on and about 14 shards (6-10x today's 233).
-  - The env side (about 2-2.3k rows/s) is the likelier bound. The measured L4 learner in steady state (3.4-4.4k
-    samples/s from the s11/s12/s15 logs) is close enough to co-bind.
-  - The CUDA learner stream may avoid the MPS contention seen here; that is not measured.
+- **L4 / Linux (measured once, benchmark.md section 4; diagnostic):** use ragged all-on with `--async-update`, 512 slots
+  and 8 or more shards. It ran at about 940 SPS, 3.8x today's ppo.py (244 on the same container), with the update
+  fully hidden. Lockstep with 1 shard is slower than ppo.py on Linux (142 SPS).
+  - Below the 6-10x projection because the env side reached about 1.05k rows/s, not 2.3k.
+  - On Linux the stacked snapshot opponent and the champion GEMM fail their exactness selftests and fall back to the
+    per-game code. Results stay exact; that speed is lost.
 - Evaluation and parity runs keep the exact modes (`--champion-batch exact --snapshot-batch batch1`, rule E1).
 
 ## Running the gates
@@ -263,8 +263,10 @@ milestone docs.
 - **BLAS-dependent selftests.** `pairsafe` and `stacked` are exact only if one GEMM over many states gives the same
   bits as many small ones on the machine at hand. The selftests decide this at run time and fall back to per-state
   code if not; the threat kernel's residue model is calibrated at run time too. All of this passed on the Mac
-  (Accelerate). **None of it has been run on Linux or the L4** (OpenBLAS / MKL, oneDNN convolutions). Before using
-  the batched path there, run the suite on that machine and check the startup logs for selftest fallbacks.
+  (Accelerate). **On Linux (the L4 container, benchmark.md section 4) the `stacked` snapshot selftest and the
+  champion trunk-GEMM selftest fail**, so those paths fall back to the exact per-game code. Pairsafe batching and the
+  vec kernels ran, and every bitwise comparison that ran passed. 8 of the 9 gate failures there are the tests that
+  assert the stacked path ran; the 9th is a JVM launch race in the container (fix: `POLYVISION_JVM_OPTS=-XX:-UsePerfData`).
 - **Village rules ON** still fall back in the catalog on 23-32% of calls (early game, fewer than 2 cities with a
   village in sight). Coach v1 runs with these rules off, so this costs nothing there, but a recipe with them on
   would lose part of the catalog gain (results stay exact).

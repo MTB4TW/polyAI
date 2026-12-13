@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented in this file.
 
+## [Batched-L4-Benchmark-143] - (2026-12-12)
+
+Tooling and documentation only. No change to the environment, reward, observation, action space, network or
+training loop, and no contract bump.
+
+- `tools/batched/bench_combined.py --device mps|cuda|cpu`: the learner device of the non-`_cpu` configurations. The
+  JSON rows and the summary table record it.
+- `cluster/modal/train_app.py::l4bench` / `batched_bench`: on a Modal GPU container (`POLYAI_MODAL_GPU=L4`), first
+  the CPU-exact gates of `test_batched_combined.py` and `test_ragged_async.py`, then `bench_combined.py --device
+  cuda` over the given cells. Results go to the Volume under `bench_l4/`; cells that would start after the time
+  budget are skipped. Sets `POLYVISION_JVM_OPTS=-XX:-UsePerfData` (JVM hsperfdata race when many JVMs start at
+  once). `pytest` is added to the image.
+- First L4 measurement (docs/batched-pipeline/benchmark.md section 4, diagnostic, 1 run per cell): ragged all-on with
+  `--async-update`, 512 slots on 8 shards, at about 940 SPS, against 244 for today's ppo.py on the same container
+  (3.8x; 4.2x at 3 fixed epochs). Lockstep 512/1 ran at 142.
+- On Linux the stacked snapshot and champion trunk-GEMM selftests fail, so those paths fall back to the exact
+  per-game code. 16 gates passed and 9 failed: 8 are the assertions that the stacked path ran, and 1 is the JVM
+  launch race.
+
 ## [Batched-M3-Ragged_Async_Benchmark-142] - (2026-12-12)
 
 - **Ragged `--async-update` (entry 141), summarised.** `ppo_batched.py --scheduler ragged --async-update` overlaps

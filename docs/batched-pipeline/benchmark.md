@@ -396,6 +396,65 @@ $B --repeats 1 --cells ragged_async_cpu:512:2 ragged_async_cpu:512:4 --out C_cpu
 python tools/batched/bench_combined.py --summarize A_targetkl.jsonl     # likewise B_fixed3.jsonl, C_cpu.jsonl
 ```
 
+## 4. First L4 measurement (Modal, 2026-12-12)
+
+One Modal container: NVIDIA L4, `cpu=16` (16 physical cores, 32 hardware threads), 32 GiB, torch 2.5.1+cu121,
+Python 3.11. Run with `POLYAI_MODAL_GPU=L4 SNAPSHOT=git bash cluster/modal/run.sh l4bench --minutes 40`
+(`cluster/modal/train_app.py::batched_bench`): first the CPU-exact gates of `test_batched_combined.py` and
+`test_ragged_async.py` (with `CUDA_VISIBLE_DEVICES=""`), then `bench_combined.py --device cuda`, coach-v1 recipe,
+**1 run per cell, 2 warm-up + 6 measured iterations**. Diagnostic, not canonical; short windows. Raw data:
+`l4/results_20261212.jsonl`, `l4/gates_20261212.log`. Cost about $1.09 (0.57 h of container time plus the image build).
+
+### Speed
+
+| config | N / shards | SPS under `target_kl` (time-weighted) | SPS at fixed 3 epochs | rollout s | update s | env rows/s | vs ppo.py |
+|---|---|---|---|---|---|---|---|
+| ppo.py async | 32 / - | 244 (246) | 228 | 16.8 | 1.29 | 244 | 1.00x |
+| lockstep all-on | 512 / 1 | 142 (139) | 146 | 28.9 | 2.17 | 142 | 0.6x |
+| ragged all-on | 512 / 8 | 604 (633) | 808 | 4.3 | 2.79 | 1,062 | 2.5-3.5x |
+| ragged all-on + `--async-update` | 512 / 4 | 592 (592) | 590 | 7.1 | 0.56 | 636 | 2.4-2.6x |
+| **ragged all-on + `--async-update`** | **512 / 8** | **934 (945)** | **950** | 4.4 | 1.61 | 1,052 | **3.8-4.2x** |
+
+- **The ppo.py baseline reproduces production.** 244 SPS here against the 233 median of the coach L4 runs.
+- **Best configuration: ragged all-on with `--async-update`, 512 slots on 8 shards, about 940 SPS.** That is 3.8x
+  today's ppo.py under the real recipe and 4.2x at 3 epochs. The update is fully hidden (wait 0, overlap = update s).
+  The run is bound by the env side, which reaches about 1,050 rows/s.
+- **Below the projection of 1.5-2.3k (section 2).** The learner behaves as projected: 1.2-1.6 s per update, about
+  3k rows/s, hidden behind the rollout. The env side came in at about 1.05k rows/s instead of 2.3k, about 130 rows/s
+  per shard against about 490 on the Mac.
+- **Lockstep 512/1 is slower than ppo.py on Linux.** One process collects about 142 rows/s here, against 574 on the
+  Mac. Use ragged with shards on the L4.
+- **8-epoch updates no longer cost much.** Synchronous ragged at 8/8 still did 593 SPS. With the overlap, the
+  learner stays hidden at 4-5 epochs.
+
+### Gates on Linux: 16 passed, 9 failed
+
+- **The run-time exactness selftests of two fast opponent paths fail on Linux CPU BLAS**, so those paths refuse to
+  run and fall back to the exact per-game code, as designed:
+  - `snapshot_exact` (stacked snapshot opponent): `selftest_fail=1`, `snapshot_stacked.decisions=0` in every
+    league run;
+  - the champion's trunk GEMM (`gemm_selftest=False`). The champion's pairsafe batching itself still ran
+    (`champion_fast.selftest=True`, `stacked_heads > 0`).
+- **8 of the failures** are the tests that assert the stacked snapshot path actually ran: CombinedL3 league 1 and 2
+  shards, CombinedRaggedT3 league 1 and 2, CombinedLockstepT1 league-snapshot 1 and 2, RaggedAsyncGate all-on league
+  1 and 2. Correctness is kept by the fallback, but the speed of those paths is lost on Linux, which is part of the
+  env-side shortfall above.
+- **The 9th** (CombinedL3 champion_shm, 1 shard) is a JVM launch race: with many JVMs starting at once in a
+  container, a `/tmp/hsperfdata` lock warning reaches stdout, where py4j reads the gateway port. It is not a batched
+  failure. `batched_bench` now sets `POLYVISION_JVM_OPTS=-XX:-UsePerfData` (the same race could hit any Linux run
+  that starts many envs at once).
+- **Passed (16)** include the champion configurations of L3 (2 shards), T3 and T1, and the ragged `--async-update`
+  gates (threaded == serial on 1 and 2 shards, all-on champion, STOP + resume, SIGTERM). Exactness held wherever
+  the fast paths ran.
+
+### Next levers on the L4
+
+1. **Make the stacked snapshot and champion GEMM paths exact on Linux.** For example, compute them with the same
+   kernel as the per-game reference, or use a selftest-compatible formulation for OpenBLAS/oneDNN. Then they run
+   instead of falling back.
+2. **Profile one shard on Linux**: 130 against 490 rows/s per shard is more than the vCPU-speed factor explains.
+3. **More shards.** 8 of 16 cores were used for shards. Try 12-14.
+
 ## Changelog note (for the integrator)
 
 > Batched pipeline combined gates: every switch on together (`--kernels all=vec`, `--champion-batch pairsafe`,
@@ -414,8 +473,9 @@ python tools/batched/bench_combined.py --summarize A_targetkl.jsonl     # likewi
 - **Ragged's overlapped update is benchmarked only on the Mac (section 3), with a thread learner sharing MPS with the
   rollout.** A learner process, CPU policy forwards beside an MPS learner, and CUDA's learner stream are not measured.
   Ragged training is still not A/B-checked against lockstep (M3-AB).
-- **No L4 / Linux run.** The L4 numbers are a projection (about 1.5-2.3k SPS, with the measured L4 learner at
-  3.4-4.4k close to co-binding), and the BLAS-dependent selftests are untested there.
+- **L4 measured once (section 4), 1 run per cell, short windows.** About 940 SPS (3.8x ppo.py) with ragged + async on
+  8 shards. Two fast opponent paths fall back on Linux (their selftests fail); shard counts above 8 and a Linux
+  per-shard profile are not measured.
 - **Ragged vs lockstep was confounded by epochs.** Settled in section 3. Synchronous ragged ran about 6 epochs
   per update under `target_kl` because its data is on-policy; with `--async-update` it runs 4.3-4.9, close to
   lockstep's 4.5. At a fixed 3 epochs every ragged configuration is faster than lockstep.

@@ -284,7 +284,7 @@ def benchmark(env: dict, seconds: float = 120) -> dict:
 
 @app.function(cpu=CPU, memory=MEMORY_MIB, gpu=GPU, timeout=55 * 60, volumes={REMOTE_RUNS: runs_volume})
 def batched_bench(cells: list, epochs: list, iterations: int, warmup: int, tests: bool, name: str,
-                  budget_s: float) -> dict:
+                  budget_s: float, price_per_hour: float) -> dict:
     """The batched pipeline on this container's GPU (docs/batched-pipeline/benchmark.md): first the CPU-exact gates
     of tools/tests/test_batched_combined.py and test_ragged_async.py (run-time selftests on Linux BLAS), then
     tools/batched/bench_combined.py --device cuda over `cells` once per epochs setting (0 = the recipe's target_kl).
@@ -299,6 +299,9 @@ def batched_bench(cells: list, epochs: list, iterations: int, warmup: int, tests
     out_dir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     env.update(FORCED_ENV)
+    # Many JVMs starting at once in a container can collide on /tmp/hsperfdata (PIDs repeat across namespaces); the
+    # JVM's warning then lands on stdout where py4j reads the gateway port (seen in the first L4 run).
+    env.setdefault("POLYVISION_JVM_OPTS", "-XX:-UsePerfData")
     result = {"name": name, "tests": None, "runs": [], "skipped": []}
     if tests:
         tenv = dict(env, POLYVISION_COMBAT_MODE="1", POLYVISION_ENGINE="polybots", POLYVISION_RUN_JAVA_TESTS="1",
@@ -336,7 +339,8 @@ def batched_bench(cells: list, epochs: list, iterations: int, warmup: int, tests
         (out_dir / "summary.md").write_text(result["summary"])
         print("[L4BENCH] summary\n" + result["summary"], flush=True)
     hours = (time.time() - t0) / 3600
-    result["hours"], result["est_cost_usd"] = round(hours, 3), round(hours * PRICE_PER_HOUR, 3)
+    # the GPU is chosen on the launching machine (POLYAI_MODAL_GPU), so its price comes from there
+    result["hours"], result["est_cost_usd"] = round(hours, 3), round(hours * price_per_hour, 3)
     runs_volume.commit()
     print(f"[L4BENCH] done in {hours:.2f} h, about ${result['est_cost_usd']:.2f}", flush=True)
     return result
@@ -441,6 +445,6 @@ def l4bench(cells: str = "async:32:1,lockstep:512:1,ragged:512:8,ragged_async:51
     name = name or f"{GPU.lower()}_{_stamp()}"
     print(f"[MODAL] l4bench {name} on {GPU} at about ${PRICE_PER_HOUR:.2f}/h, at most {minutes} min of cells")
     res = batched_bench.remote([c for c in cells.split(",") if c], [int(e) for e in epochs.split(",")], iterations,
-                               warmup, tests, name, minutes * 60)
+                               warmup, tests, name, minutes * 60, PRICE_PER_HOUR)
     print({k: v for k, v in res.items() if k != "summary"})
     print(res.get("summary", ""))
