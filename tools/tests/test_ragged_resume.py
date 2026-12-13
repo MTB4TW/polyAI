@@ -30,6 +30,26 @@ class BatchedResumeArgsTest(unittest.TestCase):
         self.assertEqual(len(notes), 3, notes)
         self.assertTrue(all("informational" in n for n in notes))
 
+    def test_decoupled_and_vtrace_options_are_recorded_and_reported(self):
+        from py_rl.cleanrl.cleanrl import resume as R
+
+        vt = dict(OPTS, rollout_queue=2, vtrace=True, vtrace_rho_bar=1.0, vtrace_c_bar=0.5, vtrace_ratio="target")
+        saved = R.batched_resume_opts(vt)
+        for k in ("rollout_queue", "vtrace", "vtrace_rho_bar", "vtrace_c_bar", "vtrace_ratio"):
+            self.assertIn(k, saved)
+        self.assertEqual(R.check_batched_resume_args(saved, vt), [])
+        notes = R.check_batched_resume_args(saved, dict(vt, vtrace_c_bar=1.0))
+        self.assertEqual(len(notes), 1, notes)
+        self.assertIn("training objective", notes[0])
+        # turning V-trace or the queue on across a resume is reported although the old bundle has no such key
+        plain = R.batched_resume_opts(OPTS)
+        notes = R.check_batched_resume_args(plain, vt)
+        self.assertEqual(sorted(n.split(":")[0] for n in notes),
+                         ["rollout_queue", "vtrace", "vtrace_c_bar", "vtrace_ratio", "vtrace_rho_bar"], notes)
+        self.assertTrue(all("training objective" in n for n in notes if n.startswith("vtrace")), notes)
+        self.assertIn("informational", [n for n in notes if n.startswith("rollout_queue")][0])
+        self.assertEqual(R.check_batched_resume_args(saved, dict(vt)), [])
+
     def test_structural_differences_are_refused(self):
         from py_rl.cleanrl.cleanrl import resume as R
 

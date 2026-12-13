@@ -2,6 +2,110 @@
 
 All notable changes to this project are documented in this file.
 
+## [Batched-AlphaStar-Ideas_Integration-148] - (2026-12-13)
+
+Integration of three opt-in ideas on `feat/batched-alphastar-ideas`: pipelined inference (144), exact stacked
+snapshot opponents on Linux (145), decoupled learner and V-trace (146, 147). Entries renumbered on merge: Linux-exact
+144 -> 145, decoupled 144/145 -> 146/147. The default path is unchanged; no contract bump.
+
+- **Merge fix in `ppo_update.py` (opt-in paths only).** 146 binds the PPO ratio's denominator
+  (`b_ratio_logprobs = b_logprobs`) before the old-logprob check, and 144's `--rollout-autocast bf16` rebinds
+  `b_logprobs` to the fp32 recompute inside that check. Merged as is, the ratio silently kept the stored bf16 logprobs,
+  undoing 144's review fix (`OldLogprobFromRecomputeTest` failed 2 of 3). After the check the ratio now follows
+  `b_logprobs` again, unless V-trace takes it against the learner's policy (`--vtrace-ratio target`). On every other
+  path `b_logprobs` is not rebound, so this assigns the same tensor.
+- **Known limitation:** with `--rollout-autocast bf16 --vtrace`, V-trace's log rho = log pi - log mu still uses the
+  stored bf16 behaviour logprobs (rounding about 0.05 in log rho, inside rho_bar's clip). Not validated.
+- Flag parsing, resume options (`BATCHED_INFORMATIONAL_ARGS`), help text and the README flags table are the union of
+  both branches.
+
+## [Batched-Ragged-Decoupled_Review_Follow_Ups-147] - (2026-12-13)
+
+Review follow-ups to CHANGELOG 146, all inside the opt-in decoupled / V-trace paths of the ragged trainer. The
+default path and `--async-update` without the new flags are unchanged, bitwise (Q = 1 makes the same two copies and
+writes the same files). No contract bump.
+
+- **Fix: `--actor-param-refresh-seconds` with `--rollout-queue` >= 2 could die with a KeyError.** The main thread
+  chose the newest kept copy under the lock, released it, and popped that copy later; an update finishing in between
+  replaced the copy. `async_schedule.KeptVersions.take_newest` now chooses and takes in one critical section. A
+  stand-alone replay of the old pattern raised 27 KeyErrors in 3 s; `test_vtrace` hammers the new one.
+- **Fix: the learner's RNG capture for a deferred checkpoint (Q > 1) takes `TORCH_RNG_LOCK`**, so it cannot store
+  the temporarily advanced torch state of an in-process snapshot load running on the main thread.
+- **Fix: `ActingNets` no longer deep-copies the live agent while the learner updates it.** `ppo_ragged` preallocates
+  max(2, Q + 1) copies (the most ever held); a copy beyond that is made from a frozen copy.
+- **SIGTERM with Q > 1** first writes the periodic checkpoints that finished updates still owed (from their
+  snapshots), then the SIGTERM save as before; the handler comment now says what holds for Q = 1 only.
+- **A learner exception re-raised by the main thread** sets `terminating`, so the updates queued behind it return at
+  once instead of running before the interpreter exits.
+- **Resume bundle:** `vtrace_rho_bar`, `vtrace_c_bar` and `vtrace_ratio` are recorded too. V-trace options are noted
+  as changing the training objective (not "scheduling only"), and the decoupled and V-trace options are noted when
+  they are turned on or off across a resume (a missing key means the default).
+- **`--vtrace-ratio behaviour`** is marked experimental in the help and with a startup warning (pi/mu weighs twice).
+- **Gates.** `POLYVISION_RAGGED_PARAM_DIGEST=1` (test diagnostic, off by default) appends `acting=` (digest of the
+  parameters that collected the rollout) and `learner_start=` (the learner's live parameters when the update started)
+  to the `[RAGGED]` line. `test_ragged_decoupled.py` now checks the acting version on the networks, not only through
+  the bookkeeping that threaded and serial share: Q = K = 1 acts with version it - 2 (threaded and serial), Q = 2 /
+  K = 2 with `acting_version`, every snapshot checkpoint holds its rollout's version, and a new Q = 2 +
+  `--actor-param-refresh-seconds` gate checks the version each lag names. A Q = 3 SIGTERM gate (checkpoint after
+  every rollout) checks that no finished update's checkpoint is dropped and that each equals the serial reference's.
+  Unit tests for `KeptVersions`, the `ActingNets` preallocation (replaying the trainer's acquire / release order) and
+  the resume notes. Mutations checked by hand: a kept acting copy or a checkpoint snapshot taken before the update,
+  and the old SIGTERM handler, each fail the new gates (the old gates passed the first two).
+- Q = K = 1 re-compared with the unmodified branch (3c34298c), threaded, 1 shard and all-on 2 shards against the
+  champion: `compare_runs` 156 items each, 0 differences.
+
+## [Batched-Ragged-Decoupled_Learner_VTrace-146] - (2026-12-12)
+
+Opt-in training-loop change on the ragged trainer (`ppo_batched.py --scheduler ragged`). The default path and
+`--async-update` without the new flags are unchanged, bitwise. No observation, action or network change, and no
+contract bump: the new sidecar keys are informational.
+
+- **Decoupled actor-learner** (`py_rl/cleanrl/cleanrl/async_schedule.py`, `ppo_ragged.py`), with `--async-update`:
+  - `--rollout-queue Q`: after collecting rollout k, the main thread waits only for update k-Q. Up to Q updates
+    queue on the learner thread.
+  - `--actor-param-refresh-updates K`: rollout k acts with the parameters after update k-1-Q, rounded down to a
+    multiple of K, so the policy lag is at most Q + K - 1. The lag is fixed by the schedule, not by timing, and the
+    threaded run equals the serial reference (`POLYVISION_RAGGED_ASYNC_SERIAL=1`) bitwise.
+  - `--actor-param-refresh-seconds T`: refresh to the newest finished update at rollout boundaries every T seconds.
+    Not reproducible; the serial reference refuses it.
+  - Every queued update keeps the parameter copy that collected its rollout (`ActingNets`; its old-logprob check stays
+    exact). With Q > 1:
+    - checkpoints come from a learner snapshot taken right after their update (weights, critic, Adam, RNG states);
+    - `resume.save_resume_bundle` takes optional pre-captured `rng` (`resume.capture_rng`);
+    - the new options are informational resume arguments.
+  - Logs `async/policy_lag` and `async/behaviour_version`, and appends `lag=` to the `[RAGGED]` line.
+  - Sidecar `training_async_update` = `async_update_v2_decoupled` (Q, K or T, maximum lag). Q = K = 1 keeps
+    `async_update_v1`, and spelling those flags out records nothing new.
+- **`--vtrace`** (any ragged run), with `--vtrace-rho-bar 1`, `--vtrace-c-bar 1` and `--vtrace-ratio target|behaviour`:
+  - `gae.compute_vtrace_ragged` implements V-trace over the per-slot segments, with the same bootstraps and
+    gamma-per-turn discounts as `compute_gae_ragged`. It uses rho = min(rho_bar, pi/mu) and
+    c = lambda min(c_bar, pi/mu), and gives policy-gradient advantages rho_s (r_s + gamma v_{s+1} - V(x_s)).
+  - It plugs into `run_ppo_update` through `UpdateBatch.vtrace_fn` (default `None`: nothing changes). Before the
+    epochs, the update runs one no-grad forward of the current agent over the batch for pi and V. Without a
+    privileged critic, V replaces the stored behaviour values.
+  - PPO's clipped surrogate stays. With `target`, its ratio is taken against pi at the start of the update.
+  - Sidecar `training_vtrace`.
+  - Scalars: `vtrace/rho_mean`, `rho_clipped_frac`, `abs_log_rho_mean`, `abs_log_rho_max`.
+- **Gates.**
+  - `tools/tests/test_vtrace.py` (always on):
+    - on-policy V-trace targets are bitwise `compute_gae_ragged`'s returns (TD(lambda));
+    - with lambda = 1 the advantages equal GAE's;
+    - off-policy results match the paper's sum in float64;
+    - schedule properties, `ActingNets`, and the flag checks.
+  - `tools/tests/test_ragged_decoupled.py` (opt-in `POLYVISION_RUN_BATCHED_EQUIV=1`, about 2.5 min):
+    - Q = K = 1 spelled out equals today's serial reference bitwise;
+    - Q = 2, K = 2 (8 rollouts, checkpoints written from snapshots) threaded equals serial bitwise, with each
+      update's lag as scheduled and recompute 0;
+    - Q = 3 + V-trace, all-on with 2 shards against the champion: threaded equals serial bitwise.
+  - Q = K = 1 was also compared with runs of the unmodified branch (threaded, serial, all-on 2 shards): equal.
+  - `run_suite.sh` selects `vtrace`.
+- **Learning sanity (diagnostic, Mac, one seed, 200k steps; README section "Decoupled actor-learner and V-trace").**
+  - Lag 4 without V-trace makes PPO's ratio start far from 1 (clip fraction 0.31-0.34), so `target_kl` stops updates
+    after 1-2 epochs.
+  - With V-trace, lag 4 trains like lag 1 (3.5 -> 7.2 epochs, clip fraction 0.14 -> 0.11).
+  - Win rate: no difference that can be separated from noise.
+  - No throughput gain from the queue on the learner-bound Mac. On the L4 the update is already hidden.
+
 ## [Batched-Linux-Exact-Opponents-145] - (2026-12-12)
 
 The stacked snapshot opponent (`--snapshot-batch stacked`) is now exact, and runs, on Linux x86. Nothing changes on
