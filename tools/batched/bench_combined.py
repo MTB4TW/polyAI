@@ -26,10 +26,19 @@ Configurations (`--configs`):
                    adds --vtrace; the suffixes go in the order _q<Q>, _vt, _p<K>[m<M>], _cpu, e.g. ragged_async_q2_vt_p2.
                    With Q > 1 the update fields of line k are still shifted onto iteration k + 1 (exact only for Q = 1;
                    sps and rollout_s are unaffected)
+  <config>_k<K>    after _q: --actor-param-refresh-updates K (policy lag <= Q + K - 1), e.g. ragged_async_q2_k2_vt
+  <config>_pin     after _p: --rollout-pin-memory (CUDA, exact); _bf16 after _pin: --rollout-autocast bf16 with
+                   --old-logprob-recompute-tol 0.15 --recompute-sample-every 1 (not exact), e.g. ragged_async_p2_pin_bf16.
+                   Full order: _q<Q>, _k<K>, _vt, _p<K>[m<M>], _pin, _bf16, _cpu
   <config>_cpu     any of the above without --mps (learner and rollout forwards on the CPU), e.g. ragged_async_cpu
 
 --fixed-epochs E drops --target-kl and runs exactly E epochs per update (the epoch-matched comparison: under
-target_kl the configurations stop after different numbers of epochs, see benchmark.md).
+target_kl the configurations stop after different numbers of epochs, see benchmark.md). A cell CONFIG:N:S:E sets E
+for that cell alone (E = 0: target_kl), whatever --fixed-epochs says.
+
+policy_s on the [RAGGED] line is cumulative over the run; each record also carries policy_iter_s, its per-iteration
+difference. Ragged records carry the shards' end-of-run batched-path counters summed over shards (paths: champion
+states, stacked snapshot decisions, kernel fallbacks, champion trunk-GEMM states, snapshot selftest failures).
 
 Each (configuration, N, S) runs --repeats times (seed 30700 + repeat), each for --warmup + --iterations iterations;
 per run the median over the post-warm-up iterations of the trainer's per-iteration SPS (4096 / iteration wall),
@@ -78,6 +87,7 @@ ALL_ON = ["--kernels", "all=vec", "--champion-batch", "pairsafe", "--snapshot-ba
 LOCK_RE = re.compile(r"^SPS: .*rollout=([0-9.]+)s .*update=([0-9.]+)s wait=([0-9.]+)s sps_now=([0-9.]+)")
 RAG_RE = re.compile(r"\[RAGGED\] it=\d+ .*rows=(\d+) .*sps_now=(\d+) rollout_s=([0-9.]+) update_s=([0-9.]+) "
                     r"inputs_s=([0-9.]+) epochs=(\d+) policy_s=([0-9.]+)")
+PATHS_RE = re.compile(r"\[RAGGED\] batched paths: shard=\d+ (.*)$")
 RAG_ASYNC_RE = re.compile(r" wait_s=([0-9.]+) overlap_s=([0-9.]+)(?: lag=\d+)?\s*$")  # the end of a --async-update [RAGGED] line (decoupled: lag=)
 
 
@@ -134,6 +144,13 @@ def run_one(config: str, slots: int, shards: int, iterations: int, warmup: int, 
     tag = f"{config}_N{slots}_S{shards}{f'_E{fixed_epochs}' if fixed_epochs else ''}_seed{seed}"
     exp = f"bench_combined_{tag}_{int(time.time())}"
     base, cpu = (config[:-4], True) if config.endswith("_cpu") else (config, False)
+    if base.endswith("_bf16"):  # --rollout-autocast bf16 (CHANGELOG 144; not exact: needs tol >= 0.15)
+        base = base[:-5]
+        extra = ["--rollout-autocast", "bf16", "--old-logprob-recompute-tol", "0.15", "--recompute-sample-every", "1",
+                 *extra]
+    if base.endswith("_pin"):  # --rollout-pin-memory (CHANGELOG 144; CUDA only, exact)
+        base = base[:-4]
+        extra = ["--rollout-pin-memory", *extra]
     pipe = re.search(r"_p(\d+)(?:m(\d+))?$", base)
     if pipe:
         base = base[:pipe.start()]
@@ -147,6 +164,10 @@ def run_one(config: str, slots: int, shards: int, iterations: int, warmup: int, 
         if not base.startswith("ragged"):
             raise SystemExit(f"{config}: --vtrace needs a ragged config")
         extra = ["--vtrace", *extra]
+    refresh = re.search(r"_k(\d+)$", base)
+    if refresh:  # --actor-param-refresh-updates K (CHANGELOG 146)
+        base = base[:refresh.start()]
+        extra = ["--actor-param-refresh-updates", refresh.group(1), *extra]
     queue = re.search(r"_q(\d+)$", base)
     if queue:  # --rollout-queue Q (CHANGELOG 146): needs --async-update
         base = base[:queue.start()]
@@ -178,8 +199,17 @@ def run_one(config: str, slots: int, shards: int, iterations: int, warmup: int, 
     wall = time.time() - t0
     log_dir.mkdir(parents=True, exist_ok=True)
     (log_dir / f"{tag}.log").write_text(p.stdout + "\n--- stderr ---\n" + p.stderr[-30000:])
-    its = []
+    its, paths = [], {}
     for line in p.stdout.splitlines():
+        mp = PATHS_RE.search(line)
+        if mp:
+            for kv in mp.group(1).split():
+                k, _, v = kv.partition("=")
+                if re.fullmatch(r"-?\d+", v):
+                    paths[k] = paths.get(k, 0) + int(v)
+                else:
+                    paths.setdefault(k + "_values", []).append(v)
+            continue
         if base.startswith("ragged"):
             m = RAG_RE.search(line)
             if m:
@@ -210,16 +240,21 @@ def run_one(config: str, slots: int, shards: int, iterations: int, warmup: int, 
         for k, it in enumerate(its):
             if 1 <= k <= len(eps):
                 it["epochs"] = eps[k - 1]
+    prev = 0.0
+    for it in its:  # policy_s is a running total (the scheduler's stats are never reset)
+        if "policy_s" in it:
+            it["policy_iter_s"], prev = round(it["policy_s"] - prev, 3), it["policy_s"]
     for it in its:
         if it.get("rollout_s"):
             it["rows_per_s"] = round(it["rows"] / it["rollout_s"], 1)
     steady = its[warmup:]
     out = {"config": config, "slots": slots, "shards": shards if base != "async" else None, "seed": seed,
            "fixed_epochs": int(fixed_epochs), "num_steps": T, "iterations": len(its), "steady": len(steady),
-           "returncode": p.returncode, "wall_s": round(wall, 1), "per_iteration": its}
+           "returncode": p.returncode, "wall_s": round(wall, 1), "per_iteration": its, "paths": paths,
+           "argv_extra": list(extra)}
     if steady:
         for k in ("sps", "rollout_s", "update_s", "wait_s", "overlap_s", "epochs", "inputs_s", "policy_s",
-                  "rows_per_s"):
+                  "policy_iter_s", "rows_per_s"):
             vals = [it[k] for it in steady if k in it]
             if vals:
                 out[f"{k}_median"] = round(float(statistics.median(vals)), 3)
@@ -258,7 +293,7 @@ def summarize(paths, warmup: int = 2, exclude=()) -> str:
                      k[0].endswith("_cpu"), k[1], k[2])  # noqa: E731
     head = ("| config | learner | N | shards | epochs cap | runs (rc!=0) | trainer SPS, median of runs (range) | "
             "time-weighted SPS | rollout s | update s | epochs median / mean | SPS <= 3 epochs (n) | SPS at 4 (n) | SPS at 8 (n) | "
-            "wait s | overlap s | env rows/s in rollout |")
+            "wait s | overlap s | env rows/s in rollout | policy s / iteration |")
     out = [head, "|" + "---|" * (head.count("|") - 1)]
     for k in sorted(cells, key=key):
         rs = cells[k]
@@ -281,7 +316,7 @@ def summarize(paths, warmup: int = 2, exclude=()) -> str:
                    f"{tw:.0f} | {m('rollout_s')} | {m('update_s')} | "
                    f"{_med(eps):.1f} / {(sum(eps) / len(eps)) if eps else float('nan'):.2f} | {bucket(lambda e: e <= 3)} | "
                    f"{bucket(lambda e: e == 4)} | {bucket(lambda e: e == 8)} | {m('wait_s')} | {m('overlap_s')} | "
-                   f"{m('rows_per_s', '{:.0f}')} |")
+                   f"{m('rows_per_s', '{:.0f}')} | {m('policy_iter_s')} |")
     return "\n".join(out)
 
 
@@ -329,21 +364,23 @@ def main(argv=None):
         return
     cells = []
     for spec in a.cells or ():
-        c, n, sh = spec.split(":")
-        cells.append((c, int(n), int(sh)))
+        parts = spec.split(":")
+        if len(parts) not in (3, 4):
+            raise SystemExit(f"--cells {spec}: CONFIG:N:S or CONFIG:N:S:E")
+        cells.append((parts[0], int(parts[1]), int(parts[2]), int(parts[3]) if len(parts) == 4 else a.fixed_epochs))
     for c in (a.configs if not a.cells else ()):
         if c.removesuffix("_cpu") == "async":
-            cells.append((c, a.async_envs, 1))
+            cells.append((c, a.async_envs, 1, a.fixed_epochs))
             continue
         for n in a.slots:
             for s in a.shards:
                 if n % s == 0:
-                    cells.append((c, n, s))
+                    cells.append((c, n, s, a.fixed_epochs))
     order = [(r, cell) for r in range(a.repeats) for cell in cells] if a.interleave else \
         [(r, cell) for cell in cells for r in range(a.repeats)]
-    for r, (c, n, s) in order:
+    for r, (c, n, s, e) in order:
         before = wait_quiet(a.load_limit)
-        res = run_one(c, n, s, a.iterations, a.warmup, a.seed + r, a.log_dir, fixed_epochs=a.fixed_epochs)
+        res = run_one(c, n, s, a.iterations, a.warmup, a.seed + r, a.log_dir, fixed_epochs=e)
         res["repeat"], res["load_before"], res["load_after"] = r, round(before, 2), round(load_avg(), 2)
         res["device"] = "cpu" if c.endswith("_cpu") else a.device
         line = json.dumps(res)

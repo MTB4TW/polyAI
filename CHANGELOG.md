@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented in this file.
 
+## [Batched-L4-Ideas_Benchmark-149] - (2026-12-13)
+
+L4 benchmark of the five AlphaStar-style ideas (docs/batched-pipeline/benchmark.md section 5) and the tooling it
+needed. Benchmark and logging tooling only: no change to the environment, observation, action space, reward, network
+or training loop; no contract bump.
+
+- `tools/batched/bench_combined.py`: a cell `CONFIG:N:S:E` sets its own fixed epochs (0 = `target_kl`); new suffixes
+  `_k<K>` (`--actor-param-refresh-updates K`), `_pin` (`--rollout-pin-memory`) and `_bf16` (`--rollout-autocast
+  bf16 --old-logprob-recompute-tol 0.15 --recompute-sample-every 1`), full order `_q`, `_k`, `_vt`, `_p`, `_pin`,
+  `_bf16`, `_cpu`. Each record carries `policy_iter_s` (the per-iteration difference of the cumulative `policy_s` of
+  the [RAGGED] line), the shards' batched-path counters summed (`paths`) and the extra flags (`argv_extra`); the
+  summary table gains a "policy s / iteration" column.
+- `py_rl/cleanrl/cleanrl/ppo_ragged.py`: the end-of-run `[RAGGED] batched paths` line appends
+  `champion_gemm_states`, `champion_gemm_selftest` and `snapshot_selftest_fail` (printed after training, read-only;
+  the existing fields and their order are unchanged).
+- `cluster/modal/train_app.py`: `POLYAI_MODAL_BENCH_TIMEOUT_MIN` (at most 55) sets `batched_bench`'s hard timeout, so a
+  call's worst-case cost is bounded at launch (printed); `--minutes` is clamped below it, per-cell timeouts shrink to
+  the time left, and a cell that times out no longer aborts the call. Cells with their own epochs run once.
+
 ## [Batched-AlphaStar-Ideas_Integration-148] - (2026-12-13)
 
 Integration of three opt-in ideas on `feat/batched-alphastar-ideas`: pipelined inference (144), exact stacked

@@ -1157,7 +1157,10 @@ def main(ppo_argv, opts):
                   f"champion_states={int(paths.get('champion_slots', {}).get('states', 0))} "
                   f"stacked_snapshot_decisions={int(paths.get('snapshot_pool', {}).get('decisions', 0))} "
                   f"kernel_slots={sum(int(v.get('slots', 0)) for v in fb.values())} "
-                  f"kernel_fallbacks={sum(int(v.get('fallback', 0)) for v in fb.values())}", flush=True)
+                  f"kernel_fallbacks={sum(int(v.get('fallback', 0)) for v in fb.values())} "
+                  f"champion_gemm_states={int(paths.get('champion_fast', {}).get('gemm_states', 0))} "
+                  f"champion_gemm_selftest={paths.get('champion_fast', {}).get('gemm_selftest')} "
+                  f"snapshot_selftest_fail={int(paths.get('snapshot_exact', {}).get('selftest_fail', 0))}", flush=True)
     except Exception as exc:  # informational only: never let the report break the shutdown
         print(f"[RAGGED] batched paths unavailable: {exc!r}", flush=True)
     try:

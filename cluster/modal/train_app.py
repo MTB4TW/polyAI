@@ -51,6 +51,9 @@ GPU_PRICE_PER_HOUR = {"T4": 0.59, "L4": 0.80, "A10G": 1.10, "A100": 2.10, "L40S"
 TIMEOUT_S = 6 * 3600  # Modal's hard limit per call; the trainer is stopped (and saves) before it
 STOP_MARGIN_S = 15 * 60  # SIGTERM this long before the timeout: ppo.py saves, then the Volume is committed
 COMMIT_EVERY_S = 10 * 60
+# l4bench's hard bound per call (Modal kills the container at this timeout): POLYAI_MODAL_BENCH_TIMEOUT_MIN, at most 55.
+# Worst-case cost of one l4bench call = PRICE_PER_HOUR * BENCH_TIMEOUT_S / 3600 (plus the image build).
+BENCH_TIMEOUT_S = int(min(55.0, float(os.environ.get("POLYAI_MODAL_BENCH_TIMEOUT_MIN", "55"))) * 60)
 # Price of one container (`modal billing rates`, 2026-12-04): $0.0473 per core-hour, $0.008 per GiB-hour.
 PRICE_PER_HOUR = CPU * 0.0473 + (MEMORY_MIB / 1024) * 0.008 + GPU_PRICE_PER_HOUR.get(GPU or "", 0.0)
 
@@ -297,13 +300,14 @@ def benchmark(env: dict, seconds: float = 120) -> dict:
     return result
 
 
-@app.function(cpu=CPU, memory=MEMORY_MIB, gpu=GPU, timeout=55 * 60, volumes={REMOTE_RUNS: runs_volume})
+@app.function(cpu=CPU, memory=MEMORY_MIB, gpu=GPU, timeout=BENCH_TIMEOUT_S, volumes={REMOTE_RUNS: runs_volume})
 def batched_bench(cells: list, epochs: list, iterations: int, warmup: int, tests: bool, name: str,
                   budget_s: float, price_per_hour: float) -> dict:
     """The batched pipeline on this container's GPU (docs/batched-pipeline/benchmark.md): first the CPU-exact gates
     of tools/tests/test_batched_combined.py and test_ragged_async.py (run-time selftests on Linux BLAS), then
     tools/batched/bench_combined.py --device cuda over `cells` once per epochs setting (0 = the recipe's target_kl).
-    Results go to the Volume under bench_l4/; cells that would start after budget_s seconds are skipped."""
+    Results go to the Volume under bench_l4/; cells that would start after budget_s seconds are skipped. A cell
+    CONFIG:N:S:E carries its own fixed epochs (0 = target_kl) and runs once, in the first `epochs` pass only."""
     t0 = time.time()
     _machine_report()
     for cmd in (["nvidia-smi"], ["python", "-c", "import torch; print('torch', torch.__version__, 'cuda',"
@@ -330,20 +334,28 @@ def batched_bench(cells: list, epochs: list, iterations: int, warmup: int, tests
         result["tests"] = {"returncode": r.returncode, "tail": tail}
         runs_volume.commit()
     jsonl = out_dir / "results.jsonl"
-    for e in epochs:
+    for i_e, e in enumerate(epochs):
         for cell in cells:
+            own_epochs = cell.count(":") == 3
+            if own_epochs and i_e:
+                continue
             if time.time() - t0 > budget_s:
                 result["skipped"].append(f"{cell}@E{e}")
                 continue
             argv = ["python", "tools/batched/bench_combined.py", "--device", "cuda", "--cells", cell, "--repeats", "1",
                     "--iterations", str(iterations), "--warmup", str(warmup), "--load-limit", "1000",
                     "--out", str(jsonl), "--log-dir", str(out_dir / "logs")]
-            if int(e):
+            if int(e) and not own_epochs:
                 argv += ["--fixed-epochs", str(int(e))]
             t1 = time.time()
-            r = subprocess.run(argv, cwd=REMOTE_REPO, env=env, capture_output=True, text=True, timeout=20 * 60)
+            cell_timeout = max(60.0, min(20 * 60.0, BENCH_TIMEOUT_S - 180 - (time.time() - t0)))
+            try:
+                r = subprocess.run(argv, cwd=REMOTE_REPO, env=env, capture_output=True, text=True,
+                                   timeout=cell_timeout)
+            except subprocess.TimeoutExpired as exc:  # keep the call (and the cells already done) alive
+                r = subprocess.CompletedProcess(argv, -9, str(exc.stdout or ""), f"timeout after {cell_timeout:.0f}s")
             line = (r.stdout.strip().splitlines() or [""])[-1]
-            print(f"[L4BENCH] {cell} epochs={e or 'target_kl'} rc={r.returncode} {time.time() - t1:.0f}s "
+            print(f"[L4BENCH] {cell} epochs={'cell' if own_epochs else (e or 'target_kl')} rc={r.returncode} {time.time() - t1:.0f}s "
                   f"{line[:600]}{r.stderr[-1500:] if r.returncode else ''}", flush=True)
             result["runs"].append({"cell": cell, "epochs": e, "returncode": r.returncode, "s": round(time.time() - t1)})
             runs_volume.commit()
@@ -508,7 +520,11 @@ def l4bench(cells: str = "async:32:1,lockstep:512:1,ragged:512:8,ragged_async:51
     if not GPU:
         raise SystemExit("set POLYAI_MODAL_GPU (e.g. L4) for l4bench")
     name = name or f"{GPU.lower()}_{_stamp()}"
-    print(f"[MODAL] l4bench {name} on {GPU} at about ${PRICE_PER_HOUR:.2f}/h, at most {minutes} min of cells")
+    # cells start only within `minutes`; leave the last one (and the summary) room before the hard timeout
+    minutes = min(float(minutes), BENCH_TIMEOUT_S / 60 - 4)
+    print(f"[MODAL] l4bench {name} on {GPU} (cpu={CPU:g}, {MEMORY_MIB // 1024} GiB) at about ${PRICE_PER_HOUR:.2f}/h, "
+          f"cells start within {minutes:g} min, hard timeout {BENCH_TIMEOUT_S // 60} min "
+          f"(worst case about ${PRICE_PER_HOUR * BENCH_TIMEOUT_S / 3600:.2f})")
     res = batched_bench.remote([c for c in cells.split(",") if c], [int(e) for e in epochs.split(",")], iterations,
                                warmup, tests, name, minutes * 60, PRICE_PER_HOUR)
     print({k: v for k, v in res.items() if k != "summary"})
