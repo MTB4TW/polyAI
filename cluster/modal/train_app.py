@@ -44,6 +44,9 @@ GPU = os.environ.get("POLYAI_MODAL_GPU") or None
 # The torch wheel index of the image: cu121 with a GPU, else cpu. POLYAI_MODAL_TORCH_INDEX=cu121 gives a CPU-only call
 # the GPU image's torch (2.5.1+cu121, what the L4 runs use) and its cached layers (`dev` below).
 TORCH_INDEX = os.environ.get("POLYAI_MODAL_TORCH_INDEX") or ("cu121" if GPU else "cpu")
+if GPU and TORCH_INDEX == "cpu" and modal.is_local():
+    raise SystemExit(f"POLYAI_MODAL_GPU={GPU} with POLYAI_MODAL_TORCH_INDEX=cpu: the GPU would run CPU torch and be "
+                     "paid for nothing; unset POLYAI_MODAL_TORCH_INDEX")
 GPU_PRICE_PER_HOUR = {"T4": 0.59, "L4": 0.80, "A10G": 1.10, "A100": 2.10, "L40S": 1.95}
 TIMEOUT_S = 6 * 3600  # Modal's hard limit per call; the trainer is stopped (and saves) before it
 STOP_MARGIN_S = 15 * 60  # SIGTERM this long before the timeout: ppo.py saves, then the Volume is committed
@@ -359,8 +362,8 @@ def batched_bench(cells: list, epochs: list, iterations: int, warmup: int, tests
 
 
 # CPU only, small and short: a command (a pytest selection, a probe) on Linux x86 for the exactness dev loop.
-DEV_CPU = float(os.environ.get("POLYAI_MODAL_DEV_CPU", "4"))
-DEV_MEMORY_MIB = int(float(os.environ.get("POLYAI_MODAL_DEV_MEM_GIB", "8")) * 1024)
+DEV_CPU = min(16.0, float(os.environ.get("POLYAI_MODAL_DEV_CPU", "4")))           # at most ~$0.27 per 20-min call
+DEV_MEMORY_MIB = int(min(32.0, float(os.environ.get("POLYAI_MODAL_DEV_MEM_GIB", "8"))) * 1024)
 DEV_TIMEOUT_S = 20 * 60
 DEV_PRICE_PER_HOUR = DEV_CPU * 0.0473 + (DEV_MEMORY_MIB / 1024) * 0.008
 
@@ -387,12 +390,22 @@ def dev_command(cmd: str, java: bool, budget_s: float, extra_env: dict) -> dict:
         j = _java_compile.split(" && ", 2)[2].split(" && test -f")[0]  # mkdir + javac
         r = subprocess.run(j, shell=True, cwd=REMOTE_REPO, capture_output=True, text=True)
         print(f"[DEV] javac rc={r.returncode} ({time.time() - t0:.0f}s) {r.stderr[-2000:]}", flush=True)
+        if r.returncode != 0:   # do not run the command against a missing or partial out/
+            return {"returncode": r.returncode, "output": "javac failed\n" + r.stdout[-20000:] + r.stderr[-20000:],
+                    "minutes": round((time.time() - t0) / 60, 2)}
+    # Its own process group, so a timeout kills pytest and the JVMs under bash too, not only bash.
+    p = subprocess.Popen(["bash", "-c", cmd], cwd=REMOTE_REPO, env=env, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, start_new_session=True)
     try:
-        r = subprocess.run(["bash", "-c", cmd], cwd=REMOTE_REPO, env=env, capture_output=True, text=True,
-                           timeout=max(30.0, budget_s - (time.time() - t0)))
-        out, rc = r.stdout + "\n--- stderr ---\n" + r.stderr[-20000:], r.returncode
-    except subprocess.TimeoutExpired as e:
-        out, rc = f"TIMEOUT after {budget_s}s\n{(e.stdout or b'')[-20000:]!r}", -9
+        so, se = p.communicate(timeout=max(30.0, budget_s - (time.time() - t0)))
+        out, rc = so + "\n--- stderr ---\n" + se[-20000:], p.returncode
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        so, se = p.communicate()
+        out, rc = f"TIMEOUT after {budget_s}s\n{(so or '')[-20000:]}\n--- stderr ---\n{(se or '')[-5000:]}", -9
     hours = (time.time() - t0) / 3600
     print(f"[DEV] rc={rc} {hours * 60:.1f} min, about ${hours * DEV_PRICE_PER_HOUR:.3f}", flush=True)
     return {"returncode": rc, "output": out[-60000:], "minutes": round(hours * 60, 2)}

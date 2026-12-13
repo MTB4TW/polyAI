@@ -41,6 +41,9 @@ import os
 
 STATS = {"selftest_pass": 0, "selftest_fail": 0, "verified": 0, "verify_fail": 0, "states": 0, "calls": 0,
          "scorer_blocks": 0, "scorer_rows": 0, "conv_modes": None}
+# "conv_modes": the per-conv modes of every model whose selftest passed, "<fingerprint[:8]>:<mode,...>" joined by
+# ";" (None until one passed). Models whose selftest failed are not listed (they run batch 1).
+_PASSED_MODES: dict = {}
 VERIFY_FIRST = 32     # live decisions per model recomputed at batch 1 (any mismatch: the model goes back to batch 1)
 CONV_CHUNK = 16       # states per conv pass (bounds the im2col buffer; columns are independent)
 
@@ -57,7 +60,9 @@ CONV_CHUNK = 16       # states per conv pass (bounds the im2col buffer; columns 
 #   changes the kernel's blocking).
 # - state_module: the conv module itself on each state's [1, C, H, W] slice: the reference's own call (for a conv the
 #   batch-1 reference dispatches to oneDNN, e.g. the 182-channel stem on Linux x86: C*H*W > 20480).
-# POLYVISION_BATCHED_SNAPSHOT_CONV_MODES (comma list) restricts the candidates; "wide" alone is the pre-113 behaviour.
+# A mode is exact only if the backend's kernel and reduction order do not change with the number of states k (the
+# Mac's `stacked` is exact for k = 1..15 and not at 16), so the layer check tries every k from 1 to CONV_CHUNK.
+# POLYVISION_BATCHED_SNAPSHOT_CONV_MODES (comma list) restricts the candidates; "wide" alone is the pre-144 behaviour.
 CONV_MODES_ALL = ("wide", "stacked", "state_gemm", "state_module")
 CONV_MODES = tuple(m for m in (x.strip() for x in os.environ.get(
     "POLYVISION_BATCHED_SNAPSHOT_CONV_MODES", ",".join(CONV_MODES_ALL)).split(",")) if m in CONV_MODES_ALL) \
@@ -243,11 +248,16 @@ class ExactForward:
 
     def choose_conv_modes(self, spatial) -> Optional[list]:
         """Per convolution, the first of CONV_MODES whose output equals the module's batch-1 output on every state,
-        bit for bit, for these states ([n, C, H, W]) and k in 1, 2, 3, CONV_CHUNK, n; None when a conv has none.
-        Each conv's inputs are the batch-1 forward's own activations (the reference's ops, state by state)."""
+        bit for bit, for these states ([n, C, H, W]) and every chunk size grid() can use (k = 1 .. CONV_CHUNK, at
+        offsets 0 and n - k, plus states 3..5); None when a conv has none. Each conv's inputs are the batch-1
+        forward's own activations (the reference's ops, state by state)."""
         torch = self.torch
         bb = self.agent.spatial_backbone
         n = spatial.shape[0]
+        kmax = min(n, CONV_CHUNK)
+        slices = [(a, a + k) for k in range(kmax, 0, -1) for a in sorted({0, n - k})]
+        if n >= 6:
+            slices.append((3, 6))
         with torch.inference_mode():
             xs = [spatial[i:i + 1].contiguous() for i in range(n)]
             layer_inputs = [xs]
@@ -264,7 +274,7 @@ class ExactForward:
                 chosen = None
                 for mode in CONV_MODES:
                     ok = True
-                    for a, b in ((0, 1), (0, 2), (3, 6), (0, min(n, CONV_CHUNK)), (n - min(n, CONV_CHUNK), n)):
+                    for a, b in slices:
                         got, lay = self._apply_conv(conv, mode, torch.cat(ins[a:b]), "kc")
                         if lay == "ck":
                             got = got.transpose(0, 1)
@@ -378,6 +388,9 @@ class ExactForward:
                 ok = False
         self.ok = bool(ok)
         STATS["selftest_pass" if ok else "selftest_fail"] += 1
+        if ok:
+            _PASSED_MODES[self.fp[:8]] = ",".join(self.conv_modes)
+            STATS["conv_modes"] = ";".join(f"{f}:{m}" for f, m in _PASSED_MODES.items())
         del torch
         return self.ok
 
@@ -397,7 +410,6 @@ class ExactForward:
             self.conv_modes = self.choose_conv_modes(sp)
             if self.conv_modes is None:
                 return False
-        STATS["conv_modes"] = ",".join(self.conv_modes)
         n_types = int(ag.action_type_starts[-1]) + 64 if ag.composed_actions else int(ag.action_embedding.num_embeddings)
         hi = max(1, min(n_types, 60000))
         idss, valids, featss = [], [], []

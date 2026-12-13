@@ -301,8 +301,8 @@ milestone docs.
 ## Milestone documents
 
 - [linux-exact-opponents.md](linux-exact-opponents.md): why the two exact opponent selftests failed on Linux, the
-  per-conv modes that make the stacked snapshot exact there, and why the champion trunk GEMM cannot be
-
+  per-conv modes that make the stacked snapshot exact there, and why the champion trunk GEMM cannot be made exact
+  there with a larger GEMM
 - [m0a.md](m0a.md), [m0a-benchmark.md](m0a-benchmark.md): trainer extraction, recompute, update benchmark
 - [m1.md](m1.md): multigame backend
 - [m2.md](m2.md): slot machine, lockstep batched env

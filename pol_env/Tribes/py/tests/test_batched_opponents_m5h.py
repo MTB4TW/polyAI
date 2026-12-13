@@ -160,6 +160,11 @@ class SnapshotExactTest(unittest.TestCase):
             fw = SE.ExactForward(agent)
             fw._rec = {"ok": None, "verified": 0}   # fresh checks for this test
             self.assertTrue(fw.selftest(22423, 512, 161), name)
+            print(f"[snapshot conv modes] {name}: {fw.conv_modes}")
+            if sys.platform == "darwin" and SE.CONV_MODES == SE.CONV_MODES_ALL:
+                # Accelerate: every conv keeps M5h's wide GEMM. Anything else is still exact but slower (state_module
+                # is the batch-1 cost), and only this assertion would notice.
+                self.assertEqual(fw.conv_modes, ["wide"] * len(fw.convs()), name)
             ref = [fw.batch1(vecs[j], idss[j], valids[j], featss[j]) for j in range(40)]
             for a, b in ((0, 1), (0, 3), (3, 19), (2, 18), (0, 40)):
                 p = fw.probs(vecs[a:b], idss[a:b], valids[a:b], featss[a:b])
@@ -195,6 +200,61 @@ class SnapshotExactTest(unittest.TestCase):
                             self.assertTrue(self.torch.equal(p[r], ref[a + r]), (name, modes, a, b, r))
         finally:
             SE.CONV_MODES = saved
+
+    def test_layer_check_covers_every_chunk_size(self):
+        """A mode whose bits change at a chunk size outside {1, 2, 3, 5, 16} (here: `wide` at k = 7, one ulp) must be
+        rejected by the layer check; the whole-forward selftest alone would not see k = 7. The next exact mode is
+        used instead and the forward stays batch-1 exact."""
+        from pol_env.Tribes.py.batched.opponents import snapshot_exact as SE
+        agent = self.agents["random"]
+        vecs, idss, valids, featss = self._states(16, seed=13)
+        for bad_k in (7, SE.CONV_CHUNK - 1):
+            fw = SE.ExactForward(agent)
+            fw._rec = {"ok": None, "verified": 0}
+            orig = fw._apply_conv
+
+            def perturbed(conv, mode, x, layout, orig=orig, bad_k=bad_k):
+                out, lay = orig(conv, mode, x, layout)
+                k = x.shape[1] if layout == "ck" else x.shape[0]
+                if mode == "wide" and k == bad_k:
+                    out = out.clone()
+                    flat = out.view(-1)
+                    flat[0] = self.torch.nextafter(flat[0], self.torch.tensor(float("inf")))
+                return out, lay
+
+            fw._apply_conv = perturbed
+            saved = SE.CONV_MODES
+            try:
+                SE.CONV_MODES = SE.CONV_MODES_ALL
+                self.assertTrue(fw.selftest(22423, 512, 161), bad_k)
+            finally:
+                SE.CONV_MODES = saved
+            self.assertNotIn("wide", fw.conv_modes, (bad_k, fw.conv_modes))
+            ref = [fw.batch1(vecs[j], idss[j], valids[j], featss[j]) for j in range(16)]
+            p = fw.probs(vecs, idss, valids, featss)     # one chunk of 16; then 7 / 15 states
+            q = fw.probs(vecs[:bad_k], idss[:bad_k], valids[:bad_k], featss[:bad_k])
+            for r in range(16):
+                self.assertTrue(self.torch.equal(p[r], ref[r]), (bad_k, r))
+            for r in range(bad_k):
+                self.assertTrue(self.torch.equal(q[r], ref[r]), (bad_k, r))
+
+    def test_conv_modes_stat_lists_only_passing_models(self):
+        from pol_env.Tribes.py.batched.opponents import snapshot_exact as SE
+        fw = SE.ExactForward(self.agents["random"])
+        fw._rec = {"ok": None, "verified": 0}
+        self.assertTrue(fw.selftest(22423, 512, 161))
+        self.assertIn(f"{fw.fp[:8]}:{','.join(fw.conv_modes)}", SE.STATS["conv_modes"])
+        self.torch.manual_seed(8)
+        other = type(self.agents["random"])(action_space_n=108821, composed_actions=True,
+                                            legal_action_feature_dim=161, max_legal_actions=512).eval()
+        failing = SE.ExactForward(other)
+        failing._rec = {"ok": None, "verified": 0}
+        orig = failing.probs
+        failing.probs = lambda *a: orig(*a) * 1.0000001 + 1e-9   # the whole-forward check fails after the layer check
+        before = SE.STATS["conv_modes"]
+        self.assertFalse(failing.selftest(22423, 512, 161))
+        self.assertEqual(SE.STATS["conv_modes"], before)
+        self.assertNotIn(failing.fp[:8], SE.STATS["conv_modes"])
 
     def test_ineligible_agent_keeps_batch1(self):
         from pol_env.Tribes.py.batched.opponents import snapshot_exact as SE
@@ -240,6 +300,9 @@ class SnapshotExactTest(unittest.TestCase):
 
 
 @unittest.skipUnless(RUN_JAVA and _engine_ok(), "needs engine_fast, the JVM and POLYVISION_RUN_JAVA_TESTS=1")
+@unittest.skipUnless(sys.platform == "darwin",
+                     "fixture recorded on macOS: Linux's batch-1 snapshot bits differ, so the replay leaves the recording "
+                     "on any path (linux-exact-opponents.md); the live stacked gates of test_batched_combined.py cover Linux")
 class StackedReplayTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

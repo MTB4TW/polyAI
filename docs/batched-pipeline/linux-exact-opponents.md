@@ -60,7 +60,10 @@ not justify a second champion. That is an open option.
 
 `snapshot_exact.ExactForward` now chooses, **per convolution**, the first of these formulations whose output equals
 the module's own batch-1 output bit for bit on the selftest's states. The check uses the batch-1 forward's
-activations as inputs and k in 1, 2, 3 and 16 at different offsets:
+activations as inputs and every chunk size `grid()` can use, k = 1 to 16 (`CONV_CHUNK`), at two offsets each. A
+backend can switch kernels at some batch size: on the Mac, `stacked` is exact for k = 1 to 15 and not at k = 16
+(torch changes its conv backend there), so checking a few sizes only would leave a host where the switch happens
+at, say, k = 8 unchecked:
 
 | mode | what it does | exact where |
 |---|---|---|
@@ -74,7 +77,8 @@ batch 1. Any differing bit still turns the path off. On the Mac every conv picks
 M5h code unchanged, so the Mac's arithmetic and speed do not change. `POLYVISION_BATCHED_SNAPSHOT_CONV_MODES`
 (a comma list) restricts the candidates. `wide` alone is the pre-144 behaviour.
 
-The chosen modes are in `snapshot_exact.STATS["conv_modes"]`. `python tools/batched/linux_exact_probe.py --summary
+The chosen modes are in `snapshot_exact.STATS["conv_modes"]` (`<fingerprint>:<modes>` per model whose selftest
+passed, `;`-separated). A `state_module` there means that conv runs at batch-1 cost. `python tools/batched/linux_exact_probe.py --summary
 [--bench]` prints both paths' decisions on the machine at hand (and per-state timings).
 
 ## Results (Modal CPU containers, 2026-12-12; diagnostic)

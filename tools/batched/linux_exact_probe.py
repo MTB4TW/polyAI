@@ -326,7 +326,12 @@ def summary(bench: bool = False):
     ok = fw.selftest(22423, 512, 161)
     rep = {"torch": torch.__version__, "numpy": np.__version__, "openblas": openblas_core(),
            "mkldnn": bool(torch.backends.mkldnn.is_available()), "snapshot_agent": name,
-           "snapshot_selftest": ok, "snapshot_conv_modes": fw.conv_modes}
+           "snapshot_selftest": ok, "snapshot_conv_modes": fw.conv_modes,
+           # convs that run at batch-1 cost (still exact, but the stacked speedup is gone for them)
+           "snapshot_batch1_cost_convs": [i for i, m in enumerate(fw.conv_modes or []) if m == "state_module"]}
+    if rep["snapshot_batch1_cost_convs"]:
+        print(f"[EXACT-SUMMARY] WARNING: convs {rep['snapshot_batch1_cost_convs']} chose state_module (batch-1 cost)"
+              + (" including the stem" if 0 in rep["snapshot_batch1_cost_convs"] else ""))
     if os.environ.get("KEVINZ_CHAMPION_WEIGHTS"):
         from tools.kevinz_bot import champion as C
         from pol_env.Tribes.py.batched.opponents import champion_fast as CF
