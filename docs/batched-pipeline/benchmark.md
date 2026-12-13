@@ -447,13 +447,128 @@ Python 3.11. Run with `POLYAI_MODAL_GPU=L4 SNAPSHOT=git bash cluster/modal/run.s
   gates (threaded == serial on 1 and 2 shards, all-on champion, STOP + resume, SIGTERM). Exactness held wherever
   the fast paths ran.
 
+**Update (CHANGELOG 145, linux-exact-opponents.md):** the stacked snapshot is now exact on Linux (the stem goes to
+oneDNN at batch 1; each conv picks its own exact batching). On a Modal CPU container all 25 gates of these two
+files pass. The champion trunk GEMM still falls back: no larger GEMM reproduces OpenBLAS's small-matrix kernel.
+The L4 speed above was measured before 145.
+
 ### Next levers on the L4
 
-1. **Make the stacked snapshot and champion GEMM paths exact on Linux.** For example, compute them with the same
+1. **Make the stacked snapshot and champion GEMM paths exact on Linux** (snapshot: done in 145; champion: not
+   possible bit for bit, see linux-exact-opponents.md). For example, compute them with the same
    kernel as the per-game reference, or use a selftest-compatible formulation for OpenBLAS/oneDNN. Then they run
    instead of falling back.
 2. **Profile one shard on Linux**: 130 against 490 rows/s per shard is more than the vCPU-speed factor explains.
 3. **More shards.** 8 of 16 cores were used for shards. Try 12-14.
+
+## 5. L4 benchmark of the five ideas (Modal, 2026-12-13)
+
+Branch `feat/batched-alphastar-ideas` (ideas 1, 2 and 5 merged in 14b9c1ea; benchmark tooling CHANGELOG 149), run
+with `POLYAI_MODAL_GPU=L4 SNAPSHOT=git bash cluster/modal/run.sh l4bench --no-tests --cells ...`. Coach-v1 recipe of
+`bench_combined.py` (league snapshot, champion and rush opponents), all-on (`--kernels all=vec --champion-batch
+pairsafe --snapshot-batch stacked --snapshot-pool`, `POLYVISION_FAST_ENCODER_EXTRA=1`), ragged scheduler,
+`--async-update`, `--rows-per-rollout 4096`, CUDA learner. **1 run per cell, 2 warm-up + 6 measured iterations**
+(5 for 1024 slots, whose rollouts overshoot to about 5,000 rows). `:3` / `:8` = fixed epochs without `target_kl`;
+`kl` = the recipe's `target_kl` 0.02, whose epochs climb from 1-2 to 7-8 inside the window. SPS = median trainer
+SPS of the measured iterations. **Diagnostic, short windows, not canonical.**
+
+Six calls, all on one L4: a2, b, c, e, f on `cpu=16` (nproc 16, 32 GiB), d on `POLYAI_MODAL_CPU=32` (nproc 32,
+64 GiB). Raw data: `l4/results_ideas_{a,b,c,d32,e_wide,f}_20261213.jsonl` (a = call a2; call a died in its first cell
+on the hsperfdata race, fixed in de68bab4). **Noise:** the same cell in different calls differs by 2-5% (512/8 at 3
+epochs: 969, 987, 990, 1006; 504/14: 1188, 1228; 512/16: 1300, 1274; 1024/32: 1689, 1606). Treat differences
+under about 5% as noise.
+
+### Results (SPS; `cpu=16` unless marked)
+
+| idea | cell (slots / shards) | 3 epochs | `target_kl` | 8 epochs | rollout s (3 ep) | env rows/s (3 ep) | vs baseline (3 ep) |
+|---|---|---|---|---|---|---|---|
+| section 4 (before 145) | 512 / 8 | 950 | 934 | - | 4.4 | 1,052 | - |
+| **baseline (2 on)** | 512 / 8 | **988** (969-1006, 4 runs) | 1003 | 997 | 4.1-4.3 | 1,080-1,125 | 1.00x |
+| 2 off (`_wide`, A/B) | 512 / 8 | 924 (931, 916) | - | - | 4.5 | 1,005-1,032 | 0.93x |
+| 2 off (`_wide`, A/B) | 1024 / 32 | 1626 (exact 1606, same call) | - | - | 2.6 | 1,963 | - |
+| 3: shards | 504 / 12 | 1206 | - | - | 3.35 | 1,368 | 1.22x |
+| 3 | 504 / 14 | 1208 (1188, 1228) | 1234 | 1192 | 3.3 | 1,370-1,405 | 1.22x |
+| 3 | 512 / 16 | 1287 (1300, 1274) | 1291 | 1200 | 3.1 | 1,476-1,505 | 1.30x |
+| 3 | 504 / 24 | 1326 | - | - | 2.96 | 1,546 | 1.34x |
+| 3 | 512 / 32 | 1481 | 1444 | - | 2.62 | 1,746 | 1.50x |
+| 3 | 1024 / 16 | 1420 | - | - | 3.0 | 1,691 | 1.44x |
+| **3** | **1024 / 32** | **1648 (1689, 1606)** | **1562** | 1465, 1474 | 2.5 | 1,976-2,016 | **1.67x** |
+| 3, `cpu=32` | 512 / 32 | 1502 | - | - | 2.58 | 1,769 | 1.52x |
+| 3, `cpu=32` | 1024 / 32 | 1608 | - | - | 2.58 | 1,958 | 1.63x |
+| 3, `cpu=32` | 1008 / 56 | 1700 | - | - | 2.38 | 2,066 | 1.72x |
+| 3, `cpu=32` | 1024 / 64 | 1655 | 1684 | - | 2.43 | 2,023 | 1.68x |
+| 1: `--ragged-pipeline 2` | 512 / 8 | 971 | - | - | 4.2 | 1,095 | 0.98x |
+| 1 | 504 / 14 | 1275 (`p2m2`: 1270) | - | - | 3.15 | 1,443-1,468 | +5% vs 504/14 |
+| 1 | 512 / 16 | 1342 | - | - | 3.0 | 1,534 | +4% vs 512/16 |
+| 1 | 1024 / 32 | 1643 (`cpu=32`: 1674) | - | - | 2.5 | 1,981-2,032 | 0 vs 1024/32 |
+| 1: `--rollout-pin-memory` | 504 / 14 | 1247 (`_pin_bf16`: 1233) | - | - | 3.2 | 1,418-1,438 | +3% vs 504/14 |
+| 1: pin | 512 / 16 | 1308 (`p2_pin`: 1326) | - | - | 3.0 | 1,518-1,542 | +2-3% vs 512/16 |
+| 5: `--rollout-queue 4 --vtrace` | 504 / 14 | 1226 | 1232 | - | 3.3 | 1,396 | 0 vs 504/14 |
+| 5 | 512 / 16 | 1269 | 1271 | - | 3.15 | 1,458 | 0 vs 512/16 |
+| 5 | 1024 / 32 | 1691 | - | 1606 | 2.56 | 1,997 | 0 vs 1024/32 |
+| all: `q4_vt_p2_pin` | 504 / 14 | 1258 | 1281 | - | 3.15 | 1,457 | +4% vs 504/14 |
+| all | 512 / 16 | 1294 | 1272 | - | 3.1 | 1,479 | 0 vs 512/16 |
+| all (`p2_pin` without 5: 1645) | 1024 / 32 | - | 1627 | - | 2.53 | 1,974 | `kl`: +4% vs 1024/32 |
+
+`ppo.py` on the same container type: 244 SPS (section 4). The best cell, ragged all-on `--async-update` at
+1024 slots / 32 shards on `cpu=16`, is about **6.4-6.9x `ppo.py`** (1.56-1.69k) and **1.7x section 4's 940**.
+
+**Linux selftests (idea 2 proof, no gates run this time).** In every exact run the shards' counters show
+`stacked_snapshot_decisions` of 9.4k-11.7k per cell and `snapshot_selftest_fail=0`; the `_wide` runs show 0
+decisions and `snapshot_selftest_fail` = one per shard (8 or 32), the old fallback. The champion's pairsafe batching
+ran everywhere (19k-23k `champion_states` per cell); its trunk GEMM stays off on Linux by design
+(`champion_gemm_states=0`, `gemm_selftest=False` on every shard; linux-exact-opponents.md). `kernel_fallbacks=0`
+everywhere.
+
+### What each idea bought
+
+1. **Pipelined inference (I1): 0-5%, at the edge of noise.** +4-5% at 14-16 shards, nothing at 8 shards
+   (shard-bound) and nothing at 1024 / 32. Pinned memory adds 2-3% at most; `--rollout-autocast bf16` adds
+   nothing over pin (and is not exact). The policy forward costs about 0.8-1.3 s per iteration whatever the flags,
+   and it is not the critical path. Not worth turning on for speed alone.
+2. **Exact stacked snapshot opponents on Linux (I2): +8% while shard-bound.** The interleaved A/B in call e gives
+   998 against 924 SPS at 512 / 8 (rollout 4.1 against 4.5 s), matching section 4's 950 → 988. At 1024 / 32 it
+   is 1606 against 1626: there the shards are no longer the bound. Always on with `--snapshot-batch stacked`.
+3. **More shards and slots (I3): the big lever, 1.5-1.7x.** On the 16-core container 32 shards beat 16 and 24
+   (oversubscribing the cores still helps, because each shard spends much of a collect waiting for actions), and
+   1024 slots beat 512. **A 32-core container buys nothing**: the env side tops out at about 2.0k rows/s on both
+   (1608-1700 SPS on `cpu=32` against 1606-1689 on `cpu=16`) at 1.56x the price. With the shards no longer the
+   bound, the single trainer process (forwards, row assembly, unpickling the legal features from 32 pipes) is the
+   likely ceiling; not profiled on Linux.
+4. **8 epochs are free only while the update is shorter than the rollout (I4).** At 512 / 8 (update 3.1 s,
+   rollout 4.2 s) and 504 / 14, 8 epochs cost nothing (997 vs 988; 1192 vs 1208). At 512 / 16 they cost 7% (the
+   update shares the GPU with the forwards and the rollout grows from 3.1 to 3.35 s). At 1024 / 32 the update (3.4-
+   3.5 s per ~5k rows) outlasts the rollout (2.6 s), the trainer waits 0.27-0.35 s per iteration and SPS drops 11%
+   (1465-1474 vs 1648). The faster collection gets, the less room the hidden learner has.
+5. **Decoupled learner, lag 4 with V-trace (I5): no speed change while the learner is hidden.** Lag reached 4 in
+   every `_q4` run (logs: `lag=0..4`), and SPS matched plain async within noise at 14, 16 and 32 shards. In the
+   one learner-bound cell (1024 / 32 at 8 epochs) it read 1606 against 1474, but that is the queue filling: lag hit
+   4 at the end of the window and the last iteration waited 1.85 s. In steady state throughput is still the minimum
+   of the collect rate and the learn rate (about 5k rows / 3.4 s ≈ 1.47k at 8 epochs). The queue absorbs jitter; it
+   does not raise the learner's ceiling.
+- **All together:** within noise of the best plain cell (1024 / 32: 1627-1645 under `target_kl` against 1562;
+  the plain run reached median 7 epochs in its window against 5 for the combinations, so part of that gap is the
+  epoch climb, not the flags).
+
+### Cost
+
+Seven `l4bench` calls (a failed, a2, b, c, d, e, f), about 0.8 h of container time by the functions' own
+estimates (about $1.53) plus image builds. Modal Metered Cost went from about $25.72 to **$27.60**: about $1.88
+for this section. Each call was bounded by `POLYAI_MODAL_BENCH_TIMEOUT_MIN` (35, 35, 25, 15, 18, 14 and 10 min).
+
+### Caveats
+
+- 1 run per cell, 6 (or 5) measured iterations, all inside the `target_kl` epoch climb; one container per call, so
+  machine-to-machine variation is mixed into cross-call comparisons. Everything here is a diagnostic.
+- 1024 slots change the rollout shape (about 4-5 rows per slot per rollout instead of 8-9, so GAE bootstraps
+  more often and each update sees about 20% more rows). It is a training change, not only a speed change; 512 / 32
+  (1481-1502 at 3 epochs, 1444 under `target_kl`) keeps today's shape.
+- The `kl` column depends on how far each run's epochs climbed (median 1.5 at 512 / 8, 4.5-7 elsewhere); compare
+  the fixed-epoch columns for speed.
+- With `--rollout-queue` > 1, `bench_combined`'s one-line update shift is approximate (CHANGELOG 148); SPS and
+  rollout s are unaffected.
+- `policy_s` on the `[RAGGED]` line is cumulative; the "policy s / iteration" column (CHANGELOG 149) differences it.
+  Section 4's "policy_s ~2.2-2.7 s" is a running total; the per-iteration value there was about 0.9-1.4 s.
 
 ## Changelog note (for the integrator)
 
@@ -473,9 +588,10 @@ Python 3.11. Run with `POLYAI_MODAL_GPU=L4 SNAPSHOT=git bash cluster/modal/run.s
 - **Ragged's overlapped update is benchmarked only on the Mac (section 3), with a thread learner sharing MPS with the
   rollout.** A learner process, CPU policy forwards beside an MPS learner, and CUDA's learner stream are not measured.
   Ragged training is still not A/B-checked against lockstep (M3-AB).
-- **L4 measured once (section 4), 1 run per cell, short windows.** About 940 SPS (3.8x ppo.py) with ragged + async on
-  8 shards. Two fast opponent paths fall back on Linux (their selftests fail); shard counts above 8 and a Linux
-  per-shard profile are not measured.
+- **L4 measured twice (sections 4 and 5), 1 run per cell, short windows.** About 940 SPS (3.8x ppo.py) with ragged +
+  async on 8 shards before 145; about 1.56-1.69k (6.4-6.9x) at 1024 slots / 32 shards after it (section 5). The
+  champion trunk GEMM still falls back on Linux by design. A Linux profile of the trainer process (the likely bound
+  at 32 shards) and a steady-state window (more than 100 iterations) are not measured.
 - **Ragged vs lockstep was confounded by epochs.** Settled in section 3. Synchronous ragged ran about 6 epochs
   per update under `target_kl` because its data is on-policy; with `--async-update` it runs 4.3-4.9, close to
   lockstep's 4.5. At a fixed 3 epochs every ragged configuration is faster than lockstep.

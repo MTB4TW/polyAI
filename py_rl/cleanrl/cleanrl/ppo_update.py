@@ -14,6 +14,13 @@ The old-logprob check has two modes (--old-logprob-recompute-mode):
           |diff| exceeds tol or the maximum exceeds 10 x tol. On the CPU the difference is exactly 0.
 In both modes the PPO ratio uses the stored logprobs, and an invalid selected slot or a slot whose id is not the
 action stays a hard error.
+
+args.old_logprob_from_recompute (set only by ppo_ragged.py under --rollout-autocast bf16; absent = off, the unchanged
+path): the rollout ran its forwards in bf16, so the stored logprobs carry bf16 rounding. The PPO ratio then uses the
+fp32 recompute with behaviour_net as the old logprobs (epoch-0 ratios are 1 up to the update's own precision, so
+approx_kl and --target-kl see no bf16 offset), and a recompute difference over the tolerance only prints a warning
+with the margin; it still stops the run when the maximum is not finite or exceeds 10 x tol (a real mismatch, not
+rounding). Needs every row recomputed (grouped mode with --recompute-sample-every 1).
 """
 from __future__ import annotations
 
@@ -187,6 +194,23 @@ def check_old_logprobs(stored, recomputed, tol, *, quantile=0.999) -> RecomputeR
     return RecomputeReport(mx, q, int(diff.size), float(tol), float(quantile), ok)
 
 
+def _old_logprobs_from_recompute(stored, recomputed, rows, max_abs_diff: float, q_abs_diff: float, tol: float,
+                                 out: list):
+    """args.old_logprob_from_recompute: the stored logprobs with `rows` replaced by the fp32 recompute (a copy; the
+    rollout buffer is left as it was). Over tol: a warning with the margin (bf16 rounding grows with the logits);
+    a non-finite maximum or one over 10 x tol stays a hard error."""
+    if not np.isfinite(max_abs_diff) or max_abs_diff > 10.0 * tol:
+        raise RuntimeError(f"Pre-update old_logprob invariant failed (old logprobs from the recompute): "
+                           f"max_abs_diff={max_abs_diff:.8f} > 10 x tol={10.0 * tol:.8f}")
+    out.append(("losses/old_logprob_recompute_margin", tol - q_abs_diff))
+    if q_abs_diff > tol:
+        print(f"[RECOMPUTE] warning: rollout-autocast logprobs differ from the fp32 recompute by {q_abs_diff:.4f} "
+              f"(max {max_abs_diff:.4f}) > tol {tol:.4f}; training on the fp32 recompute", flush=True)
+    fixed = stored.clone()
+    fixed[rows.to(fixed.device)] = recomputed.to(device=fixed.device, dtype=fixed.dtype)
+    return fixed
+
+
 def sampled_group_ids(num_groups: int, every: int, offset: int = 0):
     """Every `every`-th forward group (1 = all of them), starting at offset % every."""
     every = max(1, int(every))
@@ -251,6 +275,16 @@ class UpdateBatch:
     # the old-logprob check, the return statistics, the observation statistics and the logged value statistics;
     # minibatch_indices must draw only real rows, and gae_fn must give them zero advantages.
     real_rows: Any = None
+    # vtrace_fn (ragged --vtrace; None everywhere else, where nothing below changes): replaces gae_fn with V-trace for
+    # off-policy rollouts (policy lag > 1). Before the epochs the update runs one no-grad forward of the learner's
+    # current agent over the whole batch (minibatch-sized chunks, as the legacy recompute), giving the target logprobs
+    # pi and values V; without a privileged critic V replaces the rollout's stored values (the behaviour critic's).
+    # vtrace_fn(rewards, values, dones, actions, next_value, next_done, log_rhos) -> (advantages, returns, logs) with
+    # log_rhos = log pi - stored logprob (padding rows 0); logs is a list of (name, value) appended to the update's.
+    # vtrace_ratio_target=True makes PPO's ratio pi_theta / pi (the learner's policy at the start of the update,
+    # decoupled PPO) instead of pi_theta / mu (the stored behaviour logprobs).
+    vtrace_fn: Any = None
+    vtrace_ratio_target: bool = False
 
 
 class UpdateStats(NamedTuple):
@@ -274,6 +308,9 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
     recompute_mode = str(getattr(args, "old_logprob_recompute_mode", "legacy"))
     if recompute_mode not in RECOMPUTE_MODES:
         raise ValueError(f"--old-logprob-recompute-mode must be one of {RECOMPUTE_MODES}, got {recompute_mode!r}")
+    from_recompute = bool(getattr(args, "old_logprob_from_recompute", False))
+    if from_recompute and args.actor_mode not in ("legal_only", "legal_features"):
+        raise ValueError("old_logprob_from_recompute needs a legal actor mode (the recompute runs only there)")
     t0_update = time.perf_counter()
     out = []
     # Annealing the rate if instructed to do so.
@@ -294,7 +331,9 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
             next_value = privileged_critic.values(next_priv_obs).reshape(1, -1)
         else:
             next_value = agent.get_value(next_obs).reshape(1, -1)
-        if batch.gae_fn is not None:
+        if batch.vtrace_fn is not None:
+            advantages = returns = None  # V-trace: computed below, once the legal rows can be densified
+        elif batch.gae_fn is not None:
             advantages, returns = batch.gae_fn(rewards, values, dones, actions, next_value, next_done)
         else:
             step_discounts = None
@@ -303,7 +342,7 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
             advantages, returns = compute_gae(
                 rewards, values, dones, next_value, next_done, args.gamma, args.gae_lambda, step_discounts
             )
-        if privileged_critic is not None:
+        if privileged_critic is not None and returns is not None:
             # Value normalisation: move the return statistics to this rollout (outputs preserved) before training.
             privileged_critic.update_return_stats(
                 returns if batch.real_rows is None else returns.reshape(-1)[: int(batch.real_rows)])
@@ -312,8 +351,8 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
     b_obs = obs.reshape((-1,) + obs_shape)
     b_logprobs = logprobs.reshape(-1)
     b_actions = actions.reshape((-1,) + action_shape)
-    b_advantages = advantages.reshape(-1)
-    b_returns = returns.reshape(-1)
+    b_advantages = advantages.reshape(-1) if advantages is not None else None
+    b_returns = returns.reshape(-1) if returns is not None else None
     b_values = values.reshape(-1)
     b_priv_obs = priv_obs.reshape(-1, priv_obs.shape[-1]) if priv_obs is not None else None
     b_action_masks = None
@@ -362,6 +401,38 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
         ids, valid, feats = csr.padded(rows, k)
         return PaddedLegal(ids, valid, feats if args.actor_mode == "legal_features" else None)
 
+    b_ratio_logprobs = b_logprobs  # the PPO ratio's denominator: the stored (behaviour) logprobs
+    if batch.vtrace_fn is not None:
+        with torch.no_grad():
+            # The learner's current policy and critic on every row, before any step (see UpdateBatch.vtrace_fn).
+            parts_lp, parts_v = [], []
+            step = max(1, int(args.minibatch_size))
+            n_all = int(b_obs.shape[0])
+            for lo in range(0, n_all, step):
+                ci = np.arange(lo, min(lo + step, n_all))
+                c_ids, c_valid, c_feats = _legal_batch(ci)
+                _, _, lp, _, v = agent.get_action_and_value(
+                    b_obs[lo:lo + len(ci)], legal_global_ids=c_ids, legal_action_valid_mask=c_valid,
+                    legal_action_features=c_feats if args.actor_mode == "legal_features" else None,
+                    selected_slot=b_selected_slots[lo:lo + len(ci)])
+                parts_lp.append(lp.float())
+                parts_v.append(v.float().reshape(-1))
+            target_logprobs = torch.cat(parts_lp)
+            if privileged_critic is None:
+                values.copy_(torch.cat(parts_v).view(values.shape).to(values.dtype))
+            b_values = values.reshape(-1)
+            log_rhos = target_logprobs - b_logprobs
+            if n_real < n_all:
+                log_rhos[n_real:] = 0.0
+            advantages, returns, vt_logs = batch.vtrace_fn(rewards, values, dones, actions, next_value, next_done,
+                                                           log_rhos)
+            if privileged_critic is not None:
+                privileged_critic.update_return_stats(returns.reshape(-1)[:n_real])
+            b_advantages = advantages.reshape(-1)
+            b_returns = returns.reshape(-1)
+            out.extend(vt_logs)
+            if batch.vtrace_ratio_target:
+                b_ratio_logprobs = target_logprobs
     if args.actor_mode in ("legal_only", "legal_features"):
         with torch.no_grad():
             if csr is not None:
@@ -403,7 +474,11 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
                     recomputed_old_logprob = torch.cat(parts)
                 max_abs_diff = float(torch.max(torch.abs(recomputed_old_logprob[:n_real] - b_logprobs[:n_real])).item())
                 out.append(("losses/old_logprob_recompute_max_abs_diff", max_abs_diff))
-                if max_abs_diff > float(args.old_logprob_recompute_tol):
+                if from_recompute:
+                    b_logprobs = _old_logprobs_from_recompute(
+                        b_logprobs, recomputed_old_logprob[:n_real], torch.arange(n_real, device=b_logprobs.device),
+                        max_abs_diff, max_abs_diff, float(args.old_logprob_recompute_tol), out)
+                elif max_abs_diff > float(args.old_logprob_recompute_tol):
                     raise RuntimeError(
                         f"Pre-update old_logprob invariant failed: max_abs_diff={max_abs_diff:.8f} "
                         f"> tol={float(args.old_logprob_recompute_tol):.8f}"
@@ -433,8 +508,20 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
                 out.append(("losses/old_logprob_recompute_max_abs_diff", report.max_abs_diff))
                 out.append(("losses/old_logprob_recompute_max", report.max_abs_diff))
                 out.append(("losses/old_logprob_recompute_p999", report.p999_abs_diff))
-                if not report.ok:
+                if from_recompute:
+                    if len(sampled) != n_groups:
+                        raise RuntimeError("old_logprob_from_recompute needs every forward group recomputed "
+                                           "(--recompute-sample-every 1)")
+                    b_logprobs = _old_logprobs_from_recompute(
+                        b_logprobs, recomputed[rows_t.to(recomputed.device)], rows_t, report.max_abs_diff,
+                        report.p999_abs_diff, float(args.old_logprob_recompute_tol), out)
+                elif not report.ok:
                     raise RuntimeError("Pre-update old_logprob invariant failed: " + report.message())
+    if from_recompute and not (batch.vtrace_fn is not None and batch.vtrace_ratio_target):
+        # merge of 144 (old logprobs from the fp32 recompute) and 146 (b_ratio_logprobs): the ratio's denominator is
+        # the behaviour logprobs, so it must follow b_logprobs once the recompute replaced them (on every other path
+        # b_logprobs was not rebound and this is the same tensor)
+        b_ratio_logprobs = b_logprobs
 
     # Optimizing the policy and value network
     t0_ppo_update = time.perf_counter()
@@ -504,7 +591,7 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
                         greedy = mb_dist[0].logits.argmax(dim=-1)
                         teacher_argmax_agree += int((greedy[lab] == mb_teacher[lab]).sum().item())
                         teacher_argmax_n += n_lab
-            logratio = newlogprob - b_logprobs[mb_inds]
+            logratio = newlogprob - b_ratio_logprobs[mb_inds]
             ratio = logratio.exp()
             if first_mb_abs_logratio is None:
                 # Before any step this measures only numerical noise (precision, trimming) or, with

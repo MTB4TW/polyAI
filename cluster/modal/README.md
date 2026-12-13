@@ -42,6 +42,16 @@ Measured 2026-12-04 (diagnostic): `bench --num-envs 14` ran at **~155 steps/s** 
 187 SPS, learner wait ~0 with `--async-update`), about **$1.8 per million steps**: a 3M-step run is about 5.4 h and
 $5.5. The 4-env smoke ran at 56-90 steps/s. The container shows 16 cores (`nproc`) and 32 hardware threads.
 
+The batched pipeline on a GPU (docs/batched-pipeline/benchmark.md sections 4-5):
+
+```bash
+POLYAI_MODAL_GPU=L4 POLYAI_MODAL_BENCH_TIMEOUT_MIN=30 SNAPSHOT=git bash cluster/modal/run.sh l4bench --no-tests \
+    --epochs 0 --cells ragged_async:512:8:0,ragged_async:504:14:3 --minutes 25
+```
+
+`POLYAI_MODAL_BENCH_TIMEOUT_MIN` (at most 55) is the hard timeout of the call, so the worst case is that many minutes
+at the container's price (printed at launch). A cell `CONFIG:N:S:E` carries its own fixed epochs (0 = `target_kl`).
+
 The first call builds the image (about 5-10 min, mostly the Rust engine). Later calls reuse it; a code change
 rebuilds only the last two layers (code copy and `javac`, about a minute).
 

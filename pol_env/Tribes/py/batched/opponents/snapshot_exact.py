@@ -9,7 +9,10 @@ by keeping every floating-point operation's per-state arithmetic:
   bias). Here the im2col of every state is written by plain copies (a strided view of a zero-padded buffer; no
   arithmetic) side by side as [C*9, k*121] and multiplied by the same weight with `torch.addmm(bias, W, cols)`: the
   same operand roles, the same K order, only a wider N. The unfold is what makes the batch-1 conv slow (~70% of it).
-  ReLU and the residual add are elementwise.
+  ReLU and the residual add are elementwise. That is the `wide` mode. Where a conv's batch-1 call dispatches
+  elsewhere (Linux x86: the 182-channel stem goes to oneDNN) or the BLAS rounds a wider N differently, the conv
+  uses another mode (`stacked`, `state_gemm`, `state_module`; CONV_MODES below, CHANGELOG 145): the selftest picks,
+  per conv, the first mode whose output equals the module's batch-1 output bit for bit.
 - **Per-state layers.** Pooling, the spatial head, the scalar MLP and the fusion layer run per state on [1, ...]
   slices with the agent's own modules (they are ~5% of the cost; a [k, d] @ [d, e] GEMM is not guaranteed to give
   the [1, d] row's bits).
@@ -24,8 +27,8 @@ Nothing above is assumed: `ExactForward.selftest()` compares, bitwise, this forw
 `get_action_distribution` on synthetic states (sparse and dense obs, 1 to W legal rows, repeated states, k across
 the chunk sizes) once per model, and the first `VERIFY_FIRST` live decisions per model are recomputed at batch 1 as
 well; any differing bit turns the model's exact path off for the process (the pool then uses batch 1). A model
-whose agent is not SpatialResNetAgent's own forward (an MLP snapshot, an overridden method, oneDNN convolutions on
-another platform: the selftest fails) keeps batch 1.
+whose agent is not SpatialResNetAgent's own forward (an MLP snapshot, an overridden method) or whose selftest fails
+keeps batch 1.
 """
 
 from __future__ import annotations
@@ -34,10 +37,36 @@ from typing import List, Optional, Sequence
 
 import numpy as np
 
+import os
+
 STATS = {"selftest_pass": 0, "selftest_fail": 0, "verified": 0, "verify_fail": 0, "states": 0, "calls": 0,
-         "scorer_blocks": 0, "scorer_rows": 0}
+         "scorer_blocks": 0, "scorer_rows": 0, "conv_modes": None}
+# "conv_modes": the per-conv modes of every model whose selftest passed, "<fingerprint[:8]>:<mode,...>" joined by
+# ";" (None until one passed). Models whose selftest failed are not listed (they run batch 1).
+_PASSED_MODES: dict = {}
 VERIFY_FIRST = 32     # live decisions per model recomputed at batch 1 (any mismatch: the model goes back to batch 1)
 CONV_CHUNK = 16       # states per conv pass (bounds the im2col buffer; columns are independent)
+
+# How each convolution is batched, in order of preference; per conv the first one whose layer check passes is used
+# (`ExactForward.choose_conv_modes`), then the whole-forward selftest decides as before.
+# - wide: im2col of all states side by side, ONE addmm [O, C*9] @ [C*9, k*121] (Apple Accelerate: equals the batch-1
+#   _slow_conv2d_forward GEMM; the original M5h formulation, and the only one before CHANGELOG 145).
+# - stacked: the conv module on the stacked [k, C, H, W] batch: where the batch-1 reference dispatches to oneDNN (the
+#   182-channel stem on Linux x86: C*H*W > 20480 sends torch's batch-1 conv to mkldnn_convolution) and oneDNN keeps
+#   the same direct kernel and reduction order for any minibatch (seen with jit:avx2 on a Zen 3 host).
+# - state_gemm: the same im2col, then one addmm per state on its own contiguous [C*9, 121] block: exactly the
+#   batch-1 _slow_conv2d_forward GEMM call (same shapes, leading dimensions, operand roles and 64-byte alignment),
+#   so it holds on any BLAS whose result depends only on the call (MKL / OpenBLAS on Linux x86, where a wider N
+#   changes the kernel's blocking).
+# - state_module: the conv module itself on each state's [1, C, H, W] slice: the reference's own call (for a conv the
+#   batch-1 reference dispatches to oneDNN, e.g. the 182-channel stem on Linux x86: C*H*W > 20480).
+# A mode is exact only if the backend's kernel and reduction order do not change with the number of states k (the
+# Mac's `stacked` is exact for k = 1..15 and not at 16), so the layer check tries every k from 1 to CONV_CHUNK.
+# POLYVISION_BATCHED_SNAPSHOT_CONV_MODES (comma list) restricts the candidates; "wide" alone is the pre-145 behaviour.
+CONV_MODES_ALL = ("wide", "stacked", "state_gemm", "state_module")
+CONV_MODES = tuple(m for m in (x.strip() for x in os.environ.get(
+    "POLYVISION_BATCHED_SNAPSHOT_CONV_MODES", ",".join(CONV_MODES_ALL)).split(",")) if m in CONV_MODES_ALL) \
+    or ("wide",)
 
 
 def eligible(agent) -> bool:
@@ -93,6 +122,15 @@ class ExactForward:
         self._rec["ok"] = v
 
     @property
+    def conv_modes(self) -> Optional[list]:
+        """One entry of CONV_MODES per convolution (stem, res1.conv1, res1.conv2, ...), set by the selftest."""
+        return self._rec.get("modes")
+
+    @conv_modes.setter
+    def conv_modes(self, v):
+        self._rec["modes"] = v
+
+    @property
     def verified(self) -> int:
         return self._rec["verified"]
 
@@ -118,22 +156,138 @@ class ExactForward:
                           cols.view(c * 9, k * h * w))
         return out.view(o, k, h, w)
 
+    def _conv_state_gemm(self, conv, x):
+        """conv on x laid out [k, C, H, W] -> [k, O, H, W]: the im2col copies, then per state the batch-1 GEMM
+        `out_j[O, HW] = bias + W[O, C*9] @ cols_j[C*9, HW]` on blocks that start on 64-byte boundaries."""
+        torch = self.torch
+        k, c, h, w = x.shape
+        key = ("s", c, k, h, w)
+        bufs = self._pad.get(key)
+        o = conv.out_channels
+        ncol, nout = c * 9 * h * w, o * h * w
+        scol, sout = -(-ncol // 16) * 16, -(-nout // 16) * 16     # per-state strides in floats (64-byte multiples)
+        if bufs is None:
+            pad = torch.zeros(k, c, h + 2, w + 2)
+            cols = torch.empty(k, scol)
+            bufs = self._pad[key] = (pad, cols)
+        pad, cols = bufs
+        pad[:, :, 1:h + 1, 1:w + 1] = x
+        s = pad.stride()
+        cview = cols[:, :ncol].view(k, c, 3, 3, h, w) if scol == ncol else \
+            cols.narrow(1, 0, ncol).as_strided((k, c, 3, 3, h, w), (scol, 9 * h * w, 3 * h * w, h * w, w, 1))
+        cview.copy_(pad.as_strided((k, c, 3, 3, h, w), (s[0], s[1], s[2], s[3], s[2], s[3])))
+        out = torch.empty(k, sout)
+        wt = conv.weight.reshape(o, c * 9)
+        bias = conv.bias[:, None].expand(o, h * w)
+        for j in range(k):
+            torch.addmm(bias, wt, cols[j, :ncol].view(c * 9, h * w), out=out[j, :nout].view(o, h * w))
+        return out[:, :nout].reshape(k, o, h, w) if sout != nout else out.view(k, o, h, w)
+
+    @staticmethod
+    def _conv_state_module(conv, x):
+        """conv on x laid out [k, C, H, W]: the module on each [1, C, H, W] state (the batch-1 call itself)."""
+        import torch
+        return torch.cat([conv(x[j:j + 1]) for j in range(x.shape[0])])
+
+    def _apply_conv(self, conv, mode, x, layout):
+        """(output, layout) of conv on x in `layout` ("ck": [C, k, H, W]; "kc": [k, C, H, W]) with `mode`."""
+        if mode == "wide":
+            if layout != "ck":
+                x = x.transpose(0, 1)
+            return self._conv(conv, x), "ck"
+        if layout != "kc":
+            x = x.transpose(0, 1)
+        x = x.contiguous()
+        if mode == "stacked":
+            return conv(x), "kc"
+        if mode == "state_gemm":
+            return self._conv_state_gemm(conv, x), "kc"
+        return self._conv_state_module(conv, x), "kc"
+
+    def convs(self):
+        bb = self.agent.spatial_backbone
+        out = [bb.stem[0]]
+        for i in range(1, bb.blocks + 1):
+            blk = getattr(bb, f"res{i}")
+            out += [blk.conv1, blk.conv2]
+        return out
+
     def grid(self, spatial):
         """spatial_backbone's grid (the last residual block's output) for [k, C, H, W] -> [k, O, H, W]."""
         torch = self.torch
         bb = self.agent.spatial_backbone
+        modes = self.conv_modes or ["wide"] * (1 + 2 * bb.blocks)
+        if all(m == "wide" for m in modes):   # the original M5h code path, unchanged
+            parts = []
+            for a in range(0, spatial.shape[0], CONV_CHUNK):
+                x = spatial[a:a + CONV_CHUNK].transpose(0, 1)
+                out = torch.relu(self._conv(bb.stem[0], x))
+                for i in range(1, bb.blocks + 1):
+                    blk = getattr(bb, f"res{i}")
+                    residual = out
+                    o = torch.relu(self._conv(blk.conv1, out))
+                    o = self._conv(blk.conv2, o)
+                    out = torch.relu(o + residual)
+                parts.append(out.permute(1, 0, 2, 3).contiguous())
+            return parts[0] if len(parts) == 1 else torch.cat(parts)
         parts = []
         for a in range(0, spatial.shape[0], CONV_CHUNK):
-            x = spatial[a:a + CONV_CHUNK].transpose(0, 1)
-            out = torch.relu(self._conv(bb.stem[0], x))
+            out, lay = self._apply_conv(bb.stem[0], modes[0], spatial[a:a + CONV_CHUNK], "kc")
+            out = torch.relu(out)
             for i in range(1, bb.blocks + 1):
                 blk = getattr(bb, f"res{i}")
-                residual = out
-                o = torch.relu(self._conv(blk.conv1, out))
-                o = self._conv(blk.conv2, o)
+                residual, rlay = out, lay
+                o, lay = self._apply_conv(blk.conv1, modes[2 * i - 1], out, lay)
+                o = torch.relu(o)
+                o, lay = self._apply_conv(blk.conv2, modes[2 * i], o, lay)
+                if rlay != lay:
+                    residual = residual.transpose(0, 1)
                 out = torch.relu(o + residual)
-            parts.append(out.permute(1, 0, 2, 3).contiguous())
+            parts.append((out.permute(1, 0, 2, 3) if lay == "ck" else out).contiguous())
         return parts[0] if len(parts) == 1 else torch.cat(parts)
+
+    def choose_conv_modes(self, spatial) -> Optional[list]:
+        """Per convolution, the first of CONV_MODES whose output equals the module's batch-1 output on every state,
+        bit for bit, for these states ([n, C, H, W]) and every chunk size grid() can use (k = 1 .. CONV_CHUNK, at
+        offsets 0 and n - k, plus states 3..5); None when a conv has none. Each conv's inputs are the batch-1
+        forward's own activations (the reference's ops, state by state)."""
+        torch = self.torch
+        bb = self.agent.spatial_backbone
+        n = spatial.shape[0]
+        kmax = min(n, CONV_CHUNK)
+        slices = [(a, a + k) for k in range(kmax, 0, -1) for a in sorted({0, n - k})]
+        if n >= 6:
+            slices.append((3, 6))
+        with torch.inference_mode():
+            xs = [spatial[i:i + 1].contiguous() for i in range(n)]
+            layer_inputs = [xs]
+            out = [torch.relu(bb.stem[0](x)) for x in xs]
+            for i in range(1, bb.blocks + 1):
+                blk = getattr(bb, f"res{i}")
+                layer_inputs.append(out)
+                o1 = [torch.relu(blk.conv1(o)) for o in out]
+                layer_inputs.append(o1)
+                out = [torch.relu(blk.conv2(a) + b) for a, b in zip(o1, out)]
+            modes = []
+            for conv, ins in zip(self.convs(), layer_inputs):
+                ref = [conv(x) for x in ins]
+                chosen = None
+                for mode in CONV_MODES:
+                    ok = True
+                    for a, b in slices:
+                        got, lay = self._apply_conv(conv, mode, torch.cat(ins[a:b]), "kc")
+                        if lay == "ck":
+                            got = got.transpose(0, 1)
+                        if not all(torch.equal(got[j:j + 1], ref[a + j]) for j in range(b - a)):
+                            ok = False
+                            break
+                    if ok:
+                        chosen = mode
+                        break
+                if chosen is None:
+                    return None
+                modes.append(chosen)
+        return modes
 
     # --- encode_state ---------------------------------------------------------------------------------------------
     def encode(self, x):
@@ -234,6 +388,9 @@ class ExactForward:
                 ok = False
         self.ok = bool(ok)
         STATS["selftest_pass" if ok else "selftest_fail"] += 1
+        if ok:
+            _PASSED_MODES[self.fp[:8]] = ",".join(self.conv_modes)
+            STATS["conv_modes"] = ";".join(f"{f}:{m}" for f, m in _PASSED_MODES.items())
         del torch
         return self.ok
 
@@ -244,6 +401,15 @@ class ExactForward:
         vecs = (rng.random((n, obs_dim)) < 0.05).astype(np.float32) * rng.standard_normal((n, obs_dim)).astype(np.float32)
         vecs[1::4] = rng.random((len(vecs[1::4]), obs_dim)).astype(np.float32)
         vecs[7] = vecs[2]
+        if CONV_MODES == ("wide",):
+            self.conv_modes = ["wide"] * len(self.convs())
+        else:
+            from py_rl.cleanrl.cleanrl.spatial_agent import BOARD_HEIGHT, BOARD_WIDTH
+            sp = self.torch.as_tensor(vecs[:, :ag.spatial_dim]).contiguous().view(
+                -1, ag.spatial_channels, BOARD_HEIGHT, BOARD_WIDTH)
+            self.conv_modes = self.choose_conv_modes(sp)
+            if self.conv_modes is None:
+                return False
         n_types = int(ag.action_type_starts[-1]) + 64 if ag.composed_actions else int(ag.action_embedding.num_embeddings)
         hi = max(1, min(n_types, 60000))
         idss, valids, featss = [], [], []

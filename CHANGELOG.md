@@ -2,6 +2,243 @@
 
 All notable changes to this project are documented in this file.
 
+## [Batched-L4-Ideas_Benchmark-149] - (2026-12-13)
+
+L4 benchmark of the five AlphaStar-style ideas (docs/batched-pipeline/benchmark.md section 5) and the tooling it
+needed. Benchmark and logging tooling only: no change to the environment, observation, action space, reward, network
+or training loop; no contract bump.
+
+- `tools/batched/bench_combined.py`: a cell `CONFIG:N:S:E` sets its own fixed epochs (0 = `target_kl`); new suffixes
+  `_k<K>` (`--actor-param-refresh-updates K`), `_pin` (`--rollout-pin-memory`) and `_bf16` (`--rollout-autocast
+  bf16 --old-logprob-recompute-tol 0.15 --recompute-sample-every 1`), full order `_q`, `_k`, `_vt`, `_p`, `_pin`,
+  `_bf16`, `_cpu`. Each record carries `policy_iter_s` (the per-iteration difference of the cumulative `policy_s` of
+  the [RAGGED] line), the shards' batched-path counters summed (`paths`) and the extra flags (`argv_extra`); the
+  summary table gains a "policy s / iteration" column.
+- `py_rl/cleanrl/cleanrl/ppo_ragged.py`: the end-of-run `[RAGGED] batched paths` line appends
+  `champion_gemm_states`, `champion_gemm_selftest` and `snapshot_selftest_fail` (printed after training, read-only;
+  the existing fields and their order are unchanged).
+- `cluster/modal/train_app.py`: `POLYAI_MODAL_BENCH_TIMEOUT_MIN` (at most 55) sets `batched_bench`'s hard timeout, so a
+  call's worst-case cost is bounded at launch (printed); `--minutes` is clamped below it, per-cell timeouts shrink to
+  the time left, and a cell that times out no longer aborts the call. Cells with their own epochs run once.
+- `bench_combined.py` keeps `POLYVISION_JVM_OPTS` when it builds the coach environment (it dropped every
+  `POLYVISION_*` variable, so `batched_bench`'s `-XX:-UsePerfData` never reached the JVMs: the first cell of the first
+  L4 ideas call died on the `/tmp/hsperfdata` lock warning that py4j read as the gateway port).
+- `bench_combined.py`: suffix `_wide` (last, after `_cpu`) runs the cell with
+  `POLYVISION_BATCHED_SNAPSHOT_CONV_MODES=wide`, the stacked snapshot's pre-145 conv batching, as the A/B for 145
+  (env only; the training flags are unchanged).
+- Results (benchmark.md section 5; raw `docs/batched-pipeline/l4/results_ideas_*_20261213.jsonl`; diagnostic, 1 run
+  per cell, 2 warm-up + 6 measured iterations): ragged all-on `--async-update` at 512 / 8 now runs about 990 SPS
+  (section 4: 950); exact stacked snapshots on Linux (145) are worth +8% there in an interleaved A/B (998 vs 924).
+  More shards and slots are the big lever: 512 / 32 about 1.48k and 1024 / 32 about 1.56-1.69k SPS on the 16-core
+  L4 container (6.4-6.9x ppo.py); a 32-core container adds nothing. Pipelined inference, pinned memory and bf16
+  rollouts bought 0-5% and the decoupled learner (Q=4, V-trace) nothing measurable; 8 epochs are free while the
+  update is shorter than the rollout (512 / 8, 504 / 14) and cost 11% at 1024 / 32. README's L4 recommendation now
+  says 32 shards on `cpu=16`. About $1.88 of Modal (Metered Cost $25.72 to $27.60).
+
+## [Batched-AlphaStar-Ideas_Integration-148] - (2026-12-13)
+
+Integration of three opt-in ideas on `feat/batched-alphastar-ideas`: pipelined inference (144), exact stacked
+snapshot opponents on Linux (145), decoupled learner and V-trace (146, 147). Entries renumbered on merge: Linux-exact
+144 -> 145, decoupled 144/145 -> 146/147. The default path is unchanged; no contract bump.
+
+- **Merge fix in `ppo_update.py` (opt-in paths only).** 146 binds the PPO ratio's denominator
+  (`b_ratio_logprobs = b_logprobs`) before the old-logprob check, and 144's `--rollout-autocast bf16` rebinds
+  `b_logprobs` to the fp32 recompute inside that check. Merged as is, the ratio silently kept the stored bf16 logprobs,
+  undoing 144's review fix (`OldLogprobFromRecomputeTest` failed 2 of 3). After the check the ratio now follows
+  `b_logprobs` again, unless V-trace takes it against the learner's policy (`--vtrace-ratio target`). On every other
+  path `b_logprobs` is not rebound, so this assigns the same tensor.
+- **Known limitation:** with `--rollout-autocast bf16 --vtrace`, V-trace's log rho = log pi - log mu still uses the
+  stored bf16 behaviour logprobs (rounding about 0.05 in log rho, inside rho_bar's clip). Not validated.
+- Flag parsing, resume options (`BATCHED_INFORMATIONAL_ARGS`), help text and the README flags table are the union of
+  both branches.
+- New gate `tools/tests/test_ragged_ideas_combined.py` (opt-in, champion weights, run by `run_suite.sh`): 2 shards x
+  2 lanes, all-on, `--async-update --rollout-queue 2 --vtrace` against champion:sample, under the shard barrier, is
+  bitwise equal to its serial reference and to the same flags on 4 plain shards (only shards / pipeline differ); lag
+  reaches 2, V-trace log rho is non-zero, pairsafe and vec kernels run in both shards with no fallback.
+- `tools/batched/bench_combined.py`: cell suffixes `_q<Q>` (`--rollout-queue Q`, ragged_async only) and `_vt`
+  (`--vtrace`), in the order `_q`, `_vt`, `_p`, `_cpu` (e.g. `ragged_async_q2_vt_p2:512:8`, usable from
+  `train_app.py l4bench --cells`); the async line parser accepts the decoupled ` lag=N` ending (before, wait_s and
+  overlap_s were dropped from such lines).
+
+## [Batched-Ragged-Decoupled_Review_Follow_Ups-147] - (2026-12-13)
+
+Review follow-ups to CHANGELOG 146, all inside the opt-in decoupled / V-trace paths of the ragged trainer. The
+default path and `--async-update` without the new flags are unchanged, bitwise (Q = 1 makes the same two copies and
+writes the same files). No contract bump.
+
+- **Fix: `--actor-param-refresh-seconds` with `--rollout-queue` >= 2 could die with a KeyError.** The main thread
+  chose the newest kept copy under the lock, released it, and popped that copy later; an update finishing in between
+  replaced the copy. `async_schedule.KeptVersions.take_newest` now chooses and takes in one critical section. A
+  stand-alone replay of the old pattern raised 27 KeyErrors in 3 s; `test_vtrace` hammers the new one.
+- **Fix: the learner's RNG capture for a deferred checkpoint (Q > 1) takes `TORCH_RNG_LOCK`**, so it cannot store
+  the temporarily advanced torch state of an in-process snapshot load running on the main thread.
+- **Fix: `ActingNets` no longer deep-copies the live agent while the learner updates it.** `ppo_ragged` preallocates
+  max(2, Q + 1) copies (the most ever held); a copy beyond that is made from a frozen copy.
+- **SIGTERM with Q > 1** first writes the periodic checkpoints that finished updates still owed (from their
+  snapshots), then the SIGTERM save as before; the handler comment now says what holds for Q = 1 only.
+- **A learner exception re-raised by the main thread** sets `terminating`, so the updates queued behind it return at
+  once instead of running before the interpreter exits.
+- **Resume bundle:** `vtrace_rho_bar`, `vtrace_c_bar` and `vtrace_ratio` are recorded too. V-trace options are noted
+  as changing the training objective (not "scheduling only"), and the decoupled and V-trace options are noted when
+  they are turned on or off across a resume (a missing key means the default).
+- **`--vtrace-ratio behaviour`** is marked experimental in the help and with a startup warning (pi/mu weighs twice).
+- **Gates.** `POLYVISION_RAGGED_PARAM_DIGEST=1` (test diagnostic, off by default) appends `acting=` (digest of the
+  parameters that collected the rollout) and `learner_start=` (the learner's live parameters when the update started)
+  to the `[RAGGED]` line. `test_ragged_decoupled.py` now checks the acting version on the networks, not only through
+  the bookkeeping that threaded and serial share: Q = K = 1 acts with version it - 2 (threaded and serial), Q = 2 /
+  K = 2 with `acting_version`, every snapshot checkpoint holds its rollout's version, and a new Q = 2 +
+  `--actor-param-refresh-seconds` gate checks the version each lag names. A Q = 3 SIGTERM gate (checkpoint after
+  every rollout) checks that no finished update's checkpoint is dropped and that each equals the serial reference's.
+  Unit tests for `KeptVersions`, the `ActingNets` preallocation (replaying the trainer's acquire / release order) and
+  the resume notes. Mutations checked by hand: a kept acting copy or a checkpoint snapshot taken before the update,
+  and the old SIGTERM handler, each fail the new gates (the old gates passed the first two).
+- Q = K = 1 re-compared with the unmodified branch (3c34298c), threaded, 1 shard and all-on 2 shards against the
+  champion: `compare_runs` 156 items each, 0 differences.
+
+## [Batched-Ragged-Decoupled_Learner_VTrace-146] - (2026-12-12)
+
+Opt-in training-loop change on the ragged trainer (`ppo_batched.py --scheduler ragged`). The default path and
+`--async-update` without the new flags are unchanged, bitwise. No observation, action or network change, and no
+contract bump: the new sidecar keys are informational.
+
+- **Decoupled actor-learner** (`py_rl/cleanrl/cleanrl/async_schedule.py`, `ppo_ragged.py`), with `--async-update`:
+  - `--rollout-queue Q`: after collecting rollout k, the main thread waits only for update k-Q. Up to Q updates
+    queue on the learner thread.
+  - `--actor-param-refresh-updates K`: rollout k acts with the parameters after update k-1-Q, rounded down to a
+    multiple of K, so the policy lag is at most Q + K - 1. The lag is fixed by the schedule, not by timing, and the
+    threaded run equals the serial reference (`POLYVISION_RAGGED_ASYNC_SERIAL=1`) bitwise.
+  - `--actor-param-refresh-seconds T`: refresh to the newest finished update at rollout boundaries every T seconds.
+    Not reproducible; the serial reference refuses it.
+  - Every queued update keeps the parameter copy that collected its rollout (`ActingNets`; its old-logprob check stays
+    exact). With Q > 1:
+    - checkpoints come from a learner snapshot taken right after their update (weights, critic, Adam, RNG states);
+    - `resume.save_resume_bundle` takes optional pre-captured `rng` (`resume.capture_rng`);
+    - the new options are informational resume arguments.
+  - Logs `async/policy_lag` and `async/behaviour_version`, and appends `lag=` to the `[RAGGED]` line.
+  - Sidecar `training_async_update` = `async_update_v2_decoupled` (Q, K or T, maximum lag). Q = K = 1 keeps
+    `async_update_v1`, and spelling those flags out records nothing new.
+- **`--vtrace`** (any ragged run), with `--vtrace-rho-bar 1`, `--vtrace-c-bar 1` and `--vtrace-ratio target|behaviour`:
+  - `gae.compute_vtrace_ragged` implements V-trace over the per-slot segments, with the same bootstraps and
+    gamma-per-turn discounts as `compute_gae_ragged`. It uses rho = min(rho_bar, pi/mu) and
+    c = lambda min(c_bar, pi/mu), and gives policy-gradient advantages rho_s (r_s + gamma v_{s+1} - V(x_s)).
+  - It plugs into `run_ppo_update` through `UpdateBatch.vtrace_fn` (default `None`: nothing changes). Before the
+    epochs, the update runs one no-grad forward of the current agent over the batch for pi and V. Without a
+    privileged critic, V replaces the stored behaviour values.
+  - PPO's clipped surrogate stays. With `target`, its ratio is taken against pi at the start of the update.
+  - Sidecar `training_vtrace`.
+  - Scalars: `vtrace/rho_mean`, `rho_clipped_frac`, `abs_log_rho_mean`, `abs_log_rho_max`.
+- **Gates.**
+  - `tools/tests/test_vtrace.py` (always on):
+    - on-policy V-trace targets are bitwise `compute_gae_ragged`'s returns (TD(lambda));
+    - with lambda = 1 the advantages equal GAE's;
+    - off-policy results match the paper's sum in float64;
+    - schedule properties, `ActingNets`, and the flag checks.
+  - `tools/tests/test_ragged_decoupled.py` (opt-in `POLYVISION_RUN_BATCHED_EQUIV=1`, about 2.5 min):
+    - Q = K = 1 spelled out equals today's serial reference bitwise;
+    - Q = 2, K = 2 (8 rollouts, checkpoints written from snapshots) threaded equals serial bitwise, with each
+      update's lag as scheduled and recompute 0;
+    - Q = 3 + V-trace, all-on with 2 shards against the champion: threaded equals serial bitwise.
+  - Q = K = 1 was also compared with runs of the unmodified branch (threaded, serial, all-on 2 shards): equal.
+  - `run_suite.sh` selects `vtrace`.
+- **Learning sanity (diagnostic, Mac, one seed, 200k steps; README section "Decoupled actor-learner and V-trace").**
+  - Lag 4 without V-trace makes PPO's ratio start far from 1 (clip fraction 0.31-0.34), so `target_kl` stops updates
+    after 1-2 epochs.
+  - With V-trace, lag 4 trains like lag 1 (3.5 -> 7.2 epochs, clip fraction 0.14 -> 0.11).
+  - Win rate: no difference that can be separated from noise.
+  - No throughput gain from the queue on the learner-bound Mac. On the L4 the update is already hidden.
+
+## [Batched-Linux-Exact-Opponents-145] - (2026-12-12)
+
+The stacked snapshot opponent (`--snapshot-batch stacked`) is now exact, and runs, on Linux x86. Nothing changes on
+the default path (no batched flags), and the Mac's arithmetic is unchanged: every conv there keeps M5h's
+formulation, and `grid()` runs the original code. No change to the environment, reward, observation, action space,
+network or training loop; no contract bump. docs/batched-pipeline/linux-exact-opponents.md.
+
+- **Why it failed on Linux.** torch's batch-1 `Conv2d` sends the snapshot's 182-channel stem to oneDNN
+  (`mkldnn_convolution`, C*H*W > 20480) but keeps `_slow_conv2d_forward` (im2col + MKL sgemm) for the 64-channel
+  residual convs. M5h's im2col + one wide `addmm` reproduces the second only, so the stem differed (max 1e-6).
+- **Fix: per-conv batching modes** (`snapshot_exact.CONV_MODES`). Each conv uses the first of `wide` (M5h), `stacked`
+  (the module on the stacked batch), `state_gemm` (one `addmm` per state on its own contiguous, 64-byte-aligned
+  im2col block: the batch-1 GEMM call itself) and `state_module` (the module per [1, C, H, W] state: the reference's
+  own call) whose output equals the module's batch-1 output bit for bit on the selftest's states, for every chunk
+  size k = 1 to 16 that `grid()` can use (on the Mac `stacked` is exact for k <= 15 and not at 16, so backends do
+  switch kernels with k). Then the unchanged whole-forward selftest and the 32 live verifications decide as before.
+  `POLYVISION_BATCHED_SNAPSHOT_CONV_MODES` restricts the candidates (`wide` = before 145). `STATS["conv_modes"]`
+  reports the choice per model whose selftest passed (`<fingerprint>:<modes>`, `;`-separated). On Modal CPU containers
+  (torch 2.5.1+cu121, the L4 image's), both host types tried (OpenBLAS `SkylakeX` and `Haswell`) choose `stacked`
+  for the stem and `wide` for the rest.
+- **Champion trunk GEMM: still falls back on Linux, by design.** The champion's per-board-row GEMMs (11 rows) run
+  in OpenBLAS's small-matrix kernel, whose full-tile and partial-tile rows round differently, and no larger GEMM
+  reproduces them (probed on both host types). Single-threaded, the larger GEMM is not faster on the AVX-512 host
+  anyway (stem 195 vs 191 us per state). `gemm_ok` and its fallback are unchanged; pairsafe batching still runs.
+- **Gates on Linux (Modal, 8 cores, diagnostic):** `test_batched_combined.py` + `test_ragged_async.py` 25/25 (the 8
+  tests asserting that the stacked path ran failed on the L4 before). `test_batched_opponents_m5h.py` 6 passed, 1
+  skipped (`gemm_ok` False), 1 failed: `StackedReplayTest`, which fails identically with the pre-145 behaviour,
+  because its Mac-recorded fixture diverges on Linux's batch-1 bits.
+- **Per decision (Haswell host, 1 thread, diagnostic):** snapshot batch 1 3.3 ms against stacked 1.6 ms.
+- New tests in `SnapshotExactTest`: `test_every_conv_mode_is_exact_when_its_layer_check_passes` (each mode forced
+  alone), `test_layer_check_covers_every_chunk_size` (a mode wrong only at k = 7 or 15 is rejected), and
+  `test_conv_modes_stat_lists_only_passing_models`; on the Mac `test_probabilities_are_batch1_bitwise` asserts
+  every conv picks `wide` (a slower mode would still pass every bitwise gate). `StackedReplayTest` is skipped off
+  macOS (its fixture's batch-1 bits are the Mac's).
+- Tools: `tools/batched/linux_exact_probe.py` (per-conv / per-row exactness of candidate formulations, `--summary
+  [--bench]`), the champion row probes `tools/batched/_champion_rows_probe.py` / `_champion_tiles_probe.py`.
+  `cluster/modal/train_app.py::dev` runs a command on a small CPU container (`POLYAI_MODAL_DEV_CPU`, default 4,
+  at most 16; `POLYAI_MODAL_DEV_MEM_GIB` at most 32; at most 20 min; a failed javac stops it; on timeout the whole
+  process group is killed; a separate app `polyai-coach-dev` whose image mounts the tree and reuses the cached layers;
+  `--java` compiles at start). `POLYAI_MODAL_TORCH_INDEX` picks the image's torch wheel index (default unchanged:
+  cu121 with a GPU, else cpu; `cpu` together with `POLYAI_MODAL_GPU` is refused, it would pay for an unused GPU).
+
+## [Batched-Ragged-Pipelined_Inference-144] - (2026-12-13)
+
+Opt-in. With the new flags off the scheduler and trainer code paths are the old ones, and the options, resume bundle
+and sidecar of a default run gain no key. No change to the environment, reward, observation, action space or network,
+and no contract bump (per-slot rows are unchanged).
+
+- **`ppo_batched.py --scheduler ragged --ragged-pipeline K`** (pipelined inference): `PipelinedShardedRaggedScheduler`
+  runs each shard's slots as K lanes. A lane reports as soon as one of its slots waits at a learner decision, and the
+  shard keeps stepping its other lanes while the trainer runs the forward for it. Running lanes share one observation
+  pipeline call and one engine step per tick. The trainer treats lanes as virtual shards. With `--shards 1`, K > 1
+  runs one shard process.
+  - `--ragged-pipeline-min-lanes M`: a forward waits until M lanes have reported. M larger than the S x K lanes is
+    refused.
+  - With `--ragged-observe-min`, a lane whose slots wait at held observe requests counts as busy and does not
+    report as drained (review fix: it could, and the collect stopped with "rows still open after the drain").
+  - Sidecar `training_batched_scheduler.pipeline`; the resume options `pipeline` / `pipeline_min_lanes` are
+    informational.
+- **Gates** (`tools/tests/test_ragged_pipeline.py`):
+  - T3 with the pipeline (`ragged_invariance.py --pipeline K [--pipeline-min-lanes M]`): per slot, pipelined rows
+    equal the lockstep reference rows (so the unpipelined ragged rows). Covered: all-on league and champion at 1 x 2
+    and 2 x 2, champion with min lanes 3, rush legacy at 2 x 3, rush vec with `--ragged-observe-min 0.9` at 1 x 3.
+    Each run must actually overlap: trainer counter `overlapped_forwards > 0` (forwards started while another lane
+    was stepping) and shard counter `pipeline_partial_ticks > 0` (non-drain ticks only). Min lanes 3 must run fewer
+    forwards per learner row than min lanes 1.
+  - Drain with held observe requests: `_pipelined_shard_loop` with fake games (no JVM).
+  - Trainer: `--shards S --ragged-pipeline K` is bitwise equal to `--shards S*K` under the shard barrier (plain 1 x 2
+    vs 2, all-on champion 2 x 2 vs 4).
+  - A run without the barrier trains to the end.
+- **`--rollout-pin-memory`** (CUDA only, exact): rollout forward inputs go through reused pinned host buffers with
+  `non_blocking` uploads.
+- **`--rollout-autocast bf16`** (not exact): the rollout forward runs under bf16 autocast. Measured `recompute_max` is
+  0.05-0.08 per update, so the flag is refused unless `--old-logprob-recompute-tol >= 0.15`.
+  - Under the flag the PPO ratio uses the learner's fp32 recompute as the old logprobs (`ppo_update.py`,
+    `args.old_logprob_from_recompute`, set only by this flag), so epoch-0 ratios are 1 and `approx_kl` /
+    `--target-kl` carry no bf16 offset. A recompute difference over tol warns and logs
+    `losses/old_logprob_recompute_margin`; the run stops only when it is not finite or over 10 x tol. Grouped
+    recompute needs `--recompute-sample-every 1`. The 0.15 floor is not validated on a long run.
+- **Tools.** `tools/batched/bench_pipeline.py`: a collect-only A/B that alternates layouts per collect; every
+  counter in its JSONL is per collect; `--pin-memory` / `--autocast bf16` select the rollout forward flags.
+  `bench_combined.py` gains the `<config>_p<K>[m<M>]` cells.
+- **Measured on the Mac (diagnostic, overloaded shared machine; README "Pipelined inference"):**
+  - no clear gain in the collect-only A/B. Paired rows/s ratios: 4 x 2 vs 4 x 1 0.97-1.00; with min lanes 2,
+    1.02-1.05; 2 x 2 vs 2 x 1 1.02-1.07.
+  - end to end (one round each) the pipeline was slower: synchronous 1,495 vs 1,938 rows/s (-23%), `--async-update`
+    1,198 vs 1,278 (-6%).
+  - Two lanes double the forwards, and the trainer process is the bound on MPS.
+  - bf16 autocast is slower on MPS and CPU.
+  - `torch.compile` gained under 10% on MPS and was not added.
+  - The L4, where the shards are the bound, is not measured.
+
 ## [Batched-L4-Benchmark-143] - (2026-12-12)
 
 Tooling and documentation only. No change to the environment, reward, observation, action space, network or

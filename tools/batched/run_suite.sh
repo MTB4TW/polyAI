@@ -6,7 +6,7 @@
 # Two groups, each in its own pytest process, because they need different environments:
 #
 #   combat  The batched / combat suite: POLYVISION_COMBAT_MODE=1 POLYVISION_ENGINE=polybots, JVM tests and the
-#           trainer equivalence gates (T0/T1, M5h T1, ragged trainer, ragged --async-update) on. Champion tests run when the champion
+#           trainer equivalence gates (T0/T1, M5h T1, ragged trainer, ragged --async-update and decoupled) on. Champion tests run when the champion
 #           weights are found (KEVINZ_CHAMPION_WEIGHTS, default ~/repos/kevinz-bot/src/weights/champion/final.npz).
 #   phase1  Phase 1 tests that the selection above also matches, run WITHOUT the combat variables. They build a
 #           Phase 1 TribesGymWrapper, which refuses a Phase 1 map pool when POLYVISION_COMBAT_MODE=1 is set in the
@@ -57,7 +57,7 @@ fi
 JAVA_FLAG=1; [ "${RUN_JAVA:-1}" = "0" ] && JAVA_FLAG=0
 EQUIV_FLAG=1; [ "${RUN_EQUIV:-1}" = "0" ] && EQUIV_FLAG=0
 
-SELECT="batched or multigame or equivalence or ppo_update or fast_encoder or resume or combat_shaping or polybots_env or gae or rollout_store or ragged or learner_speed or m5h or champion"
+SELECT="batched or multigame or equivalence or ppo_update or fast_encoder or resume or combat_shaping or polybots_env or gae or rollout_store or ragged or vtrace or learner_speed or m5h or champion"
 KNOWN_FAILURES=(
   --deselect tools/tests/test_polybots_env.py::EnvTest::test_league_snapshot_plays_the_opponent_seat
   --deselect tools/tests/test_polybots_env.py::CheckpointInterfaceTest::test_default_interface
