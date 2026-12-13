@@ -812,6 +812,8 @@ def main(ppo_argv, opts):
                 if keep_version:
                     kept = {k: v.detach().clone() for k, v in agent.state_dict().items()}
                     with snap_lock:
+                        if refresh_t > 0:  # only the newest finished version can act: keep one copy
+                            snapshots.clear()
                         snapshots[int(it_k)] = kept
                 if checkpoint:
                     sn = take_snapshot(it_k, step_k)
