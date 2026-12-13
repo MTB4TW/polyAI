@@ -96,7 +96,9 @@ def coach_env(fast_encoder: bool) -> dict:
 
     e = dict(os.environ)
     for k in list(e):
-        if k.startswith("POLYVISION_"):
+        # POLYVISION_JVM_OPTS is a launch option, not part of the recipe: train_app.py's batched_bench sets
+        # -XX:-UsePerfData against the container's /tmp/hsperfdata race (a JVM warning on stdout breaks py4j's port read)
+        if k.startswith("POLYVISION_") and k != "POLYVISION_JVM_OPTS":
             e.pop(k)
     e.update(COACH_ENV)
     e.update({"POLYVISION_COMBAT_LEAGUE_GLOB": str(ALLFEAT_1M), "POLYVISION_COMBAT_LEAGUE_SIMPLE_PROB": "0.35",

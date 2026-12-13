@@ -20,6 +20,9 @@ or training loop; no contract bump.
 - `cluster/modal/train_app.py`: `POLYAI_MODAL_BENCH_TIMEOUT_MIN` (at most 55) sets `batched_bench`'s hard timeout, so a
   call's worst-case cost is bounded at launch (printed); `--minutes` is clamped below it, per-cell timeouts shrink to
   the time left, and a cell that times out no longer aborts the call. Cells with their own epochs run once.
+- `bench_combined.py` keeps `POLYVISION_JVM_OPTS` when it builds the coach environment (it dropped every
+  `POLYVISION_*` variable, so `batched_bench`'s `-XX:-UsePerfData` never reached the JVMs: the first cell of the first
+  L4 ideas call died on the `/tmp/hsperfdata` lock warning that py4j read as the gateway port).
 
 ## [Batched-AlphaStar-Ideas_Integration-148] - (2026-12-13)
 
