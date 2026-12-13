@@ -196,6 +196,85 @@ class ScheduleTest(unittest.TestCase):
         with self.assertRaises(KeyError):
             nets.acquire(9)
 
+    def test_acting_nets_prealloc_covers_the_schedule(self):
+        """Replays ppo_ragged's acquire / release order: with prealloc = max(2, Q + 1) no copy is ever made while
+        the learner may be updating the agent, and a copy made beyond prealloc comes from a frozen copy."""
+        import torch
+
+        from py_rl.cleanrl.cleanrl.async_schedule import ActingNets, acting_version, wait_through
+        for Q in (1, 2, 3, 5):
+            for K in (1, 2, 3):
+                agent = torch.nn.Linear(3, 2)
+                nets = ActingNets(agent, prealloc=max(2, Q + 1))
+                acting = 0
+                nets.acquire(acting, agent.state_dict())
+                inflight, most = [], 0
+                for it in range(1, 40):
+                    while inflight and inflight[0][0] <= wait_through(it, Q):  # finish_through
+                        nets.release(inflight.pop(0)[1])
+                    bv = acting
+                    nets.acquire(bv)
+                    v = acting_version(it + 1, 0, Q, K)
+                    if v != acting:
+                        nets.acquire(v, agent.state_dict())
+                        nets.release(acting)
+                        acting = v
+                    inflight.append((it, bv))
+                    most = max(most, len(nets.held()))
+                self.assertLessEqual(most, Q + 1, (Q, K))
+                self.assertEqual(nets.made_later, 0, (Q, K))
+        # beyond prealloc: deep-copied from a frozen copy, not the live agent (whose .grad would come along)
+        agent = torch.nn.Linear(3, 2)
+        nets = ActingNets(agent, prealloc=1)
+        agent.weight.grad = torch.ones_like(agent.weight)
+        nets.acquire(0, agent.state_dict())
+        b = nets.acquire(1, agent.state_dict())
+        self.assertEqual(nets.made_later, 1)
+        self.assertIsNone(b.weight.grad)
+        self.assertFalse(b.weight.requires_grad)
+
+    def test_kept_versions_take_newest_against_a_concurrent_put(self):
+        """--actor-param-refresh-seconds with --rollout-queue > 1: an update finishing (newest_only put, which drops
+        the older copy) between the main thread's choice of the newest version and its removal used to raise
+        KeyError. take_newest chooses and removes in one critical section."""
+        import threading
+        import time
+
+        from py_rl.cleanrl.cleanrl.async_schedule import KeptVersions
+        kept = KeptVersions(newest_only=True)
+        stop = threading.Event()
+
+        def learner():
+            v = 0
+            while not stop.is_set():
+                v += 1
+                kept.put(v, {"v": v})
+                time.sleep(0)
+
+        t = threading.Thread(target=learner)
+        t.start()
+        acting, n = 0, 0
+        try:
+            t_end = time.perf_counter() + 1.0
+            while time.perf_counter() < t_end:
+                v, sd = kept.take_newest(acting, lambda: (time.sleep(0), True)[1])
+                if sd is not None:
+                    self.assertEqual(sd, {"v": v})
+                    self.assertGreater(v, acting)
+                    acting, n = v, n + 1
+        finally:
+            stop.set()
+            t.join()
+        self.assertGreater(n, 10)
+        self.assertLessEqual(len(kept.versions()), 1)
+        # not ready: nothing taken; the reproducible mode pops an exact version
+        k2 = KeptVersions()
+        k2.put(2, "two")
+        k2.put(4, "four")
+        self.assertEqual(k2.take_newest(0, lambda: False), (0, None))
+        self.assertEqual(k2.pop(2), "two")
+        self.assertEqual(k2.versions(), [4])
+
 
 class FlagsTest(unittest.TestCase):
     def _prepare(self, extra):

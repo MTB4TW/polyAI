@@ -79,6 +79,7 @@ Training stops once global_step reaches --total-timesteps; with --anneal-lr the 
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import os
@@ -438,8 +439,8 @@ def main(ppo_argv, opts):
     from pol_env.Tribes.py.batched.rng import CounterRng
     from py_rl.cleanrl.cleanrl import resume as resume_lib
     from py_rl.cleanrl.cleanrl.agent_factory import make_agent
-    from py_rl.cleanrl.cleanrl.async_schedule import (ActingNets, acting_version, decoupled_meta, snapshot_due,
-                                                      wait_through)
+    from py_rl.cleanrl.cleanrl.async_schedule import (PARAM_DIGEST_ENV, ActingNets, KeptVersions, acting_version,
+                                                      decoupled_meta, params_digest, snapshot_due, wait_through)
     from py_rl.cleanrl.cleanrl.batched_sampler import GumbelSampler, TorchRowPolicy
     from py_rl.cleanrl.cleanrl.init_from import apply_init_from, format_report, load_checkpoint
     from py_rl.cleanrl.cleanrl.obs_normalization import OBS_NORMALIZATION_VERSION
@@ -666,7 +667,9 @@ def main(ppo_argv, opts):
     if async_update:
         from concurrent.futures import ThreadPoolExecutor
 
-        nets = ActingNets(agent, prealloc=2)
+        # Q + 1 = the most versions ever held (the acting copy and up to Q queued updates' behaviour copies), so no
+        # copy is made while the learner thread is updating the agent; Q = 1 makes the same 2 copies as before
+        nets = ActingNets(agent, prealloc=max(2, queue_q + 1))
         policy_net = nets.acquire(acting_v, agent.state_dict())
         if not async_serial:
             learner_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ragged-learner")
@@ -687,6 +690,10 @@ def main(ppo_argv, opts):
     if vtrace_cfg is not None:
         print(f"[RAGGED] --vtrace: V-trace advantages and targets (rho_bar={vtrace_cfg['rho_bar']:g} "
               f"c_bar={vtrace_cfg['c_bar']:g}), PPO ratio against the {vtrace_cfg['ratio']} policy", flush=True)
+        if vtrace_cfg["ratio"] == "behaviour":
+            print("[RAGGED] warning: --vtrace-ratio behaviour is experimental: the V-trace advantages already carry "
+                  "min(rho_bar, pi/mu), so the ratio against the behaviour logprobs weighs each row by pi/mu twice",
+                  flush=True)
     policy = TorchRowPolicy(policy_net, device, GumbelSampler(CounterRng(args.seed)),
                             features=args.actor_mode == "legal_features", per_row=bool(opts.get("per_row")),
                             no_tf32=args.old_logprob_recompute_mode == "grouped",
@@ -715,7 +722,11 @@ def main(ppo_argv, opts):
         for a checkpoint the main thread writes later while the next updates may already be running."""
         snap = {"it": int(it_k), "step": int(step_k),
                 "agent": {k: v.detach().clone() for k, v in agent.state_dict().items()},
-                "optimizer": copy.deepcopy(optimizer.state_dict()), "rng": resume_lib.capture_rng()}
+                "optimizer": copy.deepcopy(optimizer.state_dict())}
+        # under the torch RNG lock: an in-process snapshot load on the main thread (torch_rng_isolated) advances
+        # torch's generator and restores it while holding that lock, and must not be caught half-way
+        with (state.torch_rng_lock or contextlib.nullcontext()):
+            snap["rng"] = resume_lib.capture_rng()
         if privileged_critic is not None:
             snap["critic"] = {k: v.detach().clone() for k, v in privileged_critic.state_dict().items()}
             snap["flat_updates"] = int(guard.flat_updates)
@@ -757,8 +768,9 @@ def main(ppo_argv, opts):
     learner_lock = threading.RLock()
     terminating = threading.Event()
     collect_spans = deque(maxlen=queue_q + 2)  # (start, end) perf_counter of the last collects (the overlap)
-    snapshots = {}  # version -> parameters the learner kept for the acting copy (keep_versions)
-    snap_lock = threading.Lock()
+    # version -> parameters the learner kept for a later acting copy (keep_versions); under T only the newest
+    kept = KeptVersions(newest_only=refresh_t > 0)
+    param_digest = async_update and os.environ.get(PARAM_DIGEST_ENV) == "1"  # test diagnostic (async_schedule.py)
     last_refresh = [time.perf_counter()]
 
     def _save_on_terminate():
@@ -782,8 +794,21 @@ def main(ppo_argv, opts):
                     print(f"warning: the in-flight update failed while stopping ({exc!r}); no SIGTERM checkpoint "
                           f"(its weights may be part-way through that update)", flush=True)
             if ok:
-                # resume_point is (it, step) of the last finished update; a checkpoint the pending update deferred
-                # is due at that same step, so this one save also covers it
+                # resume_point is (it, step) of the last finished update. With Q = 1 a checkpoint the pending update
+                # deferred is due at that same step, so this one save also covers it. With Q > 1 the older finished
+                # updates may owe checkpoints too (finish_through writes them only once it reaches them): write
+                # those from their snapshots first, so the SIGTERM save stays the newest (LATEST_RESUME). An entry
+                # finish_through already took off the queue but had not written yet is not seen here.
+                if keep_versions:
+                    for e in list(inflight):
+                        res = e["future"].result()  # done (waited above)
+                        if res is None or res[3] is None:
+                            continue
+                        for step in e["ckpts"]:
+                            if step != resume_point["global_step"]:
+                                print(f"[RESUME] SIGTERM: writing the checkpoint owed by update {e['it']}", flush=True)
+                                save_snapshot(os.path.join(run_dir, f"model_checkpoint_{step}.cleanrl_model"),
+                                              res[3])
                 with learner_lock:
                     p = os.path.join(run_dir, f"model_checkpoint_{resume_point['global_step']}.cleanrl_model")
                     save(p, resume_point["completed"], resume_point["global_step"], "SIGTERM")
@@ -805,16 +830,16 @@ def main(ppo_argv, opts):
             t0 = time.perf_counter()
             if lr_now is not None:
                 optimizer.param_groups[0]["lr"] = lr_now
+            start_digest = None
 
             def run():
+                nonlocal start_digest
+                if param_digest:  # the live parameters this update starts from (version it_k - 1)
+                    start_digest = params_digest(agent.state_dict())
                 st_ = run_ppo_update(state, ub, a)
                 sn = None
                 if keep_version:
-                    kept = {k: v.detach().clone() for k, v in agent.state_dict().items()}
-                    with snap_lock:
-                        if refresh_t > 0:  # only the newest finished version can act: keep one copy
-                            snapshots.clear()
-                        snapshots[int(it_k)] = kept
+                    kept.put(it_k, {k: v.detach().clone() for k, v in agent.state_dict().items()})
                 if checkpoint:
                     sn = take_snapshot(it_k, step_k)
                 if learner_stream is not None and (keep_version or checkpoint):
@@ -828,7 +853,7 @@ def main(ppo_argv, opts):
             else:
                 stats, snap = run()
             resume_point["completed"], resume_point["global_step"] = it_k, step_k
-        return stats, t0, time.perf_counter(), snap
+        return stats, t0, time.perf_counter(), snap, start_digest
 
     def print_line(info, logs, update_s, extra=""):
         g = lambda k: info.get(k, 0)  # noqa: E731  (defaults for an info without every field)
@@ -851,13 +876,17 @@ def main(ppo_argv, opts):
         while inflight and inflight[0]["it"] <= limit_it:
             e = inflight[0]
             t_w = time.perf_counter()
-            res = e["future"].result()
+            try:
+                res = e["future"].result()
+            except BaseException:
+                terminating.set()  # the updates still queued behind it return at once instead of running at exit
+                raise
             t_w = time.perf_counter() - t_w
             inflight.popleft()
             nets.release(e["bv"])  # the behaviour copy of this update
             snap = None
             if res is not None:
-                stats, j0, j1, snap = res
+                stats, j0, j1, snap, start_digest = res
                 overlap = 0.0
                 for c0, c1 in collect_spans:
                     overlap += max(0.0, min(j1, c1) - max(j0, c0))
@@ -874,6 +903,8 @@ def main(ppo_argv, opts):
                     writer.add_scalar("async/policy_lag", lag, step)
                     writer.add_scalar("async/behaviour_version", int(e["bv"]), step)
                     extra += f" lag={lag}"
+                if param_digest:
+                    extra += f" acting={info.get('acting_digest')} learner_start={start_digest}"
                 print_line(info, logs, float(logs.get("perf/update_s", 0.0)), extra=extra)
             for step in e["ckpts"]:
                 path = os.path.join(run_dir, f"model_checkpoint_{step}.cleanrl_model")
@@ -888,22 +919,16 @@ def main(ppo_argv, opts):
     def next_acting_version(it_next):
         """The version rollout it_next acts with, and its parameters if they are new (None otherwise)."""
         if refresh_t > 0:  # newest finished update, once refresh_t seconds have passed (not reproducible)
-            with snap_lock:
-                newest = max(snapshots) if snapshots else acting_v
-            if newest <= acting_v or time.perf_counter() - last_refresh[0] < refresh_t:
-                return acting_v, None
-            with snap_lock:
-                sd = snapshots.pop(newest)
-                for v in [v for v in snapshots if v < newest]:
-                    del snapshots[v]
-            last_refresh[0] = time.perf_counter()
-            return newest, sd
+            # one critical section: with Q > 1 an update may finish (and replace the kept copy) at any moment
+            v, sd = kept.take_newest(acting_v, lambda: time.perf_counter() - last_refresh[0] >= refresh_t)
+            if sd is not None:
+                last_refresh[0] = time.perf_counter()
+            return v, sd
         v = acting_version(it_next, start_it, queue_q, refresh_k)
         if v == acting_v:
             return v, None
         if keep_versions:
-            with snap_lock:
-                return v, snapshots.pop(v)
+            return v, kept.pop(v)
         # Q = 1: nothing is in flight here, and the new version is the one the learner just finished
         if v != resume_point["completed"]:
             raise RuntimeError(f"acting version {v} != the learner's version {resume_point['completed']}")
@@ -931,6 +956,7 @@ def main(ppo_argv, opts):
             check_global_rngs_untouched(rng_mark, f"the main thread after the update of iteration {it - 1}")
         t_it = time.perf_counter()
         rng0 = global_rng_states() if async_serial else None
+        acting_digest = params_digest(policy_net.state_dict()) if param_digest else None
         batch = sched.collect(policy, B_target)
         t_roll = time.perf_counter() - t_it
         collect_spans.append((t_it, t_it + t_roll))
@@ -1040,6 +1066,8 @@ def main(ppo_argv, opts):
         info = {"it": it, "global_step": global_step, "B": B, "width": width, "sps": sps, "sps_now": sps_now,
                 "t_roll": t_roll, "t_in": t_in, "policy_s": batch.stats["seconds_policy"],
                 "ticks": batch.stats.get("ticks", 0) - prev_ticks, "games": games}
+        if acting_digest is not None:
+            info["acting_digest"] = acting_digest
         if stats is not None:
             print_line(info, dict(stats.logs), t_up)
         else:

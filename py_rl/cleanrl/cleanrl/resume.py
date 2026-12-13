@@ -69,14 +69,21 @@ BATCHED_STRUCTURAL_ARGS = ("scheduler", "slots", "rows_per_rollout", "rng")
 # opponent batching modes, update padding, minibatch mode): allowed, reported.
 BATCHED_INFORMATIONAL_ARGS = ("shards", "kernels", "champion_batch", "snapshot_batch", "snapshot_pool",
                               "engine_workers", "minibatch", "update_rows", "observe_min", "per_row",
-                              "rollout_queue", "refresh_updates", "refresh_seconds", "vtrace")
+                              "rollout_queue", "refresh_updates", "refresh_seconds")
+# Ragged --vtrace options: they change the training objective (advantages, value targets, PPO's ratio), not the
+# scheduling. Allowed on a resume (an objective change mid-run is a choice), reported as such.
+BATCHED_OBJECTIVE_ARGS = ("vtrace", "vtrace_rho_bar", "vtrace_c_bar", "vtrace_ratio")
+# Options prepare() records only when they are not the default: a missing key means this value, so turning one on
+# or off across a resume is reported too (the older keys above are reported only when the bundle has them).
+_BATCHED_OPT_DEFAULTS = {"rollout_queue": 1, "refresh_updates": 1, "refresh_seconds": None, "vtrace": False,
+                         "vtrace_rho_bar": None, "vtrace_c_bar": None, "vtrace_ratio": None}
 
 
 def batched_resume_opts(opts: Optional[dict]) -> Dict[str, Any]:
     """The batched options a resume bundle records (JSON-able)."""
     opts = dict(opts or {})
     out = {}
-    for k in BATCHED_STRUCTURAL_ARGS + BATCHED_INFORMATIONAL_ARGS:
+    for k in BATCHED_STRUCTURAL_ARGS + BATCHED_INFORMATIONAL_ARGS + BATCHED_OBJECTIVE_ARGS:
         if k in opts:
             v = opts[k]
             out[k] = v if isinstance(v, (str, int, float, bool)) or v is None else str(v)
@@ -96,8 +103,20 @@ def check_batched_resume_args(saved: Optional[Dict[str, Any]], opts: Optional[di
            if saved.get(k) != now.get(k)]
     if bad:
         raise SystemExit("--resume: these batched settings differ from the run being resumed:\n  " + "\n  ".join(bad))
-    return [f"{k}: {saved.get(k)!r} -> {now.get(k)!r} (informational: scheduling only)"
-            for k in BATCHED_INFORMATIONAL_ARGS if k in saved and saved.get(k) != now.get(k)]
+    def differs(k):
+        if k in _BATCHED_OPT_DEFAULTS:
+            d = _BATCHED_OPT_DEFAULTS[k]
+            return saved.get(k, d) != now.get(k, d), saved.get(k, d), now.get(k, d)
+        return k in saved and saved.get(k) != now.get(k), saved.get(k), now.get(k)
+
+    notes = []
+    for keys, what in ((BATCHED_INFORMATIONAL_ARGS, "informational: scheduling only"),
+                       (BATCHED_OBJECTIVE_ARGS, "changes the training objective from here on")):
+        for k in keys:
+            diff, a, b = differs(k)
+            if diff:
+                notes.append(f"{k}: {a!r} -> {b!r} ({what})")
+    return notes
 
 
 def resume_path(checkpoint_path: str) -> str:

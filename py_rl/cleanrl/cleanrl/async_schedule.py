@@ -20,6 +20,8 @@ alternative (newest finished update at each rollout boundary once T seconds have
 from __future__ import annotations
 
 import copy
+import hashlib
+import threading
 
 
 def acting_version(it: int, start: int, queue: int, refresh: int) -> int:
@@ -62,18 +64,26 @@ class ActingNets:
     reference and every queued or running update holds one on the copy that collected its rollout (its behaviour_net,
     for the old-logprob check). A copy is recycled once nothing references it, so at most Q + 1 copies exist.
 
-    `prealloc` copies are made up front with copy.deepcopy(agent) (2 = what --async-update made before: policy_net
-    and behaviour_net); more are made the same way when needed."""
+    `prealloc` copies are made up front with copy.deepcopy(agent), before any update runs (2 = what --async-update
+    made before: policy_net and behaviour_net; ppo_ragged.py passes max(2, Q + 1), the most ever held, so none is
+    made later). A copy needed beyond those is deep-copied from a frozen copy, never from the live agent, which the
+    learner thread may be updating (a racy read, and its .grad tensors would come along)."""
 
     def __init__(self, agent, prealloc: int = 2):
-        self.agent = agent
-        self.free = [self._fresh() for _ in range(int(prealloc))]
+        self.free = []
+        for _ in range(max(1, int(prealloc))):
+            net = copy.deepcopy(agent)
+            net.requires_grad_(False)
+            self.free.append(net)
         self.nets = {}
         self.refs = {}
+        self.made_later = 0  # copies made after construction (0 when prealloc covers the schedule)
 
     def _fresh(self):
-        net = copy.deepcopy(self.agent)
+        src = self.free[0] if self.free else next(iter(self.nets.values()))
+        net = copy.deepcopy(src)
         net.requires_grad_(False)
+        self.made_later += 1
         return net
 
     def acquire(self, version: int, state_dict=None):
@@ -99,3 +109,67 @@ class ActingNets:
 
     def held(self) -> dict:
         return dict(self.refs)
+
+
+class KeptVersions:
+    """Parameter copies the learner thread keeps for later acting copies (--rollout-queue Q > 1, or
+    --actor-param-refresh-seconds), keyed by version. The learner puts, the main thread takes; every read-modify of
+    the dict happens under one lock, so a put landing between the main thread's choice of a version and its removal
+    cannot remove the chosen copy (newest_only: a put drops every older copy)."""
+
+    def __init__(self, newest_only: bool = False):
+        self.lock = threading.Lock()
+        self.newest_only = bool(newest_only)
+        self._d = {}
+
+    def put(self, version: int, state_dict) -> None:
+        with self.lock:
+            if self.newest_only:  # only the newest finished version can act: keep one copy
+                self._d.clear()
+            self._d[int(version)] = state_dict
+
+    def pop(self, version: int):
+        """The copy of `version` (it must have been put: the schedule waits for its update first)."""
+        with self.lock:
+            return self._d.pop(int(version))
+
+    def take_newest(self, current: int, ready):
+        """(newest version, its parameters) if a version newer than `current` is kept and ready() (called under the
+        lock, e.g. the refresh timer) says yes, dropping every older copy; (current, None) otherwise."""
+        with self.lock:
+            newest = max(self._d, default=int(current))
+            if newest <= int(current) or not ready():
+                return int(current), None
+            sd = self._d.pop(newest)
+            for v in [v for v in self._d if v < newest]:
+                del self._d[v]
+            return newest, sd
+
+    def versions(self) -> list:
+        with self.lock:
+            return sorted(self._d)
+
+
+# Test diagnostic (tools/tests/test_ragged_decoupled.py): with this variable set to 1 the [RAGGED] line of an
+# --async-update run ends with acting=<digest of the parameters that collected the rollout> and
+# learner_start=<digest of the learner's live parameters when the update started>, so a gate can check which version
+# really acted, independently of the bookkeeping that chose it. Off by default (it hashes every parameter).
+PARAM_DIGEST_ENV = "POLYVISION_RAGGED_PARAM_DIGEST"
+
+
+def params_digest(state_dict) -> str:
+    """A short digest of a state dict's tensors (names, dtypes, shapes, bytes; any device)."""
+    import torch
+
+    h = hashlib.sha256()
+    for k in sorted(state_dict):
+        t = state_dict[k]
+        if not torch.is_tensor(t):
+            h.update(f"{k}={t!r};".encode())
+            continue
+        h.update(f"{k}:{t.dtype}:{tuple(t.shape)};".encode())
+        t = t.detach().cpu().contiguous().reshape(-1)
+        if t.dtype == torch.bfloat16:  # numpy has no bfloat16: hash its bits
+            t = t.view(torch.int16)
+        h.update(t.numpy().tobytes())
+    return h.hexdigest()[:16]

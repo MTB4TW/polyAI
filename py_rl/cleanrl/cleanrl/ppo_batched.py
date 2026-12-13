@@ -47,7 +47,8 @@ Batched flags (all optional):
   --vtrace                  ragged: V-trace targets and advantages (clipped importance weights) instead of GAE, for
                             policy lag > 1 (--vtrace-rho-bar 1, --vtrace-c-bar 1, --vtrace-ratio target | behaviour:
                             PPO's ratio against the learner's policy at the start of the update, or against the
-                            stored behaviour logprobs)
+                            stored behaviour logprobs; behaviour is experimental: the advantages already carry
+                            min(rho_bar, pi/mu), so pi/mu weighs each row twice)
   --kernels all=legacy      kernels/__init__.py flag syntax (batched/wiring.py): all=legacy runs the oracle's per-slot
                             code; all=vec runs every available vec kernel through the shard's observation pipeline
   --champion-batch exact    exact | batched | pairsafe (opponents/champion_slots.py; exact for evaluation and parity)

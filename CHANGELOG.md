@@ -2,6 +2,41 @@
 
 All notable changes to this project are documented in this file.
 
+## [Batched-Ragged-Decoupled_Review_Follow_Ups-145] - (2026-12-13)
+
+Review follow-ups to CHANGELOG 144, all inside the opt-in decoupled / V-trace paths of the ragged trainer. The
+default path and `--async-update` without the new flags are unchanged, bitwise (Q = 1 makes the same two copies and
+writes the same files). No contract bump.
+
+- **Fix: `--actor-param-refresh-seconds` with `--rollout-queue` >= 2 could die with a KeyError.** The main thread
+  chose the newest kept copy under the lock, released it, and popped that copy later; an update finishing in between
+  replaced the copy. `async_schedule.KeptVersions.take_newest` now chooses and takes in one critical section. A
+  stand-alone replay of the old pattern raised 27 KeyErrors in 3 s; `test_vtrace` hammers the new one.
+- **Fix: the learner's RNG capture for a deferred checkpoint (Q > 1) takes `TORCH_RNG_LOCK`**, so it cannot store
+  the temporarily advanced torch state of an in-process snapshot load running on the main thread.
+- **Fix: `ActingNets` no longer deep-copies the live agent while the learner updates it.** `ppo_ragged` preallocates
+  max(2, Q + 1) copies (the most ever held); a copy beyond that is made from a frozen copy.
+- **SIGTERM with Q > 1** first writes the periodic checkpoints that finished updates still owed (from their
+  snapshots), then the SIGTERM save as before; the handler comment now says what holds for Q = 1 only.
+- **A learner exception re-raised by the main thread** sets `terminating`, so the updates queued behind it return at
+  once instead of running before the interpreter exits.
+- **Resume bundle:** `vtrace_rho_bar`, `vtrace_c_bar` and `vtrace_ratio` are recorded too. V-trace options are noted
+  as changing the training objective (not "scheduling only"), and the decoupled and V-trace options are noted when
+  they are turned on or off across a resume (a missing key means the default).
+- **`--vtrace-ratio behaviour`** is marked experimental in the help and with a startup warning (pi/mu weighs twice).
+- **Gates.** `POLYVISION_RAGGED_PARAM_DIGEST=1` (test diagnostic, off by default) appends `acting=` (digest of the
+  parameters that collected the rollout) and `learner_start=` (the learner's live parameters when the update started)
+  to the `[RAGGED]` line. `test_ragged_decoupled.py` now checks the acting version on the networks, not only through
+  the bookkeeping that threaded and serial share: Q = K = 1 acts with version it - 2 (threaded and serial), Q = 2 /
+  K = 2 with `acting_version`, every snapshot checkpoint holds its rollout's version, and a new Q = 2 +
+  `--actor-param-refresh-seconds` gate checks the version each lag names. A Q = 3 SIGTERM gate (checkpoint after
+  every rollout) checks that no finished update's checkpoint is dropped and that each equals the serial reference's.
+  Unit tests for `KeptVersions`, the `ActingNets` preallocation (replaying the trainer's acquire / release order) and
+  the resume notes. Mutations checked by hand: a kept acting copy or a checkpoint snapshot taken before the update,
+  and the old SIGTERM handler, each fail the new gates (the old gates passed the first two).
+- Q = K = 1 re-compared with the unmodified branch (3c34298c), threaded, 1 shard and all-on 2 shards against the
+  champion: `compare_runs` 156 items each, 0 differences.
+
 ## [Batched-Ragged-Decoupled_Learner_VTrace-144] - (2026-12-12)
 
 Opt-in training-loop change on the ragged trainer (`ppo_batched.py --scheduler ragged`). The default path and

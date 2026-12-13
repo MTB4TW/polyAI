@@ -144,7 +144,7 @@ Other switches:
 | Evaluator path equal with all kernels vec | P7 DEV episodes (`eval_slots.py`, 80/80 rows, allfeat 1M and s11 1.5M; diagnostic seeds) | wiring.md |
 | Ragged rows equal lockstep rows per slot | T3 (`ragged_invariance.py`; 1 and 2 shards; legacy and vec) | m3.md |
 | CSR update equals the padded update | P8 (`test_ragged_update.py`), GAE and store tests | m3.md |
-| Decoupled `--rollout-queue` / `--actor-param-refresh-updates` / `--vtrace` | Q = K = 1 spelled out equals today's serial reference bitwise; Q = 2, K = 2 (8 rollouts, deferred checkpoints from learner snapshots) and Q = 3 + V-trace all-on 2 shards: threaded equals serial bitwise; on-policy V-trace equals the GAE returns bitwise, off-policy matches the paper's sum | `tools/tests/test_ragged_decoupled.py`, `tools/tests/test_vtrace.py` |
+| Decoupled `--rollout-queue` / `--actor-param-refresh-updates` / `--vtrace` | Q = K = 1 spelled out equals today's serial reference bitwise; Q = 2, K = 2 (8 rollouts, deferred checkpoints from learner snapshots) and Q = 3 + V-trace all-on 2 shards: threaded equals serial bitwise; acting copies checked against the learner's live parameters by digest (`POLYVISION_RAGGED_PARAM_DIGEST=1`: Q = K = 1 acts with version it - 2, Q = 2 / K = 2 with `acting_version`, snapshot checkpoints hold their rollout's version, Q = 2 + `--actor-param-refresh-seconds` the version its lag names); on-policy V-trace equals the GAE returns bitwise, off-policy matches the paper's sum | `tools/tests/test_ragged_decoupled.py`, `tools/tests/test_vtrace.py` |
 | Ragged `--async-update` (policy lag 1) equals its serial reference | threaded vs `POLYVISION_RAGGED_ASYNC_SERIAL=1`, bitwise (checkpoints, resume bundle, sidecar, scalars); 1 and 2 shards (2 shards under `POLYVISION_RAGGED_SHARD_BARRIER=1`: sharded runs are otherwise not reproducible); all-on with champion and league, 1 and 2 shards; STOP and SIGTERM checkpoints equal the reference's; every threaded update but the last overlaps the next collect. CPU only (CUDA grouped recompute flips TF32 flags process-wide, so threaded CUDA runs are not bitwise reproducible) | `tools/tests/test_ragged_async.py` |
 | `stacked` / `pairsafe` equal batch 1 / exact | E1 (14,504 champion states), snapshot replay (4,212 decisions), L3, M5h T1 | m5h-opponents.md |
 | Everything on together (all=vec, pairsafe, stacked + pool, FE=1) | L3 and T1 (1 and 2 shards), T3 ragged vs the reference lockstep (1 and 2 shards), P7 80/80 for both checkpoints; `test_batched_combined.py` | benchmark.md |
@@ -230,7 +230,11 @@ reproducible):
   - With Q > 1 the learner keeps a copy of each version that will act. For a checkpoint due at rollout k it also
     snapshots weights, critic, Adam and RNG states right after update k. The main thread writes that checkpoint when
     it reaches update k, after collecting rollout k+Q, with the scheduler counters of that moment.
-  - SIGTERM saves the last finished update; queued updates are dropped.
+  - SIGTERM saves the last finished update; queued updates are dropped. With Q > 1 it first writes the checkpoints
+    that finished updates still owed, from their snapshots (CHANGELOG 145).
+  - Q + 1 parameter copies are made up front (the most ever held), so none is copied from the agent while the
+    learner updates it. Under `--actor-param-refresh-seconds` the newest kept copy is chosen and taken in one
+    critical section (`async_schedule.KeptVersions`).
   - The behaviour version is recorded per rollout: the acting parameters change only at rollout boundaries, so every
     row of a rollout shares one. It is logged as `async/policy_lag`, `async/behaviour_version` and `lag=` on the
     `[RAGGED]` line.
@@ -243,7 +247,7 @@ reproducible):
     gamma-per-turn discounts.
   - PPO's clipped surrogate stays. With `--vtrace-ratio target` (the default), its ratio is taken against the
     learner's policy at the start of the update (decoupled PPO). `behaviour` takes it against the stored logprobs,
-    which compounds two importance weights.
+    which compounds two importance weights: experimental (the help and a startup warning say so).
   - On-policy the targets are bitwise the GAE returns (TD(lambda)).
   - Scalars: `vtrace/rho_mean`, `rho_clipped_frac`, `abs_log_rho_mean`, `abs_log_rho_max`.
 - **What is exact.**
