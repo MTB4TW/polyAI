@@ -90,6 +90,11 @@ dev --java --env "POLYVISION_COMBAT_MODE=1,POLYVISION_ENGINE=polybots,POLYVISION
 - **Decisions.** On both host types (OpenBLAS `SkylakeX` AVX-512 and `Haswell` AVX2), the snapshot selftest passes with
   conv modes `stacked` (stem) + `wide` (the six residual convs). The champion's pairsafe selftest passes and
   `gemm_ok` is False (the trunk GEMM falls back as described above).
+- **Every chunk size (2026-12-13, Haswell host, 4 cores, after the layer check was widened to k = 1 to 16):** per
+  conv and mode, the stem's `stacked` is exact for every k = 1 to 16, `wide` and `state_gemm` for none; each
+  residual conv's `wide` and `state_gemm` for every k, `stacked` for k = 1 only. The choice is unchanged (`stacked` +
+  6 x `wide`, random-init and allfeat 1M weights), the selftest takes 0.8 s, and `test_batched_opponents_m5h.py`
+  gives 8 passed, 2 skipped (`gemm_ok` False; `StackedReplayTest`, now skipped off macOS).
 - **Gates (8 cores, SkylakeX host):** `tools/tests/test_batched_combined.py` + `tools/tests/test_ragged_async.py` +
   `pol_env/Tribes/py/tests/test_batched_opponents_m5h.py`: **31 passed, 1 failed, 1 skipped** in 10.4 min. All 25
   tests of the first two files pass, including the 8 that assert the stacked snapshot path ran (CombinedL3 league
