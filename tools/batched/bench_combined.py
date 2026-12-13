@@ -31,6 +31,8 @@ Configurations (`--configs`):
                    --old-logprob-recompute-tol 0.15 --recompute-sample-every 1 (not exact), e.g. ragged_async_p2_pin_bf16.
                    Full order: _q<Q>, _k<K>, _vt, _p<K>[m<M>], _pin, _bf16, _cpu
   <config>_cpu     any of the above without --mps (learner and rollout forwards on the CPU), e.g. ragged_async_cpu
+  <config>_wide    last suffix, env only: POLYVISION_BATCHED_SNAPSHOT_CONV_MODES=wide, the stacked snapshot opponent's
+                   pre-145 conv batching (its selftest fails on Linux, so it falls back to batch 1): the A/B for 145
 
 --fixed-epochs E drops --target-kl and runs exactly E epochs per update (the epoch-matched comparison: under
 target_kl the configurations stop after different numbers of epochs, see benchmark.md). A cell CONFIG:N:S:E sets E
@@ -145,7 +147,9 @@ def run_one(config: str, slots: int, shards: int, iterations: int, warmup: int, 
     total_it = iterations + warmup
     tag = f"{config}_N{slots}_S{shards}{f'_E{fixed_epochs}' if fixed_epochs else ''}_seed{seed}"
     exp = f"bench_combined_{tag}_{int(time.time())}"
-    base, cpu = (config[:-4], True) if config.endswith("_cpu") else (config, False)
+    wide = config.endswith("_wide")  # env only: POLYVISION_BATCHED_SNAPSHOT_CONV_MODES=wide (pre-145 snapshot A/B)
+    config_args = config.removesuffix("_wide")
+    base, cpu = (config_args[:-4], True) if config_args.endswith("_cpu") else (config_args, False)
     if base.endswith("_bf16"):  # --rollout-autocast bf16 (CHANGELOG 144; not exact: needs tol >= 0.15)
         base = base[:-5]
         extra = ["--rollout-autocast", "bf16", "--old-logprob-recompute-tol", "0.15", "--recompute-sample-every", "1",
@@ -195,6 +199,8 @@ def run_one(config: str, slots: int, shards: int, iterations: int, warmup: int, 
         else:
             raise SystemExit(f"unknown config {config}")
         env = coach_env(True)
+    if wide:
+        env["POLYVISION_BATCHED_SNAPSHOT_CONV_MODES"] = "wide"
     argv += [*extra, "--total-timesteps", str(BATCH * total_it), "--seed", str(seed), "--exp-name", exp]
     t0 = time.time()
     p = subprocess.run([sys.executable, "-W", "ignore", *argv], cwd=REPO, env=env, capture_output=True, text=True)

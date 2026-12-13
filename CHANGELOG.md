@@ -23,6 +23,9 @@ or training loop; no contract bump.
 - `bench_combined.py` keeps `POLYVISION_JVM_OPTS` when it builds the coach environment (it dropped every
   `POLYVISION_*` variable, so `batched_bench`'s `-XX:-UsePerfData` never reached the JVMs: the first cell of the first
   L4 ideas call died on the `/tmp/hsperfdata` lock warning that py4j read as the gateway port).
+- `bench_combined.py`: suffix `_wide` (last, after `_cpu`) runs the cell with
+  `POLYVISION_BATCHED_SNAPSHOT_CONV_MODES=wide`, the stacked snapshot's pre-145 conv batching, as the A/B for 145
+  (env only; the training flags are unchanged).
 
 ## [Batched-AlphaStar-Ideas_Integration-148] - (2026-12-13)
 
