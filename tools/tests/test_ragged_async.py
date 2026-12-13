@@ -16,11 +16,14 @@ update's learning rate is the one the serial loop would set (by the step before 
 Stop / SIGTERM: a threaded run stopped by the STOP file, and a 2-shard threaded run killed by SIGTERM mid-run, write a
 checkpoint equal to the serial reference's checkpoint at the same step (weights, critic, Adam, RNG states; the
 scheduler counters are left out: they are cached at the end of whichever collect last finished, and only have to move
-forward). The stopped run then resumes under --async-update.
+forward). The SIGTERM test checks the handler really waited for an update in flight. The stopped run then resumes
+under --async-update. Every gate also checks that each threaded update but the last ran while the next rollout was
+being collected (overlap_s > 0; always 0 in the serial reference), so a change that serialised the threaded path
+would fail instead of passing the comparison trivially.
 
 Opt-in like the other trainer gates (about 2-3 minutes): POLYVISION_RUN_BATCHED_EQUIV=1, JDK 11 on PATH and
 runs/init/allfeat_1m present; the champion tests need KEVINZ_CHAMPION_WEIGHTS. The small tests at the end (store
-detachment, RNG check, flag acceptance) always run.
+detachment, RNG check, torch RNG lock, old-logprob check on MPS, flag acceptance) always run.
 """
 import glob
 import json
@@ -52,8 +55,9 @@ SERIAL = "POLYVISION_RAGGED_ASYNC_SERIAL"
 ALL_ON = ["--kernels", "all=vec", "--champion-batch", "pairsafe", "--snapshot-batch", "stacked", "--snapshot-pool"]
 FE = {"POLYVISION_FAST_ENCODER_EXTRA": "1"}
 SEED = 30630
-IT_LINE = re.compile(r"\[RAGGED\] it=(\d+) global_step=(\d+) rows=(\d+) .*wait_s=([0-9.]+) .*"
-                     r"recompute_max=([0-9.e+-]+)")
+# (it, global_step, rows, recompute_max, wait_s, overlap_s): the async fields end the line
+IT_LINE = re.compile(r"\[RAGGED\] it=(\d+) global_step=(\d+) rows=(\d+) .*recompute_max=(\S+) wait_s=([0-9.]+) "
+                     r"overlap_s=([0-9.]+)")
 PATHS_LINE = re.compile(r"\[RAGGED\] batched paths: shard=(\d+) champion_states=(\d+) stacked_snapshot_decisions=(\d+) "
                         r"kernel_slots=(\d+) kernel_fallbacks=(\d+)")
 
@@ -140,8 +144,14 @@ class RaggedAsyncGateTest(unittest.TestCase):
             self.assertNotIn("serial reference", out_t)
             its = IT_LINE.findall(out_t)
             self.assertEqual([int(i) for i, *_ in its], [1, 2, 3, 4], out_t[-3000:])
-            self.assertTrue(all(float(r) == 0.0 for *_, r in its), its)  # behaviour_net: exactly the acting weights
-            self.assertEqual(len(IT_LINE.findall(out_s)), 4, out_s[-3000:])
+            self.assertTrue(all(float(r) == 0.0 for _, _, _, r, _, _ in its), its)  # behaviour_net: the acting weights
+            its_s = IT_LINE.findall(out_s)
+            self.assertEqual(len(its_s), 4, out_s[-3000:])
+            # the comparison is only meaningful if the threaded updates really ran during the next collect: every
+            # update but the last overlapped it (the serial reference never does)
+            ov_t, ov_s = [float(o) for *_, o in its], [float(o) for *_, o in its_s]
+            self.assertTrue(all(o > 0.0 for o in ov_t[:-1]), f"threaded updates did not overlap the next collect: {its}")
+            self.assertEqual(ov_s, [0.0] * 4, its_s)
             n, diffs = compare_runs(dir_t, dir_s, verbose=False)
             self.assertEqual(diffs, [], "\n".join(diffs[:20]))
             self.assertGreaterEqual(n, 100)
@@ -264,7 +274,9 @@ class RaggedAsyncGateTest(unittest.TestCase):
             ref = self._reference(tmp, batched, total)
             p, lines = self._popen_until(tmp, "async_term", batched, total, "[RAGGED] it=3 ")
             try:
-                time.sleep(0.5)  # into the next collect, with an update in flight
+                # it=3's line is printed just before update 4 is submitted (it then runs for about 0.6-0.9 s):
+                # land inside it, and check below that the handler really waited for an update in flight
+                time.sleep(0.15)
                 p.send_signal(signal.SIGTERM)
                 rest, _ = p.communicate(timeout=300)
             finally:
@@ -273,6 +285,7 @@ class RaggedAsyncGateTest(unittest.TestCase):
             out = "".join(lines) + rest
             self.assertEqual(p.returncode, 143, out[-3000:])
             self.assertIn("SIGTERM received", out)
+            self.assertIn("[RESUME] SIGTERM: waiting for the update in flight", out, out[-3000:])
             self.assertNotIn("Traceback", out, out[-3000:])
             saved = re.findall(r"checkpoint_saved=\S+model_checkpoint_(\d+)\.cleanrl_model", out)
             self.assertTrue(saved, out[-3000:])
@@ -345,6 +358,50 @@ def _rows_from(st):
                        turn_count=st.col("turn_count").copy(), slot=st.col("slot").copy(),
                        episode=st.col("episode").copy(), decision=st.col("decision").copy(),
                        forward_group_id=st.col("forward_group_id").copy(), group_width=st.col("group_width").copy())
+
+
+class TorchRngLockTest(unittest.TestCase):
+    """Always on: an in-process snapshot load (torch_rng_isolated) holds TORCH_RNG_LOCK for its whole save / restore,
+    so the learner's critic re-init (which takes the same lock) can never be rewound by the restore."""
+
+    def test_isolated_block_holds_the_lock(self):
+        import threading
+
+        import torch
+
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {"POLYVISION_COMBAT_MODE": "1", "POLYVISION_ENGINE": "polybots"}):
+            from pol_env.Tribes.py.batched.slot_machine import TORCH_RNG_LOCK, torch_rng_isolated
+        got = []
+        before = torch.get_rng_state()
+        with torch_rng_isolated():
+            torch.rand(3)
+            t = threading.Thread(target=lambda: got.append(TORCH_RNG_LOCK.acquire(timeout=0.05)))
+            t.start()
+            t.join()
+        self.assertEqual(got, [False])  # another thread could not take it inside the block
+        self.assertTrue(torch.equal(torch.get_rng_state(), before))
+        self.assertTrue(TORCH_RNG_LOCK.acquire(blocking=False))  # released on exit
+        TORCH_RNG_LOCK.release()
+
+
+class OldLogprobCheckDeviceTest(unittest.TestCase):
+    """Always on (the MPS case where available): check_old_logprobs works on devices without float64."""
+
+    def test_check_old_logprobs_cpu_and_mps(self):
+        import torch
+
+        from py_rl.cleanrl.cleanrl.ppo_update import check_old_logprobs
+        a = torch.tensor([0.5, -1.25, 2.0], dtype=torch.float32)
+        b = a + torch.tensor([0.0, 1e-3, -2e-3])
+        want = check_old_logprobs(a, b, 1e-2)
+        self.assertTrue(want.ok)
+        self.assertAlmostEqual(want.max_abs_diff, 2e-3, places=6)
+        if torch.backends.mps.is_available():
+            got = check_old_logprobs(a.to("mps"), b.to("mps"), 1e-2)
+            self.assertEqual((got.max_abs_diff, got.p999_abs_diff, got.ok), (want.max_abs_diff, want.p999_abs_diff,
+                                                                             want.ok))
 
 
 class GlobalRngCheckTest(unittest.TestCase):

@@ -177,7 +177,8 @@ class RecomputeReport:
 
 def check_old_logprobs(stored, recomputed, tol, *, quantile=0.999) -> RecomputeReport:
     """Fails (ok=False) when the `quantile` of |recomputed - stored| exceeds tol or the maximum exceeds 10 x tol."""
-    diff = (recomputed.detach().double() - stored.detach().double()).abs().cpu().numpy()
+    # float64 on the CPU (MPS has no float64): the same numbers as on a CUDA device (IEEE float64 on both)
+    diff = (recomputed.detach().cpu().double() - stored.detach().cpu().double()).abs().numpy()
     if diff.size == 0:
         return RecomputeReport(0.0, 0.0, 0, float(tol), float(quantile), True)
     mx = float(diff.max())
@@ -215,6 +216,9 @@ class UpdateState:
     anchor_agent: Any = None
     wandb_run: Any = None
     learner_stream: Any = None
+    # Taken around the update's draws from torch's global generator (the privileged-critic re-init) when a rollout in
+    # this process may save / restore that generator concurrently (ragged --async-update: slot_machine.TORCH_RNG_LOCK).
+    torch_rng_lock: Any = None
 
 
 @dataclass
@@ -633,7 +637,8 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
             state.privileged_critic_reinits += 1
             from py_rl.cleanrl.cleanrl.privileged_critic import reinitialize_critic
 
-            reinitialize_critic(privileged_critic, optimizer)
+            with state.torch_rng_lock if state.torch_rng_lock is not None else contextlib.nullcontext():
+                reinitialize_critic(privileged_critic, optimizer)
             print(msg + f"; reinitialising the critic ({state.privileged_critic_reinits}/{int(args.privileged_critic_max_reinits)})",
                   flush=True)
         print(f"[PRIVILEGED_CRITIC] step={rollout_step} value_std={pc_value_std:.3g} return_std={pc_return_std:.3g} "

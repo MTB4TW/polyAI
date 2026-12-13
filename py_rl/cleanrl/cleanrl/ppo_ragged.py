@@ -24,14 +24,21 @@ Learner actions are sampled by Gumbel-max keyed by (slot, episode, decision) fro
 learner thread updates on rollout k, rollout k+1 is collected by a copy of the policy (policy_net) holding the
 parameters from before that update; the update of rollout k recomputes its old logprobs with behaviour_net (the
 parameters that collected rollout k), uses the --anneal-lr rate the serial loop would set for it, and its scalars are
-logged at rollout k's step (its [RAGGED] line is printed when it finishes, during the next rollout). Checkpoints that
-fall due while an update is in flight are written once it finishes; a stop (STOP file / SIGUSR1) finishes it first; a
-SIGTERM save waits for it (the bundle always holds the weights after update k with the step and iteration of rollout
-k). Learner actions come from the CounterRng (not np.random), so the rollout is a function of the acting parameters
-alone and the learner's np.random minibatch draws cannot interleave with it. POLYVISION_RAGGED_ASYNC_SERIAL=1 runs
-the same lag-1 schedule with the update inline in the main thread (the reference the threaded run must equal bitwise,
-tools/tests/test_ragged_async.py); it also checks that every collect leaves the python, numpy and torch global RNG
-streams untouched. Sidecar: training_async_update (informational, as ppo.py).
+logged at rollout k's step (its [RAGGED] line is printed when it finishes, during the next rollout, and ends with
+wait_s and overlap_s: how long it ran while the next rollout was collected). Checkpoints that fall due while an update
+is in flight are written once it finishes; a stop (STOP file / SIGUSR1) finishes it first; a SIGTERM save waits for it
+without logging it (the bundle always holds the weights after update k with the step and iteration of rollout k).
+Learner actions come from the CounterRng (not np.random), so the rollout is a function of the acting parameters alone
+and the learner's np.random minibatch draws cannot interleave with it; the learner's one torch draw (a privileged-critic
+re-init) takes slot_machine.TORCH_RNG_LOCK, which in-process snapshot loads hold while they save / restore torch's
+generator. POLYVISION_RAGGED_ASYNC_SERIAL=1 runs the same lag-1 schedule with the update inline in the main thread (the
+reference the threaded run must equal bitwise, tools/tests/test_ragged_async.py); it also checks that the main thread
+leaves the python, numpy and torch global RNG streams untouched outside the update (every collect, and everything
+else it runs). That bitwise guarantee is tested on the CPU only: on CUDA with --old-logprob-recompute-mode grouped the
+rollout's no_tf32 blocks switch process-wide flags, so whether the update's kernels use TF32 depends on timing (as in
+ppo.py); 2-shard runs are reproducible only under POLYVISION_RAGGED_SHARD_BARRIER=1 (sync too). After --resume the
+acting copy is a fresh copy of the restored weights, so the first rollout after a resume is collected with no lag
+(as ppo.py; the bundle does not store the acting copy). Sidecar: training_async_update (informational, as ppo.py).
 
 Not supported here (refused): --overlap-rollout, --teacher, --norm-returns, --track, actor mode dense_debug.
 --resume works as in ppo.py (resume.py): weights, critic, optimizer, step and iteration, RNG states and the critic
@@ -584,6 +591,11 @@ def main(ppo_argv, opts):
             _net.requires_grad_(False)
         if not async_serial:
             learner_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ragged-learner")
+            from pol_env.Tribes.py.batched.slot_machine import TORCH_RNG_LOCK
+
+            # in-process snapshot loads save / restore torch's generator during a collect: the learner's critic
+            # re-init (its only torch draw) must not interleave with them
+            state.torch_rng_lock = TORCH_RNG_LOCK
         print(f"[RAGGED] --async-update: rollouts act with the parameters one update behind the learner"
               f"{' (serial reference: the update runs inline)' if async_serial else ''}", flush=True)
     policy = TorchRowPolicy(policy_net, device, GumbelSampler(CounterRng(args.seed)),
@@ -620,23 +632,35 @@ def main(ppo_argv, opts):
     pending = {"future": None, "info": None}
     deferred_checkpoints = []
     learner_lock = threading.RLock()
+    terminating = threading.Event()
+    collect_span = [0.0, 0.0]  # perf_counter start / end of the last collect (for the overlap the line reports)
 
     def _save_on_terminate():
+        # Runs in the signal handler, i.e. on the main thread between any two bytecodes, possibly inside a
+        # writer.add_scalar (TensorBoard's _AsyncWriter holds a non-reentrant lock) or inside learner_pool.submit
+        # (the executor's non-reentrant shutdown lock). So it never logs to the writer and never calls into the
+        # executor: it waits for the update in flight, then saves under the job's lock.
+        terminating.set()  # a job still queued (submitted, not started) returns without updating
         if args.save_model:
             ok = True
-            if async_update:
+            fut = pending["future"] if async_update else None
+            if fut is not None:
+                if not fut.done():
+                    print("[RESUME] SIGTERM: waiting for the update in flight", flush=True)
                 try:
-                    finish_pending()  # never save weights the learner thread is still changing
-                except BaseException as e:
+                    exc = fut.exception()  # waits; never saves weights the learner thread is still changing
+                except BaseException as e:  # noqa: BLE001  (cancelled: cannot happen, nothing cancels it)
+                    exc = e
+                if exc is not None:
                     ok = False
-                    print(f"warning: the in-flight update failed while stopping ({e!r}); no SIGTERM checkpoint (its "
-                          f"weights may be part-way through that update)", flush=True)
+                    print(f"warning: the in-flight update failed while stopping ({exc!r}); no SIGTERM checkpoint "
+                          f"(its weights may be part-way through that update)", flush=True)
             if ok:
+                # resume_point is (it, step) of the last finished update; a checkpoint the pending update deferred
+                # is due at that same step, so this one save also covers it
                 with learner_lock:
                     p = os.path.join(run_dir, f"model_checkpoint_{resume_point['global_step']}.cleanrl_model")
                     save(p, resume_point["completed"], resume_point["global_step"], "SIGTERM")
-        if learner_pool is not None:
-            learner_pool.shutdown(wait=False, cancel_futures=True)
         try:  # shard processes ignore SIGTERM and may owe a tick reply: stop them without talking to them
             if hasattr(sched, "_procs"):
                 sched.close(terminate=True)
@@ -648,6 +672,9 @@ def main(ppo_argv, opts):
         lr_now is the --anneal-lr rate the serial loop sets for this update (computed by the main thread from the
         step before rollout it_k); only this job touches the optimizer while it is in flight."""
         with learner_lock:
+            if terminating.is_set():  # SIGTERM already saved the state before this update: leave it as it is
+                return None
+            t0 = time.perf_counter()
             if lr_now is not None:
                 optimizer.param_groups[0]["lr"] = lr_now
             if learner_stream is not None:
@@ -657,35 +684,42 @@ def main(ppo_argv, opts):
             else:
                 stats = run_ppo_update(state, ub, a)
             resume_point["completed"], resume_point["global_step"] = it_k, step_k
-        return stats
+        return stats, t0, time.perf_counter()
 
     def print_line(info, logs, update_s, extra=""):
-        g = lambda k: info.get(k, 0)  # noqa: E731  (a SIGTERM may finish an update before its info is complete)
+        g = lambda k: info.get(k, 0)  # noqa: E731  (defaults for an info without every field)
         print(f"[RAGGED] it={g('it')} global_step={g('global_step')} rows={g('B')} width={g('width')} sps={g('sps')} "
               f"sps_now={g('sps_now')} rollout_s={g('t_roll'):.2f} update_s={update_s:.2f} inputs_s={g('t_in'):.2f} "
-              f"{extra}epochs={int(logs.get('losses/epochs_completed', 0))} policy_s={g('policy_s'):.1f} "
+              f"epochs={int(logs.get('losses/epochs_completed', 0))} policy_s={g('policy_s'):.1f} "
               f"ticks={g('ticks')} games={g('games')} "
               f"approx_kl={logs.get('losses/approx_kl', float('nan')):.4f} "
-              f"recompute_max={logs.get('losses/old_logprob_recompute_max_abs_diff', float('nan')):.2e}",
+              f"recompute_max={logs.get('losses/old_logprob_recompute_max_abs_diff', float('nan')):.2e}{extra}",
               flush=True)
 
     def finish_pending():
         """--async-update: wait for the update in flight, log its scalars at its rollout's step and print its line,
-        then write the checkpoints it deferred (resume_point is already advanced by the job)."""
+        then write the checkpoints it deferred (resume_point is already advanced by the job). The line ends with
+        wait_s (how long the main thread waited for it here) and overlap_s (how long it ran while the main thread
+        was collecting the next rollout: 0 under the serial reference, and for the last update of a run)."""
         nonlocal last_saved
         fut = pending["future"]
         if fut is not None:
             t_w = time.perf_counter()
-            stats = fut.result()
+            res = fut.result()
             t_w = time.perf_counter() - t_w
-            if pending["future"] is fut:  # not already taken by a SIGTERM save that interrupted this call
-                pending["future"] = None
+            pending["future"] = None
+            if res is not None:
+                stats, j0, j1 = res
+                overlap = max(0.0, min(j1, collect_span[1]) - max(j0, collect_span[0]))
                 info = pending["info"] or {}
+                step = info.get("global_step", 0)
                 logs = dict(stats.logs)
                 for name, value in stats.logs:
-                    writer.add_scalar(name, value, info.get("global_step", 0))
-                writer.add_scalar("perf/learner_wait_s", t_w, info.get("global_step", 0))
-                print_line(info, logs, float(logs.get("perf/update_s", 0.0)), extra=f"wait_s={t_w:.2f} ")
+                    writer.add_scalar(name, value, step)
+                writer.add_scalar("perf/learner_wait_s", t_w, step)
+                writer.add_scalar("perf/learner_overlap_s", overlap, step)
+                print_line(info, logs, float(logs.get("perf/update_s", 0.0)),
+                           extra=f" wait_s={t_w:.3f} overlap_s={overlap:.3f}")
         while deferred_checkpoints:
             step = deferred_checkpoints.pop(0)
             save(os.path.join(run_dir, f"model_checkpoint_{step}.cleanrl_model"), resume_point["completed"],
@@ -705,14 +739,18 @@ def main(ppo_argv, opts):
     prev_ticks = 0
     it = start_it
     lr0 = float(args.learning_rate)
+    rng_mark = None  # async_serial: the global RNG states right after the inline update
     while next_save <= global_step:
         next_save += int(args.save_frequency)
     while global_step < int(args.total_timesteps):
         it += 1
+        if rng_mark is not None:
+            check_global_rngs_untouched(rng_mark, f"the main thread after the update of iteration {it - 1}")
         t_it = time.perf_counter()
         rng0 = global_rng_states() if async_serial else None
         batch = sched.collect(policy, B_target)
         t_roll = time.perf_counter() - t_it
+        collect_span[0], collect_span[1] = t_it, t_it + t_roll
         if rng0 is not None:
             check_global_rngs_untouched(rng0, f"collect of iteration {it}")
         t_in = time.perf_counter()
@@ -749,8 +787,13 @@ def main(ppo_argv, opts):
             if async_serial:
                 from concurrent.futures import Future
 
+                # everything the main thread ran since the collect (update inputs, the previous update's logging and
+                # checkpoints, the parameter copies) left the global streams alone too: in threaded mode it overlaps
+                # the learner's np.random draws
+                check_global_rngs_untouched(rng0, f"the main thread before the update of iteration {it}")
                 fut = Future()
                 fut.set_result(learner_job(ub, a, lr_now, it, rollout_step))
+                rng_mark = global_rng_states()  # checked before the next collect
             elif learner_stream is not None:
                 ready = torch.cuda.Event()
                 ready.record()
@@ -833,6 +876,8 @@ def main(ppo_argv, opts):
             break
     if async_update:
         finish_pending()  # the last rollout's update (and its deferred checkpoints)
+        if rng_mark is not None:
+            check_global_rngs_untouched(rng_mark, f"the main thread after the update of iteration {it}")
         if learner_pool is not None:
             learner_pool.shutdown()
     stop_requests.restore()

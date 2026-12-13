@@ -41,6 +41,7 @@ logging and the later array kernels; the legacy objects remain the source of tru
 from __future__ import annotations
 
 import os
+import threading
 import time
 from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Tuple
 
@@ -485,21 +486,36 @@ def _auto_league(env, rng=None, pool=None):
     return CombatLeague(environ=pe.league_environ(), rng=rng, loader=torch_rng_isolated_loader(loader))
 
 
+# Held by torch_rng_isolated for the whole save / load / restore. Any other thread that draws from torch's global
+# generator while a rollout may be loading a snapshot in this process (the --async-update learner's privileged-critic
+# re-init: UpdateState.torch_rng_lock) takes it too, so the restore can never rewind that thread's draws.
+TORCH_RNG_LOCK = threading.RLock()
+
+
 class torch_rng_isolated:
     """Save and restore torch's default (CPU) generator around a block. A snapshot load builds an nn.Module, whose
     random init draws from that generator; with AsyncVectorEnv those loads run in worker processes, so in-process
     slots must not let them reach the trainer's stream (ppo.py samples learner actions from it). Torch only: the
-    --async-update learner thread draws from np.random concurrently, and it never touches torch's generator, so
-    a torch-only save/restore on the rollout thread races nothing."""
+    --async-update learner thread draws its minibatch permutations from np.random, which this leaves alone; its one
+    torch draw (a rare privileged-critic re-init) takes TORCH_RNG_LOCK, which this block holds, so the two never
+    interleave."""
 
     def __enter__(self):
         import torch
-        self._state = torch.random.get_rng_state()
+        TORCH_RNG_LOCK.acquire()
+        try:
+            self._state = torch.random.get_rng_state()
+        except BaseException:
+            TORCH_RNG_LOCK.release()
+            raise
         return self
 
     def __exit__(self, *exc):
         import torch
-        torch.random.set_rng_state(self._state)
+        try:
+            torch.random.set_rng_state(self._state)
+        finally:
+            TORCH_RNG_LOCK.release()
         return False
 
 

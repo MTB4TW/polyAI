@@ -51,7 +51,8 @@ def no_tf32(enabled: bool = True):
     two compute the same numbers; the update itself is not wrapped. Thread-safe: concurrent blocks from the main
     (rollout) and learner (recompute) threads always see TF32 off. The flags are process-wide, so with
     --async-update, update kernels that the learner thread launches while a rollout block is open also run without
-    TF32 (fp32, slower but not less accurate); nothing else changes. On the CPU and MPS these flags have no effect.
+    TF32 (fp32, slower but not less accurate), and which update kernels do depends on timing, so threaded CUDA runs
+    are not bitwise reproducible run to run. On the CPU and MPS these flags have no effect.
     enabled=False makes it a no-op (the default rollout path)."""
     if not enabled:
         yield

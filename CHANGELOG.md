@@ -28,6 +28,21 @@ All notable changes to this project are documented in this file.
   2 shards each; STOP-file and 2-shard SIGTERM checkpoints equal the reference's checkpoint at the same step. With
   `--async-update` off nothing changes (sync ragged runs bitwise equal to the previous code, 1 shard and 2 shards +
   all=vec + padded rows). Speed not benchmarked yet.
+- Review follow-ups (same entry): the SIGTERM handler no longer logs to TensorBoard or calls into the executor (it
+  could deadlock on `_AsyncWriter`'s or the executor's non-reentrant locks if the signal landed inside
+  `writer.add_scalar` or `learner_pool.submit`): it waits for the update in flight, then saves under the job's lock; a
+  job still queued at a SIGTERM returns without updating. The learner's privileged-critic re-init (its one draw from
+  torch's global generator) takes `slot_machine.TORCH_RNG_LOCK`, which in-process snapshot loads now hold around their
+  save / restore of that generator, so a restore can no longer rewind the re-init's draws (sync: uncontended, no
+  change). `ppo_update.check_old_logprobs` computes the float64 difference on the CPU, so the grouped recompute check
+  no longer crashes on MPS ("Cannot convert a MPS Tensor to float64", sync and async; identical numbers on CPU and
+  CUDA). The async `[RAGGED]` line now ends with `wait_s` and `overlap_s` (how long the update ran while the next
+  rollout was collected; `perf/learner_overlap_s`), so `bench_combined.py`'s line pattern still matches; the gate
+  asserts every threaded update but the last overlapped the next collect (0 in the serial reference), and the SIGTERM
+  test asserts the handler waited for an update in flight. The serial reference's RNG check now covers everything the
+  main thread runs outside the update, not only the collect. Documented: the bitwise guarantee is CPU-only (on CUDA
+  with grouped recompute the rollout's `no_tf32` flips process-wide TF32 flags while the update runs, as in ppo.py),
+  and after `--resume` the first rollout is collected with no lag (as ppo.py).
 - No change to the environment, observation, action space, reward or network; no contract bump (what a checkpoint
   sees is unchanged).
 
