@@ -141,12 +141,13 @@ def compare_rows(a, ia, b, ib, where):
 def run(config: str = "rush", n: int = 6, rows: int = 120, rollouts: int = 3, seed: int = 30500,
         run_seed: int = 30501, league_seed: int = 30502, per_row: bool = True, verbose: bool = True,
         policy_path=None, kernels=None, shards: int = 1, lock_kernels=None, observe_min: float = 0.0,
-        opp: dict | None = None, lock_opp: dict | None = None) -> dict:
+        opp: dict | None = None, lock_opp: dict | None = None, pipeline: int = 1) -> dict:
     """kernels: the ragged side's --kernels flag (default: POLYVISION_BATCHED_KERNELS, else all=legacy);
     lock_kernels: the lockstep side's (default: the same). shards > 1: the ragged side runs
     ShardedRaggedScheduler over that many shard processes. opp / lock_opp: the ragged / lockstep side's opponent
     options (champion_batch, snapshot_batch, snapshot_pool; default exact modes, no pool; lock_opp defaults to
-    opp)."""
+    opp). pipeline K > 1: the ragged side runs PipelinedShardedRaggedScheduler (K lanes per shard process, also with
+    shards=1)."""
     import torch
 
     setup(config)
@@ -164,11 +165,15 @@ def run(config: str = "rush", n: int = 6, rows: int = 120, rollouts: int = 3, se
     kernels = kernels or flag_from_env()
     lock_kernels = lock_kernels or kernels
     t0 = time.time()
-    if int(shards) > 1:
-        from pol_env.Tribes.py.batched.scheduler import ShardedRaggedScheduler
+    sharded = int(shards) > 1 or int(pipeline) > 1
+    if sharded:
+        from pol_env.Tribes.py.batched.scheduler import PipelinedShardedRaggedScheduler, ShardedRaggedScheduler
         spec = {"kernels": kernels, "league_seed": league_seed if config == "league" else None,
                 "observe_min": observe_min, **dict(opp or {})}
-        ragged = ShardedRaggedScheduler(n, int(shards), spec, legal_trim=32, priv=True)
+        if int(pipeline) > 1:
+            ragged = PipelinedShardedRaggedScheduler(n, int(shards), int(pipeline), spec, legal_trim=32, priv=True)
+        else:
+            ragged = ShardedRaggedScheduler(n, int(shards), spec, legal_trim=32, priv=True)
         obs_space, act_space = ragged.observation_space, ragged.action_space
     else:
         m_r = build(config, n, league_seed, kernels, opp)
@@ -208,7 +213,7 @@ def run(config: str = "rush", n: int = 6, rows: int = 120, rollouts: int = 3, se
     t_ragged = time.time() - t0
     ragged_kernels = None
     shard_paths = None
-    if int(shards) > 1:
+    if sharded:
         sst = ragged.shard_stats()
         ragged_kernels = [x.get("kernels") for x in sst]
         shard_paths = [x.get("opponent_paths") for x in sst]
@@ -238,6 +243,8 @@ def run(config: str = "rush", n: int = 6, rows: int = 120, rollouts: int = 3, se
            # sharded ragged side: each shard process's own counters (the in-process ones above miss them)
            "ragged_shard_opponent_paths": shard_paths,
            "seconds": {"ragged": round(t_ragged, 2), "lockstep": round(t_lock, 2)}}
+    if int(pipeline) > 1:
+        out["pipeline"] = int(pipeline)
     for s in range(n):
         for t, (k, r) in enumerate(seq[s]):
             msg = compare_rows(batches[k][0], r, lock_store, int(lseq[s][t]), f"slot {s} row {t} (rollout {k})")
@@ -292,6 +299,7 @@ def main(argv=None):
     p.add_argument("--lock-kernels", default=None, help="lockstep side --kernels (default: --kernels)")
     p.add_argument("--shards", type=int, default=1, help="ragged side: ShardedRaggedScheduler over S processes")
     p.add_argument("--observe-min", type=float, default=0.0)
+    p.add_argument("--pipeline", type=int, default=1, help="ragged side: --ragged-pipeline K lanes per shard")
     p.add_argument("--champion-batch", default="exact", help="ragged side (and lockstep side unless --lock-plain)")
     p.add_argument("--snapshot-batch", default="batch1")
     p.add_argument("--snapshot-pool", action="store_true")
@@ -301,7 +309,7 @@ def main(argv=None):
     opp = {"champion_batch": a.champion_batch, "snapshot_batch": a.snapshot_batch, "snapshot_pool": a.snapshot_pool}
     r = run(a.config, a.slots, a.rows, a.rollouts, a.seed, per_row=not a.batched_forward, kernels=a.kernels,
             shards=a.shards, lock_kernels=a.lock_kernels, observe_min=a.observe_min, opp=opp,
-            lock_opp={} if a.lock_plain else None)
+            lock_opp={} if a.lock_plain else None, pipeline=a.pipeline)
     print("[T3]", "PASS" if r["mismatch"] is None else "FAIL " + r["mismatch"], f"compared={r['compared']}",
           f"gae_rows={r.get('gae_rows_checked')}")
     return 0 if r["mismatch"] is None else 1

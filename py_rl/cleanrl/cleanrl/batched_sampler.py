@@ -85,9 +85,19 @@ class TorchRowPolicy:
     when `features` (actor_mode legal_features)."""
 
     def __init__(self, agent, device, sampler: GumbelSampler, features: bool = True, per_row: bool = False,
-                 no_tf32: bool = False, bucket_rows: bool = False):
+                 no_tf32: bool = False, bucket_rows: bool = False, pin_memory: bool = False,
+                 autocast: Optional[str] = None):
         self.agent, self.device, self.sampler = agent, torch.device(device), sampler
         self.features, self.per_row, self.no_tf32 = bool(features), bool(per_row), bool(no_tf32)
+        # pin_memory (--rollout-pin-memory): the inputs are copied into reused page-locked host buffers and uploaded
+        # with non_blocking copies (bitwise the same inputs; pinning itself needs CUDA, elsewhere the buffers are
+        # plain). autocast "bf16" (--rollout-autocast): the forward runs under torch.autocast(bfloat16); NOT exact
+        # (the learner recomputes the stored logprobs in fp32 and reports the difference). Both off by default.
+        self.pin_memory = bool(pin_memory)
+        self._staging = {}
+        if autocast not in (None, "off", "bf16"):
+            raise ValueError(f"autocast {autocast!r}: None, 'off' or 'bf16'")
+        self.autocast = autocast if autocast == "bf16" else None
         # bucket_rows: pad each forward to the next power of two rows (copies of the last row, dropped after), so a
         # GPU/MPS backend sees a handful of batch shapes instead of one per group size (MPS compiles per shape).
         # Rows are independent in the network, so the real rows' outputs only change by batch-size effects.
@@ -108,14 +118,46 @@ class TorchRowPolicy:
                 out = self.__class__.__call__(self._unbucketed(), obs, (ids, valid, feats), keys)
                 return tuple(np.asarray(x)[:L] for x in out)
         dev = self.device
-        o = torch.as_tensor(np.asarray(obs, dtype=np.float32)).to(dev)
-        i = torch.as_tensor(ids, dtype=torch.long).to(dev)
-        v = torch.as_tensor(valid, dtype=torch.bool).to(dev)
-        f = torch.as_tensor(feats).to(dev) if (self.features and feats is not None) else None
-        with _no_tf32(self.no_tf32):
-            out = policy_act(self.agent, o, i, v, f, self.sampler, *keys, per_row=self.per_row)
+        if self.pin_memory:
+            o = self._stage("obs", np.asarray(obs, dtype=np.float32)).to(dev, non_blocking=True)
+            i = self._stage("ids", np.asarray(ids, dtype=np.int64)).to(dev, non_blocking=True)
+            v = self._stage("valid", np.asarray(valid, dtype=bool)).to(dev, non_blocking=True)
+            f = (self._stage("feats", np.asarray(feats)).to(dev, non_blocking=True)
+                 if (self.features and feats is not None) else None)
+        else:
+            o = torch.as_tensor(np.asarray(obs, dtype=np.float32)).to(dev)
+            i = torch.as_tensor(ids, dtype=torch.long).to(dev)
+            v = torch.as_tensor(valid, dtype=torch.bool).to(dev)
+            f = torch.as_tensor(feats).to(dev) if (self.features and feats is not None) else None
+        if self.autocast is not None:
+            with _no_tf32(self.no_tf32), torch.autocast(device_type=dev.type, dtype=torch.bfloat16):
+                out = policy_act(self.agent, o, i, v, f, self.sampler, *keys, per_row=self.per_row)
+        else:
+            with _no_tf32(self.no_tf32):
+                out = policy_act(self.agent, o, i, v, f, self.sampler, *keys, per_row=self.per_row)
         return (out.slot.cpu().numpy(), out.gid.cpu().numpy(), out.logprob.float().cpu().numpy(),
                 out.value.float().cpu().numpy())
+
+
+def _stage(self, name: str, arr: np.ndarray) -> torch.Tensor:
+    """--rollout-pin-memory: `arr` copied into a reused host buffer (page-locked when CUDA is available), returned as
+    a view of arr's shape. The previous forward's uploads are finished when this runs: each forward ends with
+    synchronous device-to-host copies of its outputs on the same stream."""
+    t = torch.from_numpy(np.ascontiguousarray(arr))
+    n = t.numel()
+    buf = self._staging.get(name)
+    if buf is None or buf.dtype != t.dtype or buf.numel() < n:
+        cap = max(n, 2 * (buf.numel() if buf is not None and buf.dtype == t.dtype else 0), 1)
+        buf = torch.empty(cap, dtype=t.dtype)
+        if torch.cuda.is_available():
+            buf = buf.pin_memory()
+        self._staging[name] = buf
+    view = buf[:n].view(t.shape)
+    view.copy_(t)
+    return view
+
+
+TorchRowPolicy._stage = _stage
 
 
 def _unbucketed_policy(p: TorchRowPolicy) -> TorchRowPolicy:

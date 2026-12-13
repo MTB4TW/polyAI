@@ -178,6 +178,17 @@ def batched_path_report(sched) -> list:
     return [(_opponent_path_stats(), sched.stats.get("kernels"))]
 
 
+def rollout_forward_options(opts, device) -> dict:
+    """TorchRowPolicy keyword options from the opt-in rollout-forward flags (empty by default, so the default policy
+    is constructed exactly as before). --rollout-pin-memory only acts on CUDA (pinned host memory needs it)."""
+    out = {}
+    if opts.get("rollout_pin_memory") and torch.device(device).type == "cuda":
+        out["pin_memory"] = True
+    if opts.get("rollout_autocast"):
+        out["autocast"] = str(opts["rollout_autocast"])
+    return out
+
+
 def update_rows_for(B_target: int, slots: int) -> int:
     """The largest rollout the drain can give (B_target - 1 closed rows, then at most one more row per slot), so
     --ragged-update-rows -1 pads every update to this constant."""
@@ -290,6 +301,13 @@ def build_scheduler(args, opts, legal_trim: int):
     from pol_env.Tribes.py.batched.scheduler import RaggedScheduler, ShardedRaggedScheduler
 
     S = int(opts.get("shards", 1) or 1)
+    K = int(opts.get("pipeline", 1) or 1)
+    if K > 1:  # --ragged-pipeline K: K lanes per shard process (also with --shards 1)
+        from pol_env.Tribes.py.batched.scheduler import PipelinedShardedRaggedScheduler
+        sched = PipelinedShardedRaggedScheduler(int(opts["slots"]), S, K, shard_spec(args, opts),
+                                                legal_trim=legal_trim, max_legal=int(args.max_legal_actions),
+                                                priv=bool(args.privileged_critic))
+        return sched, None
     if S > 1:
         sched = ShardedRaggedScheduler(int(opts["slots"]), S, shard_spec(args, opts), legal_trim=legal_trim,
                                        max_legal=int(args.max_legal_actions), priv=bool(args.privileged_critic))
@@ -524,6 +542,10 @@ def main(ppo_argv, opts):
                                           "slots": G, "rows_per_rollout": B_target, "minibatch": mb_mode}
     if int(opts.get("shards", 1) or 1) > 1:
         meta["training_batched_scheduler"]["shards"] = int(opts["shards"])
+    if int(opts.get("pipeline", 1) or 1) > 1:
+        meta["training_batched_scheduler"]["pipeline"] = int(opts["pipeline"])
+    if opts.get("rollout_autocast"):
+        meta["training_batched_scheduler"]["rollout_autocast"] = str(opts["rollout_autocast"])
     if update_rows:
         meta["training_batched_scheduler"]["update_rows"] = update_rows
     async_update = bool(args.async_update)
@@ -601,7 +623,8 @@ def main(ppo_argv, opts):
     policy = TorchRowPolicy(policy_net, device, GumbelSampler(CounterRng(args.seed)),
                             features=args.actor_mode == "legal_features", per_row=bool(opts.get("per_row")),
                             no_tf32=args.old_logprob_recompute_mode == "grouped",
-                            bucket_rows=device.type != "cpu" and args.old_logprob_recompute_mode != "grouped")
+                            bucket_rows=device.type != "cpu" and args.old_logprob_recompute_mode != "grouped",
+                            **rollout_forward_options(opts, device))
 
     def resume_extras() -> dict:
         sst = sched.state()

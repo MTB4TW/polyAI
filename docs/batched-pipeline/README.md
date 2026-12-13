@@ -112,6 +112,9 @@ ppo.py. `precision.no_tf32()` is the thread-safe TF32 guard.
 | `--ragged-minibatch` | `ceil` | ragged: `ceil` or `fixed` (constant minibatch shapes) |
 | `--ragged-update-rows N` | 0 (off) | ragged: pad each update to N rows with masked rows; -1 = rows_per_rollout + slots |
 | `--ragged-observe-min F` | 0 | ragged: hold observe requests until a fraction F of the shard waits (not gated) |
+| `--ragged-pipeline K` | 1 (off) | ragged: each shard runs its slots as K lanes and keeps stepping some lanes while the trainer runs the forward for others (pipelined inference, CHANGELOG 144); K > 1 with `--shards 1` runs one shard process |
+| `--rollout-pin-memory` | off | ragged, CUDA only: rollout forward inputs through reused pinned host buffers, `non_blocking` uploads (exact; ignored on CPU / MPS) |
+| `--rollout-autocast bf16` | off | ragged: rollout forward under bf16 autocast. **Not exact**: needs `--old-logprob-recompute-tol` >= about 0.1 (measured drift below) |
 
 Other switches:
 
@@ -141,6 +144,7 @@ Other switches:
 | Ragged rows equal lockstep rows per slot | T3 (`ragged_invariance.py`; 1 and 2 shards; legacy and vec) | m3.md |
 | CSR update equals the padded update | P8 (`test_ragged_update.py`), GAE and store tests | m3.md |
 | Ragged `--async-update` (policy lag 1) equals its serial reference | threaded vs `POLYVISION_RAGGED_ASYNC_SERIAL=1`, bitwise (checkpoints, resume bundle, sidecar, scalars); 1 and 2 shards (2 shards under `POLYVISION_RAGGED_SHARD_BARRIER=1`: sharded runs are otherwise not reproducible); all-on with champion and league, 1 and 2 shards; STOP and SIGTERM checkpoints equal the reference's; every threaded update but the last overlaps the next collect. CPU only (CUDA grouped recompute flips TF32 flags process-wide, so threaded CUDA runs are not bitwise reproducible) | `tools/tests/test_ragged_async.py` |
+| `--ragged-pipeline K` rows equal the unpipelined rows per slot | T3 with the pipeline (all-on league and champion, 1 shard x 2 lanes and 2 x 2; rush legacy 2 x 3), each run checked to overlap; trainer bitwise: `--shards S --ragged-pipeline K` == `--shards S*K` under `POLYVISION_RAGGED_SHARD_BARRIER=1` (plain 1x2 vs 2, all-on champion 2x2 vs 4) | `tools/tests/test_ragged_pipeline.py`, "Pipelined inference" below |
 | `stacked` / `pairsafe` equal batch 1 / exact | E1 (14,504 champion states), snapshot replay (4,212 decisions), L3, M5h T1 | m5h-opponents.md |
 | Everything on together (all=vec, pairsafe, stacked + pool, FE=1) | L3 and T1 (1 and 2 shards), T3 ragged vs the reference lockstep (1 and 2 shards), P7 80/80 for both checkpoints; `test_batched_combined.py` | benchmark.md |
 
