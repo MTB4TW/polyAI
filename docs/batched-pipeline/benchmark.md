@@ -447,9 +447,15 @@ Python 3.11. Run with `POLYAI_MODAL_GPU=L4 SNAPSHOT=git bash cluster/modal/run.s
   gates (threaded == serial on 1 and 2 shards, all-on champion, STOP + resume, SIGTERM). Exactness held wherever
   the fast paths ran.
 
+**Update (CHANGELOG 145, linux-exact-opponents.md):** the stacked snapshot is now exact on Linux (the stem goes to
+oneDNN at batch 1; each conv picks its own exact batching). On a Modal CPU container all 25 gates of these two
+files pass. The champion trunk GEMM still falls back: no larger GEMM reproduces OpenBLAS's small-matrix kernel.
+The L4 speed above was measured before 145.
+
 ### Next levers on the L4
 
-1. **Make the stacked snapshot and champion GEMM paths exact on Linux.** For example, compute them with the same
+1. **Make the stacked snapshot and champion GEMM paths exact on Linux** (snapshot: done in 145; champion: not
+   possible bit for bit, see linux-exact-opponents.md). For example, compute them with the same
    kernel as the per-game reference, or use a selftest-compatible formulation for OpenBLAS/oneDNN. Then they run
    instead of falling back.
 2. **Profile one shard on Linux**: 130 against 490 rows/s per shard is more than the vCPU-speed factor explains.

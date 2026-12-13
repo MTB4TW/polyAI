@@ -2,6 +2,48 @@
 
 All notable changes to this project are documented in this file.
 
+## [Batched-Linux-Exact-Opponents-145] - (2026-12-12)
+
+The stacked snapshot opponent (`--snapshot-batch stacked`) is now exact, and runs, on Linux x86. Nothing changes on
+the default path (no batched flags), and the Mac's arithmetic is unchanged: every conv there keeps M5h's
+formulation, and `grid()` runs the original code. No change to the environment, reward, observation, action space,
+network or training loop; no contract bump. docs/batched-pipeline/linux-exact-opponents.md.
+
+- **Why it failed on Linux.** torch's batch-1 `Conv2d` sends the snapshot's 182-channel stem to oneDNN
+  (`mkldnn_convolution`, C*H*W > 20480) but keeps `_slow_conv2d_forward` (im2col + MKL sgemm) for the 64-channel
+  residual convs. M5h's im2col + one wide `addmm` reproduces the second only, so the stem differed (max 1e-6).
+- **Fix: per-conv batching modes** (`snapshot_exact.CONV_MODES`). Each conv uses the first of `wide` (M5h), `stacked`
+  (the module on the stacked batch), `state_gemm` (one `addmm` per state on its own contiguous, 64-byte-aligned
+  im2col block: the batch-1 GEMM call itself) and `state_module` (the module per [1, C, H, W] state: the reference's
+  own call) whose output equals the module's batch-1 output bit for bit on the selftest's states, for every chunk
+  size k = 1 to 16 that `grid()` can use (on the Mac `stacked` is exact for k <= 15 and not at 16, so backends do
+  switch kernels with k). Then the unchanged whole-forward selftest and the 32 live verifications decide as before.
+  `POLYVISION_BATCHED_SNAPSHOT_CONV_MODES` restricts the candidates (`wide` = before 145). `STATS["conv_modes"]`
+  reports the choice per model whose selftest passed (`<fingerprint>:<modes>`, `;`-separated). On Modal CPU containers
+  (torch 2.5.1+cu121, the L4 image's), both host types tried (OpenBLAS `SkylakeX` and `Haswell`) choose `stacked`
+  for the stem and `wide` for the rest.
+- **Champion trunk GEMM: still falls back on Linux, by design.** The champion's per-board-row GEMMs (11 rows) run
+  in OpenBLAS's small-matrix kernel, whose full-tile and partial-tile rows round differently, and no larger GEMM
+  reproduces them (probed on both host types). Single-threaded, the larger GEMM is not faster on the AVX-512 host
+  anyway (stem 195 vs 191 us per state). `gemm_ok` and its fallback are unchanged; pairsafe batching still runs.
+- **Gates on Linux (Modal, 8 cores, diagnostic):** `test_batched_combined.py` + `test_ragged_async.py` 25/25 (the 8
+  tests asserting that the stacked path ran failed on the L4 before). `test_batched_opponents_m5h.py` 6 passed, 1
+  skipped (`gemm_ok` False), 1 failed: `StackedReplayTest`, which fails identically with the pre-145 behaviour,
+  because its Mac-recorded fixture diverges on Linux's batch-1 bits.
+- **Per decision (Haswell host, 1 thread, diagnostic):** snapshot batch 1 3.3 ms against stacked 1.6 ms.
+- New tests in `SnapshotExactTest`: `test_every_conv_mode_is_exact_when_its_layer_check_passes` (each mode forced
+  alone), `test_layer_check_covers_every_chunk_size` (a mode wrong only at k = 7 or 15 is rejected), and
+  `test_conv_modes_stat_lists_only_passing_models`; on the Mac `test_probabilities_are_batch1_bitwise` asserts
+  every conv picks `wide` (a slower mode would still pass every bitwise gate). `StackedReplayTest` is skipped off
+  macOS (its fixture's batch-1 bits are the Mac's).
+- Tools: `tools/batched/linux_exact_probe.py` (per-conv / per-row exactness of candidate formulations, `--summary
+  [--bench]`), the champion row probes `tools/batched/_champion_rows_probe.py` / `_champion_tiles_probe.py`.
+  `cluster/modal/train_app.py::dev` runs a command on a small CPU container (`POLYAI_MODAL_DEV_CPU`, default 4,
+  at most 16; `POLYAI_MODAL_DEV_MEM_GIB` at most 32; at most 20 min; a failed javac stops it; on timeout the whole
+  process group is killed; a separate app `polyai-coach-dev` whose image mounts the tree and reuses the cached layers;
+  `--java` compiles at start). `POLYAI_MODAL_TORCH_INDEX` picks the image's torch wheel index (default unchanged:
+  cu121 with a GPU, else cpu; `cpu` together with `POLYAI_MODAL_GPU` is refused, it would pay for an unused GPU).
+
 ## [Batched-Ragged-Pipelined_Inference-144] - (2026-12-13)
 
 Opt-in. With the new flags off the scheduler and trainer code paths are the old ones, and the options, resume bundle
