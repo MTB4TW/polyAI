@@ -26,6 +26,14 @@ or training loop; no contract bump.
 - `bench_combined.py`: suffix `_wide` (last, after `_cpu`) runs the cell with
   `POLYVISION_BATCHED_SNAPSHOT_CONV_MODES=wide`, the stacked snapshot's pre-145 conv batching, as the A/B for 145
   (env only; the training flags are unchanged).
+- Results (benchmark.md section 5; raw `docs/batched-pipeline/l4/results_ideas_*_20261213.jsonl`; diagnostic, 1 run
+  per cell, 2 warm-up + 6 measured iterations): ragged all-on `--async-update` at 512 / 8 now runs about 990 SPS
+  (section 4: 950); exact stacked snapshots on Linux (145) are worth +8% there in an interleaved A/B (998 vs 924).
+  More shards and slots are the big lever: 512 / 32 about 1.48k and 1024 / 32 about 1.56-1.69k SPS on the 16-core
+  L4 container (6.4-6.9x ppo.py); a 32-core container adds nothing. Pipelined inference, pinned memory and bf16
+  rollouts bought 0-5% and the decoupled learner (Q=4, V-trace) nothing measurable; 8 epochs are free while the
+  update is shorter than the rollout (512 / 8, 504 / 14) and cost 11% at 1024 / 32. README's L4 recommendation now
+  says 32 shards on `cpu=16`. About $1.88 of Modal (Metered Cost $25.72 to $27.60).
 
 ## [Batched-AlphaStar-Ideas_Integration-148] - (2026-12-13)
 

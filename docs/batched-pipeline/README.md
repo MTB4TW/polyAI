@@ -207,12 +207,17 @@ POLYVISION_FAST_ENCODER_EXTRA=1 python py_rl/cleanrl/cleanrl/ppo_batched.py \
   - M3-AB, the statistical A/B, has not been run.
   - Sharded ragged runs are not reproducible run to run (CHANGELOG 141).
   - For a run that must match `ppo.py`, use the conservative command.
-- **L4 / Linux (measured once, benchmark.md section 4; diagnostic):** use ragged all-on with `--async-update`, 512 slots
-  and 8 or more shards. It ran at about 940 SPS, 3.8x today's ppo.py (244 on the same container), with the update
-  fully hidden. Lockstep with 1 shard is slower than ppo.py on Linux (142 SPS).
-  - Below the 6-10x projection because the env side reached about 1.05k rows/s, not 2.3k.
-  - On Linux the stacked snapshot opponent and the champion GEMM fail their exactness selftests and fall back to the
-    per-game code. Results stay exact; that speed is lost.
+- **L4 / Linux (benchmark.md sections 4 and 5; diagnostic, 1 run per cell):** use ragged all-on with
+  `--async-update` and **32 shards on the 16-core L4 container** (`cpu=16`; more shards than cores still helps,
+  a 32-core container does not). Lockstep with 1 shard is slower than ppo.py on Linux (142 SPS).
+  - 512 slots / 32 shards (`--slots 512 --num-envs 512 --num-steps 8 --shards 32`) keeps today's rollout shape:
+    about 1.48-1.50k SPS at 3 epochs, 1.44k under `target_kl`, about 6x ppo.py (244 on the same container).
+  - 1024 slots / 32 shards (`--slots 1024 --num-envs 1024 --num-steps 4 --shards 32`) was the fastest cell,
+    1.56-1.69k SPS (6.4-6.9x), but it halves each slot's segment per rollout, which is a training change.
+  - 512 / 8 (section 4's 940 SPS) now runs about 990, since the stacked snapshot opponent is exact on Linux
+    (CHANGELOG 145; +8% in an A/B). The champion trunk GEMM still falls back on Linux by design.
+  - Pipelined inference, pinned memory, bf16 rollouts and the decoupled learner bought 0-5% (noise level) on the L4,
+    so the recommendation leaves them off. At 1024 / 32 the update outlasts the rollout from about 8 epochs on (-11%).
 - Evaluation and parity runs keep the exact modes (`--champion-batch exact --snapshot-batch batch1`, rule E1).
 
 ## Pipelined inference (`--ragged-pipeline K`, CHANGELOG 144)
@@ -272,8 +277,9 @@ plain layout:
   So on the Mac the pipeline is a measured regression, not a gain.
 - **Where it could pay: the L4.** There the shards are the bound, cores are free, and the forward is about 27% of a
   rollout (benchmark.md section 4).
-- **Not measured on Linux.** Next step: `bench_pipeline.py --device cuda --layouts 8x1 8x2 8x2m2 12x1` on one L4
-  container.
+- **Measured on the L4 (benchmark.md section 5, diagnostic):** 0-5% end to end, at the edge of noise. +4-5% at
+  14-16 shards, nothing at 8 shards (shard-bound) or at 1024 slots / 32 shards. Pinned memory adds 2-3% at most and
+  bf16 nothing over it, so neither is recommended for speed.
 
 **Rollout forward flags (`--rollout-pin-memory`, `--rollout-autocast bf16`).** These were evaluated with a forward
 micro-benchmark on real rollout rows, 165 rows per forward, allfeat 1M agent:
@@ -292,9 +298,10 @@ micro-benchmark on real rollout rows, 165 rows per forward, allfeat 1M agent:
     `losses/old_logprob_recompute_margin` (tol minus the difference); the run stops only if the difference is not
     finite or exceeds 10 x tol. With `--old-logprob-recompute-mode grouped` the flag needs
     `--recompute-sample-every 1`. The floor is still not validated on a long run.
-- **bf16 is kept as an opt-in for CUDA** (L4 tensor cores, not measured).
+- **bf16 is kept as an opt-in for CUDA.** On the L4 it bought nothing over `--rollout-pin-memory` (1233 against 1247
+  SPS at 504 / 14, benchmark.md section 5).
 - **`--rollout-pin-memory`** stages the inputs in reused page-locked buffers and uploads them `non_blocking`. It acts
-  on CUDA only. The staging is bitwise the default inputs (unit test on the CPU); not measured on a GPU.
+  on CUDA only. The staging is bitwise the default inputs (unit test on the CPU); on the L4 +2-3% (section 5).
 - **`torch.compile` was not added as a flag:**
   - compiling `get_action_and_value` gave 11.9 against 13.1 ms on MPS (warm-up 2.3 s) and was within noise on the
     CPU;
@@ -378,7 +385,9 @@ gives the first half -> second half of the updates.
   - The queue gave no measurable speed-up here. With 7 epochs the Mac is learner-bound (update 13-14.5 s against
     rollout 11-12.5 s), so the queue fills and the collector waits anyway (median wait 2.2 s at Q=4 with V-trace).
   - On the L4 the update is already hidden (1.2-1.6 s against a 4 s rollout, benchmark.md section 4), so Q > 1
-    would not raise SPS there either.
+    would not raise SPS there either. Measured in section 5: lag reached 4 with `--rollout-queue 4 --vtrace` and SPS
+    matched plain async within noise at 14, 16 and 32 shards. In the one learner-bound cell (1024 / 32, 8 epochs)
+    the queue only postponed the wait until it filled.
   - The queue pays only when update times swing around the rollout time.
   - V-trace adds one no-grad forward over the batch per update. Estimate: about one legacy recompute pass, a few
     percent of a 7-epoch update; not measured in isolation.
@@ -430,8 +439,8 @@ milestone docs.
 | M3 | ragged scheduler, CSR store, ragged GAE | done, opt-in; with `--async-update` the fastest Mac configuration (benchmark.md section 3); M3-AB (T4) not run |
 | M3 follow-ups (H3) | ragged + vec observations, sharded ragged, padded updates, resume | done |
 | Ragged `--async-update` | overlapped update (policy lag 1), serial reference and bitwise gate, Mac benchmark | done (CHANGELOG 141, 142) |
-| Pipelined inference | `--ragged-pipeline K` lanes per shard, min lanes, rollout forward flags | done, opt-in (CHANGELOG 144); exact (T3, trainer gate); no gain on the Mac (collect-only A/B within noise, end-to-end 6-23% slower, diagnostic), L4 not measured |
-| Decoupled learner + V-trace | `--rollout-queue`, `--actor-param-refresh-updates` / `-seconds`, `--vtrace`; bitwise gates, Mac learning sanity | done, opt-in (CHANGELOG 146); not on the L4, no A/B |
+| Pipelined inference | `--ragged-pipeline K` lanes per shard, min lanes, rollout forward flags | done, opt-in (CHANGELOG 144); exact (T3, trainer gate); no gain on the Mac (collect-only A/B within noise, end-to-end 6-23% slower, diagnostic); L4 0-5%, noise level (benchmark.md section 5) |
+| Decoupled learner + V-trace | `--rollout-queue`, `--actor-param-refresh-updates` / `-seconds`, `--vtrace`; bitwise gates, Mac learning sanity | done, opt-in (CHANGELOG 146); L4: no speed change, lag 4 reached (benchmark.md section 5); no learning A/B |
 | M4 | update throughput knobs (flat head, bf16 A/Bs, compile) | not started |
 | M5a | fast encoder for the coach interface | done (`fast_encode.py` kernel wrapper and `check_fast_paths` gate not built) |
 | M5b-M5g | catalog, base obs, privileged, legal features, pbx groups, threat, memory bank | done |
