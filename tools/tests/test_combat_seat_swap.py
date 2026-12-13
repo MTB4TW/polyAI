@@ -223,3 +223,24 @@ class SeatSwapEngineTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_league_stats_loss_timeout_and_tribe_rates():
+    from pol_env.Tribes.py import combat_selfplay as S
+
+    t = S.LeagueStatsTracker(window=100)
+    rows = [("champion_polybots", "win", 4), ("champion_polybots", "loss", 4), ("champion_polybots", "timeout", 4),
+            ("snap_a", "win", 7), ("snap_a", "win", 13), ("snap_a", "loss", 10)]
+    for label, outcome, tribe in rows:
+        t.add({"combat_league_opponent": label, "combat_league_learner_won": float(outcome == "win"),
+               "combat_end_raw_learner_seat": 0.0, "combat_outcome": outcome, "polybots_opponent_tribe": tribe})
+    s = t.scalars()
+    assert abs(s["league/loss_rate/champion_polybots"] - 1 / 3) < 1e-9
+    assert abs(s["league/timeout_rate/champion_polybots"] - 1 / 3) < 1e-9
+    assert s["league/timeout_rate/snap_a"] == 0.0 and abs(s["league/loss_rate/snap_a"] - 1 / 3) < 1e-9
+    assert s["league/tribe_share/bardur"] == 0.5
+    assert s["league/tribe_win_rate/imperius"] == 1.0 and s["league/tribe_loss_rate/oumaji"] == 1.0
+    assert abs(s["league/tribe_timeout_rate/bardur"] - 1 / 3) < 1e-9
+    # a row without the new fields (older env / Tribes engine) still counts, as a win or a loss
+    t.add({"combat_league_opponent": "x", "combat_league_learner_won": 0.0, "combat_end_raw_learner_seat": 1.0})
+    assert t.scalars()["league/loss_rate/x"] == 1.0

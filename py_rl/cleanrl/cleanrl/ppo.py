@@ -44,6 +44,7 @@ from py_rl.cleanrl.cleanrl.privileged_critic import privileged_critic_path
 from py_rl.cleanrl.cleanrl import resume as resume_lib
 from py_rl.cleanrl.cleanrl.return_normalization import ReturnNormalizer
 from py_rl.cleanrl.cleanrl.anchor_kl import anchor_kl, anchor_path, load_anchor
+from py_rl.cleanrl.cleanrl import human_bc_aux
 from py_rl.cleanrl.cleanrl.teacher_kickstart import (
     TEACHER_ENV_VAR, TEACHER_SLOT_INFO_KEY, extract_teacher_slots, kickstart_cross_entropy, teacher_coef_at,
     validate_teacher_args,
@@ -177,6 +178,19 @@ class Args:
     """linearly decay --teacher-coef to 0 over this fraction of training (0 = constant)"""
     teacher_disable_after_decay: bool = True
     """once the coefficient reaches 0, stop running the teacher search in the env workers (saves env time)"""
+    human_bc_data: Optional[str] = None
+    """training only: folder(s) of human-move shards (tools/human_recover.py), comma-separated; adds a weighted
+    behaviour-cloning cross-entropy on human positions to every PPO minibatch (human_bc_aux.py). Unset: off"""
+    human_bc_coef: float = 0.05
+    """initial weight of the human BC term (used only with --human-bc-data; 0 = off)"""
+    human_bc_decay_steps: int = 0
+    """decay --human-bc-coef linearly to 0 over this many environment steps (0 = constant)"""
+    human_bc_batch: int = 256
+    """human positions per PPO minibatch for the BC term"""
+    human_bc_weighting: str = "sigmoid"
+    """Elo weighting of human positions: sigmoid | elo_odds | softmax | replay | none (tools/human_bc.elo_weights)"""
+    human_bc_held_out: float = 0.2
+    """fraction of human games never trained on (the split tools/human_bc.py scores on)"""
     num_minibatches: int = 4
     """the number of mini-batches"""
     update_epochs: int = 4
@@ -536,8 +550,8 @@ def _polybots_interface_from_init(args):
     if str(os.environ.get("POLYVISION_ENGINE", "") or "").strip().lower() != "polybots":
         return None
     from pol_env.Tribes.py.environment_contract import (
-        COMBAT_EXTRA_ACTIONS_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR, POLYBOTS_EXTRA_ENV_VAR, UNIT_STATUS_ENV_VAR,
-        read_checkpoint_metadata,
+        COMBAT_EXTRA_ACTIONS_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR, MONUMENTS_ENV_VAR, POLYBOTS_EXTRA_ENV_VAR,
+        UNIT_STATUS_ENV_VAR, read_checkpoint_metadata,
     )
     from pol_env.Tribes.py.polybots_env import use_checkpoint_interface
 
@@ -549,7 +563,7 @@ def _polybots_interface_from_init(args):
     # POLYVISION_UNIT_STATUS=1 may be added to a checkpoint without it (CHANGELOG 115: zero-weight inputs).
     return use_checkpoint_interface(read_checkpoint_metadata(args.init_from), source="--init-from checkpoint",
                                     growable=(UNIT_STATUS_ENV_VAR, POLYBOTS_EXTRA_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR,
-                                              COMBAT_EXTRA_ACTIONS_ENV_VAR))
+                                              COMBAT_EXTRA_ACTIONS_ENV_VAR, MONUMENTS_ENV_VAR))  # CHANGELOG 123
 
 
 def _configure_polybots_engine(args):
@@ -1060,6 +1074,72 @@ def round_legal_width(width, multiple, cap) -> int:
     return min(int(cap), ((max(1, int(width)) + m - 1) // m) * m)
 
 
+class _InlineExecutor:
+    """A ThreadPoolExecutor stand-in that runs each job when it is submitted, in the calling thread (the
+    --async-update learner on MPS). The returned Future holds the result or the exception, as a thread's would."""
+
+    def submit(self, fn, *args, **kwargs):
+        from concurrent.futures import Future
+
+        fut = Future()
+        try:
+            fut.set_result(fn(*args, **kwargs))
+        except BaseException as err:  # noqa: BLE001 - re-raised by fut.result(), as from a thread
+            fut.set_exception(err)
+        return fut
+
+    def shutdown(self, wait=True):
+        pass
+
+
+def _report_learner_failure(fut):
+    """Print a failed --async-update job's traceback at once (fut.result() only raises it at the next wait, and
+    not at all if the main thread dies first)."""
+    err = fut.exception()
+    if err is not None:
+        import traceback
+
+        print("[LEARNER] the PPO update failed:\n" + "".join(traceback.format_exception(type(err), err, err.__traceback__)),
+              flush=True)
+
+
+_ROW_INFO_KEYS = ("engine", "turn_count", "legal_action_count", "polybots_map_seed", "polybots_learner_seat",
+                  "polybots_opponent", "combat_outcome", "polybots_truncation")
+
+
+def _vector_info_row(infos, i, keys=_ROW_INFO_KEYS) -> dict:
+    """A few scalar fields of env i's info from a vector-env info dict (for error messages)."""
+    out = {}
+    for k in keys:
+        try:
+            v = infos.get(k) if hasattr(infos, "get") else None
+            if v is None:
+                continue
+            present = infos.get(f"_{k}")
+            if present is not None and not bool(np.asarray(present).reshape(-1)[i]):
+                continue
+            v = np.asarray(v, dtype=object).reshape(-1)[i]
+            out[k] = v.item() if hasattr(v, "item") else v
+        except Exception:  # noqa: BLE001 - only for the message
+            continue
+    return out
+
+
+def _extract_policy_legal_tensors(infos, num_envs, max_legal_actions, action_dim, device, trim=0):
+    """_extract_vector_legal_tensors for a policy decision: built on the CPU, every row checked to have a valid
+    slot there (an env bug, named with its env index and info, instead of the network's bare ValueError later),
+    then moved to `device`. Same values as building on `device` directly."""
+    ids_t, valid_t = _extract_vector_legal_tensors(infos, num_envs, max_legal_actions, action_dim, "cpu", trim=trim)
+    empty = np.flatnonzero(~valid_t.numpy().any(axis=1))
+    if empty.size:
+        rows = {int(i): _vector_info_row(infos, int(i)) for i in empty[:4]}
+        raise RuntimeError(f"env(s) {empty.tolist()} sent a policy decision with no valid legal action "
+                           f"(legal_action_valid_mask all False on the CPU, before the device): {rows}")
+    if torch.device(device).type == "cpu":
+        return ids_t, valid_t
+    return ids_t.to(device), valid_t.to(device)
+
+
 def _extract_vector_legal_tensors(infos, num_envs, max_legal_actions, action_dim, device, trim=0, _width=None):
     """[num_envs, max_legal_actions] legal ids and valid mask. trim=m > 0 (--trim-legal-padding): only the first
     columns, up to the last valid slot of any row rounded up to a multiple of m (the rest is padding everywhere)."""
@@ -1422,7 +1502,7 @@ def _make_overlap_stepper(args, envs, agent, device, profiler, values, actions, 
         if args.actor_mode == "dense_debug":
             return _overlap_policy_inputs(obs_t, None, None, None,
                                           _extract_vector_action_mask(infos, n, action_n, device))
-        ids, valid = _extract_vector_legal_tensors(infos, n, int(args.max_legal_actions), action_n, device)
+        ids, valid = _extract_policy_legal_tensors(infos, n, int(args.max_legal_actions), action_n, device)
         feats = None
         if args.actor_mode == "legal_features":
             feats = _extract_vector_legal_feature_tensors(
@@ -1858,6 +1938,17 @@ if __name__ == "__main__":
             wandb_run.log({"global_step": int(step), name: float(value)})
         profiler.add("trainer/logging_scalar", time.perf_counter() - t0_log)
 
+    def log_scalars(values, step):
+        """Many scalars at one step, in one W&B row (the polybots metrics: up to a few hundred keys)."""
+        if not values:
+            return
+        t0_log = time.perf_counter()
+        for name, value in values.items():
+            writer.add_scalar(name, value, step)
+        if wandb_run is not None:
+            wandb_run.log({"global_step": int(step), **{k: float(v) for k, v in values.items()}})
+        profiler.add("trainer/logging_scalar", time.perf_counter() - t0_log)
+
     writer.add_text(
         "hyperparameters",
         "|param|value|\n|-|-|\n%s" % ("\n".join([f"|{key}|{value}|" for key, value in vars(args).items()])),
@@ -2177,6 +2268,12 @@ if __name__ == "__main__":
         from pol_env.Tribes.py.combat_selfplay import LeagueStatsTracker
         league_stats = LeagueStatsTracker(power=float(os.environ.get("POLYVISION_COMBAT_LEAGUE_PFSP_POWER", "2")))
     league_games_since_log = 0
+    # POLYVISION_POLYBOTS_METRICS=1: per-game polybots metrics (pol_env/Tribes/py/polybots_metrics.py), logged once
+    # per iteration as "metrics/<name>", the mean over the games that finished in it.
+    polybots_metric_means = None
+    if _env_flag_bool("POLYVISION_POLYBOTS_METRICS", default=False):
+        from pol_env.Tribes.py.polybots_metrics import IntervalMeans
+        polybots_metric_means = IntervalMeans()
 
     def combat_track(key, value):
         combat_breakdown_windows.setdefault(key, deque(maxlen=100)).append(float(value))
@@ -2201,7 +2298,7 @@ if __name__ == "__main__":
             )
     else:
         t0_extract_legal = time.perf_counter()
-        next_legal_global_ids, next_legal_action_valid_mask = _extract_vector_legal_tensors(
+        next_legal_global_ids, next_legal_action_valid_mask = _extract_policy_legal_tensors(
             reset_infos,
             args.num_envs,
             int(args.max_legal_actions),
@@ -2327,6 +2424,15 @@ if __name__ == "__main__":
     # Loaded before any update (also --async-update's learner thread): frozen, no gradients, read only. Refused if
     # its action interface differs from this run's (its embeddings would read the wrong slots).
     anchor_agent = load_anchor(anchor_teacher, envs, device, expected_meta=action_interface_meta) if anchor_teacher else None
+    # --human-bc-data: human positions loaded once, refused unless they match this run's interface (None: off).
+    human_bc = human_bc_aux.from_args(args, device, expected_meta=action_interface_meta)
+    if human_bc is not None:
+        if args.actor_mode != "legal_features":
+            raise RuntimeError("--human-bc-data needs --actor-mode legal_features (the shards hold legal-slot features)")
+        # Informational only: a training loss, not what a checkpoint sees or does.
+        action_interface_meta["training_human_bc"] = human_bc.metadata()
+        print(f"[HUMAN_BC] {human_bc.data.n} positions ({len(human_bc.rows)} trained on) coef={human_bc.coef} "
+              f"decay_steps={human_bc.decay_steps} batch={human_bc.batch} weighting={human_bc.weighting}", flush=True)
     info_mode_values = _extract_vector_field(reset_infos, "info_mode", args.num_envs, default_value=None)
     detected_info_mode = next((str(v).strip().lower() for v in info_mode_values if v is not None), "fast")
     debug_chart_mode = detected_info_mode == "debug"
@@ -2391,7 +2497,17 @@ if __name__ == "__main__":
         policy_net, behaviour_net = copy.deepcopy(agent), copy.deepcopy(agent)
         for _net in (policy_net, behaviour_net):
             _net.requires_grad_(False)
-        learner_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ppo-learner")
+        if device.type == "mps":
+            # PyTorch's MPS backend is not safe to drive from two threads at once: a learner thread updating on MPS
+            # while the rollout runs its forwards and mask copies there can corrupt either (the suspected cause of
+            # run B's "no valid legal action" crash, CHANGELOG 127). On MPS the update therefore runs in the main
+            # thread when it is submitted; the policy lag (rollout k+1 acts with the parameters from before update
+            # k) and so the training stay exactly as with the thread, only the overlap is lost.
+            learner_pool = _InlineExecutor()
+            print("[LEARNER] --async-update on MPS: the update runs in the main thread (MPS is not thread-safe); "
+                  "same policy lag, no overlap")
+        else:
+            learner_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ppo-learner")
         if device.type == "cuda":
             learner_stream = torch.cuda.Stream()
         # Informational (training only): rollout k+1 is collected with the parameters from before update k.
@@ -2474,6 +2590,8 @@ if __name__ == "__main__":
         # Both losses go through teacher_ce: the modes are exclusive (an anchor run has no teacher_mode / labels).
         assert not (use_anchor_loss and use_teacher_loss), "--teacher checkpoint: and a kickstart teacher are exclusive"
         teacher_ce_sum, teacher_ce_n, teacher_argmax_agree, teacher_argmax_n = 0.0, 0, 0, 0
+        human_bc_now = human_bc.coef_at(rollout_step) if human_bc is not None and not critic_warmup_now else 0.0
+        human_bc_sum, human_bc_n = 0.0, 0
         b_legal_global_ids = R["legal_global_ids"].reshape((-1, int(args.max_legal_actions)))
         b_legal_action_valid_mask = R["legal_action_valid_mask"].reshape((-1, int(args.max_legal_actions)))
         b_legal_action_features = None
@@ -2648,6 +2766,12 @@ if __name__ == "__main__":
                     if teacher_ce is not None:
                         # Kickstarting: cross-entropy to the teacher's legal slot, weighted by the decaying coefficient.
                         loss = loss + teacher_coef_now * teacher_ce
+                    if human_bc_now > 0.0:
+                        # --human-bc-data: weighted cross-entropy on a batch of human moves (human_bc_aux.py).
+                        human_bc_loss = human_bc.loss(agent)
+                        loss = loss + human_bc_now * human_bc_loss
+                        human_bc_sum += float(human_bc_loss.item())
+                        human_bc_n += 1
 
                 optimizer.zero_grad()
                 grad_scaler.scale(loss).backward()
@@ -2734,6 +2858,10 @@ if __name__ == "__main__":
             learner_stream.synchronize()
         profiler.add("trainer/update_total", time.perf_counter() - t0_update)
         out.append(("perf/update_s", time.perf_counter() - t0_update))
+        if human_bc is not None:
+            out.append(("charts/human_bc_coef", human_bc_now))
+            if human_bc_n > 0:
+                out.append(("losses/human_bc", human_bc_sum / human_bc_n))
         if use_anchor_loss and teacher_ce_n > 0:  # logged with the update's scalars (also under --async-update)
             out.append(("losses/anchor_kl", teacher_ce_sum / teacher_ce_n))
         teacher_stats = (teacher_ce_sum, teacher_ce_n, teacher_argmax_agree, teacher_argmax_n)
@@ -2828,12 +2956,20 @@ if __name__ == "__main__":
                             action_mask=next_action_mask,
                         )
                     else:
-                        action, action_slot, logprob, _, value = policy_net.get_action_and_value(
-                            next_obs,
-                            legal_global_ids=next_legal_global_ids,
-                            legal_action_valid_mask=next_legal_action_valid_mask,
-                            legal_action_features=next_legal_action_features if args.actor_mode == "legal_features" else None,
-                        )
+                        try:
+                            action, action_slot, logprob, _, value = policy_net.get_action_and_value(
+                                next_obs,
+                                legal_global_ids=next_legal_global_ids,
+                                legal_action_valid_mask=next_legal_action_valid_mask,
+                                legal_action_features=next_legal_action_features if args.actor_mode == "legal_features" else None,
+                            )
+                        except ValueError as err:
+                            # every row had a valid slot on the CPU (_extract_policy_legal_tensors checked)
+                            if "valid legal action" not in str(err):
+                                raise
+                            raise RuntimeError(f"{err} on device {device}, although every env's legal mask had a "
+                                               "valid action on the CPU: the device copy or reduction is wrong, "
+                                               "not the env") from err
                         slot_valid = next_legal_action_valid_mask.gather(1, action_slot.unsqueeze(1)).squeeze(1)
                         if not bool(torch.all(slot_valid)):
                             raise RuntimeError("Illegal selected_slot sampled in rollout (invalid/padded slot).")
@@ -2870,6 +3006,9 @@ if __name__ == "__main__":
             for env_idx in range(args.num_envs):
                 if env_idx < len(final_infos) and isinstance(final_infos[env_idx], dict):
                     combat_outcomes[env_idx] = final_infos[env_idx].get("combat_outcome", combat_outcomes[env_idx])
+            if polybots_metric_means is not None:
+                for row in final_infos:
+                    polybots_metric_means.add(row)
             completed_combat = [v for v in combat_outcomes if v in ("win", "loss", "timeout")]
             if completed_combat:
                 for outcome in ("win", "loss", "timeout"):
@@ -2980,7 +3119,7 @@ if __name__ == "__main__":
                 profiler.add("trainer/step_info_extract", time.perf_counter() - t0_extract_mask)
             else:
                 t0_extract_legal = time.perf_counter()
-                next_legal_global_ids, next_legal_action_valid_mask = _extract_vector_legal_tensors(
+                next_legal_global_ids, next_legal_action_valid_mask = _extract_policy_legal_tensors(
                     infos,
                     args.num_envs,
                     int(args.max_legal_actions),
@@ -3520,6 +3659,7 @@ if __name__ == "__main__":
                 fut = learner_pool.submit(_run_ppo_update_on_learner_stream, *job, rollout_done)
             else:
                 fut = learner_pool.submit(_run_ppo_update, *job)
+            fut.add_done_callback(_report_learner_failure)
             pending_update.update(future=fut, iteration=iteration, global_step=global_step)
         else:
             update_logs, (teacher_ce_sum, teacher_ce_n, teacher_argmax_agree, teacher_argmax_n) = _run_ppo_update(
@@ -3630,6 +3770,8 @@ if __name__ == "__main__":
         for _k in ("rollout_s", "rollout_main_cpu_s", "wait_s"):
             log_scalar(f"perf/{_k}", speed[_k], global_step)
         log_scalar("charts/SPS", int(average_sps), global_step)
+        if polybots_metric_means is not None:
+            log_scalars(polybots_metric_means.flush(), global_step)
         profiler.add("trainer/update_and_logging_iteration", time.perf_counter() - t0_update_iter)
         profiler.maybe_report(global_step, args.num_envs)
         if not args.async_update:

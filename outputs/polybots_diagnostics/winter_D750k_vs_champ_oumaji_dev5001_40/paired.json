@@ -1,0 +1,56 @@
+{
+  "baseline": "outputs/polybots_diagnostics/winter_s11_vs_champ_oumaji_dev5001_40",
+  "by_opponent": {
+    "champion_polybots": {
+      "baseline_only_wins": 12,
+      "baseline_win_rate": 0.2375,
+      "candidate_only_wins": 8,
+      "candidate_win_rate": 0.1875,
+      "difference": -0.05,
+      "games": 80,
+      "metrics": {
+        "cities_turn10": {
+          "difference": -0.0875,
+          "games": 80,
+          "standard_error": 0.19175550591999413
+        },
+        "city_levels_turn15": {
+          "difference": 0.425,
+          "games": 80,
+          "standard_error": 0.576648709507977
+        },
+        "exposed_end_turn": {
+          "difference": 0.0875,
+          "games": 80,
+          "standard_error": 1.6203017524483956
+        },
+        "giants_gained": {
+          "difference": 0.1,
+          "games": 80,
+          "standard_error": 0.03375263702778072
+        },
+        "lost_after_exposed_move": {
+          "difference": -1.05,
+          "games": 80,
+          "standard_error": 0.5772314982150971
+        },
+        "lost_after_threatened_move": {
+          "difference": -1.3125,
+          "games": 80,
+          "standard_error": 0.6861177128035573
+        },
+        "monuments": {
+          "difference": 0.6625,
+          "games": 80,
+          "standard_error": 0.09895618196639908
+        },
+        "units_lost": {
+          "difference": -1.2375,
+          "games": 80,
+          "standard_error": 1.1680400859581246
+        }
+      },
+      "standard_error": 0.05597241635310255
+    }
+  }
+}

@@ -1,0 +1,98 @@
+{
+  "by_turn_bucket": {
+    "1-5": {
+      "forced_end_turns": 0,
+      "games": 40,
+      "mean_cities": 1.2,
+      "mean_gained": 0.945,
+      "mean_income": 3.6375,
+      "mean_spent": 4.86,
+      "mean_stars_end": 1.175,
+      "mean_stars_start": 5.09,
+      "share_end_ge_hoard": 0.0,
+      "share_spent": 0.8053024026512013,
+      "spent_by_category": {
+        "build": 0.3395061728395062,
+        "other": 0.0,
+        "road": 0.0,
+        "tech": 0.2366255144032922,
+        "unit": 0.42386831275720166,
+        "upgrade": 0.0
+      },
+      "turns": 200
+    },
+    "11-15": {
+      "forced_end_turns": 2,
+      "games": 36,
+      "mean_cities": 2.338129496402878,
+      "mean_gained": 0.841726618705036,
+      "mean_income": 5.676258992805756,
+      "mean_spent": 4.446043165467626,
+      "mean_stars_end": 7.539568345323741,
+      "mean_stars_start": 11.143884892086332,
+      "share_end_ge_hoard": 0.39568345323741005,
+      "share_spent": 0.3709483793517407,
+      "spent_by_category": {
+        "build": 0.11650485436893204,
+        "other": 0.0,
+        "road": 0.02912621359223301,
+        "tech": 0.032362459546925564,
+        "unit": 0.8220064724919094,
+        "upgrade": 0.0
+      },
+      "turns": 139
+    },
+    "16-20": {
+      "forced_end_turns": 0,
+      "games": 14,
+      "mean_cities": 2.0357142857142856,
+      "mean_gained": 0.0,
+      "mean_income": 3.607142857142857,
+      "mean_spent": 2.5357142857142856,
+      "mean_stars_end": 15.571428571428571,
+      "mean_stars_start": 18.107142857142858,
+      "share_end_ge_hoard": 0.6071428571428571,
+      "share_spent": 0.14003944773175542,
+      "spent_by_category": {
+        "build": 0.14084507042253522,
+        "other": 0.0,
+        "road": 0.0,
+        "tech": 0.0,
+        "unit": 0.8591549295774648,
+        "upgrade": 0.0
+      },
+      "turns": 28
+    },
+    "6-10": {
+      "forced_end_turns": 3,
+      "games": 40,
+      "mean_cities": 2.078125,
+      "mean_gained": 0.59375,
+      "mean_income": 5.244791666666667,
+      "mean_spent": 5.385416666666667,
+      "mean_stars_end": 1.8072916666666667,
+      "mean_stars_start": 6.598958333333333,
+      "share_end_ge_hoard": 0.046875,
+      "share_spent": 0.7487328023171614,
+      "spent_by_category": {
+        "build": 0.19342359767891681,
+        "other": 0.0,
+        "road": 0.0,
+        "tech": 0.13346228239845262,
+        "unit": 0.6731141199226306,
+        "upgrade": 0.0
+      },
+      "turns": 192
+    }
+  },
+  "games": {
+    "games": 40,
+    "loss": 35,
+    "max_learner_turns": 20,
+    "mean_learner_turns": 13.85,
+    "stopped": 0,
+    "timeout": 0,
+    "win": 5
+  },
+  "label": "polybots diagnostic (not canonical)"
+}

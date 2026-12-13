@@ -196,11 +196,13 @@ def _reward_version(environment_version) -> str:
     import re
 
     from pol_env.Tribes.py.environment_contract import (
-        COMBAT_EXTRA_ACTIONS_PREFIX, COMBAT_RULES_OFF_PREFIX, POLYBOTS_EXTRA_VERSION_SUFFIX, UNIT_STATUS_VERSION_SUFFIX,
+        COMBAT_EXTRA_ACTIONS_PREFIX, COMBAT_RULES_OFF_PREFIX, MONUMENTS_VERSION_SUFFIX, POLYBOTS_EXTRA_VERSION_SUFFIX,
+        UNIT_STATUS_VERSION_SUFFIX,
     )
     # The extra polybots inputs (inputs only), the wrapper rules switched off and the extra action families (what is
-    # legal, not the reward) keep the critic too (CHANGELOG 117).
+    # legal, not the reward) keep the critic too (CHANGELOG 117), as do monuments (what is legal, CHANGELOG 123).
     out = str(environment_version).replace(UNIT_STATUS_VERSION_SUFFIX, "").replace(POLYBOTS_EXTRA_VERSION_SUFFIX, "")
+    out = out.replace(MONUMENTS_VERSION_SUFFIX, "")
     for prefix in (COMBAT_RULES_OFF_PREFIX, COMBAT_EXTRA_ACTIONS_PREFIX):
         out = re.sub(re.escape(prefix) + r"[a-z0-9_\-]+", "", out)
     return out

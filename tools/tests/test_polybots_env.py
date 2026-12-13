@@ -13,6 +13,7 @@ Opt-in tests:
 import json
 import os
 import unittest
+import unittest.mock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -413,7 +414,9 @@ class CheckpointInterfaceTest(unittest.TestCase):
     def test_default_interface(self):
         meta = {"phase1_environment_version": VersionTest.BASE}
         self.assertEqual(pe.checkpoint_interface(meta), {"POLYVISION_UNIT_STATUS": "0", "POLYVISION_COMBAT_RULES_OFF": "",
-                                                         "POLYVISION_COMBAT_EXTRA_ACTIONS": ""})
+                                                         "POLYVISION_COMBAT_EXTRA_ACTIONS": "",
+                                                         "POLYVISION_POLYBOTS_EXTRA": "0",
+                                                         "POLYVISION_POLYBOTS_MONUMENTS": "0"})
         env = {}
         pe.use_checkpoint_interface(meta, env)
         self.assertEqual(env["POLYVISION_UNIT_STATUS"], "0")
@@ -443,6 +446,190 @@ class CheckpointInterfaceTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             pe.use_checkpoint_interface({"phase1_environment_version": VersionTest.BASE},
                                         {"POLYVISION_COMBAT_EXTRA_ACTIONS": "DISBAND"})
+
+
+def play_end_turns(env, seed=1):
+    """END_TURN every decision until the game stops: (steps, last info, truncated)."""
+    _, info = env.reset(seed=seed)
+    steps = 0
+    while True:
+        _, _, term, trunc, info = env.step(gid_of(env, "END_TURN"))
+        steps += 1
+        if term or trunc:
+            return steps, info, trunc
+
+
+class BlankingEncoder(FakeEncoder):
+    """A FakeEncoder that offers the policy nothing (all slots invalid) at the learner turns in `blank`: the
+    state the real adapter gives for a turn with only unmapped moves (e.g. a level-up reward it does not map)."""
+
+    def __init__(self, blank=(), **kw):
+        super().__init__(**kw)
+        self.blank = set(blank)
+
+    def encode(self, obs, legal, turns_ended):
+        e = super().encode(obs, legal, turns_ended)
+        if turns_ended in self.blank:
+            return pe.Encoded(e.vec, np.zeros_like(e.ids), np.zeros_like(e.valid), e.feats, {}, set())
+        return e
+
+    def copy(self):
+        return BlankingEncoder(self.blank, max_legal=self.max_legal, queue_villages=self.queue_villages)
+
+
+class NoLegalActionTest(unittest.TestCase):
+    """Run B's crash (CHANGELOG 127): the env must never hand the trainer a decision with no valid legal action."""
+
+    def setUp(self):
+        pe.PolybotsCombatEnv._no_legal_count = 0
+
+    def test_reset_ends_a_first_turn_with_nothing_to_express(self):
+        for seat_prob in (0.0, 1.0):
+            enc = BlankingEncoder(blank={0})
+            env = make_env(batch=FakeBatch(capture_seat=0), encoder=enc, max_turns=5, swap_prob=seat_prob)
+            _, info = env.reset(seed=1)
+            self.assertTrue(info["legal_action_valid_mask"].any())  # before the fix: all False
+            self.assertEqual(info["turn_count"], 1)
+            self.assertEqual(env.counts["auto_end_turn"], 1)
+            self.assertEqual(env.game.mover(), env.learner_seat)
+            self.assertEqual(info["polybots_reset_attempts"], 1)
+
+    def test_reset_retries_another_map_when_the_learner_never_has_a_move(self):
+        enc = BlankingEncoder(blank=set(range(10)))
+        env = make_env(batch=FakeBatch(capture_seat=0), encoder=enc, max_turns=3)
+        with self.assertRaisesRegex(RuntimeError, "no legal action at the learner's first decision"):
+            env.reset(seed=1)
+        self.assertEqual(len(env.batch.resets), pe.PolybotsCombatEnv.RESET_ATTEMPTS)
+
+    def test_step_ends_a_later_turn_with_nothing_to_express(self):
+        enc = BlankingEncoder(blank={1})
+        env = make_env(batch=FakeBatch(capture_seat=0), encoder=enc, max_turns=5)
+        env.reset(seed=1)
+        _, _, term, trunc, info = env.step(gid_of(env, "END_TURN"))
+        self.assertFalse(term or trunc)
+        self.assertTrue(info["legal_action_valid_mask"].any())
+        self.assertEqual((info["turn_count"], env.counts["auto_end_turn"]), (2, 1))
+
+    def test_step_that_would_leave_the_learner_without_a_decision_ends_as_no_legal(self):
+        """The opponent's seat stops at its turn limit while the learner's turns remain (the stale return): the
+        game ends as a timeout, reported, instead of returning a decision the learner cannot take."""
+        env = make_env(batch=FakeBatch(capture_seat=0), max_turns=5)
+        env.reset(seed=1)
+        env.game.turns_ended[env.opponent_seat] = env.config.turn_limit  # an anomaly no known path produces
+        with unittest.mock.patch("builtins.print") as printed:
+            _, _, term, trunc, info = env.step(gid_of(env, "END_TURN"))
+        self.assertFalse(term)
+        self.assertTrue(trunc)
+        self.assertEqual((info["combat_outcome"], info["polybots_truncation"]), ("timeout", "no_legal"))
+        self.assertTrue(any("no legal action for the learner" in str(c) for c in printed.call_args_list))
+
+    def test_empty_decision_at_the_turn_limit_still_truncates(self):
+        enc = BlankingEncoder(blank={3})
+        env = make_env(batch=FakeBatch(capture_seat=0), encoder=enc, max_turns=3)
+        steps, info, trunc = play_end_turns(env)
+        self.assertEqual((steps, trunc, info["combat_outcome"]), (3, True, "timeout"))
+        self.assertNotIn("polybots_truncation", info)  # the ordinary turn limit, unchanged
+
+    def test_policy_seat_plays_the_game_move_on_an_empty_decision(self):
+        b = FakeBatch(capture_seat=0)
+        game = pe.EngineGame(b, FakeEngine)
+        game.reset(0, [4, 7])
+        calls = []
+        seat = pe.PolicySeat(BlankingEncoder(blank={0}), lambda *a: calls.append(a) or 0)
+        self.assertEqual(game.play(seat.move(game.turn(), 0)), "EndTurn")
+        self.assertEqual((calls, seat.counts["heuristic"]), ([], 1))
+
+
+class GameTurnsTest(unittest.TestCase):
+    """POLYVISION_POLYBOTS_GAME_TURNS: the game's turn limit apart from the encoder's horizon (max_turns)."""
+
+    def test_unset_is_the_horizon_and_the_old_limits(self):
+        c = pe.PolybotsConfig.from_environ({"POLYVISION_MAX_TURNS": "20"})
+        self.assertEqual((c.game_turns, c.turn_limit, c.action_limit, c.max_decisions), (None, 20, 3000, 1000))
+        c = pe.PolybotsConfig.from_environ({"POLYVISION_MAX_TURNS": "20", pe.GAME_TURNS_ENV_VAR: ""})
+        self.assertEqual((c.game_turns, c.turn_limit), (None, 20))
+        env = make_env(batch=FakeBatch(capture_seat=0), max_turns=3)
+        steps, info, trunc = play_end_turns(env)
+        self.assertEqual((steps, trunc), (3, True))
+        self.assertNotIn("polybots_truncation", info)  # default games' info is unchanged
+
+    def test_encoder_turn_stays_in_the_horizon_only_in_long_games(self):
+        c = pe.PolybotsConfig.from_environ({"POLYVISION_MAX_TURNS": "20"})
+        self.assertEqual([c.encoder_turn(t) for t in (0, 19, 25)], [0, 19, 25])
+        c = pe.PolybotsConfig.from_environ({"POLYVISION_MAX_TURNS": "20", pe.GAME_TURNS_ENV_VAR: "60"})
+        self.assertEqual([c.encoder_turn(t) for t in (0, 19, 25, 59)], [0, 19, 19, 19])
+
+    def test_long_game_scales_the_decision_limits_unless_set(self):
+        c = pe.PolybotsConfig.from_environ({"POLYVISION_MAX_TURNS": "20", pe.GAME_TURNS_ENV_VAR: "60"})
+        self.assertEqual((c.max_turns, c.turn_limit, c.action_limit, c.max_decisions), (20, 60, 10000, 6000))
+        c = pe.PolybotsConfig.from_environ({pe.GAME_TURNS_ENV_VAR: "60", "POLYVISION_POLYBOTS_ACTION_LIMIT": "5000",
+                                            "POLYVISION_POLYBOTS_MAX_DECISIONS": "2000"})
+        self.assertEqual((c.action_limit, c.max_decisions), (5000, 2000))
+        for off in ("0", "off", "OFF", "none"):
+            c = pe.PolybotsConfig.from_environ({pe.GAME_TURNS_ENV_VAR: off})
+            self.assertEqual(c.turn_limit, pe.GAME_TURNS_SAFETY_STOP)
+        with self.assertRaises(ValueError):
+            pe.PolybotsConfig.from_environ({pe.GAME_TURNS_ENV_VAR: "-3"})
+        c = pe.PolybotsConfig.from_environ({pe.GAME_TURNS_ENV_VAR: "30"})
+        self.assertEqual(c.action_limit, 7500)
+        with self.assertRaises(ValueError):  # the engine refuses more than 10000
+            pe.PolybotsConfig.from_environ({"POLYVISION_POLYBOTS_ACTION_LIMIT": "15000"})
+
+    def test_games_run_past_the_horizon(self):
+        for seat_prob in (0.0, 1.0):
+            env = make_env(batch=FakeBatch(capture_seat=0), max_turns=3, game_turns=8, swap_prob=seat_prob)
+            self.assertEqual(env.reward.host.MAX_TURNS, 3)  # the reward's turn scale stays on the horizon
+            steps, info, trunc = play_end_turns(env)
+            self.assertEqual((steps, trunc, info["combat_outcome"]), (8, True, "timeout"))
+            self.assertEqual(info["turn_count"], 8)
+            self.assertEqual(info["polybots_truncation"], "turn_limit")
+            self.assertLessEqual(env.game.turns_ended[env.opponent_seat], 8)
+
+    def test_a_win_after_the_horizon_still_ends_the_game(self):
+        env = make_env(batch=FakeBatch(capture_seat=1, capture_turn=6), max_turns=3, game_turns=10)
+        _, info = env.reset(seed=1)
+        for _ in range(50):
+            legal = {env._tr.legal[env._enc.id_to_raw[g]]["type"]: g for g in legal_slots(info)}
+            _, _, term, trunc, info = env.step(legal.get("CAPTURE", legal["END_TURN"]))
+            if term or trunc:
+                break
+        self.assertTrue(term)
+        self.assertEqual(info["combat_outcome"], "win")
+        self.assertGreater(info["turn_count"], 3)
+        self.assertEqual(info["polybots_truncation"], "")
+
+    def test_off_stops_at_the_safety_stop(self):
+        with unittest.mock.patch.object(pe, "GAME_TURNS_SAFETY_STOP", 12):
+            c = pe.PolybotsConfig.from_environ({"POLYVISION_MAX_TURNS": "3", pe.GAME_TURNS_ENV_VAR: "off"})
+        env = pe.PolybotsCombatEnv(engine=FakeEngine, batch=FakeBatch(capture_seat=0), encoder=FakeEncoder(),
+                                   config=c, reward_weights=weights())
+        steps, info, trunc = play_end_turns(env)
+        self.assertEqual((steps, trunc, info["polybots_truncation"]), (12, True, "turn_limit"))
+
+    def test_legal_overflow_ends_a_long_game_and_raises_when_unset(self):
+        for game_turns in (50, None):
+            enc = FakeEncoder()
+            real = enc.encode
+
+            def encode(obs, legal, turns, real=real):
+                if turns >= 2:
+                    raise pe.LegalOverflowError("legal_action_count=521 exceeded max_legal_actions=512")
+                return real(obs, legal, turns)
+
+            enc.encode = encode
+            env = make_env(batch=FakeBatch(capture_seat=0), encoder=enc, max_turns=3, game_turns=game_turns)
+            if game_turns is None:
+                with self.assertRaises(pe.LegalOverflowError):
+                    play_end_turns(env)
+                continue
+            steps, info, trunc = play_end_turns(env)
+            self.assertEqual((steps, trunc, info["polybots_truncation"]), (2, True, "legal_overflow"))
+            self.assertEqual(info["combat_outcome"], "timeout")
+
+    def test_the_learner_decision_limit_is_reported(self):
+        env = make_env(batch=FakeBatch(capture_seat=0), max_turns=3, game_turns=50, max_decisions=5)
+        steps, info, trunc = play_end_turns(env)
+        self.assertEqual((steps, trunc, info["polybots_truncation"]), (5, True, "max_decisions"))
 
 
 class ConfigTest(unittest.TestCase):
@@ -583,6 +770,23 @@ class WrapperEncoderJavaTest(unittest.TestCase):
         _, r, term, _, info = env.step(cap)
         self.assertTrue(term)
         self.assertEqual(info["combat_outcome"], "win")
+
+
+    def test_long_game_keeps_the_version_and_the_observation(self):
+        meta = self.encoder.metadata()
+        env = pe.PolybotsCombatEnv(engine=FakeEngine, batch=FakeBatch(capture_seat=0), encoder=self.encoder,
+                                   config=pe.PolybotsConfig(max_turns=5, game_turns=12), reward_weights=weights())
+        obs, info = env.reset(seed=0)
+        self.assertIn("horizon_5", info["phase1_environment_version"])  # the horizon, not the game length
+        self.assertEqual(info["phase1_environment_version"], meta["phase1_environment_version"])
+        steps, trunc = 0, False
+        while not trunc:
+            obs, _, term, trunc, info = env.step(gid_of(env, "END_TURN"))
+            self.assertEqual(obs.shape, env.observation_space.shape)
+            self.assertTrue(np.isfinite(obs).all())
+            self.assertFalse(term)
+            steps += 1
+        self.assertEqual((steps, info["turn_count"], info["polybots_truncation"]), (12, 12, "turn_limit"))
 
 
 def _real_engine():

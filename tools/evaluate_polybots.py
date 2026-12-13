@@ -21,6 +21,10 @@ moving onto a threatened tile, exposed units at END_TURN, Organization turn, cit
 monuments), summarised per opponent and paired with --baseline. `--unit-safety [basic|strict]` turns on the
 learner's play-time filter (PolicySeat unit_safety; off by default, and off it changes no game).
 
+Long games: --max-turns sets each side's turn limit only (the encoder keeps the checkpoint's horizon, config.json
+records both); --max-turns 0 is no limit (a 200-turn safety stop). Above 30 turns the engine's action limit scales
+to 250 x the turns, at most 10000, the engine's largest (--action-limit overrides) and each timeout row says why it stopped (timeout_reason).
+
 These are diagnostics, not canonical results (CLAUDE.md rule 2): the canonical pool is the Tribes validation pool.
 Label them "polybots diagnostic" wherever they are reported. There is no test pool here.
 
@@ -55,6 +59,8 @@ from tools import coach_metrics  # noqa: E402
 SCHEMA_VERSION = "polybots_eval_v1"
 # Map seeds kept out of every development evaluation (never evaluate them): refused by `schedule`.
 HELD_OUT_SEEDS = range(20000, 30000)
+# up to this --max-turns the engine's action limit stays 3000 (as every evaluation so far); above it, it scales
+LONG_GAME_TURNS = 30
 OPPONENT_TRIBES = (pe.TRIBE_IMPERIUS, pe.TRIBE_XIN_XI, pe.TRIBE_OUMAJI)
 LEARNER_TRIBES = {"bardur": pe.TRIBE_BARDUR, "imperius": pe.TRIBE_IMPERIUS, "xinxi": pe.TRIBE_XIN_XI,
                   "oumaji": pe.TRIBE_OUMAJI}
@@ -95,11 +101,20 @@ def schedule(opponents, seeds, seats=(1, 2), map_preset=1, learner_tribe=pe.TRIB
     return games
 
 
+def seen_turn(turns_ended: int, encoder_horizon: int) -> int:
+    """The turn a policy seat is shown: clamped to horizon-1 when encoder_horizon > 0 (long games)."""
+    return min(int(turns_ended), encoder_horizon - 1) if encoder_horizon > 0 else int(turns_ended)
+
+
 def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, mode: int = pe.MODE_MIGHT,
-              action_limit: int = 3000, max_decisions_per_turn: int = 200, metrics: bool = True) -> dict:
+              action_limit: int = 3000, max_decisions_per_turn: int = 200, metrics: bool = True,
+              timeout_reason: bool = False, encoder_horizon: int = 0) -> dict:
     """Play one scheduled game. `learner` is a PolicySeat; `opponent` a PolicySeat or a function (turn) -> index.
     Each side plays at most `max_turns` turns (as in training); the game stops when the mover has played them.
-    metrics=True adds the coaching metrics of tools/coach_metrics.py (read-only, from the learner's own view)."""
+    metrics=True adds the coaching metrics of tools/coach_metrics.py (read-only, from the learner's own view).
+    timeout_reason=True (long games) adds "timeout_reason" to a timeout: turn_limit or action_limit (the engine's
+    `action_limit` decisions, both seats, ran out first).
+    encoder_horizon > 0 (long games): policy seats see the turn as at most horizon-1, as in the live bot."""
     started = time.perf_counter()
     tribes = [g.learner_tribe, g.opponent_tribe] if g.seat == 1 else [g.opponent_tribe, g.learner_tribe]
     game.reset(g.seed, tribes, g.map, mode, action_limit)
@@ -125,9 +140,9 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
         elif hasattr(learner if mover == g.seat else opponent, "move_game"):  # their bot (tools/kevinz_bot)
             index = (learner if mover == g.seat else opponent).move_game(game)
         elif mover == g.seat:
-            index = learner.move(turn, game.turns_ended[mover])
+            index = learner.move(turn, seen_turn(game.turns_ended[mover], encoder_horizon))
         elif hasattr(opponent, "move"):
-            index = opponent.move(turn, game.turns_ended[mover])
+            index = opponent.move(turn, seen_turn(game.turns_ended[mover], encoder_horizon))
         else:
             index = opponent(turn)
         if coach is not None and mover == g.seat:
@@ -151,6 +166,8 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
            "enemy_cities": int(last_state["tribes"]["1"]["cities"]) if last_state else None,
            "stop_reason": game.reason()[:200] if outcome == "stopped" else "",
            "duration_seconds": round(time.perf_counter() - started, 3)}
+    if timeout_reason and outcome == "timeout":
+        row["timeout_reason"] = "action_limit" if status == pe.STATUS_TRUNCATED else "turn_limit"
     if coach is not None:
         row.update(coach.finish(outcome))
     b = game.batch
@@ -254,7 +271,14 @@ def parse_args(argv=None):
                    help="polybots-engine (rules 124) or kevinz917's engine-rs (rules 123, Bardur only)")
     p.add_argument("--size", type=int, default=11, help="board size (our checkpoints: 11 only)")
     p.add_argument("--max-turns", type=int, default=None,
-                   help="each side's turn limit (default: the checkpoint's training horizon, 20; kevinz learner: 30)")
+                   help="each side's turn limit (default: the checkpoint's training horizon, 20; kevinz learner: 30). "
+                        "It is the game's length only: the encoder keeps the checkpoint's horizon. 0: no turn limit "
+                        f"(a safety stop at {pe.GAME_TURNS_SAFETY_STOP} turns per side)")
+    p.add_argument("--action-limit", type=int, default=None,
+                   help="engine decisions (both seats) before a game stops as a timeout (default 3000; with "
+                        f"--max-turns above {LONG_GAME_TURNS}: {pe.ACTION_LIMIT_PER_TURN} x the turns, at most "
+                        f"{pe.ENGINE_MAX_ACTION_LIMIT}, the engine's largest). Set or "
+                        "long: each timeout row says why (timeout_reason)")
     p.add_argument("--max-rounds", type=int, default=200, help="--engine kevinz: their engine's own round cap")
     p.add_argument("--seeds", type=int, default=100, help="number of map seeds: --seed-start .. --seed-start + N - 1")
     p.add_argument("--seed-start", "--first-seed", dest="seed_start", type=int, default=1,
@@ -342,7 +366,10 @@ def main(argv=None):
     rules, max_turns, max_legal = environment_settings(meta, "polytopia_2_15", 20) if meta else (None, 30, None)
     horizon = max_turns  # the encoder's turn horizon is part of the checkpoint's contract; the game limit is not
     if args.max_turns is not None:
-        max_turns = int(args.max_turns)
+        max_turns = int(args.max_turns) if args.max_turns > 0 else pe.GAME_TURNS_SAFETY_STOP
+    long_games = args.action_limit is not None or max_turns > LONG_GAME_TURNS
+    action_limit = (int(args.action_limit) if args.action_limit is not None else
+                    pe.long_game_action_limit(max_turns) if max_turns > LONG_GAME_TURNS else pe.DEFAULT_ACTION_LIMIT)
     removed = clear_training_only_environment(os.environ)
     os.environ.update({"POLYVISION_PHASE": "2", "POLYVISION_COMBAT_MODE": "1", "POLYVISION_FOG_MEMORY": "0"})
     ef = pe.import_engine()
@@ -354,7 +381,8 @@ def main(argv=None):
     if model is not None:
         learner_snap = pe.load_snapshot(str(model), encoder)
         learner_snap.deterministic = args.policy == "argmax"
-        learner = pe.PolicySeat(encoder.copy(), learner_snap.act, unit_safety=args.unit_safety)
+        learner = pe.PolicySeat(encoder.copy(), learner_snap.act, unit_safety=args.unit_safety,
+                                 overflow_heuristic=long_games)
         origin = pe.checkpoint_origin(meta, encoder.metadata(actor_mode=meta["actor_mode"],
                                                             max_legal_actions=meta["max_legal_actions"]))
     elif pe.is_champion_spec(args.learner):  # the ported champion plays our seat, as --learner-tribe
@@ -381,7 +409,8 @@ def main(argv=None):
               "adapter_version": pe.ab.ADAPTER_VERSION,
               "opponents": args.opponents, "seeds": [seeds[0], seeds[-1]], "seats": args.seats, "map": args.map,
               "policy": args.policy, "seed": args.seed, "unit_safety": pe.UNIT_SAFETY_NAMES[args.unit_safety],
-              "coach_metrics": bool(args.coach_metrics), "max_turns": max_turns, "encoder_horizon": horizon, "ids": args.ids,
+              "coach_metrics": bool(args.coach_metrics), "max_turns": max_turns, "encoder_horizon": horizon,
+              "action_limit": action_limit, "ids": args.ids,
               "id_changes_from_rule_data": id_changes, "interface": pe.checkpoint_interface(meta) if meta else {}, "removed_training_settings": removed,
               "started": datetime.now(timezone.utc).isoformat()}
     (out_dir / "config.json").write_text(json.dumps(config, indent=2, sort_keys=True, default=str) + "\n")
@@ -390,7 +419,8 @@ def main(argv=None):
         for g in games:
             if g.opponent.startswith("snapshot:") and g.opponent not in opponents:
                 snap = make_opponent(g.opponent, encoder, g.seed, args.opponent_sampled)
-                opponents[g.opponent] = (snap, pe.PolicySeat(encoder.copy(), snap.act, unit_safety=False))
+                opponents[g.opponent] = (snap, pe.PolicySeat(encoder.copy(), snap.act, unit_safety=False,
+                                                                    overflow_heuristic=long_games))
             if g.opponent.startswith("kevinz:") and g.opponent not in opponents:
                 opponents[g.opponent] = (None, make_kevinz_seat(g.opponent, args.size, args.max_rounds))
             if pe.is_champion_spec(g.opponent) and g.opponent not in opponents:
@@ -403,7 +433,8 @@ def main(argv=None):
                 opp = make_opponent(g.opponent, encoder, g.seed)
             if learner_snap is not None:
                 learner_snap.reseed(args.seed * 1_000_003 + g.index)
-            row = play_game(game, g, learner, opp, max_turns, metrics=args.coach_metrics)
+            row = play_game(game, g, learner, opp, max_turns, action_limit=action_limit, metrics=args.coach_metrics,
+                            timeout_reason=long_games, encoder_horizon=horizon if long_games else 0)
             rows.append(row)
             fh.write(json.dumps(row, sort_keys=True) + "\n")
             fh.flush()
