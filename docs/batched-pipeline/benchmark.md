@@ -3,10 +3,12 @@
 Everything here is **diagnostic, not canonical** (CLAUDE.md rule 2). Seeds are 30000 and up, there are no test-pool
 evaluations, and the P7 runs use DEV seeds 1-20.
 
-The work had two parts:
+The work had three parts:
 
 1. Gate every batched switch **on together** (the "all-on" configuration) under both schedulers, with 1 and 2 shards.
 2. Benchmark the coach-v1 recipe on a quiet Mac: today's `ppo.py` against batched lockstep all-on and ragged all-on.
+3. Benchmark ragged all-on with `--async-update` (CHANGELOG 141), with the references measured again in the same
+   window, under `target_kl` and at a fixed 3 epochs (section 3).
 
 **All-on** means `--kernels all=vec --champion-batch pairsafe --snapshot-batch stacked --snapshot-pool` with
 `POLYVISION_FAST_ENCODER_EXTRA=1`.
@@ -91,7 +93,8 @@ iterations, because its rollouts close slightly more than 4096 rows. The "traine
 
 The baseline is **today's `ppo.py`** at the production geometry: `--env-backend async`, N=32 x 128,
 `--async-update --shm-privileged-obs`, FE off. Batched lockstep uses `--async-update` and T = 4096 / N. Ragged uses
-`--rows-per-rollout 4096`, and `ppo_ragged.py` has only a synchronous update.
+`--rows-per-rollout 4096`, and `ppo_ragged.py` had only a synchronous update then (section 3 measures
+`--async-update`).
 
 | config | N | shards | trainer SPS, median of 3 runs (range) | rollout s | update s | epochs (median) | SPS when the update ran <= 3 epochs (iterations) | SPS at 8 epochs (iterations) | env rows/s in the rollout, low-epoch iterations |
 |---|---|---|---|---|---|---|---|---|---|
@@ -175,6 +178,10 @@ same KL. If that is the cause, an overlapped ragged update would also run fewer 
   regime (430), against 1.43x for the recommended lockstep configuration. This rests on the Mac learner-cap estimate
   above, not on a measured overlapped ragged run. Ideally the update would run in a separate process to avoid the GIL
   contention seen in lockstep. Neither exists yet.
+  - *Later status (section 3):* the overlapped ragged update now exists (in a thread, not a process). Measured: 823
+    time-weighted SPS at a fixed 3 epochs (512/4), i.e. 2.11x `ppo.py` and 1.43x lockstep 512/1. That is below this
+    estimate's 1.0k, because on MPS the learner slows the rollout's policy forwards about 3x and its own update
+    about 1.4x.
 
 ### Projected L4 SPS
 
@@ -203,8 +210,9 @@ all-on runs.
     double-counts the L4's vCPUs.)
 - **Projection: about 1.5-2.3k SPS on the L4 with ragged all-on, roughly 6-10x today's 233 SPS.**
   - With today's synchronous ragged update, SPS ≈ 1 / (1/env + 1/learner) ≈ 1 / (1/2.3k + 1/3.9k) ≈ **1.45k**.
-  - With an overlapped update (not built), SPS ≈ min(env, learner) ≈ **2-2.3k**, minus the contention of the update
-    with the rollout. The env side is the likelier bound, but the learner (3.4-4.4k) is within 1.5-2x of it, so it is
+  - With an overlapped update (built since, CHANGELOG 141), SPS ≈ min(env, learner) ≈ **2-2.3k**, minus the
+    contention of the update with the rollout. On the Mac that contention was large (section 3: on the shared MPS
+    device the rollout ran at about half its env rate). On CUDA the learner has its own stream, which is not measured. The env side is the likelier bound, but the learner (3.4-4.4k) is within 1.5-2x of it, so it is
     close to co-binding; any env speed-up past about 3.5k would make the learner the bound.
   - Lockstep with many shards would land below this: its barrier and its in-process update thread cost part of it.
   - This is a projection, not a measurement. It rests on the 0.34 per-vCPU factor (from one whole-machine ratio), on
@@ -257,6 +265,137 @@ POLYVISION_FAST_ENCODER_EXTRA=1 python tools/batched/bench_vecenv.py --config le
     --snapshot-pool --kernels all=vec
 ```
 
+## 3. Ragged `--async-update` (second session, `bench_combined.py`)
+
+Diagnostic, not canonical. Same Mac, same coach-v1 recipe and protocol as section 2 (2 warm-up + 12 measured
+iterations, ragged runs 11 because their rollouts close a little more than 4096 rows; seeds 30700-30702; repeats
+interleaved; a run starts once the 1-minute load is below 2.5). The references (`ppo.py` async N=32, lockstep all-on
+512/1, synchronous ragged all-on 512/4) were measured again in the same window, interleaved with the new cells.
+
+New in `bench_combined.py`:
+- configurations `ragged_async` (ragged + `--async-update`) and `<config>_cpu` (without `--mps`);
+- `--cells CONFIG:N:S ...` (explicit cells);
+- `--fixed-epochs E` (no `target_kl`, exactly E epochs per update);
+- `--summarize FILE ...`, which prints the tables below.
+
+Its per-iteration records are aligned the way ppo.py prints them: iteration k's SPS and rollout go with the update that
+overlapped it (update k-1), its epochs, `wait_s` and `overlap_s`.
+
+Columns:
+- **Trainer SPS** is section 2's metric, the median of the run medians of `rows / iteration wall`.
+- **Time-weighted SPS** is all measured rows over all measured iteration walls (all runs of the cell pooled). Under
+  `--async-update` the epochs alternate (a long update is followed by a 1-epoch one, see below), so the iteration
+  times alternate too. The median then flatters the async configurations, and the time-weighted figure is the
+  honest whole-window number.
+- **wait s** is how long the main thread waited for the learner after its rollout.
+- **overlap s** is how long the update ran during the next rollout (equal to update s when it was fully hidden).
+- **env rows/s** is learner rows per second of rollout, policy forwards included.
+
+### 3a. Under `target_kl` 0.02 (the recipe as is), 3 runs per cell
+
+| config | N / shards | trainer SPS, median of 3 (range) | time-weighted SPS | rollout s | update s | epochs median / mean | SPS, update <= 3 epochs (n) | SPS at 4 epochs (n) | SPS at 8 epochs (n) | wait s | overlap s | env rows/s |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `ppo.py` async (today) | 32 / - | 418 (401-477) | 380 | 9.25 | 4.17 | 2.5 / 3.78 | 496 (20) | 382 (1) | 250 (7) | 0.00 | - | 443 |
+| lockstep all-on | 512 / 1 | 582 (569-584) | 514 | 7.04 | 6.06 | 4.0 / 4.47 | 681 (17) | 576 (3) | 374 (9) | 0.00 | - | 582 |
+| ragged all-on, sync | 512 / 4 | 425 (412-471) | 440 | 2.40 | 8.37 | 7.0 / 6.27 | 819 (1) | 688 (6) | 338 (14) | - | - | **1,910** |
+| **ragged all-on, `--async-update`** | 512 / 2 | **746** (626-938) | **570** | 6.03 | 5.61 | 3.0 / 4.27 | 978 (17) | 661 (2) | 361 (11) | 0.00 | 5.61 | 763 |
+| **ragged all-on, `--async-update`** | 512 / 4 | 542 (453-640) | 529 | 5.75 | 8.47 | 5.0 / 4.88 | **1,021** (12) | 644 (2) | 356 (11) | 2.38 | 5.75 | 793 |
+
+The references reproduce section 2:
+- lockstep 512/1: 582 against 574;
+- synchronous ragged 512/4: 425 against 429;
+- `ppo.py`: 418 against 350. Its epochs happened to climb more slowly this time (median 2.5 against 4.0). That is the
+  epoch confound again, and it is why 3b runs with a fixed number of epochs.
+
+### 3b. Matched epochs: `--fixed-epochs 3` (no `target_kl`), 2 runs per cell
+
+Three epochs is the nearest whole number to the coach L4 steady state (2.5 epochs). Repeats 1 and 2 ran in the same
+window as 3a.
+
+| config | N / shards | trainer SPS, median of 2 (range) | time-weighted SPS | rollout s | update s | wait s | overlap s | env rows/s | time-weighted vs `ppo.py` |
+|---|---|---|---|---|---|---|---|---|---|
+| `ppo.py` async (today) | 32 / - | 406 (390-422) | 390 | 9.73 | 5.20 | 0.00 | - | 421 | 1.00x |
+| lockstep all-on | 512 / 1 | 564 (556-570) | 575 | 7.22 | 4.76 | 0.00 | - | 567 | 1.47x |
+| ragged all-on, sync | 512 / 4 | 723 (698-748) | 723 | 2.23 | 3.84 | - | - | **2,056** | 1.85x |
+| ragged all-on, `--async-update` | 512 / 2 | 806 (702-910) | 802 | 5.51 | 4.79 | 0.00 | 4.79 | 829 | 2.06x |
+| **ragged all-on, `--async-update`** | **512 / 4** | **843** (757-929) | **823** | 4.68 | 5.24 | 0.26 | 4.68 | 981 | **2.11x** |
+
+Repeat 3 is not in the table:
+- It first ran in a disturbed window (another user application used about 190% CPU), so it was discarded.
+- It then ran again, once the machine was quiet, but in a noisier window than repeats 1-2. Its interleaved results:
+  ragged async 512/4 841, 512/2 828, ragged sync 611, lockstep 508. The `ppo.py` rerun (219) was disturbed again.
+- The ordering is the same as in the table.
+
+### What the numbers say
+
+- **At matched epochs, ragged `--async-update` is the fastest configuration measured on this Mac.**
+  - 512/4 at 3 epochs: 823 time-weighted SPS, which is **2.11x** today's `ppo.py` (390), **1.43x** the lockstep
+    512/1 reference (575) and **1.14x** synchronous ragged (723).
+  - Under `target_kl`, the same ordering holds in the low-epoch bucket: 978-1,021 SPS against 681 for lockstep and
+    496 for `ppo.py`.
+  - Over the whole `target_kl` window, ragged async beats lockstep by much less: 529-570 time-weighted against 514.
+    Its run-to-run spread is large (626-938 for 512/2).
+- **The overlap works, but on MPS contention eats most of it.**
+  - The update runs fully during the next rollout: overlap s equals update s at 512/2, and covers 68-88% of it at
+    512/4. Every run had `recompute_max` <= 1.9e-6 and 0 kernel fallbacks, and the pairsafe and stacked paths ran in
+    every shard.
+  - The rollout itself gets **2.1x slower** while the learner works: 512/4 at 3 epochs, 2.23 s to 4.68 s per
+    rollout, i.e. 2,056 to 981 env rows/s. Almost all of that is the policy forward:
+    - 6 ms per tick synchronous, 19 ms per tick with the learner busy (27 ms at 2 shards).
+    - Per rollout, 0.90 s of policy time against 2.75 s.
+    - The rest of the rollout (waiting for the shards and the scheduler) grows only from 1.33 s to 1.93 s.
+  - The rollout's MPS forwards queue behind the learner's kernels on the same GPU. The learner thread's Python loop
+    also competes with the main thread for the GIL. The update slows as well, from 3.84 s to 5.24 s at 3 epochs.
+  - So an iteration costs max(rollout, update) plus the wait, about 5 s, instead of rollout + update, about 6.1 s.
+    That is the 1.14x over synchronous ragged.
+- **The learner is the bound again.**
+  - At 512/4 and 3 epochs the main thread waits 0.26 s per iteration, and the contended update (5.2 s per 4096 rows,
+    about 790 SPS) is the cap. 2 shards are rollout-bound (wait 0, update fully hidden) and end up at about the same
+    speed.
+  - At 8 epochs every configuration is learner-bound, as in section 2. Ragged async (356-361) is no faster than
+    lockstep (374), because the contended 8-epoch update takes 12.5-13 s against 10.5-11 s synchronous.
+  - Section 2 estimated about 1.0k SPS for an overlapped ragged update at 2.5 epochs. The measured 3-epoch figure
+    (823-843) is consistent with that once the measured contention is included.
+- **The epoch confound is explained.**
+  - Section 2's hypothesis holds: with policy lag 1, ragged stops earlier under `target_kl`, at a mean of 4.3-4.9
+    epochs against 6.3 synchronous, close to lockstep's 4.5.
+  - The epochs alternate. After a long update, the next update's data is far from the current policy, so its
+    approx_kl crosses 0.02 after 1 epoch. 15 of 66 ragged-async updates stopped after 1 epoch; synchronous ragged
+    never did (its minimum was 3).
+  - So the section 2 comparison "ragged 0.6-0.8x lockstep" was mostly epochs: at 3 fixed epochs synchronous ragged
+    is already 1.26x lockstep (723 against 575).
+- **Next levers (not built, not measured):**
+  - run the rollout's policy forwards on the CPU while the learner has MPS, or run the learner in a separate process
+    (no shared GIL, no shared MPS queue);
+  - on CUDA, the learner's own stream (already used) should keep the rollout's forwards from waiting behind the
+    update, but that has not been measured.
+
+### 3c. Without `--mps` (CPU learner and CPU policy forwards), 1 run per cell
+
+| config | N / shards | trainer SPS | time-weighted SPS | rollout s | update s | epochs median / mean | SPS at 8 epochs (n) | wait s | env rows/s |
+|---|---|---|---|---|---|---|---|---|---|
+| ragged all-on, `--async-update`, CPU | 512 / 2 | 64 | 80 | 8.34 | 71.6 | 6.0 / 5.09 | 52 (4) | 63.1 | 552 |
+| ragged all-on, `--async-update`, CPU | 512 / 4 | 77 | 75 | 8.77 | 58.9 | 4.0 / 4.82 | 48 (4) | 49.8 | 524 |
+
+- **Not viable.** The 4-thread CPU update takes about 85 s for 8 epochs against about 12.5 s on MPS (about 7x), so
+  these runs train at about 0.2x `ppo.py`.
+- Only 1 run per cell (about 12 minutes each) instead of 3. The gap to MPS (about 7x) is far outside run-to-run noise
+  (at most 1.5x in 3a), so more repeats would not change the conclusion.
+- `--mps` stays in the recipe.
+
+Rerun (about 2 h on this Mac; logs, JSONL and the per-run JSON are in the session scratchpad,
+`ragged_async/bench`, not in the repo):
+
+```
+export PATH=<jdk11>/bin:$PATH POLYVISION_COMBAT_MODE=1 POLYVISION_ENGINE=polybots KEVINZ_CHAMPION_WEIGHTS=...
+B="python tools/batched/bench_combined.py --repeats 3 --iterations 12 --warmup 2 --interleave --load-limit 2.5"
+$B --cells async:32:1 lockstep:512:1 ragged:512:4 ragged_async:512:2 ragged_async:512:4 --out A_targetkl.jsonl
+$B --fixed-epochs 3 --cells async:32:1 lockstep:512:1 ragged:512:4 ragged_async:512:2 ragged_async:512:4 \
+   --out B_fixed3.jsonl
+$B --repeats 1 --cells ragged_async_cpu:512:2 ragged_async_cpu:512:4 --out C_cpu.jsonl
+python tools/batched/bench_combined.py --summarize A_targetkl.jsonl     # likewise B_fixed3.jsonl, C_cpu.jsonl
+```
+
 ## Changelog note (for the integrator)
 
 > Batched pipeline combined gates: every switch on together (`--kernels all=vec`, `--champion-batch pairsafe`,
@@ -272,14 +411,14 @@ POLYVISION_FAST_ENCODER_EXTRA=1 python tools/batched/bench_vecenv.py --config le
 
 ## Incomplete
 
-- **Ragged's overlapped update is not benchmarked.** It is the measured gap between ragged's env side (1.95k rows/s)
-  and its trainer SPS (429). `--scheduler ragged --async-update` now exists (CHANGELOG 141; threaded bitwise equal to
-  its serial reference, `tools/tests/test_ragged_async.py`), but these numbers were taken without it.
+- **Ragged's overlapped update is benchmarked only on the Mac (section 3), with a thread learner sharing MPS with the
+  rollout.** A learner process, CPU policy forwards beside an MPS learner, and CUDA's learner stream are not measured.
+  Ragged training is still not A/B-checked against lockstep (M3-AB).
 - **No L4 / Linux run.** The L4 numbers are a projection (about 1.5-2.3k SPS, with the measured L4 learner at
   3.4-4.4k close to co-binding), and the BLAS-dependent selftests are untested there.
-- **Ragged vs lockstep is confounded by epochs.** Ragged ran about 6 epochs per update against about 4.5 for
-  lockstep under the same `target_kl` (probably on-policy vs one-update-stale data). An epoch-matched or
-  fixed-epoch run would settle the comparison.
+- **Ragged vs lockstep was confounded by epochs.** Settled in section 3. Synchronous ragged ran about 6 epochs
+  per update under `target_kl` because its data is on-policy; with `--async-update` it runs 4.3-4.9, close to
+  lockstep's 4.5. At a fixed 3 epochs every ragged configuration is faster than lockstep.
 - **Short windows.** 14 iterations per run, all inside the warm-start epoch climb. A steady-state measurement (more than
   100 iterations, epochs settled around 2.5) would replace the "<= 3 epochs" stand-in.
 - **Shard scaling** is measured only up to 4 shards, on 4 performance and 6 efficiency cores.

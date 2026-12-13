@@ -17,14 +17,26 @@ Configurations (`--configs`):
                    --snapshot-pool, POLYVISION_FAST_ENCODER_EXTRA=1, N slots x 4096/N steps, --shards S,
                    --async-update
   ragged           the same with --scheduler ragged --rows-per-rollout 4096 (ppo_ragged.py; synchronous update)
+  ragged_async     ragged with --async-update (CHANGELOG 141: the update of rollout k runs in a learner thread while
+                   rollout k+1 is collected, policy lag 1)
+  <config>_cpu     any of the above without --mps (learner and rollout forwards on the CPU), e.g. ragged_async_cpu
+
+--fixed-epochs E drops --target-kl and runs exactly E epochs per update (the epoch-matched comparison: under
+target_kl the configurations stop after different numbers of epochs, see benchmark.md).
 
 Each (configuration, N, S) runs --repeats times (seed 30700 + repeat), each for --warmup + --iterations iterations;
 per run the median over the post-warm-up iterations of the trainer's per-iteration SPS (4096 / iteration wall),
 rollout seconds and update seconds, and the epochs completed under target_kl (from the run's TensorBoard scalars).
-JSON per run on stdout; --out collects all of them.
+JSON per run on stdout; --out collects all of them. Every per-iteration record is aligned like ppo.py's line: the
+sps / rollout of iteration k with the update that overlapped it (k - 1) under --async-update (update_s, epochs,
+wait_s, overlap_s), with the update of rollout k for a synchronous ragged run. --summarize FILE... prints the table
+of benchmark.md from such files (median of the run medians, epoch-bucketed SPS, env rows/s, learner wait / overlap).
 
     python tools/batched/bench_combined.py --configs async lockstep ragged --slots 128 512 --shards 1 2 4 \\
         --repeats 3 --iterations 12 --warmup 2 --out runs/bench_combined/results.jsonl
+    python tools/batched/bench_combined.py --cells async:32:1 lockstep:512:1 ragged_async:512:4 --repeats 3 \
+        --iterations 12 --warmup 2 --interleave --fixed-epochs 3 --out runs/bench_combined/fixed3.jsonl
+    python tools/batched/bench_combined.py --summarize runs/bench_combined/results.jsonl
 """
 from __future__ import annotations
 
@@ -59,6 +71,7 @@ ALL_ON = ["--kernels", "all=vec", "--champion-batch", "pairsafe", "--snapshot-ba
 LOCK_RE = re.compile(r"^SPS: .*rollout=([0-9.]+)s .*update=([0-9.]+)s wait=([0-9.]+)s sps_now=([0-9.]+)")
 RAG_RE = re.compile(r"\[RAGGED\] it=\d+ .*rows=(\d+) .*sps_now=(\d+) rollout_s=([0-9.]+) update_s=([0-9.]+) "
                     r"inputs_s=([0-9.]+) epochs=(\d+) policy_s=([0-9.]+)")
+RAG_ASYNC_RE = re.compile(r" wait_s=([0-9.]+) overlap_s=([0-9.]+)\s*$")  # the end of a --async-update [RAGGED] line
 
 
 def coach_env(fast_encoder: bool) -> dict:
@@ -90,24 +103,40 @@ def _epochs(run_glob: str):
         return []
 
 
+def recipe(cpu: bool = False, fixed_epochs: int = 0) -> list:
+    """RECIPE, without --mps for a CPU learner, and with exactly fixed_epochs epochs (no target_kl) if > 0."""
+    r = list(RECIPE)
+    if cpu:
+        r.remove("--mps")
+    if fixed_epochs:
+        i = r.index("--target-kl")
+        del r[i:i + 2]
+        r[r.index("--update-epochs") + 1] = str(int(fixed_epochs))
+    return r
+
+
 def run_one(config: str, slots: int, shards: int, iterations: int, warmup: int, seed: int, log_dir: Path,
-            extra=()) -> dict:
+            extra=(), fixed_epochs: int = 0) -> dict:
     total_it = iterations + warmup
-    tag = f"{config}_N{slots}_S{shards}_seed{seed}"
+    tag = f"{config}_N{slots}_S{shards}{f'_E{fixed_epochs}' if fixed_epochs else ''}_seed{seed}"
     exp = f"bench_combined_{tag}_{int(time.time())}"
-    if config == "async":
+    base, cpu = (config[:-4], True) if config.endswith("_cpu") else (config, False)
+    rec = recipe(cpu, fixed_epochs)
+    if base == "async":
         T = BATCH // slots
-        argv = [str(PPO), *RECIPE, "--num-envs", str(slots), "--num-steps", str(T), "--num-minibatches", "8",
+        argv = [str(PPO), *rec, "--num-envs", str(slots), "--num-steps", str(T), "--num-minibatches", "8",
                 "--async-update", "--shm-privileged-obs"]
         env = coach_env(False)
     else:
         T = max(1, BATCH // slots)
-        argv = [str(BATCHED), *ALL_ON, "--shards", str(shards), *RECIPE, "--num-envs", str(slots),
+        argv = [str(BATCHED), *ALL_ON, "--shards", str(shards), *rec, "--num-envs", str(slots),
                 "--num-steps", str(T), "--num-minibatches", "8"]
-        if config == "lockstep":
+        if base == "lockstep":
             argv += ["--async-update"]
-        elif config == "ragged":
+        elif base in ("ragged", "ragged_async"):
             argv += ["--scheduler", "ragged", "--slots", str(slots), "--rows-per-rollout", str(BATCH)]
+            if base == "ragged_async":
+                argv += ["--async-update"]
         else:
             raise SystemExit(f"unknown config {config}")
         env = coach_env(True)
@@ -119,31 +148,46 @@ def run_one(config: str, slots: int, shards: int, iterations: int, warmup: int, 
     (log_dir / f"{tag}.log").write_text(p.stdout + "\n--- stderr ---\n" + p.stderr[-30000:])
     its = []
     for line in p.stdout.splitlines():
-        if config == "ragged":
+        if base.startswith("ragged"):
             m = RAG_RE.search(line)
             if m:
                 rows, sps, ro, up, inp, ep, pol = m.groups()
                 its.append({"rows": int(rows), "sps": float(sps), "rollout_s": float(ro), "update_s": float(up),
                             "inputs_s": float(inp), "epochs": int(ep), "policy_s": float(pol)})
+                ma = RAG_ASYNC_RE.search(line)
+                if ma:
+                    its[-1]["wait_s"], its[-1]["overlap_s"] = float(ma.group(1)), float(ma.group(2))
         else:
             m = LOCK_RE.search(line)
             if m:
                 ro, up, wt, sps = m.groups()
                 its.append({"rows": BATCH, "sps": float(sps), "rollout_s": float(ro), "update_s": float(up),
                             "wait_s": float(wt)})
-    if config != "ragged":
+    if base == "ragged_async":
+        # A --async-update [RAGGED] line k holds rollout k's sps / rollout_s (its wall includes the wait for update
+        # k - 1) and update k's update_s / epochs / wait_s / overlap_s (printed once update k finished, during
+        # rollout k + 1). Shift the update fields by one line so iteration k carries the update that overlapped it,
+        # as ppo.py's and lockstep's lines do (line 0: no update yet).
+        upd = [{k: it.pop(k) for k in ("update_s", "epochs", "wait_s", "overlap_s") if k in it} for it in its]
+        for k, it in enumerate(its):
+            it.update(upd[k - 1] if k >= 1 else {"update_s": 0.0})
+    elif base != "ragged":
         # With --async-update, the line of iteration k reports the update of rollout k - 1 (line 0: no update yet),
         # and the k-th epochs_completed scalar belongs to update k: shift by one so epochs match update_s.
         eps = _epochs(str(REPO / "runs" / f"*__{exp}__*"))
         for k, it in enumerate(its):
             if 1 <= k <= len(eps):
                 it["epochs"] = eps[k - 1]
+    for it in its:
+        if it.get("rollout_s"):
+            it["rows_per_s"] = round(it["rows"] / it["rollout_s"], 1)
     steady = its[warmup:]
-    out = {"config": config, "slots": slots, "shards": shards if config != "async" else None, "seed": seed,
-           "num_steps": T, "iterations": len(its), "steady": len(steady), "returncode": p.returncode,
-           "wall_s": round(wall, 1), "per_iteration": its}
+    out = {"config": config, "slots": slots, "shards": shards if base != "async" else None, "seed": seed,
+           "fixed_epochs": int(fixed_epochs), "num_steps": T, "iterations": len(its), "steady": len(steady),
+           "returncode": p.returncode, "wall_s": round(wall, 1), "per_iteration": its}
     if steady:
-        for k in ("sps", "rollout_s", "update_s", "wait_s", "epochs", "inputs_s", "policy_s"):
+        for k in ("sps", "rollout_s", "update_s", "wait_s", "overlap_s", "epochs", "inputs_s", "policy_s",
+                  "rows_per_s"):
             vals = [it[k] for it in steady if k in it]
             if vals:
                 out[f"{k}_median"] = round(float(statistics.median(vals)), 3)
@@ -154,6 +198,59 @@ def run_one(config: str, slots: int, shards: int, iterations: int, warmup: int, 
     if p.returncode != 0:
         out["error_tail"] = (p.stdout[-1500:] + p.stderr[-2500:])
     return out
+
+
+def _med(xs):
+    return float(statistics.median(xs)) if xs else float("nan")
+
+
+def summarize(paths, warmup: int = 2, exclude=()) -> str:
+    """The benchmark.md table from bench_combined JSONL files: per (config, N, S, fixed epochs), the median of the run
+    medians of trainer SPS (and their range), medians over every measured iteration of rollout / update seconds,
+    epochs, learner wait and overlap and env rows/s in the rollout, the SPS of the iterations whose update ran
+    <= 3, exactly 4 and 8 epochs (with their counts), and the time-weighted SPS (all measured rows over all measured
+    iteration walls: unlike the median it is not flattered by alternating fast / slow iterations).
+    --exclude SEED:CONFIG... drops runs (e.g. ones a disturbed window slowed down)."""
+    from collections import defaultdict
+
+    cells = defaultdict(list)
+    for path in paths:
+        for line in open(path):
+            if line.strip():
+                r = json.loads(line)
+                if f"{r['seed']}:{r['config']}" in exclude:
+                    continue
+                cells[(r["config"], r["slots"], r["shards"] or 0, int(r.get("fixed_epochs") or 0))].append(r)
+    order = ["async", "lockstep", "ragged", "ragged_async"]
+    key = lambda k: (k[3], order.index(k[0].removesuffix("_cpu")) if k[0].removesuffix("_cpu") in order else 9,
+                     k[0].endswith("_cpu"), k[1], k[2])  # noqa: E731
+    head = ("| config | learner | N | shards | epochs cap | runs (rc!=0) | trainer SPS, median of runs (range) | "
+            "time-weighted SPS | rollout s | update s | epochs median / mean | SPS <= 3 epochs (n) | SPS at 4 (n) | SPS at 8 (n) | "
+            "wait s | overlap s | env rows/s in rollout |")
+    out = [head, "|" + "---|" * (head.count("|") - 1)]
+    for k in sorted(cells, key=key):
+        rs = cells[k]
+        meds = [r["sps_median"] for r in rs if "sps_median" in r]
+        st = [it for r in rs for it in r["per_iteration"][warmup:]]
+
+        def bucket(pred):
+            xs = [it["sps"] for it in st if it.get("epochs") is not None and pred(it["epochs"])]
+            return f"{_med(xs):.0f} ({len(xs)})" if xs else "- (0)"
+
+        def m(name, fmt="{:.2f}"):
+            xs = [it[name] for it in st if name in it]
+            return fmt.format(_med(xs)) if xs else "-"
+        eps = [it["epochs"] for it in st if it.get("epochs") is not None]
+        tw = sum(it["rows"] for it in st) / max(sum(it["rows"] / it["sps"] for it in st if it["sps"] > 0), 1e-9)
+        cfg = k[0].removesuffix("_cpu")
+        out.append(f"| {cfg} | {'cpu' if k[0].endswith('_cpu') else 'mps'} | {k[1]} | {k[2] or '-'} | "
+                   f"{k[3] or 'target_kl'} | {len(rs)} ({sum(r['returncode'] != 0 for r in rs)}) | "
+                   f"{_med(meds):.0f} ({min(meds, default=float('nan')):.0f}-{max(meds, default=float('nan')):.0f}) | "
+                   f"{tw:.0f} | {m('rollout_s')} | {m('update_s')} | "
+                   f"{_med(eps):.1f} / {(sum(eps) / len(eps)) if eps else float('nan'):.2f} | {bucket(lambda e: e <= 3)} | "
+                   f"{bucket(lambda e: e == 4)} | {bucket(lambda e: e == 8)} | {m('wait_s')} | {m('overlap_s')} | "
+                   f"{m('rows_per_s', '{:.0f}')} |")
+    return "\n".join(out)
 
 
 def load_avg() -> float:
@@ -184,10 +281,22 @@ def main(argv=None):
     ap.add_argument("--log-dir", type=Path, default=REPO / "runs" / "bench_combined")
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--interleave", action="store_true", help="repeat-major order (each repeat runs every config)")
+    ap.add_argument("--fixed-epochs", type=int, default=0, help="> 0: no target_kl, exactly this many epochs")
+    ap.add_argument("--cells", nargs="+", default=None, metavar="CONFIG:N:S",
+                    help="explicit cells instead of --configs x --slots x --shards, e.g. lockstep:512:1 "
+                         "ragged_async:512:4 async:32:1")
+    ap.add_argument("--exclude", nargs="*", default=[], metavar="SEED:CONFIG", help="--summarize: runs to drop")
+    ap.add_argument("--summarize", type=Path, nargs="+", default=None, help="print the table of these JSONL files")
     a = ap.parse_args(argv)
+    if a.summarize:
+        print(summarize(a.summarize, a.warmup, set(a.exclude)))
+        return
     cells = []
-    for c in a.configs:
-        if c == "async":
+    for spec in a.cells or ():
+        c, n, sh = spec.split(":")
+        cells.append((c, int(n), int(sh)))
+    for c in (a.configs if not a.cells else ()):
+        if c.removesuffix("_cpu") == "async":
             cells.append((c, a.async_envs, 1))
             continue
         for n in a.slots:
@@ -198,7 +307,7 @@ def main(argv=None):
         [(r, cell) for cell in cells for r in range(a.repeats)]
     for r, (c, n, s) in order:
         before = wait_quiet(a.load_limit)
-        res = run_one(c, n, s, a.iterations, a.warmup, a.seed + r, a.log_dir)
+        res = run_one(c, n, s, a.iterations, a.warmup, a.seed + r, a.log_dir, fixed_epochs=a.fixed_epochs)
         res["repeat"], res["load_before"], res["load_after"] = r, round(before, 2), round(load_avg(), 2)
         line = json.dumps(res)
         print(line, flush=True)

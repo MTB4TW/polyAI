@@ -118,6 +118,9 @@ Other switches:
 | variable / flag | default | meaning |
 |---|---|---|
 | `ppo.py --env-backend` | `async` | `async`, `multigame` (M1, with `--games-per-worker M`), `batched` (M2; use `ppo_batched.py`) |
+| `ppo.py --async-update` | off | overlap the update of rollout k with the collection of rollout k+1 (policy lag 1); lockstep (ppo.py's own) and ragged (`ppo_ragged.py`, CHANGELOG 141) |
+| `POLYVISION_RAGGED_ASYNC_SERIAL` | 0 | 1: ragged `--async-update` runs its lag-1 schedule with the update inline (the gate's reference) |
+| `POLYVISION_RAGGED_SHARD_BARRIER` | 0 | 1: sharded ragged serves shards in shard order each step (reproducible; gates only) |
 | `ppo.py --old-logprob-recompute-mode` | `legacy` | `grouped` recomputes in the rollout's own shapes (M0a); `--old-logprob-recompute-tol`, `--recompute-sample-every` |
 | `POLYVISION_FAST_ENCODER_EXTRA` | 0 | 1: the fast encoder also encodes the coach-v1 interface (M5a) |
 | `POLYVISION_BATCHED_LAZY_TRANSLATE` | 1 | 0: snapshot seats translate even when every component is vec |
@@ -150,27 +153,55 @@ batch-1 forwards, and M3-AB is the statistical check), `--champion-batch batched
 Every switch below is exact (bitwise equal to the old path), and they were gated **together** (benchmark.md: L3, T1,
 T3, P7). The defaults stay legacy; switching a default is a human decision.
 
+**Fastest measured (Mac, MPS): ragged all-on with `--async-update`, 512 slots, 4 shards.**
+
+```
+POLYVISION_FAST_ENCODER_EXTRA=1 python py_rl/cleanrl/cleanrl/ppo_batched.py \
+    --kernels all=vec --champion-batch pairsafe --snapshot-batch stacked --snapshot-pool \
+    --scheduler ragged --slots 512 --num-envs 512 --num-steps 8 --rows-per-rollout 4096 --shards 4 \
+    --num-minibatches 8 --async-update \
+    <the usual coach ppo.py flags: --mps or CUDA, --trim-legal-padding, --update-epochs 8, --target-kl 0.02, ...>
+```
+
+**Conservative: lockstep all-on, N=512, 1 shard, `--async-update`.** It is the only batched configuration whose
+training is bitwise equal to `ppo.py` (T1).
+
 ```
 POLYVISION_FAST_ENCODER_EXTRA=1 python py_rl/cleanrl/cleanrl/ppo_batched.py \
     --kernels all=vec --champion-batch pairsafe --snapshot-batch stacked --snapshot-pool \
     --num-envs 512 --num-steps 8 --num-minibatches 8 --async-update --shards 1 \
-    <the usual coach ppo.py flags: --mps or CUDA, --trim-legal-padding, --update-epochs 8, --target-kl 0.02, ...>
+    <the usual coach ppo.py flags>
 ```
 
-- **Mac (M5, MPS):** lockstep, N=512, 1 shard, `--async-update` (the command above).
-  - Measured 574 trainer SPS (median of 3 runs) against 350 for today's `ppo.py` async N=32 (1.64x).
-  - When the update runs <= 3 epochs: 614 against 430 (1.43x). (2 shards reached 754 in that bucket, but its
-    whole-window runs ranged 291-640 with a median of 468, below 1 shard.)
-  - At 8 epochs every configuration is learner-bound (about 260-350 SPS); 1 shard gives 304 against 239 (1.27x).
-- **Ragged** (`--scheduler ragged --slots 512 --rows-per-rollout 4096 --shards 4`) has the fastest env side: 1.95k
-  rows/s, policy forwards included. Its update was synchronous in the measured runs, so it trained slower than
-  lockstep (429 SPS); `--async-update` now overlaps it (CHANGELOG 141), not yet benchmarked. Part of that gap is epochs: under the same `target_kl` ragged ran about 6 epochs per update against
-  about 4.5 for lockstep; at equal epoch counts the two are close (benchmark.md). Benchmark it with
-  `--async-update` before using it.
+**Mac (M5, MPS), benchmark.md section 3.** The references were measured again in the same window, 3 runs per cell
+(2 at fixed epochs). Time-weighted SPS is all rows over all iteration walls.
+
+| regime | `ppo.py` async N=32 | lockstep 512/1 | ragged sync 512/4 | ragged async 512/4 |
+|---|---|---|---|---|
+| fixed 3 epochs (close to the coach steady state of 2.5), time-weighted | 390 | 575 (1.47x) | 723 (1.85x) | **823 (2.11x)** |
+| `target_kl` 0.02, iterations whose update ran <= 3 epochs, median | 496 | 681 (1.37x) | 819 (1 iteration) | **1,021 (2.06x)** |
+| `target_kl` 0.02, whole 12-iteration window, time-weighted | 380 | 514 (1.35x) | 440 (1.16x) | **529 (1.39x)** |
+| 8-epoch iterations (learner-bound), median | 250 | **374** | 338 | 356 |
+
+- Ragged async with 2 shards is within noise of 4 shards: 802 at 3 epochs, 570 over the `target_kl` window.
+- **Why ragged is now ahead:**
+  - The overlap hides the update behind the next rollout.
+  - With policy lag 1, ragged no longer runs more epochs than lockstep under `target_kl` (4.3-4.9 against 4.5).
+- **Why it is not further ahead:**
+  - On MPS the learner thread shares the GPU queue and the GIL with the rollout. The policy forwards slow from 6 to
+    19 ms per tick, the env rate falls from 2.06k to 0.98k rows/s, and the update itself is about 1.4x slower.
+  - At 8 epochs every configuration is learner-bound, so the overlap gains nothing there.
+- **Caveats before a real ragged run:**
+  - Ragged training is not bitwise comparable to lockstep or `ppo.py` (different sampler by design).
+  - M3-AB, the statistical A/B, has not been run.
+  - Sharded ragged runs are not reproducible run to run (CHANGELOG 141).
+  - For a run that must match `ppo.py`, use the conservative command.
 - **L4 / Linux:** not measured. Run `tools/batched/run_suite.sh` there first and check the startup logs for selftest
-  fallbacks (pairsafe, stacked, threat). The projection in benchmark.md is about 1.5-2.3k SPS with ragged all-on and
-  about 14 shards (6-10x today's 233). The env side (about 2-2.3k rows/s) is the likelier bound, but the measured L4
-  learner in steady state (3.4-4.4k samples/s from the s11/s12/s15 logs) is close enough to co-bind.
+  fallbacks (pairsafe, stacked, threat).
+  - The projection in benchmark.md is about 1.5-2.3k SPS with ragged all-on and about 14 shards (6-10x today's 233).
+  - The env side (about 2-2.3k rows/s) is the likelier bound. The measured L4 learner in steady state (3.4-4.4k
+    samples/s from the s11/s12/s15 logs) is close enough to co-bind.
+  - The CUDA learner stream may avoid the MPS contention seen here; that is not measured.
 - Evaluation and parity runs keep the exact modes (`--champion-batch exact --snapshot-batch batch1`, rule E1).
 
 ## Running the gates
@@ -216,8 +247,9 @@ milestone docs.
 | M0b | spec, engine batch, kernel contract, golden traces, replay tools | done |
 | M1 | multigame backend | done |
 | M2 | slot machine, lockstep batched env, shards, batched opponents | done (L1 on 624 games, not 2000) |
-| M3 | ragged scheduler, CSR store, ragged GAE | done, opt-in; not faster on the Mac; M3-AB (T4) not run |
+| M3 | ragged scheduler, CSR store, ragged GAE | done, opt-in; with `--async-update` the fastest Mac configuration (benchmark.md section 3); M3-AB (T4) not run |
 | M3 follow-ups (H3) | ragged + vec observations, sharded ragged, padded updates, resume | done |
+| Ragged `--async-update` | overlapped update (policy lag 1), serial reference and bitwise gate, Mac benchmark | done (CHANGELOG 141, 142) |
 | M4 | update throughput knobs (flat head, bf16 A/Bs, compile) | not started |
 | M5a | fast encoder for the coach interface | done (`fast_encode.py` kernel wrapper and `check_fast_paths` gate not built) |
 | M5b-M5g | catalog, base obs, privileged, legal features, pbx groups, threat, memory bank | done |
@@ -236,16 +268,23 @@ milestone docs.
 - **Village rules ON** still fall back in the catalog on 23-32% of calls (early game, fewer than 2 cities with a
   village in sight). Coach v1 runs with these rules off, so this costs nothing there, but a recipe with them on
   would lose part of the catalog gain (results stay exact).
-- **Ragged is not faster on the Mac.** In the quiet-machine benchmark (benchmark.md, 3 repeats) ragged all-on trained
-  at 0.6-0.8x lockstep all-on, partly because it ran more epochs per update (about 6 vs 4.5) under the same
-  `target_kl`. Its rollout is the fastest (1.95k rows/s at N=512 with 4 shards), but its update is
-  synchronous. An overlapped update for ragged is the next lever; ragged should also pay off with many cores per
-  learner (the L4), which is not measured.
+- **Ragged on the Mac: faster with `--async-update`, but much of the overlap is lost to MPS contention.**
+  - Synchronous ragged trained at 0.6-0.8x lockstep under `target_kl` (benchmark.md section 2), mostly because it ran
+    more epochs (about 6 against 4.5).
+  - With `--async-update` (section 3), ragged 512/4 reaches 823 time-weighted SPS at a fixed 3 epochs: 2.11x
+    `ppo.py`, 1.43x lockstep 512/1 and 1.14x synchronous ragged.
+  - The learner thread shares MPS and the GIL with the rollout, so the rollout runs at about half its env rate while
+    the update runs. A learner process, or CPU policy forwards beside an MPS learner, are the next levers (not
+    built).
+  - Ragged should also pay off with many cores per learner (the L4); not measured.
 - **Speed numbers are diagnostic.** All were measured on a shared MacBook with other jobs running (noise up to 2x).
   Vec was ahead of legacy in every pair (1.82x at N=512: 739 vs 405 env steps/s, one run of 6 vector steps, inside
   the ~2x noise band), so the plan's 1.3x gates were not established by those runs. The quiet-machine benchmark
-  (benchmark.md: 3 repeats x 12 iterations, load below 2.5) measured the recommended lockstep all-on configuration
-  (N=512, 1 shard) at 1.64x today's `ppo.py` over the whole window, 1.43x at <= 3 epochs and 1.27x at 8 epochs. That is still one machine and diagnostic, with no L4 run.
+  (benchmark.md: 3 repeats x 12 iterations, load below 2.5) measured the lockstep all-on configuration
+  (N=512, 1 shard; now the conservative recommendation) at 1.64x today's `ppo.py` over the whole window, 1.43x at <= 3 epochs and 1.27x at 8 epochs. That is still one machine and diagnostic, with no L4 run.
+  The second session (section 3, ragged `--async-update`) re-measured the references in its own window. Lockstep 512/1
+  and synchronous ragged reproduced (582 and 425 against 574 and 429); `ppo.py` did not (418 against 350), because
+  its epochs climbed differently. Hence the fixed-epoch runs.
 - **Not run:** M3-AB (the 1M-step A/B that must pass before ragged can be a default), M4, M6, M7 (L7 acceptance
   replay and the default switch). Not gated: `grouped` + vec kernels. (`stacked` / `pairsafe` with `--shards 2`,
   with ragged and with FE=1 are now gated together with all=vec; see benchmark.md.) The league T1 tests ran 4-turn
@@ -272,4 +311,4 @@ milestone docs.
 - [benchmark.md](benchmark.md): combined gates (everything on) and the quiet-machine trainer benchmark
 
 The milestone documents describe the state at each merge; where a later milestone changed something, a short
-"Later status" note points to it. CHANGELOG entries 123-140 summarise each step.
+"Later status" note points to it. CHANGELOG entries 123-142 summarise each step.

@@ -2,6 +2,48 @@
 
 All notable changes to this project are documented in this file.
 
+## [Batched-M3-Ragged_Async_Benchmark-142] - (2026-12-12)
+
+- **Ragged `--async-update` (entry 141), summarised.** `ppo_batched.py --scheduler ragged --async-update` overlaps
+  the update with collection, with `ppo.py`'s semantics (policy lag 1). The update of rollout k runs in a 1-worker
+  learner thread (CUDA: its own stream) while rollout k+1 is collected by `policy_net`, a copy holding the parameters
+  from before update k. The update recomputes its old logprobs with `behaviour_net`, the parameters that collected
+  rollout k. Its `--anneal-lr` rate is the one the synchronous loop would set, and it is set inside the job. Its
+  scalars are logged at rollout k's step. Checkpoints that fall due during an update are deferred until it finishes,
+  and STOP, SIGUSR1 and SIGTERM finish (or wait for) the update in flight before saving. Sidecar
+  `training_async_update` (informational, no contract bump).
+  - **Gate** (`tools/tests/test_ragged_async.py`, opt-in `POLYVISION_RUN_BATCHED_EQUIV=1`, about 1.6 min): the
+    threaded run is bitwise equal to the serial reference `POLYVISION_RAGGED_ASYNC_SERIAL=1` (the same schedule with
+    the update inline) on the CPU, comparing checkpoints, optimizer state, resume bundle, sidecar and every
+    non-timing scalar. It covers 1 shard, 2 shards (under `POLYVISION_RAGGED_SHARD_BARRIER=1`), and all-on (all=vec,
+    pairsafe, stacked + pool, FE=1) against champion:sample and the snapshot league, with 1 and 2 shards each.
+    STOP-file and SIGTERM checkpoints equal the reference's.
+  - Every threaded update but the last must overlap the next collect. The serial reference checks that the main
+    thread draws nothing from the python, numpy or torch global RNG outside the update.
+  - With `--async-update` off nothing changes.
+- **Mac benchmark (diagnostic, not canonical; benchmark.md section 3).** Coach-v1 recipe, 12 measured iterations per
+  run, references measured again in the same window. `tools/batched/bench_combined.py` gains:
+  - the `ragged_async` and `<config>_cpu` configurations;
+  - `--cells`, `--fixed-epochs E` (no `target_kl`) and `--summarize`, which adds time-weighted SPS, epoch-bucketed
+    SPS, `wait_s`, `overlap_s` and env rows/s;
+  - per-iteration alignment of async ragged lines like `ppo.py`'s.
+  - **Fixed 3 epochs, time-weighted SPS:** ragged all-on async 512 slots / 4 shards 823, which is 2.11x `ppo.py`
+    async N=32 (390), 1.43x lockstep all-on 512/1 (575) and 1.14x synchronous ragged 512/4 (723).
+  - **Under `target_kl` 0.02:** 1,021 against 681 (lockstep) and 496 (`ppo.py`) in iterations whose update ran
+    <= 3 epochs. Over the whole window, 529-570 against 514 and 380. At 8 epochs every configuration is
+    learner-bound (ragged async 356-361, lockstep 374).
+  - **The epoch confound of section 2 is explained.** With policy lag 1, ragged runs 4.3-4.9 epochs per update under
+    `target_kl`, against 6.3 synchronous.
+  - **On MPS the learner thread slows the rollout about 2x.** The policy forwards go from 6 to 19 ms per tick because
+    they share the GPU queue and the GIL; env rows/s fall from 2.06k to 0.98k. The update itself is about 1.4x slower.
+  - **Without `--mps` (CPU learner):** 75-80 time-weighted SPS, because the 8-epoch update takes about 85 s
+    against 12.5 s on MPS. Not viable; `--mps` stays in the recipe.
+- **Docs.** README recommended configuration: ragged all-on async 512/4 is the fastest measured Mac configuration.
+  Lockstep 512/1 stays the conservative choice, the only one whose training is bitwise equal to `ppo.py`; M3-AB is
+  still not run.
+- No change to the environment, observation, action space, reward, network or training loop in this entry; no
+  contract bump.
+
 ## [Batched-M3-Ragged_Async_Update-141] - (2026-12-12)
 
 - **`--scheduler ragged --async-update`** (opt-in; was refused): the update of rollout k runs in a learner thread
