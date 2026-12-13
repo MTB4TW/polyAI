@@ -40,6 +40,25 @@ ppo.py); 2-shard runs are reproducible only under POLYVISION_RAGGED_SHARD_BARRIE
 acting copy is a fresh copy of the restored weights, so the first rollout after a resume is collected with no lag
 (as ppo.py; the bundle does not store the acting copy). Sidecar: training_async_update (informational, as ppo.py).
 
+Decoupled actor-learner (opt-in, with --async-update; async_schedule.py): --rollout-queue Q lets the collector run up to
+Q rollouts ahead of the learner (after collecting rollout k it waits only for update k-Q; updates k-Q+1 .. k queue on
+the learner thread), and --actor-param-refresh-updates K refreshes the acting parameters every K updates: rollout k acts
+with the parameters after update k-1-Q rounded down to a multiple of K, so the policy lag is at most Q + K - 1 and is
+fixed by the schedule, not by timing. Each queued update holds the copy that collected its rollout (ActingNets; its
+old-logprob check stays exact). With Q > 1 the learner keeps a copy of each version that will act and, for a checkpoint
+due at rollout k, a snapshot of its state right after update k (weights, critic, Adam, RNG states); the main thread
+writes it when it reaches update k (after collecting rollout k+Q), with the scheduler counters of that moment, so the
+threaded run equals POLYVISION_RAGGED_ASYNC_SERIAL=1 bitwise. Q = K = 1 is the schedule above, bitwise (and records no
+new option). --actor-param-refresh-seconds T instead refreshes to the newest finished update at a rollout boundary
+once T seconds have passed (timing-dependent; the serial reference refuses it). Behaviour versions are recorded per
+rollout (the acting parameters change only at rollout boundaries, so every row of a rollout shares one), logged as
+async/policy_lag and async/behaviour_version and as lag= at the end of the [RAGGED] line.
+
+--vtrace (opt-in, any ragged run): V-trace (gae.compute_vtrace_ragged, rho_bar = c_bar = 1 by default) replaces GAE for
+the advantages and value targets, from the stored behaviour logprobs and the learner's logprobs and values at the start
+of the update (UpdateBatch.vtrace_fn); --vtrace-ratio target (default) takes PPO's clipped ratio against that policy
+instead of the behaviour policy. Scalars vtrace/rho_mean, rho_clipped_frac, abs_log_rho_mean, abs_log_rho_max.
+
 Not supported here (refused): --overlap-rollout, --teacher, --norm-returns, --track, actor mode dense_debug.
 --resume works as in ppo.py (resume.py): weights, critic, optimizer, step and iteration, RNG states and the critic
 guard are restored, games in progress are not continued (each slot starts a new game, with the episode counter after
@@ -382,12 +401,45 @@ def ragged_update_inputs(batch, device, args, legal_trim: int, dense_legal: bool
     return R, boot, gae_fn, (groups, widths), B, width, legal_csr, n
 
 
+def ragged_vtrace_fn(batch, device, args, cfg: dict, n: int, B: int):
+    """UpdateBatch.vtrace_fn for a RaggedBatch laid out as ragged_update_inputs lays it out (n real rows in segment
+    order, then B - n padding rows): gae.compute_vtrace_ragged over the same per-slot segments, bootstraps and
+    gamma-per-turn discounts as gae_fn, with cfg's rho_bar / c_bar. Padding rows get zero advantages and returns.
+    Everything it keeps is a copy, so it survives the next collect reusing the store (as gae_fn)."""
+    from py_rl.cleanrl.cleanrl.gae import compute_vtrace_ragged
+
+    st = batch.store
+    order, seg_off, seg_slots = st.segment_order()
+    if int(order.shape[0]) != int(n):
+        raise RuntimeError(f"vtrace: {int(order.shape[0])} rows, expected {n}")
+    ended = st.col("ended_turn")[order].copy()
+    seg_off = np.asarray(seg_off).copy()
+    seg_slots_t = torch.as_tensor(np.asarray(seg_slots).copy(), dtype=torch.long, device=device)
+    pad = int(B) - int(n)
+    rho_bar, c_bar = float(cfg.get("rho_bar", 1.0)), float(cfg.get("c_bar", 1.0))
+
+    def vtrace_fn(rewards, values, dones, actions, next_value, next_done, log_rhos):
+        bv = next_value.reshape(-1)[seg_slots_t]
+        bd = next_done.reshape(-1)[seg_slots_t]
+        e = torch.as_tensor(ended, device=rewards.device) if args.gamma_per_turn else None
+        r, v, d, lr = (x.reshape(-1)[:n] for x in (rewards, values, dones, log_rhos))
+        adv, vs, stats = compute_vtrace_ragged(r, v, d, e, args.gamma, args.gae_lambda, seg_off, bv, bd, lr,
+                                               rho_bar=rho_bar, c_bar=c_bar)
+        if pad:
+            z = torch.zeros(pad, dtype=adv.dtype, device=adv.device)
+            adv, vs = torch.cat([adv, z]), torch.cat([vs, z])
+        return adv.view(B, 1), vs.view(B, 1), [(f"vtrace/{k}", float(val)) for k, val in stats.items()]
+    return vtrace_fn
+
+
 def main(ppo_argv, opts):
     from torch.utils.tensorboard import SummaryWriter
 
     from pol_env.Tribes.py.batched.rng import CounterRng
     from py_rl.cleanrl.cleanrl import resume as resume_lib
     from py_rl.cleanrl.cleanrl.agent_factory import make_agent
+    from py_rl.cleanrl.cleanrl.async_schedule import (ActingNets, acting_version, decoupled_meta, snapshot_due,
+                                                      wait_through)
     from py_rl.cleanrl.cleanrl.batched_sampler import GumbelSampler, TorchRowPolicy
     from py_rl.cleanrl.cleanrl.init_from import apply_init_from, format_report, load_checkpoint
     from py_rl.cleanrl.cleanrl.obs_normalization import OBS_NORMALIZATION_VERSION
@@ -528,9 +580,33 @@ def main(ppo_argv, opts):
         meta["training_batched_scheduler"]["update_rows"] = update_rows
     async_update = bool(args.async_update)
     async_serial = async_update and os.environ.get(ASYNC_SERIAL_ENV) == "1"
+    # Decoupled actor-learner (async_schedule.py): up to Q rollouts queued ahead of the learner, acting parameters
+    # refreshed every K updates (or every T seconds, not reproducible). Q = K = 1 is --async-update as before.
+    queue_q = int(opts.get("rollout_queue", 1) or 1)
+    refresh_k = int(opts.get("refresh_updates", 1) or 1)
+    refresh_t = float(opts.get("refresh_seconds", 0.0) or 0.0)
+    decoupled = queue_q > 1 or refresh_k > 1 or refresh_t > 0
+    if decoupled and not async_update:
+        raise SystemExit("--rollout-queue / --actor-param-refresh-updates / --actor-param-refresh-seconds need "
+                         "--async-update")
+    if refresh_t > 0 and async_serial:
+        raise SystemExit("--actor-param-refresh-seconds depends on timing: the serial reference cannot reproduce it")
+    # the learner thread keeps copies of the versions that will act (updates may run ahead of the main thread), and
+    # the state of the checkpoints due after an update (saved by the main thread once that update is "finished")
+    keep_versions = queue_q > 1 or refresh_t > 0
+    vtrace_cfg = None
+    if opts.get("vtrace"):
+        vtrace_cfg = {"rho_bar": float(opts.get("vtrace_rho_bar", 1.0)), "c_bar": float(opts.get("vtrace_c_bar", 1.0)),
+                      "ratio": str(opts.get("vtrace_ratio", "target"))}
+        if vtrace_cfg["ratio"] not in ("target", "behaviour"):
+            raise SystemExit("--vtrace-ratio must be target or behaviour")
     if async_update:
         # informational (training only): rollout k+1 is collected with the parameters from before update k
-        meta["training_async_update"] = dict(ASYNC_UPDATE_META)
+        meta["training_async_update"] = (decoupled_meta(queue_q, refresh_k, refresh_t) if decoupled
+                                         else dict(ASYNC_UPDATE_META))
+    if vtrace_cfg is not None:
+        meta["training_vtrace"] = {"version": "vtrace_v1", "rho_bar": vtrace_cfg["rho_bar"],
+                                   "c_bar": vtrace_cfg["c_bar"], "ppo_ratio": vtrace_cfg["ratio"]}
     if resume_state is not None:
         meta["resumed_from"] = {"checkpoint": os.path.basename(resume_checkpoint), "global_step": start_step}
     writer.add_text("meta/action_interface", json.dumps(meta, sort_keys=True, default=str))
@@ -581,14 +657,17 @@ def main(ppo_argv, opts):
     # --async-update (as ppo.py): the rollout acts with policy_net, a copy refreshed from the learner's agent after
     # each update; behaviour_net holds the parameters that collected the rollout being updated (old-logprob check).
     # The main thread never touches agent, the optimizer or the critic while an update is in flight.
-    policy_net, behaviour_net = agent, agent
+    # Decoupled: one copy per parameter version still referenced (ActingNets), the rollout's acting copy and each
+    # queued update's behaviour copy; with Q = K = 1 these are the same two copies as before.
+    policy_net = agent
+    nets = None
+    acting_v = start_it  # the version policy_net holds
     learner_pool = None
     if async_update:
         from concurrent.futures import ThreadPoolExecutor
 
-        policy_net, behaviour_net = copy.deepcopy(agent), copy.deepcopy(agent)
-        for _net in (policy_net, behaviour_net):
-            _net.requires_grad_(False)
+        nets = ActingNets(agent, prealloc=2)
+        policy_net = nets.acquire(acting_v, agent.state_dict())
         if not async_serial:
             learner_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ragged-learner")
             from pol_env.Tribes.py.batched.slot_machine import TORCH_RNG_LOCK
@@ -596,22 +675,65 @@ def main(ppo_argv, opts):
             # in-process snapshot loads save / restore torch's generator during a collect: the learner's critic
             # re-init (its only torch draw) must not interleave with them
             state.torch_rng_lock = TORCH_RNG_LOCK
-        print(f"[RAGGED] --async-update: rollouts act with the parameters one update behind the learner"
-              f"{' (serial reference: the update runs inline)' if async_serial else ''}", flush=True)
+        if decoupled:
+            how = (f"refreshed every {refresh_t:g} s (newest finished update)" if refresh_t > 0
+                   else f"refreshed every {refresh_k} update(s), policy lag <= {queue_q + refresh_k - 1}")
+            print(f"[RAGGED] --async-update decoupled: up to {queue_q} rollout(s) queued ahead of the learner, acting "
+                  f"parameters {how}{' (serial reference: the update runs inline)' if async_serial else ''}",
+                  flush=True)
+        else:
+            print(f"[RAGGED] --async-update: rollouts act with the parameters one update behind the learner"
+                  f"{' (serial reference: the update runs inline)' if async_serial else ''}", flush=True)
+    if vtrace_cfg is not None:
+        print(f"[RAGGED] --vtrace: V-trace advantages and targets (rho_bar={vtrace_cfg['rho_bar']:g} "
+              f"c_bar={vtrace_cfg['c_bar']:g}), PPO ratio against the {vtrace_cfg['ratio']} policy", flush=True)
     policy = TorchRowPolicy(policy_net, device, GumbelSampler(CounterRng(args.seed)),
                             features=args.actor_mode == "legal_features", per_row=bool(opts.get("per_row")),
                             no_tf32=args.old_logprob_recompute_mode == "grouped",
                             bucket_rows=device.type != "cpu" and args.old_logprob_recompute_mode != "grouped")
 
-    def resume_extras() -> dict:
+    def resume_extras(snap=None) -> dict:
         sst = sched.state()
         out = {"batched": resume_lib.batched_resume_opts(opts),
                "scheduler": {"episode": [int(x) for x in sst["episode"]],
                              "decision": [int(x) for x in sst["decision"]]}}
         if privileged_critic is not None:
-            out["privileged_critic_flat_updates"] = int(guard.flat_updates)
-            out["privileged_critic_reinits"] = int(state.privileged_critic_reinits)
+            out["privileged_critic_flat_updates"] = int(guard.flat_updates if snap is None else snap["flat_updates"])
+            out["privileged_critic_reinits"] = int(state.privileged_critic_reinits if snap is None
+                                                   else snap["reinits"])
         return out
+
+    class _FrozenOptimizer:  # save_resume_bundle reads optimizer.state_dict()
+        def __init__(self, sd):
+            self._sd = sd
+
+        def state_dict(self):
+            return self._sd
+
+    def take_snapshot(it_k, step_k) -> dict:
+        """The learner's state right after update it_k (learner thread, under learner_lock): what save() would write,
+        for a checkpoint the main thread writes later while the next updates may already be running."""
+        snap = {"it": int(it_k), "step": int(step_k),
+                "agent": {k: v.detach().clone() for k, v in agent.state_dict().items()},
+                "optimizer": copy.deepcopy(optimizer.state_dict()), "rng": resume_lib.capture_rng()}
+        if privileged_critic is not None:
+            snap["critic"] = {k: v.detach().clone() for k, v in privileged_critic.state_dict().items()}
+            snap["flat_updates"] = int(guard.flat_updates)
+            snap["reinits"] = int(state.privileged_critic_reinits)
+        return snap
+
+    def save_snapshot(path, snap, reason="periodic"):
+        """save() from a take_snapshot() state (the scheduler counters are the main thread's, as in save())."""
+        extras = resume_extras(snap)
+        torch.save(snap["agent"], path)
+        if privileged_critic is not None:
+            torch.save(snap["critic"], privileged_critic_path(path))
+        with open(path + ".action_interface.json", "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2, sort_keys=True, default=str)
+        resume_lib.save_resume_bundle(path, global_step=snap["step"], iteration=snap["it"],
+                                      optimizer=_FrozenOptimizer(snap["optimizer"]), args=args, extras=extras,
+                                      reason=reason, rng=snap["rng"])
+        print(f"checkpoint_saved={path}", flush=True)
 
     def save(path, completed_it, step, reason="periodic"):
         extras = resume_extras()  # first: a failure here must not leave new weights beside an older bundle
@@ -629,11 +751,15 @@ def main(ppo_argv, opts):
     # due while it ran (written once it finishes, when its weights are stable), and a lock the learner job holds for
     # the whole update. The job advances resume_point inside the lock, so a save that takes the lock (SIGTERM) always
     # writes weights and a step that belong together, even if the signal lands between a submit and its bookkeeping.
-    pending = {"future": None, "info": None}
-    deferred_checkpoints = []
+    # Decoupled (--rollout-queue Q > 1): up to Q updates are in flight, oldest first; each entry carries its own
+    # deferred checkpoints. With Q = 1 there is at most one, as before.
+    inflight = deque()  # {"future", "info", "it", "bv" (version that collected it), "ckpts", "t_submit"}
     learner_lock = threading.RLock()
     terminating = threading.Event()
-    collect_span = [0.0, 0.0]  # perf_counter start / end of the last collect (for the overlap the line reports)
+    collect_spans = deque(maxlen=queue_q + 2)  # (start, end) perf_counter of the last collects (the overlap)
+    snapshots = {}  # version -> parameters the learner kept for the acting copy (keep_versions)
+    snap_lock = threading.Lock()
+    last_refresh = [time.perf_counter()]
 
     def _save_on_terminate():
         # Runs in the signal handler, i.e. on the main thread between any two bytecodes, possibly inside a
@@ -643,10 +769,10 @@ def main(ppo_argv, opts):
         terminating.set()  # a job still queued (submitted, not started) returns without updating
         if args.save_model:
             ok = True
-            fut = pending["future"] if async_update else None
-            if fut is not None:
-                if not fut.done():
-                    print("[RESUME] SIGTERM: waiting for the update in flight", flush=True)
+            futs = [e["future"] for e in list(inflight)] if async_update else []
+            if any(not f.done() for f in futs):
+                print("[RESUME] SIGTERM: waiting for the update in flight", flush=True)
+            for fut in futs:
                 try:
                     exc = fut.exception()  # waits; never saves weights the learner thread is still changing
                 except BaseException as e:  # noqa: BLE001  (cancelled: cannot happen, nothing cancels it)
@@ -667,24 +793,40 @@ def main(ppo_argv, opts):
         except Exception:
             pass
 
-    def learner_job(ub, a, lr_now, it_k, step_k, ready=None):
+    def learner_job(ub, a, lr_now, it_k, step_k, ready=None, keep_version=False, checkpoint=False):
         """--async-update: the update of rollout it_k, in the learner thread (or inline under the serial reference).
         lr_now is the --anneal-lr rate the serial loop sets for this update (computed by the main thread from the
-        step before rollout it_k); only this job touches the optimizer while it is in flight."""
+        step before rollout it_k); only this job touches the optimizer while it is in flight. Decoupled
+        (keep_versions): keep_version stores a copy of the resulting parameters for a later acting copy, checkpoint
+        returns take_snapshot() for a checkpoint due at this rollout (later updates may run before it is written)."""
         with learner_lock:
             if terminating.is_set():  # SIGTERM already saved the state before this update: leave it as it is
                 return None
             t0 = time.perf_counter()
             if lr_now is not None:
                 optimizer.param_groups[0]["lr"] = lr_now
+
+            def run():
+                st_ = run_ppo_update(state, ub, a)
+                sn = None
+                if keep_version:
+                    kept = {k: v.detach().clone() for k, v in agent.state_dict().items()}
+                    with snap_lock:
+                        snapshots[int(it_k)] = kept
+                if checkpoint:
+                    sn = take_snapshot(it_k, step_k)
+                if learner_stream is not None and (keep_version or checkpoint):
+                    learner_stream.synchronize()  # the copies are complete before the main thread reads them
+                return st_, sn
+
             if learner_stream is not None:
                 with torch.cuda.stream(learner_stream):
                     learner_stream.wait_event(ready)  # after the main thread's uploads and parameter copies
-                    stats = run_ppo_update(state, ub, a)
+                    stats, snap = run()
             else:
-                stats = run_ppo_update(state, ub, a)
+                stats, snap = run()
             resume_point["completed"], resume_point["global_step"] = it_k, step_k
-        return stats, t0, time.perf_counter()
+        return stats, t0, time.perf_counter(), snap
 
     def print_line(info, logs, update_s, extra=""):
         g = lambda k: info.get(k, 0)  # noqa: E731  (defaults for an info without every field)
@@ -696,35 +838,74 @@ def main(ppo_argv, opts):
               f"recompute_max={logs.get('losses/old_logprob_recompute_max_abs_diff', float('nan')):.2e}{extra}",
               flush=True)
 
-    def finish_pending():
-        """--async-update: wait for the update in flight, log its scalars at its rollout's step and print its line,
-        then write the checkpoints it deferred (resume_point is already advanced by the job). The line ends with
-        wait_s (how long the main thread waited for it here) and overlap_s (how long it ran while the main thread
-        was collecting the next rollout: 0 under the serial reference, and for the last update of a run)."""
+    def finish_through(limit_it):
+        """--async-update: in rollout order, wait for each update in flight up to rollout limit_it, log its scalars
+        at its rollout's step and print its line, then write the checkpoints it deferred (resume_point is already
+        advanced by the job; decoupled, from the job's snapshot, since later updates may be running). The line ends
+        with wait_s (how long the main thread waited for it here) and overlap_s (how long it ran while the main
+        thread was collecting: 0 under the serial reference, and for the last update of a run); decoupled, also lag
+        (learner version at the update's start minus the version that collected the rollout)."""
         nonlocal last_saved
-        fut = pending["future"]
-        if fut is not None:
+        while inflight and inflight[0]["it"] <= limit_it:
+            e = inflight[0]
             t_w = time.perf_counter()
-            res = fut.result()
+            res = e["future"].result()
             t_w = time.perf_counter() - t_w
-            pending["future"] = None
+            inflight.popleft()
+            nets.release(e["bv"])  # the behaviour copy of this update
+            snap = None
             if res is not None:
-                stats, j0, j1 = res
-                overlap = max(0.0, min(j1, collect_span[1]) - max(j0, collect_span[0]))
-                info = pending["info"] or {}
+                stats, j0, j1, snap = res
+                overlap = 0.0
+                for c0, c1 in collect_spans:
+                    overlap += max(0.0, min(j1, c1) - max(j0, c0))
+                info = e["info"] or {}
                 step = info.get("global_step", 0)
                 logs = dict(stats.logs)
                 for name, value in stats.logs:
                     writer.add_scalar(name, value, step)
                 writer.add_scalar("perf/learner_wait_s", t_w, step)
                 writer.add_scalar("perf/learner_overlap_s", overlap, step)
-                print_line(info, logs, float(logs.get("perf/update_s", 0.0)),
-                           extra=f" wait_s={t_w:.3f} overlap_s={overlap:.3f}")
-        while deferred_checkpoints:
-            step = deferred_checkpoints.pop(0)
-            save(os.path.join(run_dir, f"model_checkpoint_{step}.cleanrl_model"), resume_point["completed"],
-                 resume_point["global_step"])
-            last_saved = step
+                extra = f" wait_s={t_w:.3f} overlap_s={overlap:.3f}"
+                if decoupled:
+                    lag = (int(e["it"]) - 1) - int(e["bv"])
+                    writer.add_scalar("async/policy_lag", lag, step)
+                    writer.add_scalar("async/behaviour_version", int(e["bv"]), step)
+                    extra += f" lag={lag}"
+                print_line(info, logs, float(logs.get("perf/update_s", 0.0)), extra=extra)
+            for step in e["ckpts"]:
+                path = os.path.join(run_dir, f"model_checkpoint_{step}.cleanrl_model")
+                if keep_versions:
+                    if snap is None:  # skipped by a SIGTERM (which saved the state itself)
+                        continue
+                    save_snapshot(path, snap)
+                else:
+                    save(path, resume_point["completed"], resume_point["global_step"])
+                last_saved = step
+
+    def next_acting_version(it_next):
+        """The version rollout it_next acts with, and its parameters if they are new (None otherwise)."""
+        if refresh_t > 0:  # newest finished update, once refresh_t seconds have passed (not reproducible)
+            with snap_lock:
+                newest = max(snapshots) if snapshots else acting_v
+            if newest <= acting_v or time.perf_counter() - last_refresh[0] < refresh_t:
+                return acting_v, None
+            with snap_lock:
+                sd = snapshots.pop(newest)
+                for v in [v for v in snapshots if v < newest]:
+                    del snapshots[v]
+            last_refresh[0] = time.perf_counter()
+            return newest, sd
+        v = acting_version(it_next, start_it, queue_q, refresh_k)
+        if v == acting_v:
+            return v, None
+        if keep_versions:
+            with snap_lock:
+                return v, snapshots.pop(v)
+        # Q = 1: nothing is in flight here, and the new version is the one the learner just finished
+        if v != resume_point["completed"]:
+            raise RuntimeError(f"acting version {v} != the learner's version {resume_point['completed']}")
+        return v, agent.state_dict()
 
     stop_requests = resume_lib.StopRequests(run_dir, on_terminate=_save_on_terminate)
     stopped_early = None
@@ -750,7 +931,7 @@ def main(ppo_argv, opts):
         rng0 = global_rng_states() if async_serial else None
         batch = sched.collect(policy, B_target)
         t_roll = time.perf_counter() - t_it
-        collect_span[0], collect_span[1] = t_it, t_it + t_roll
+        collect_spans.append((t_it, t_it + t_roll))
         if rng0 is not None:
             check_global_rngs_untouched(rng0, f"collect of iteration {it}")
         t_in = time.perf_counter()
@@ -776,14 +957,28 @@ def main(ppo_argv, opts):
         ub = UpdateBatch(R=R, boot=boot, it=it, rollout_step=rollout_step, teacher_coef_now=0.0, behaviour_net=agent,
                          gae_fn=gae_fn, forward_groups=groups, legal_csr=legal_csr, minibatch_indices=mb_fn,
                          real_rows=B if B_buf != B else None)
+        if vtrace_cfg is not None:
+            ub.vtrace_fn = ragged_vtrace_fn(batch, device, args, vtrace_cfg, B, B_buf)
+            ub.vtrace_ratio_target = vtrace_cfg["ratio"] == "target"
+        ckpt_due = bool(args.save_model and rollout_step >= next_save)
         stats = None
         t_up = time.perf_counter()
         if async_update:
-            finish_pending()  # the update of the previous rollout (logs, line, deferred checkpoints)
-            behaviour_net.load_state_dict(policy_net.state_dict())  # the parameters that collected this rollout
-            policy_net.load_state_dict(agent.state_dict())  # the next rollout acts with them: one update behind
-            ub.behaviour_net = behaviour_net
-            pending["info"] = {"it": it, "global_step": rollout_step}
+            # the updates up to rollout it - Q (Q = 1: the previous rollout's; logs, line, deferred checkpoints)
+            finish_through(wait_through(it, queue_q))
+            bv = acting_v  # the parameters that collected this rollout
+            ub.behaviour_net = nets.acquire(bv)  # held until this update is finished
+            new_v, new_sd = next_acting_version(it + 1)
+            if new_sd is not None:  # the next rollout acts with them (Q = K = 1: one update behind)
+                policy_net = nets.acquire(new_v, new_sd)
+                nets.release(acting_v)
+                acting_v = new_v
+                policy.agent = policy_net
+            entry = {"it": it, "bv": bv, "info": {"it": it, "global_step": rollout_step}, "ckpts": []}
+            job_kw = {}
+            if keep_versions:
+                job_kw = {"keep_version": refresh_t > 0 or snapshot_due(it, start_it, refresh_k),
+                          "checkpoint": ckpt_due}
             if async_serial:
                 from concurrent.futures import Future
 
@@ -792,15 +987,16 @@ def main(ppo_argv, opts):
                 # the learner's np.random draws
                 check_global_rngs_untouched(rng0, f"the main thread before the update of iteration {it}")
                 fut = Future()
-                fut.set_result(learner_job(ub, a, lr_now, it, rollout_step))
+                fut.set_result(learner_job(ub, a, lr_now, it, rollout_step, **job_kw))
                 rng_mark = global_rng_states()  # checked before the next collect
             elif learner_stream is not None:
                 ready = torch.cuda.Event()
                 ready.record()
-                fut = learner_pool.submit(learner_job, ub, a, lr_now, it, rollout_step, ready)
+                fut = learner_pool.submit(learner_job, ub, a, lr_now, it, rollout_step, ready, **job_kw)
             else:
-                fut = learner_pool.submit(learner_job, ub, a, lr_now, it, rollout_step)
-            pending["future"] = fut
+                fut = learner_pool.submit(learner_job, ub, a, lr_now, it, rollout_step, **job_kw)
+            entry["future"] = fut
+            inflight.append(entry)
         else:
             stats = run_ppo_update(state, ub, a)
         t_up = time.perf_counter() - t_up  # async: the wait for the previous update plus the hand-off
@@ -845,13 +1041,13 @@ def main(ppo_argv, opts):
         if stats is not None:
             print_line(info, dict(stats.logs), t_up)
         else:
-            pending["info"] = info  # printed with the update's scalars when it finishes
+            inflight[-1]["info"] = info  # printed with the update's scalars when it finishes
         prev_ticks = batch.stats.get("ticks", 0)
         if not async_update:
             resume_point["completed"], resume_point["global_step"] = it, global_step
-        if args.save_model and global_step >= next_save:
+        if ckpt_due:
             if async_update:
-                deferred_checkpoints.append(global_step)  # written once this rollout's update has finished
+                inflight[-1]["ckpts"].append(global_step)  # written once this rollout's update has finished
             else:
                 save(os.path.join(run_dir, f"model_checkpoint_{global_step}.cleanrl_model"), it, global_step)
                 last_saved = global_step
@@ -860,7 +1056,7 @@ def main(ppo_argv, opts):
         stop_reason = stop_requests.requested()
         if stop_reason is not None and global_step < int(args.total_timesteps):
             if async_update:
-                finish_pending()  # this rollout's update: the resume point is then (it, global_step)
+                finish_through(it)  # every update in flight: the resume point is then (it, global_step)
             if args.save_model and last_saved != global_step:
                 save(os.path.join(run_dir, f"model_checkpoint_{global_step}.cleanrl_model"), it, global_step,
                      stop_reason)
@@ -875,7 +1071,7 @@ def main(ppo_argv, opts):
             stopped_early = stop_reason
             break
     if async_update:
-        finish_pending()  # the last rollout's update (and its deferred checkpoints)
+        finish_through(it)  # the last rollouts' updates (and their deferred checkpoints)
         if rng_mark is not None:
             check_global_rngs_untouched(rng_mark, f"the main thread after the update of iteration {it}")
         if learner_pool is not None:

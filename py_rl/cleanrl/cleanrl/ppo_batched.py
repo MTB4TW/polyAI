@@ -32,6 +32,22 @@ Batched flags (all optional):
                             0 = off (default); -1 = rows_per_rollout + slots (the largest rollout the drain can give)
   --ragged-observe-min F    ragged: answer observation requests once a fraction F of a shard's slots wait for one
                             (wider vec-kernel batches; default 0 = every tick)
+  --rollout-queue Q         ragged --async-update: rollouts the collector may run ahead of the learner (default 1 =
+                            today's --async-update). Rollout k is collected while updates k-Q .. k-1 may still be
+                            queued or running; the collector waits only when the learner falls more than Q behind
+  --actor-param-refresh-updates K
+                            ragged --async-update: refresh the acting parameters every K updates (default 1). Rollout
+                            k acts with the parameters after update k-1-Q rounded down to a multiple of K, so the
+                            policy lag is at most Q + K - 1; reproducible (serial reference
+                            POLYVISION_RAGGED_ASYNC_SERIAL=1)
+  --actor-param-refresh-seconds T
+                            ragged --async-update: instead, at each rollout boundary refresh to the newest finished
+                            update once T seconds passed since the last refresh (timing-dependent: not reproducible,
+                            refused by the serial reference)
+  --vtrace                  ragged: V-trace targets and advantages (clipped importance weights) instead of GAE, for
+                            policy lag > 1 (--vtrace-rho-bar 1, --vtrace-c-bar 1, --vtrace-ratio target | behaviour:
+                            PPO's ratio against the learner's policy at the start of the update, or against the
+                            stored behaviour logprobs)
   --kernels all=legacy      kernels/__init__.py flag syntax (batched/wiring.py): all=legacy runs the oracle's per-slot
                             code; all=vec runs every available vec kernel through the shard's observation pipeline
   --champion-batch exact    exact | batched | pairsafe (opponents/champion_slots.py; exact for evaluation and parity)
@@ -73,6 +89,13 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--ragged-minibatch", default=None, choices=("ceil", "fixed"))
     p.add_argument("--ragged-update-rows", type=int, default=None)
     p.add_argument("--ragged-observe-min", type=float, default=None)
+    p.add_argument("--rollout-queue", type=int, default=None)
+    p.add_argument("--actor-param-refresh-updates", type=int, default=None)
+    p.add_argument("--actor-param-refresh-seconds", type=float, default=None)
+    p.add_argument("--vtrace", action="store_true")
+    p.add_argument("--vtrace-rho-bar", type=float, default=None)
+    p.add_argument("--vtrace-c-bar", type=float, default=None)
+    p.add_argument("--vtrace-ratio", default=None, choices=("target", "behaviour"))
     p.add_argument("--kernels", default="all=legacy")
     p.add_argument("--champion-batch", default="exact", choices=("exact", "batched", "pairsafe"))
     p.add_argument("--snapshot-batch", default="batch1", choices=("batch1", "stacked", "grouped"))
@@ -111,6 +134,25 @@ def prepare(argv):
                        or ns.ragged_update_rows is not None or ns.ragged_observe_min is not None):
         raise SystemExit("--rows-per-rollout / --per-row-forward / --ragged-minibatch / --ragged-update-rows / "
                          "--ragged-observe-min need --scheduler ragged")
+    decoupled_flags = (ns.rollout_queue is not None or ns.actor_param_refresh_updates is not None
+                       or ns.actor_param_refresh_seconds is not None or ns.vtrace or ns.vtrace_rho_bar is not None
+                       or ns.vtrace_c_bar is not None or ns.vtrace_ratio is not None)
+    if not ragged and decoupled_flags:
+        raise SystemExit("--rollout-queue / --actor-param-refresh-* / --vtrace* need --scheduler ragged")
+    if not ns.vtrace and (ns.vtrace_rho_bar is not None or ns.vtrace_c_bar is not None or ns.vtrace_ratio is not None):
+        raise SystemExit("--vtrace-rho-bar / --vtrace-c-bar / --vtrace-ratio need --vtrace")
+    if ns.rollout_queue is not None and int(ns.rollout_queue) < 1:
+        raise SystemExit("--rollout-queue must be >= 1")
+    if ns.actor_param_refresh_updates is not None and int(ns.actor_param_refresh_updates) < 1:
+        raise SystemExit("--actor-param-refresh-updates must be >= 1")
+    if ns.actor_param_refresh_seconds is not None:
+        if float(ns.actor_param_refresh_seconds) <= 0:
+            raise SystemExit("--actor-param-refresh-seconds must be > 0")
+        if ns.actor_param_refresh_updates is not None:
+            raise SystemExit("--actor-param-refresh-seconds and --actor-param-refresh-updates are exclusive")
+    for name, val in (("--vtrace-rho-bar", ns.vtrace_rho_bar), ("--vtrace-c-bar", ns.vtrace_c_bar)):
+        if val is not None and not float(val) > 0:
+            raise SystemExit(f"{name} must be > 0")
     from pol_env.Tribes.py.batched.kernels import parse_flag  # noqa: E402  (also checks combat on polybots)
 
     parse_flag(ns.kernels)
@@ -136,6 +178,19 @@ def prepare(argv):
                  "update_rows": int(ns.ragged_update_rows or 0),
                  "observe_min": float(ns.ragged_observe_min or 0.0),
                  "scheduler": "ragged", "rng": ns.rng}
+        # the decoupled actor-learner options are recorded only when they differ from --async-update's (Q = K = 1),
+        # so a run that spells out the defaults writes exactly what a run without them writes
+        if ns.rollout_queue is not None and int(ns.rollout_queue) != 1:
+            ropts["rollout_queue"] = int(ns.rollout_queue)
+        if ns.actor_param_refresh_updates is not None and int(ns.actor_param_refresh_updates) != 1:
+            ropts["refresh_updates"] = int(ns.actor_param_refresh_updates)
+        if ns.actor_param_refresh_seconds is not None:
+            ropts["refresh_seconds"] = float(ns.actor_param_refresh_seconds)
+        if ns.vtrace:
+            ropts["vtrace"] = True
+            ropts["vtrace_rho_bar"] = float(1.0 if ns.vtrace_rho_bar is None else ns.vtrace_rho_bar)
+            ropts["vtrace_c_bar"] = float(1.0 if ns.vtrace_c_bar is None else ns.vtrace_c_bar)
+            ropts["vtrace_ratio"] = ns.vtrace_ratio or "target"
         return list(rest), ropts
     return list(rest) + ["--env-backend", "batched"], opts
 

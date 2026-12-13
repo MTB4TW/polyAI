@@ -68,7 +68,8 @@ BATCHED_STRUCTURAL_ARGS = ("scheduler", "slots", "rows_per_rollout", "rng")
 # Batched options that only change how the rows are produced or scheduled (shards, kernels certified bitwise,
 # opponent batching modes, update padding, minibatch mode): allowed, reported.
 BATCHED_INFORMATIONAL_ARGS = ("shards", "kernels", "champion_batch", "snapshot_batch", "snapshot_pool",
-                              "engine_workers", "minibatch", "update_rows", "observe_min", "per_row")
+                              "engine_workers", "minibatch", "update_rows", "observe_min", "per_row",
+                              "rollout_queue", "refresh_updates", "refresh_seconds", "vtrace")
 
 
 def batched_resume_opts(opts: Optional[dict]) -> Dict[str, Any]:
@@ -115,8 +116,11 @@ def _plain_args(args) -> Dict[str, Any]:
 
 
 def save_resume_bundle(checkpoint_path: str, *, global_step: int, iteration: int, optimizer, args,
-                       return_normalizer=None, extras: Optional[dict] = None, reason: str = "periodic") -> str:
-    """Write X.resume.pt next to checkpoint X (atomically) and point LATEST_RESUME.json at it."""
+                       return_normalizer=None, extras: Optional[dict] = None, reason: str = "periodic",
+                       rng: Optional[dict] = None) -> str:
+    """Write X.resume.pt next to checkpoint X (atomically) and point LATEST_RESUME.json at it. rng (default: the
+    global generators' states now) is a dict like the bundle's "rng" captured earlier (ragged --rollout-queue > 1
+    snapshots the learner's state right after an update and writes the files later)."""
     state = {
         "version": RESUME_VERSION,
         "saved_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -126,8 +130,7 @@ def save_resume_bundle(checkpoint_path: str, *, global_step: int, iteration: int
         "iteration": int(iteration),
         "optimizer": optimizer.state_dict(),
         "return_normalizer": copy.deepcopy(vars(return_normalizer)) if return_normalizer is not None else None,
-        "rng": {"python": random.getstate(), "numpy": np.random.get_state(), "torch": torch.get_rng_state(),
-                "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None},
+        "rng": rng if rng is not None else capture_rng(),
         "extras": extras or {},
         "args": _plain_args(args),
     }
@@ -143,6 +146,12 @@ def save_resume_bundle(checkpoint_path: str, *, global_step: int, iteration: int
         json.dump(latest, f, indent=1)
     os.replace(tmp, os.path.join(run_dir, LATEST_FILE))
     return path
+
+
+def capture_rng() -> dict:
+    """The global generators' states, as a resume bundle stores them."""
+    return {"python": random.getstate(), "numpy": np.random.get_state(), "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
 
 
 def find_resume_checkpoint(path: str) -> str:
