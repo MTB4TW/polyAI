@@ -443,6 +443,13 @@ def main(ppo_argv, opts):
         # 4.5k-row rollout, so the default tolerance would stop the run at its first update
         raise SystemExit(f"--rollout-autocast {opts['rollout_autocast']} needs --old-logprob-recompute-tol >= "
                          f"{ROLLOUT_AUTOCAST_MIN_TOL} (now {args.old_logprob_recompute_tol})")
+    if opts.get("rollout_autocast"):
+        # the PPO ratio uses the fp32 recompute as the old logprobs (not the bf16 rollout's), and a recompute
+        # difference over tol only warns unless it exceeds 10 x tol (ppo_update.py; CHANGELOG 144). Needs every row.
+        if args.old_logprob_recompute_mode == "grouped" and int(getattr(args, "recompute_sample_every", 1)) != 1:
+            raise SystemExit("--rollout-autocast needs --recompute-sample-every 1 (the fp32 recompute of every row "
+                             "becomes the old logprobs)")
+        args.old_logprob_from_recompute = True
     legal_trim = int(args.trim_legal_padding_multiple) if args.trim_legal_padding else 0
     run_name = f"{args.env_id}__{args.exp_name}__{args.seed}__{int(time.time())}"
     run_dir = os.path.join("runs", run_name)

@@ -146,6 +146,9 @@ def prepare(argv):
         raise SystemExit(f"--shards {ns.shards} must divide --slots {slots}")
     if pipeline > 1 and (slots // ns.shards) % pipeline:
         raise SystemExit(f"--ragged-pipeline {pipeline} must divide the {slots // ns.shards} slots of each shard")
+    if min_lanes > ns.shards * pipeline:
+        raise SystemExit(f"--ragged-pipeline-min-lanes {min_lanes} > the {ns.shards * pipeline} lanes "
+                         f"(--shards x --ragged-pipeline)")
     opts = {"champion_batch": ns.champion_batch, "snapshot_batch": ns.snapshot_batch,
             "snapshot_pool": "1" if ns.snapshot_pool else "0", "engine_workers": str(int(ns.engine_workers)),
             "shards": str(int(ns.shards)), "kernels": ns.kernels, "rng": ns.rng}

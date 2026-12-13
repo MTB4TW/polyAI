@@ -6,8 +6,11 @@ Gates:
   slot, action, logprob, value, reward, done, done_next, episode, decision, turn count) and the ragged GAE equals the
   lockstep GAE. The unpipelined ragged scheduler passes the same gate (test_batched_combined.py), so pipelined and
   unpipelined give the same per-slot trajectories. All-on (all=vec, pairsafe, stacked + pool, FE=1) against the
-  league and the champion, 1 shard x 2 lanes and 2 shards x 2 lanes; rush with legacy kernels at 3 lanes. Each run
-  must really overlap (engine steps taken while another lane waited for the trainer: pipeline_partial_ticks > 0).
+  league and the champion, 1 shard x 2 lanes and 2 shards x 2 lanes; rush with legacy kernels at 3 lanes; rush with
+  vec kernels and --ragged-observe-min 0.9 at 1 shard x 3 lanes (held observe requests across the drain). Each run
+  must really overlap: forwards started while another lane was still stepping (overlapped_forwards > 0, counted by
+  the trainer) and engine steps taken outside the drain while another lane waited for the trainer
+  (pipeline_partial_ticks > 0). --ragged-pipeline-min-lanes 3 must run fewer forwards per learner row than 1.
 - Trainer, bitwise: `ppo_batched.py --scheduler ragged --async-update` with `--shards S --ragged-pipeline K` equals the
   same run with `--shards S*K` and no pipeline (the lanes are numbered like plain shards), both under
   POLYVISION_RAGGED_SHARD_BARRIER=1 (sharded runs are otherwise not reproducible run to run). Every checkpoint
@@ -70,9 +73,15 @@ class _EnvRestore(unittest.TestCase):
 class PipelineT3Test(_EnvRestore):
     """Pipelined ragged rows == lockstep reference rows, per slot."""
 
-    def _t3(self, config, shards, lanes, all_on=True, n=6, min_compared=350, min_gae=20, min_lanes=1):
+    def _t3(self, config, shards, lanes, all_on=True, n=6, min_compared=350, min_gae=20, min_lanes=1,
+            observe_min=0.0, rows=None, rollouts=3):
         from tools.batched import ragged_invariance as RI
-        if all_on:
+        if observe_min:
+            r = RI.run(config, n=n, rows=rows or 300, rollouts=rollouts, verbose=False, kernels="all=vec",
+                       shards=shards, lock_kernels="all=legacy", observe_min=observe_min, pipeline=lanes,
+                       pipeline_min_lanes=min_lanes)
+            all_on = False
+        elif all_on:
             os.environ.update(FE)
             r = RI.run(config, n=n, rows=150, rollouts=3, verbose=False, kernels="all=vec", shards=shards,
                        lock_kernels="all=legacy", opp=dict(ALL_ON_OPP), lock_opp={}, pipeline=lanes,
@@ -86,7 +95,9 @@ class PipelineT3Test(_EnvRestore):
         self.assertGreaterEqual(r["gae_rows_checked"], min_gae, r)
         st = r["ragged_stats"]
         self.assertGreater(st["drain_ticks"], 0, r)
-        # the lanes really overlapped: engine steps while another lane waited for the trainer's forward
+        # the lanes really overlapped: forwards that started while another lane was still stepping (trainer side),
+        # and engine steps outside the drain while another lane waited for the trainer (shard side)
+        self.assertGreater(st.get("overlapped_forwards", 0), 0, st)
         self.assertGreater(st.get("pipeline_partial_ticks", 0), 0, st)
         self.assertEqual(st.get("lanes"), lanes, st)
         if all_on:
@@ -124,7 +135,18 @@ class PipelineT3Test(_EnvRestore):
 
     @unittest.skipUnless(CHAMPION, "needs KEVINZ_CHAMPION_WEIGHTS")
     def test_champion_all_on_two_shards_two_lanes_min_lanes_three(self):
-        self._t3("champion", 2, 2, n=8, min_gae=100, min_lanes=3)
+        r3 = self._t3("champion", 2, 2, n=8, min_gae=100, min_lanes=3)
+        r1 = self._t3("champion", 2, 2, n=8, min_gae=100, min_lanes=1)
+        # min lanes really acted: fewer, larger forwards per learner row than without it
+        per = [r["ragged_stats"]["forwards"] / r["ragged_stats"]["learner_plays"] for r in (r3, r1)]
+        self.assertLess(per[0], per[1], (r3["ragged_stats"], r1["ragged_stats"]))
+
+    def test_rush_vec_one_shard_three_lanes_observe_min(self):
+        # the configuration that crashed before the fix ("rows still open after the drain"): a lane whose slots
+        # waited at held observe requests replied as drained
+        r = self._t3("rush", 1, 3, n=12, min_gae=50, observe_min=0.9, rows=300, rollouts=6)
+        st = r["ragged_stats"]
+        self.assertGreater(st["observes"], st["observe_calls"], st)  # observe requests really were batched
 
 
 # --- trainer gate ---------------------------------------------------------------------------------------------------
@@ -234,7 +256,9 @@ class PipelineFlagTest(_EnvRestore):
                      ["--num-envs", "8", "--rollout-pin-memory"],
                      ["--scheduler", "ragged", "--num-envs", "8", "--shards", "2", "--ragged-pipeline", "3"],
                      ["--scheduler", "ragged", "--num-envs", "8", "--ragged-pipeline", "0"],
-                     ["--scheduler", "ragged", "--num-envs", "8", "--ragged-pipeline-min-lanes", "2"]):
+                     ["--scheduler", "ragged", "--num-envs", "8", "--ragged-pipeline-min-lanes", "2"],
+                     ["--scheduler", "ragged", "--num-envs", "8", "--shards", "2", "--ragged-pipeline", "2",
+                      "--ragged-pipeline-min-lanes", "5"]):                              # M > V = S x K
             with self.assertRaises(SystemExit, msg=argv):
                 self._prepare(argv)
 
@@ -244,6 +268,8 @@ class PipelineFlagTest(_EnvRestore):
             PipelinedShardedRaggedScheduler(8, 2, 1)
         with self.assertRaises(ValueError):
             PipelinedShardedRaggedScheduler(8, 2, 3)
+        with self.assertRaises(ValueError):
+            PipelinedShardedRaggedScheduler(8, 2, 2, min_lanes=5)
 
     def test_forward_options(self):
         import torch
@@ -254,6 +280,102 @@ class PipelineFlagTest(_EnvRestore):
                          {"pin_memory": True})
         self.assertEqual(rollout_forward_options({"rollout_autocast": "bf16"}, torch.device("cpu")),
                          {"autocast": "bf16"})
+
+
+@unittest.skipUnless(COMBAT, "the batched package is combat-only (POLYVISION_COMBAT_MODE=1, POLYVISION_ENGINE=polybots)")
+class PipelinedShardLoopTest(unittest.TestCase):
+    """_pipelined_shard_loop with fake games (no JVM): a lane whose slots wait at observe requests that observe_min
+    holds back (another lane still has engine moves) must not reply as drained, or its learner rows stay open
+    ("rows still open after the drain")."""
+
+    def _run(self, observe_min):
+        from pol_env.Tribes.py.batched import scheduler as SC
+
+        class Env:
+            def __init__(self, i):
+                self.i = i
+
+            def reset_gen(self, seed=None, options=None):
+                if False:
+                    yield
+                return np.zeros(3, np.float32), {"turn_count": 0}
+
+            def step_gen(self, a):
+                if self.i < 2:  # lane 0: one observe request, then the step ends
+                    yield ("observe", None)
+                else:  # lane 1: several engine moves
+                    for _ in range(5):
+                        yield ("play", 0)
+                return np.zeros(3, np.float32), 0.0, False, False, {"turn_count": 1}
+
+        class Observer:
+            def __call__(self, reqs):
+                return [None] * len(reqs)
+
+            def report(self):
+                return {}
+
+        class EB:
+            def step(self, rows):
+                return np.asarray(rows)
+
+        class Machine:
+            G = 4
+
+            def __init__(self):
+                self.slots = [Env(i) for i in range(4)]
+                self.observer, self.eb = Observer(), EB()
+                self.stats = {"kernels": None, "seconds_observe": 0.0, "observe_calls": 0, "observes": 0}
+
+        class Stop(Exception):
+            pass
+
+        class Pipe:
+            def __init__(self, cmds):
+                self.cmds, self.out = list(cmds), []
+
+            def poll(self):
+                return bool(self.cmds)
+
+            def recv(self):
+                if not self.cmds:
+                    raise Stop
+                return self.cmds.pop(0)
+
+            def send(self, m):
+                self.out.append(m)
+
+        legal = SC.slot_legal
+        SC.slot_legal = lambda info: (0, None, None)
+        try:
+            machine = Machine()
+            core = SC._RaggedSlots(machine, observe_min=observe_min)
+            mine = np.zeros((4, 3), np.float32)
+            pipe = Pipe([("reset", ([None] * 4, None, None))])
+            with self.assertRaises(Stop):
+                SC._pipelined_shard_loop(pipe, core, machine, mine, None, None, None, 0, 4, 2)
+            self.assertEqual([m[1][0] for m in pipe.out], [0, 1])
+            # every slot acts, then both lanes drain (the trainer's drain ticks)
+            pipe.out, pipe.cmds = [], [("tick", (0, [0, 1], np.zeros(2, np.int64), True)),
+                                       ("tick", (1, [2, 3], np.zeros(2, np.int64), True))]
+            with self.assertRaises(Stop):
+                SC._pipelined_shard_loop(pipe, core, machine, mine, None, None, None, 0, 4, 2)
+        finally:
+            SC.slot_legal = legal
+        closed = sorted(e[0] for m in pipe.out for e in m[1][1])
+        return closed, {i: r[0] for i, r in core.pending.items()}, core.stats
+
+    def test_drained_lanes_close_every_row_with_observe_min(self):
+        closed, pending, st = self._run(0.9)
+        self.assertEqual(closed, [0, 1, 2, 3])
+        self.assertEqual(pending, {i: "learner" for i in range(4)})
+        self.assertEqual(st["observes"], 2)
+        self.assertEqual(st.get("pipeline_partial_ticks", 0), 0)  # drain ticks are not overlap
+
+    def test_drained_lanes_close_every_row_without_observe_min(self):
+        closed, pending, _st = self._run(0.0)
+        self.assertEqual(closed, [0, 1, 2, 3])
+        self.assertEqual(pending, {i: "learner" for i in range(4)})
 
 
 class _TinyAgent:

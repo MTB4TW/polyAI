@@ -347,5 +347,81 @@ class RaggedUpdateP8Test(unittest.TestCase):
         self.assertLess(logs["losses/old_logprob_recompute_max_abs_diff"], 1e-4)
 
 
+class OldLogprobFromRecomputeTest(unittest.TestCase):
+    """--rollout-autocast bf16 (args.old_logprob_from_recompute): the PPO ratio uses the fp32 recompute as the old
+    logprobs, so a rollout whose stored logprobs carry rounding noise trains exactly like one without it; a difference
+    over tol warns, one over 10 x tol (or not finite) stops the run, and without the flag nothing changes."""
+
+    def _noisy(self, R, scale, seed=5):
+        import torch
+        g = torch.Generator().manual_seed(seed)
+        noisy = dict(R)
+        noisy["logprobs"] = R["logprobs"] + scale * (2 * torch.rand(R["logprobs"].shape, generator=g) - 1)
+        return noisy
+
+    def _check(self, mode):
+        import contextlib
+        import io
+
+        import torch
+
+        from py_rl.cleanrl.cleanrl.ppo_ragged import ragged_update_inputs
+
+        agent, batch, _padded = _rollout(seed=30023)
+        args = _args()
+        args.old_logprob_recompute_mode = mode
+        args.old_logprob_recompute_tol = 0.01
+        R, boot, gae_fn, groups, B, width, csr, _n = ragged_update_inputs(batch, torch.device("cpu"), args, 32)
+        before = R["logprobs"].clone()
+        ref_agent, ref_logs = _update(agent, R, boot, gae_fn, groups, B, width, args, legal_csr=csr)
+        noisy = self._noisy(R, 0.05)  # bf16-sized noise, over tol, under 10 x tol
+        with self.assertRaises(RuntimeError):  # the default path: unchanged hard error
+            _update(agent, noisy, boot, gae_fn, groups, B, width, args, legal_csr=csr)
+        args_fr = copy.copy(args)
+        args_fr.old_logprob_from_recompute = True
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            fr_agent, fr_logs = _update(agent, noisy, boot, gae_fn, groups, B, width, args_fr, legal_csr=csr)
+        self.assertIn("[RECOMPUTE] warning", buf.getvalue())
+        _assert_same(self, ref_agent, fr_agent, ref_logs, fr_logs,
+                     keys=("losses/policy_loss", "losses/value_loss", "losses/approx_kl", "losses/entropy",
+                           "losses/clipfrac"))
+        self.assertGreater(fr_logs["losses/old_logprob_recompute_max_abs_diff"], 0.01)
+        self.assertLess(fr_logs["losses/old_logprob_recompute_margin"], 0.0)
+        self.assertNotIn("losses/old_logprob_recompute_margin", ref_logs)
+        self.assertTrue(torch.equal(noisy["logprobs"], self._noisy(R, 0.05)["logprobs"]))  # the buffer is untouched
+        self.assertTrue(torch.equal(R["logprobs"], before))
+        with self.assertRaises(RuntimeError):  # over 10 x tol: still a hard error
+            _update(agent, self._noisy(R, 0.5), boot, gae_fn, groups, B, width, args_fr, legal_csr=csr)
+        # within tol: no warning, and the same update again
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            q_agent, q_logs = _update(agent, self._noisy(R, 0.005), boot, gae_fn, groups, B, width, args_fr,
+                                      legal_csr=csr)
+        self.assertNotIn("[RECOMPUTE] warning", buf.getvalue())
+        _assert_same(self, ref_agent, q_agent, ref_logs, q_logs,
+                     keys=("losses/policy_loss", "losses/value_loss", "losses/approx_kl"))
+
+    def test_grouped(self):
+        self._check("grouped")
+
+    def test_legacy(self):
+        self._check("legacy")
+
+    def test_grouped_needs_every_group(self):
+        import torch
+
+        from py_rl.cleanrl.cleanrl.ppo_ragged import ragged_update_inputs
+
+        agent, batch, _padded = _rollout(seed=30024)
+        args = _args()
+        args.old_logprob_recompute_tol = 0.01
+        args.recompute_sample_every = 2
+        args.old_logprob_from_recompute = True
+        R, boot, gae_fn, groups, B, width, csr, _n = ragged_update_inputs(batch, torch.device("cpu"), args, 32)
+        with self.assertRaises(RuntimeError):
+            _update(agent, R, boot, gae_fn, groups, B, width, args, legal_csr=csr)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -727,25 +727,33 @@ def _pipelined_shard_loop(pipe, core, machine, mine, mine_p, shm_o, shm_p, offse
         subset = np.logical_or.reduce([masks[l] for l in running]) if len(running) > 1 else masks[next(iter(running))]
         core.resolve(subset)
         ready = core.ready()
-        plays = core.plays(subset)
-        has_play = np.zeros(lanes, dtype=bool)
-        if plays:
-            has_play[np.unique(lane_of[plays])] = True
+        # A lane is busy while any of its slots waits at an engine move or at an observe request that observe_min
+        # holds back (resolve() holds observes only while another running slot still has a move, so the held ones
+        # are answered by a later tick). A busy lane must not reply as drained: its held slots are inside step_gen
+        # with their learner rows still open, and a drained lane is never ticked again.
+        busy_slots = [i for i, r in core._items(subset) if r[0] in ("play", "observe")]
+        busy = np.zeros(lanes, dtype=bool)
+        if busy_slots:
+            busy[np.unique(lane_of[busy_slots])] = True
         fresh = np.zeros(lanes, dtype=bool)
         new = [i for i in ready if not announced[i]]
         if new:
             fresh[np.unique(lane_of[new])] = True
         for lane in sorted(running):
             drain = running[lane]
-            if (not has_play[lane]) if drain else (fresh[lane] or not has_play[lane]):
+            if (not busy[lane]) if drain else (fresh[lane] or not busy[lane]):
                 reply(lane, ready)
                 del running[lane]
         if running:
             subset = (np.logical_or.reduce([masks[l] for l in running]) if len(running) > 1
                       else masks[next(iter(running))])
-            core.step(draining=any(running.values()), subset=subset)
-            # engine steps taken while at least one other lane waited for the trainer (the overlap itself)
-            core.stats["pipeline_partial_ticks"] = core.stats.get("pipeline_partial_ticks", 0) + (len(running) < lanes)
+            draining = any(running.values())
+            moved = core.step(draining=draining, subset=subset)
+            # the overlap itself: an engine step while at least one other lane waited for the trainer's forward.
+            # Only ticks with no lane draining count (once a lane has drained it waits for nothing, so a tick after
+            # it would count even if nothing ever overlapped a forward).
+            if moved and not draining and len(running) < lanes:
+                core.stats["pipeline_partial_ticks"] = core.stats.get("pipeline_partial_ticks", 0) + 1
 
 
 # Gates only: ShardedRaggedScheduler waits for every shard in flight (reproducible runs; see its docstring).
@@ -1024,6 +1032,8 @@ class PipelinedShardedRaggedScheduler(ShardedRaggedScheduler):
             raise ValueError(f"--ragged-pipeline {lanes}: use ShardedRaggedScheduler for 1 lane")
         if shards < 1 or num_slots % shards or (num_slots // shards) % lanes:
             raise ValueError(f"{shards} shards x {lanes} lanes must divide {num_slots} slots")
+        if int(min_lanes) > int(shards) * lanes:
+            raise ValueError(f"min_lanes {min_lanes} > the {int(shards) * lanes} lanes")
         super().__init__(num_slots, shards, dict(spec or {}, pipeline=lanes), legal_trim=legal_trim,
                          max_legal=max_legal, priv=priv, feat_dim=feat_dim, store=store, context=context)
         self.K = lanes
@@ -1033,6 +1043,9 @@ class PipelinedShardedRaggedScheduler(ShardedRaggedScheduler):
         self._stash: List[Dict[int, tuple]] = [{} for _ in range(self.S)]  # barrier mode: replies read early
         self.min_lanes = max(1, int(min_lanes))
         self.mstats["lanes"] = self.K
+        # forwards that started while at least one other lane was still stepping its games (the overlap the pipeline
+        # exists for; 0 under the barrier or with min_lanes = V, where every forward waits for all lanes)
+        self.mstats["overlapped_forwards"] = 0
 
     def _recv_lane(self, s: int):
         lane, closed, final, payload, info = self._recv(s)
@@ -1156,6 +1169,8 @@ class PipelinedShardedRaggedScheduler(ShardedRaggedScheduler):
                 held += got
                 if len(held) >= min_lanes or not inflight:
                     held.sort()
+                    if inflight and any(self.waiting[v] for v in held):
+                        self.mstats["overlapped_forwards"] += 1
                     self._serve(held, policy)
                     inflight.update(held)
                     held = []

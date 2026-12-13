@@ -14,6 +14,13 @@ The old-logprob check has two modes (--old-logprob-recompute-mode):
           |diff| exceeds tol or the maximum exceeds 10 x tol. On the CPU the difference is exactly 0.
 In both modes the PPO ratio uses the stored logprobs, and an invalid selected slot or a slot whose id is not the
 action stays a hard error.
+
+args.old_logprob_from_recompute (set only by ppo_ragged.py under --rollout-autocast bf16; absent = off, the unchanged
+path): the rollout ran its forwards in bf16, so the stored logprobs carry bf16 rounding. The PPO ratio then uses the
+fp32 recompute with behaviour_net as the old logprobs (epoch-0 ratios are 1 up to the update's own precision, so
+approx_kl and --target-kl see no bf16 offset), and a recompute difference over the tolerance only prints a warning
+with the margin; it still stops the run when the maximum is not finite or exceeds 10 x tol (a real mismatch, not
+rounding). Needs every row recomputed (grouped mode with --recompute-sample-every 1).
 """
 from __future__ import annotations
 
@@ -187,6 +194,23 @@ def check_old_logprobs(stored, recomputed, tol, *, quantile=0.999) -> RecomputeR
     return RecomputeReport(mx, q, int(diff.size), float(tol), float(quantile), ok)
 
 
+def _old_logprobs_from_recompute(stored, recomputed, rows, max_abs_diff: float, q_abs_diff: float, tol: float,
+                                 out: list):
+    """args.old_logprob_from_recompute: the stored logprobs with `rows` replaced by the fp32 recompute (a copy; the
+    rollout buffer is left as it was). Over tol: a warning with the margin (bf16 rounding grows with the logits);
+    a non-finite maximum or one over 10 x tol stays a hard error."""
+    if not np.isfinite(max_abs_diff) or max_abs_diff > 10.0 * tol:
+        raise RuntimeError(f"Pre-update old_logprob invariant failed (old logprobs from the recompute): "
+                           f"max_abs_diff={max_abs_diff:.8f} > 10 x tol={10.0 * tol:.8f}")
+    out.append(("losses/old_logprob_recompute_margin", tol - q_abs_diff))
+    if q_abs_diff > tol:
+        print(f"[RECOMPUTE] warning: rollout-autocast logprobs differ from the fp32 recompute by {q_abs_diff:.4f} "
+              f"(max {max_abs_diff:.4f}) > tol {tol:.4f}; training on the fp32 recompute", flush=True)
+    fixed = stored.clone()
+    fixed[rows.to(fixed.device)] = recomputed.to(device=fixed.device, dtype=fixed.dtype)
+    return fixed
+
+
 def sampled_group_ids(num_groups: int, every: int, offset: int = 0):
     """Every `every`-th forward group (1 = all of them), starting at offset % every."""
     every = max(1, int(every))
@@ -274,6 +298,9 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
     recompute_mode = str(getattr(args, "old_logprob_recompute_mode", "legacy"))
     if recompute_mode not in RECOMPUTE_MODES:
         raise ValueError(f"--old-logprob-recompute-mode must be one of {RECOMPUTE_MODES}, got {recompute_mode!r}")
+    from_recompute = bool(getattr(args, "old_logprob_from_recompute", False))
+    if from_recompute and args.actor_mode not in ("legal_only", "legal_features"):
+        raise ValueError("old_logprob_from_recompute needs a legal actor mode (the recompute runs only there)")
     t0_update = time.perf_counter()
     out = []
     # Annealing the rate if instructed to do so.
@@ -403,7 +430,11 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
                     recomputed_old_logprob = torch.cat(parts)
                 max_abs_diff = float(torch.max(torch.abs(recomputed_old_logprob[:n_real] - b_logprobs[:n_real])).item())
                 out.append(("losses/old_logprob_recompute_max_abs_diff", max_abs_diff))
-                if max_abs_diff > float(args.old_logprob_recompute_tol):
+                if from_recompute:
+                    b_logprobs = _old_logprobs_from_recompute(
+                        b_logprobs, recomputed_old_logprob[:n_real], torch.arange(n_real, device=b_logprobs.device),
+                        max_abs_diff, max_abs_diff, float(args.old_logprob_recompute_tol), out)
+                elif max_abs_diff > float(args.old_logprob_recompute_tol):
                     raise RuntimeError(
                         f"Pre-update old_logprob invariant failed: max_abs_diff={max_abs_diff:.8f} "
                         f"> tol={float(args.old_logprob_recompute_tol):.8f}"
@@ -433,7 +464,14 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
                 out.append(("losses/old_logprob_recompute_max_abs_diff", report.max_abs_diff))
                 out.append(("losses/old_logprob_recompute_max", report.max_abs_diff))
                 out.append(("losses/old_logprob_recompute_p999", report.p999_abs_diff))
-                if not report.ok:
+                if from_recompute:
+                    if len(sampled) != n_groups:
+                        raise RuntimeError("old_logprob_from_recompute needs every forward group recomputed "
+                                           "(--recompute-sample-every 1)")
+                    b_logprobs = _old_logprobs_from_recompute(
+                        b_logprobs, recomputed[rows_t.to(recomputed.device)], rows_t, report.max_abs_diff,
+                        report.p999_abs_diff, float(args.old_logprob_recompute_tol), out)
+                elif not report.ok:
                     raise RuntimeError("Pre-update old_logprob invariant failed: " + report.message())
 
     # Optimizing the policy and value network

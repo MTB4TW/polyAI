@@ -49,6 +49,10 @@ def main(argv=None):
     ap.add_argument("--torch-threads", type=int, default=4)
     ap.add_argument("--seed", type=int, default=30700)
     ap.add_argument("--out", type=Path, default=None, help="JSONL of every collect")
+    ap.add_argument("--pin-memory", action="store_true",
+                    help="the policy stages its inputs in pinned host memory (--rollout-pin-memory; CUDA only)")
+    ap.add_argument("--autocast", choices=("off", "bf16"), default="off",
+                    help="rollout forwards under bf16 autocast (--rollout-autocast; not exact)")
     a = ap.parse_args(argv)
 
     from tools.batched.bench_combined import coach_env
@@ -85,22 +89,32 @@ def main(argv=None):
     agent, meta = load_agent(ALLFEAT_1M, sched0.observation_space, sched0.action_space)
     dev = torch.device(a.device)
     agent = agent.to(dev)
+    fwd = {}
+    if a.pin_memory:
+        if dev.type != "cuda":
+            raise SystemExit("--pin-memory needs --device cuda")
+        fwd["pin_memory"] = True
+    if a.autocast != "off":
+        fwd["autocast"] = a.autocast
     policy = TorchRowPolicy(agent, dev, GumbelSampler(CounterRng(a.seed)), features=meta["actor_mode"] == "legal_features",
-                            bucket_rows=dev.type != "cpu")
+                            bucket_rows=dev.type != "cpu", **fwd)
     recs = {name: [] for name, _ in layouts}
-    prev = {name: (0.0, 0) for name, _ in layouts}
+    # every counter in the scheduler's stats is cumulative over the run (the shards' too): difference them per collect
+    counters = ("seconds_policy", "forwards", "seconds_wait", "pipeline_partial_ticks", "overlapped_forwards", "ticks")
+    prev = {name: dict.fromkeys(counters, 0) for name, _ in layouts}
     for r in range(a.rounds):
         for name, sched in layouts:
             t0 = time.perf_counter()
             b = sched.collect(policy, a.rows)
             dt = time.perf_counter() - t0
             st = b.stats
-            pol, fw = st["seconds_policy"] - prev[name][0], st["forwards"] - prev[name][1]
-            prev[name] = (st["seconds_policy"], st["forwards"])
+            d = {k: st.get(k, 0) - prev[name][k] for k in counters}
+            prev[name] = {k: st.get(k, 0) for k in counters}
             rec = {"layout": name, "round": r, "rows": len(b.store), "seconds": round(dt, 3),
-                   "rows_per_s": round(len(b.store) / dt, 1), "policy_s": round(pol, 3), "forwards": int(fw),
-                   "wait_s": round(st.get("seconds_wait", 0.0), 3), "load": round(os.getloadavg()[0], 2),
-                   "partial_ticks": int(st.get("pipeline_partial_ticks", 0)), "ticks": int(st.get("ticks", 0))}
+                   "rows_per_s": round(len(b.store) / dt, 1), "policy_s": round(d["seconds_policy"], 3),
+                   "forwards": int(d["forwards"]), "wait_s": round(d["seconds_wait"], 3),
+                   "load": round(os.getloadavg()[0], 2), "partial_ticks": int(d["pipeline_partial_ticks"]),
+                   "overlapped_forwards": int(d["overlapped_forwards"]), "ticks": int(d["ticks"])}
             recs[name].append(rec)
             print(json.dumps(rec), flush=True)
             if a.out:
