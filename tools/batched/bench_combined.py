@@ -22,6 +22,10 @@ Configurations (`--configs`):
   <config>_p<K>    a ragged config with --ragged-pipeline K (pipelined inference: K lanes per shard), e.g.
                    ragged_async_p2; _p<K>m<M> adds --ragged-pipeline-min-lanes M (ragged_p2m2); combines with
                    _cpu as ragged_async_p2_cpu
+  ragged_async_q<Q>  ragged_async with --rollout-queue Q (decoupled learner, CHANGELOG 146); <ragged config>_vt
+                   adds --vtrace; the suffixes go in the order _q<Q>, _vt, _p<K>[m<M>], _cpu, e.g. ragged_async_q2_vt_p2.
+                   With Q > 1 the update fields of line k are still shifted onto iteration k + 1 (exact only for Q = 1;
+                   sps and rollout_s are unaffected)
   <config>_cpu     any of the above without --mps (learner and rollout forwards on the CPU), e.g. ragged_async_cpu
 
 --fixed-epochs E drops --target-kl and runs exactly E epochs per update (the epoch-matched comparison: under
@@ -74,7 +78,7 @@ ALL_ON = ["--kernels", "all=vec", "--champion-batch", "pairsafe", "--snapshot-ba
 LOCK_RE = re.compile(r"^SPS: .*rollout=([0-9.]+)s .*update=([0-9.]+)s wait=([0-9.]+)s sps_now=([0-9.]+)")
 RAG_RE = re.compile(r"\[RAGGED\] it=\d+ .*rows=(\d+) .*sps_now=(\d+) rollout_s=([0-9.]+) update_s=([0-9.]+) "
                     r"inputs_s=([0-9.]+) epochs=(\d+) policy_s=([0-9.]+)")
-RAG_ASYNC_RE = re.compile(r" wait_s=([0-9.]+) overlap_s=([0-9.]+)\s*$")  # the end of a --async-update [RAGGED] line
+RAG_ASYNC_RE = re.compile(r" wait_s=([0-9.]+) overlap_s=([0-9.]+)(?: lag=\d+)?\s*$")  # the end of a --async-update [RAGGED] line (decoupled: lag=)
 
 
 def coach_env(fast_encoder: bool) -> dict:
@@ -138,6 +142,17 @@ def run_one(config: str, slots: int, shards: int, iterations: int, warmup: int, 
         extra = ["--ragged-pipeline", pipe.group(1), *extra]
         if pipe.group(2):
             extra = ["--ragged-pipeline-min-lanes", pipe.group(2), *extra]
+    if base.endswith("_vt"):  # --vtrace (CHANGELOG 146)
+        base = base[:-3]
+        if not base.startswith("ragged"):
+            raise SystemExit(f"{config}: --vtrace needs a ragged config")
+        extra = ["--vtrace", *extra]
+    queue = re.search(r"_q(\d+)$", base)
+    if queue:  # --rollout-queue Q (CHANGELOG 146): needs --async-update
+        base = base[:queue.start()]
+        if base != "ragged_async":
+            raise SystemExit(f"{config}: --rollout-queue needs ragged_async")
+        extra = ["--rollout-queue", queue.group(1), *extra]
     rec = recipe(cpu, fixed_epochs)
     if base == "async":
         T = BATCH // slots

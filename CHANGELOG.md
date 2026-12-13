@@ -18,6 +18,14 @@ snapshot opponents on Linux (145), decoupled learner and V-trace (146, 147). Ent
   stored bf16 behaviour logprobs (rounding about 0.05 in log rho, inside rho_bar's clip). Not validated.
 - Flag parsing, resume options (`BATCHED_INFORMATIONAL_ARGS`), help text and the README flags table are the union of
   both branches.
+- New gate `tools/tests/test_ragged_ideas_combined.py` (opt-in, champion weights, run by `run_suite.sh`): 2 shards x
+  2 lanes, all-on, `--async-update --rollout-queue 2 --vtrace` against champion:sample, under the shard barrier, is
+  bitwise equal to its serial reference and to the same flags on 4 plain shards (only shards / pipeline differ); lag
+  reaches 2, V-trace log rho is non-zero, pairsafe and vec kernels run in both shards with no fallback.
+- `tools/batched/bench_combined.py`: cell suffixes `_q<Q>` (`--rollout-queue Q`, ragged_async only) and `_vt`
+  (`--vtrace`), in the order `_q`, `_vt`, `_p`, `_cpu` (e.g. `ragged_async_q2_vt_p2:512:8`, usable from
+  `train_app.py l4bench --cells`); the async line parser accepts the decoupled ` lag=N` ending (before, wait_s and
+  overlap_s were dropped from such lines).
 
 ## [Batched-Ragged-Decoupled_Review_Follow_Ups-147] - (2026-12-13)
 
