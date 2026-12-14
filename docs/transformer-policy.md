@@ -126,9 +126,10 @@ These two rows are not like-for-like, and the SPS is optimistic for a real coach
   and 0.28 (logit std 4.8), the last above `ROLLOUT_AUTOCAST_MIN_TOL` = 0.15 (calibrated on the ResNet). No trained
   transformer exists yet to measure; a sharp policy may stop a bf16 run at the recompute check (it fails loudly, it
   does not train on wrong old log-probs). Use fp32 rollouts until measured.
-- `tools/kevinz_distill/train.py` cannot train this arch yet: `--network-arch` accepts ResNet names only, and its
-  loss calls `encode_state`, `_distribution` and `critic(combined)`, which this class does not have. Distilling s11
-  needs a loss path through `get_action_and_value(..., return_distribution=True)` (distribution and value from one
-  encode).
+- Distillation: since the merge of feat/s11-distill (CHANGELOG 151) `tools/kevinz_distill/train.py` takes any
+  `--network-arch` and computes its loss through `get_action_and_value(..., return_distribution=True)`, so it trains
+  this arch (docs/policy-distill.md). Integration check (diagnostic, CHANGELOG 152): 283 steps on the 25,356-position
+  s11 smoke shards gave held-out KL 1.37 to 0.42 and top-1 0.20 to 0.58; the checkpoint loads in
+  `tools/evaluate_polybots.py` and in `ppo_batched.py --scheduler ragged --init-from`.
 
 Distillation from s11 and the RL A/B are separate work (the design spec's sections 5 and 6).
