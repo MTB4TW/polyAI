@@ -31,7 +31,7 @@ def build(args) -> tuple[list, dict]:
     rec[rec.index("--init-from") + 1] = str(Path(args.init_from).resolve())
     rec[rec.index("--network-arch") + 1] = args.arch
     rec[rec.index("--save-frequency") + 1] = str(int(args.save_frequency))
-    if args.learning_rate is not None:
+    if getattr(args, "learning_rate", None) is not None:
         rec[rec.index("--learning-rate") + 1] = str(args.learning_rate)
     argv = [str(bc.BATCHED), *bc.ALL_ON, "--shards", str(args.shards), *rec,
             "--num-envs", str(args.slots), "--num-steps", str(max(1, bc.BATCH // args.slots)),
