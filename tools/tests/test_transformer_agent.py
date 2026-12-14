@@ -4,6 +4,7 @@ ResNet-only tools, checkpoint round trip, init_from guard, and the golden file t
 CPU only, no JVM. Every test class runs under the coach-v1 interface environment and under the default one.
 """
 import copy
+import math
 import json
 import os
 import subprocess
@@ -172,6 +173,56 @@ class _Base:
         self.assertTrue(torch.equal(moved[:, :3], base[:, :3]))
         self.assertFalse(torch.equal(moved[:, 3], base[:, 3]))
 
+    # 6b (review finding 1): types whose legal features carry no coordinates take their tiles from the global id
+    def test_id_tiled_actions_read_their_own_tiles(self):
+        from pol_env.Tribes.py.environment_contract import COMBAT_EXTRA_ACTION_FAMILIES
+        a = self.make()
+        with torch.no_grad():
+            a.type_query.weight.normal_()
+            a.head_out.weight.normal_()
+        fam = {n: n.split("/", 1)[0] for n in a.action_type_names}
+        kinds = {n: ("pair" if f == "INFILTRATE" else COMBAT_EXTRA_ACTION_FAMILIES.get(f)) for n, f in fam.items()}
+        names = [n for n, k in kinds.items() if k in ("tile", "pair")]
+        if self.COACH:
+            self.assertEqual(sorted(fam[n] for n in names),
+                             sorted(["BUILD_ROAD", "DISBAND", "BURN_FOREST", "DESTROY", "MAKE_VETERAN",
+                                     "HEAL_OTHERS", "CONVERT", "INFILTRATE"]))
+        if not names:
+            self.skipTest("this catalog has no id-tiled action types")
+        x = torch.rand(1, self.obs_dim, generator=torch.Generator().manual_seed(7))
+        cls, tiles = a.encode(x)
+        for n in names:
+            start = int(a.action_type_starts[a.action_type_names.index(n)])
+            if kinds[n] == "tile":
+                cases = [(start + 40, 40, 40), (start + 94, 94, 94)]  # tile 40 = (3, 7)
+            else:
+                cases = [(start + 40 * 121 + 94, 40, 94), (start + 94 * 121 + 41, 94, 41)]
+            ids = torch.tensor([[c[0] for c in cases]])
+            feats = torch.zeros(1, 2, self.fdim)  # coordinates (0, 0), as both feature paths emit for these types
+            valid = torch.ones(1, 2, dtype=torch.bool)
+            src, tgt = a.action_tiles(ids, feats)
+            self.assertEqual(src[0].tolist(), [c[1] for c in cases], n)
+            self.assertEqual(tgt[0].tolist(), [c[2] for c in cases], n)
+            base = a.scores(cls, tiles, ids, valid, feats)
+            self.assertNotEqual(float(base[0, 0]), float(base[0, 1]), n)
+            t0 = tiles.clone()
+            t0[:, 0] += torch.randn_like(t0[:, 0])
+            self.assertTrue(torch.equal(a.scores(cls, t0, ids, valid, feats), base), n)
+            for t in {cases[0][1], cases[0][2]}:
+                t2 = tiles.clone()
+                t2[:, t] += torch.randn_like(t2[:, t])
+                self.assertFalse(torch.equal(a.scores(cls, t2, ids, valid, feats)[0, 0], base[0, 0]), (n, t))
+
+    def test_feature_tiled_actions_unchanged_by_id(self):
+        # MOVE keeps reading features[43:47], even when the id would decode to other tiles
+        a = self.make()
+        i = a.action_type_names.index("MOVE")
+        f = torch.zeros(1, 1, self.fdim)
+        f[0, 0, 43:47] = torch.tensor([0.3, 0.7, 0.4, 0.7])
+        ids = torch.tensor([[int(a.action_type_starts[i]) + 5]])  # deliberately inconsistent id
+        src, tgt = a.action_tiles(ids, f)
+        self.assertEqual((int(src), int(tgt)), (40, 51))
+
     # 7
     def test_coordinate_convention_x_major(self):
         a = self.make()
@@ -305,12 +356,69 @@ class CoachEnvTest(_Base, unittest.TestCase):
         for k, v in a.state_dict().items():
             self.assertTrue(torch.equal(v, b.state_dict()[k]), k)
 
+    # review finding 5: --rollout-autocast bf16 / --update-precision bf16 on MPS, on fresh weights and on weights
+    # scaled up to logit std about 1.2 and 4.8 (no trained transformer exists yet). Up to std 1.2 the drift is under
+    # ROLLOUT_AUTOCAST_MIN_TOL; at std 4.8 it was 0.28, above it. A drift above --old-logprob-recompute-tol stops the
+    # run at the recompute check rather than training silently on wrong old log-probs.
+    @unittest.skipUnless(torch.backends.mps.is_available(), "MPS unavailable")
+    def test_mps_bf16_autocast_logits_and_drift(self):
+        from py_rl.cleanrl.cleanrl.ppo_ragged import ROLLOUT_AUTOCAST_MIN_TOL
+        x, ids, valid, feats = self.inputs(b=64, k=96, seed=30001)
+        for scale in (1.0, 8.0, 32.0):
+            a = self.make(seed=30002)
+            with torch.no_grad():
+                a.type_query.weight.normal_()
+                a.head_out.weight.mul_(scale * 100)  # head_out starts at std 0.01
+            a = a.to("mps")
+            args = [t.to("mps") for t in (x, ids, valid, feats)]
+            z = torch.zeros(64, dtype=torch.long, device="mps")
+            ref = self.fwd(a, *args, z)
+            with torch.autocast("mps", dtype=torch.bfloat16):
+                out = self.fwd(a, *args, z)
+                raw = a.scores(*a.encode(args[0]), *args[1:])
+            self.assertEqual(out[5].logits.dtype, torch.float32)
+            self.assertEqual(raw.dtype, torch.float32)
+            self.assertTrue(bool((raw[~args[2]] == -1e8).all()))
+            lp_ref = torch.log_softmax(ref[5].logits, -1)[args[2]]
+            lp = torch.log_softmax(out[5].logits, -1)[args[2]]
+            drift = float((lp - lp_ref).abs().max())
+            spread = float(ref[5].logits[args[2]].std())
+            print(f"\n[mps bf16] scale={scale} logit std={spread:.2f} max |dlogp|={drift:.4f}")
+            if scale <= 8.0:
+                self.assertLess(drift, ROLLOUT_AUTOCAST_MIN_TOL, (scale, spread))
+            else:  # measured 0.28 at logit std 4.8: a sharp policy can exceed the tolerance (documented, not fixed)
+                self.assertTrue(math.isfinite(drift))
+            # bf16 update: a backward pass under autocast gives finite float32 gradients
+            a.zero_grad()
+            with torch.autocast("mps", dtype=torch.bfloat16):
+                o = self.fwd(a, *args, z)
+                loss = -o[2].mean() + o[4].float().pow(2).mean()
+            loss.backward()
+            for n, p in a.named_parameters():
+                if p.grad is not None:
+                    self.assertEqual(p.grad.dtype, torch.float32, n)
+                    self.assertTrue(bool(torch.isfinite(p.grad).all()), n)
+
     def test_golden_existing_archs_and_checkpoints_unchanged(self):
-        p = subprocess.run([sys.executable, str(REPO / "tools/arch_golden.py"), "--check",
-                            str(REPO / "tools/tests/data/arch_golden.json")], capture_output=True, text=True,
-                           cwd=str(REPO))
+        # every checkpoint present on this machine must be checked, never silently skipped (review finding 6)
+        present = all(any(p.is_file() for p in paths) for paths in CHECKPOINTS.values())
+        cmd = [sys.executable, str(REPO / "tools/arch_golden.py"), "--check",
+               str(REPO / "tools/tests/data/arch_golden.json")] + (["--require-checkpoints"] if present else [])
+        p = subprocess.run(cmd, capture_output=True, text=True, cwd=str(REPO))
         self.assertEqual(p.returncode, 0, p.stdout[-3000:] + p.stderr[-3000:])
         self.assertIn("golden OK", p.stdout)
+        if present:
+            self.assertNotIn("SKIPPED", p.stdout)
+        print(f"\n[golden] {p.stdout.strip().splitlines()[-1]}")
+
+    def test_golden_compare_reports_skipped_checkpoints(self):
+        from tools.arch_golden import compare
+        golden = {"e": {"archs": {"mlp": "a"}, "checkpoints": {"ck": "x", "ck2": "y"}}}
+        cur = {"e": {"archs": {"mlp": "a"}, "checkpoints": {"ck2": "y"}}}
+        self.assertEqual(compare(golden, cur), ([], ["e/ck: checkpoint absent here"]))
+        self.assertEqual(compare(golden, cur, require_checkpoints=True), (["e/ck: checkpoint absent here"], []))
+        cur["e"]["checkpoints"]["ck2"] = "z"
+        self.assertEqual(compare(golden, cur)[0], ["e/ck2: checkpoint outputs differ"])
 
 
 class DefaultEnvTest(_Base, unittest.TestCase):

@@ -13,7 +13,9 @@ Tokens (fixed length, no padding mask): [CLS, 121 tile tokens, scalar tokens].
   - CLS is the global state: the actor critic head and the tile-less actions read it.
 
 Action head, for each legal slot (type, 161 features, source tile s, target tile t; has_tile = 0 for END_TURN,
-RESEARCH_TECH and diplomacy):
+RESEARCH_TECH, diplomacy, DECLARE_WAR and SEND_STARS; s and t come from features[..., 43:47], except for BUILD_ROAD,
+DISBAND, BURN_FOREST, DESTROY, MAKE_VETERAN, HEAL_OTHERS (s = t = the id's tile) and CONVERT, INFILTRATE (s, t from
+the id's pair), whose features carry no coordinates):
     logit = has_tile * <q(tile_s) + type_query[type], k(tile_t)> / sqrt(d_key)
           + head_out(tanh(cls_proj(cls) + type_embedding[type] + feat_proj(enc(features))
                           + has_tile * (src_proj(tile_s) + tgt_proj(tile_t))))
@@ -41,6 +43,17 @@ KQ_WIDTHS = {"d_model": 128, "heads": 4, "layers": 4, "ff": 512, "d_key": 64, "s
 KQ_WIDE_WIDTHS = {"d_model": 192, "heads": 6, "layers": 6, "ff": 768, "d_key": 96, "scorer": 192, "feat": 64}
 TRANSFORMER_ARCHS = ("spatial_transformer_kq", "spatial_transformer_kq_wide")
 N_TILES = BOARD_WIDTH * BOARD_HEIGHT
+TILE_FROM_FEATURES, TILE_FROM_ID, PAIR_FROM_ID = 0, 1, 2
+
+
+def tile_source_of(type_name: str) -> int:
+    """TILE_FROM_ID for the extra "tile" families, PAIR_FROM_ID for the extra "pair" families and INFILTRATE,
+    TILE_FROM_FEATURES otherwise."""
+    from pol_env.Tribes.py.environment_contract import COMBAT_EXTRA_ACTION_FAMILIES
+
+    family = type_name.split("/", 1)[0]
+    kind = "pair" if family == "INFILTRATE" else COMBAT_EXTRA_ACTION_FAMILIES.get(family)
+    return {"tile": TILE_FROM_ID, "pair": PAIR_FROM_ID}.get(kind, TILE_FROM_FEATURES)
 
 
 def scalar_token_groups(layout):
@@ -153,8 +166,7 @@ class SpatialTransformerKQAgent(nn.Module):
         self.city_block = (city[0][1], city[-1][2]) if city else (0, 0)
         self.city_slot_dim = (city[0][2] - city[0][1]) if city else 0
         if city:
-            self.city_slot_proj = nn.Linear(self.city_slot_dim, d)
-            self.city_slot_embed = nn.Parameter(torch.zeros(len(city), d))
+            self.city_slot_proj = nn.Linear(self.city_slot_dim, d)  # shared; scalar_token_embed tells slots apart
         self.n_scalar_tokens = len(other) + len(city)
         self.scalar_token_embed = nn.Parameter(torch.zeros(self.n_scalar_tokens, d))
         self.cls_token = nn.Parameter(torch.zeros(1, 1, d))
@@ -172,6 +184,13 @@ class SpatialTransformerKQAgent(nn.Module):
         self.action_type_names = [name for name, _, _ in table]
         self.register_buffer("action_type_starts", torch.tensor([s for _, s, _ in table], dtype=torch.long))
         self.register_buffer("action_type_has_tile", torch.tensor([t for _, _, t in table], dtype=torch.bool))
+        # Where each type's tiles come from (review finding 1): TILE_FROM_FEATURES reads features[..., 43:47];
+        # the extra tile/pair families and INFILTRATE get coordinates (0, 0, 0, 0) from both feature paths
+        # (register_env._extract_action_coordinates, batched legal_features COORDS_OF), so their tiles are decoded
+        # from the global id instead. Derived from the catalog, so not saved in the state dict.
+        self.register_buffer("action_type_tile_source",
+                             torch.tensor([tile_source_of(name) for name, _, _ in table], dtype=torch.long),
+                             persistent=False)
         self.action_type_embedding = nn.Embedding(len(table), A)
         nn.init.normal_(self.action_type_embedding.weight, mean=0.0, std=0.02)
         self.type_query = nn.Embedding(len(table), dk)
@@ -207,8 +226,6 @@ class SpatialTransformerKQAgent(nn.Module):
                 blk.ff2.weight.mul_(1.0 / math.sqrt(2 * layers))
         for p in (self.tile_pos, self.scalar_token_embed, self.cls_token):
             nn.init.normal_(p, std=0.02)
-        if self.n_city_slots:
-            nn.init.normal_(self.city_slot_embed, std=0.02)
 
     # ------------------------------------------------------------------ trunk
     def encode(self, x: torch.Tensor):
@@ -223,7 +240,7 @@ class SpatialTransformerKQAgent(nn.Module):
         if self.n_city_slots:
             s, e = self.city_block
             cities = x[:, s:e].reshape(b, self.n_city_slots, self.city_slot_dim)
-            scal.append(self.city_slot_proj(cities) + self.city_slot_embed)
+            scal.append(self.city_slot_proj(cities))
         tokens.append(torch.cat(scal, dim=1) + self.scalar_token_embed)
         z = torch.cat(tokens, dim=1)
         for blk in self.blocks:
@@ -247,6 +264,20 @@ class SpatialTransformerKQAgent(nn.Module):
         xy = (features[..., 43:47].clamp(0, 1) * (BOARD_WIDTH - 1)).round().long()
         return xy[..., 0] * BOARD_HEIGHT + xy[..., 1], xy[..., 2] * BOARD_HEIGHT + xy[..., 3]
 
+    def action_tiles(self, legal_global_ids, features, types=None):
+        """(source, target) tile indices [B, K]: from features[..., 43:47], except for the types whose features
+        carry no coordinates, where the catalog id encodes them (tile = id - start; pair = divmod(id - start, 121),
+        both with tile = x*11 + y, the plane order)."""
+        ids = legal_global_ids.long().clamp(min=0)
+        types = self.action_types(ids) if types is None else types
+        src, tgt = self.tile_indices(features)
+        mode = self.action_type_tile_source[types]
+        off = (ids - self.action_type_starts[types]).clamp(0, N_TILES * N_TILES - 1)
+        tile = off.clamp(max=N_TILES - 1)
+        src = torch.where(mode == TILE_FROM_ID, tile, torch.where(mode == PAIR_FROM_ID, off // N_TILES, src))
+        tgt = torch.where(mode == TILE_FROM_ID, tile, torch.where(mode == PAIR_FROM_ID, off % N_TILES, tgt))
+        return src, tgt
+
     def scores(self, cls, tiles, legal_global_ids, legal_action_valid_mask, legal_action_features):
         """Masked float32 logits [B, K] (invalid slots -1e8)."""
         valid = legal_action_valid_mask.bool()
@@ -254,7 +285,7 @@ class SpatialTransformerKQAgent(nn.Module):
             raise ValueError("Each policy decision requires at least one valid legal action")
         types = self.action_types(legal_global_ids)
         features = legal_action_features.float()
-        src, tgt = self.tile_indices(features)
+        src, tgt = self.action_tiles(legal_global_ids, features, types)
         has_tile = self.action_type_has_tile[types].unsqueeze(-1).to(tiles.dtype)
 
         def gather(t, idx):

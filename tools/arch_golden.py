@@ -8,7 +8,8 @@ Records sha256 digests of
     spatial_resnet_composed_wide, built under the coach-v1 interface environment and under the default environment;
   - the logits, values and log-probs of the allfeat 1M and coach-v1 s11 1.5M checkpoints on 8 seeded synthetic
     inputs (CPU, float32, one torch thread).
-Checkpoints that are absent on this machine are skipped (their entries stay in the file but are not checked).
+Checkpoints that are absent on this machine are skipped (their entries stay in the file but are not checked); --check
+prints each skipped entry, and --require-checkpoints turns a skip into a failure.
 Each environment runs in its own subprocess, because the observation layout is read from the environment.
 """
 from __future__ import annotations
@@ -136,9 +137,10 @@ def compute():
     return res
 
 
-def compare(golden, current):
-    """List of mismatch descriptions (checkpoints absent from `current` are skipped)."""
-    bad = []
+def compare(golden, current, require_checkpoints=False):
+    """(mismatches, skipped): mismatch descriptions, and the golden checkpoint entries absent from `current`
+    (checkpoint files missing on this machine). With require_checkpoints, an absent entry is a mismatch too."""
+    bad, skipped = [], []
     for env_name, g in golden.items():
         c = current.get(env_name, {})
         for arch, ga in g["archs"].items():
@@ -147,10 +149,10 @@ def compare(golden, current):
         for name, gc in g.get("checkpoints", {}).items():
             cc = c.get("checkpoints", {}).get(name)
             if cc is None:
-                continue
-            if cc != gc:
+                (bad if require_checkpoints else skipped).append(f"{env_name}/{name}: checkpoint absent here")
+            elif cc != gc:
                 bad.append(f"{env_name}/{name}: checkpoint outputs differ")
-    return bad
+    return bad, skipped
 
 
 def main():
@@ -158,6 +160,8 @@ def main():
     ap.add_argument("--write")
     ap.add_argument("--check")
     ap.add_argument("--section", choices=("coach", "default"))
+    ap.add_argument("--require-checkpoints", action="store_true",
+                    help="fail instead of skipping golden checkpoint entries whose files are absent here")
     a = ap.parse_args()
     if a.section:
         print(json.dumps(_env_section(a.section)))
@@ -168,8 +172,12 @@ def main():
         Path(a.write).write_text(json.dumps(cur, indent=1, sort_keys=True) + "\n")
         print(f"wrote {a.write}")
     if a.check:
-        bad = compare(json.loads(Path(a.check).read_text()), cur)
-        print("\n".join(bad) if bad else "golden OK")
+        golden = json.loads(Path(a.check).read_text())
+        bad, skipped = compare(golden, cur, a.require_checkpoints)
+        for line in skipped:
+            print(f"SKIPPED (not checked) {line}")
+        n_ck = sum(len(g.get("checkpoints", {})) for g in golden.values())
+        print("\n".join(bad) if bad else f"golden OK ({n_ck - len(skipped)} of {n_ck} checkpoint entries checked)")
         return 1 if bad else 0
     return 0
 

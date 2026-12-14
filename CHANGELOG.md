@@ -13,8 +13,12 @@ so there is no environment contract bump (older code refuses the new arch name i
   Tokens: CLS, 121 tiles (182 grid-plane values each, learned absolute positions), 20 scalar-block tokens under the
   coach-v1 interface (11 under the default layout); 4 pre-LN blocks d=128, 4 heads, ff 512. Move logit = KQ pair term
   (query from the source tile plus a per-type query, key from the target tile) plus an MLP over CLS, action type,
-  the 161 legal features and the source/target tile tokens; tile-less actions read no tile. 1,020,162 parameters
-  (`_wide`: d=192, 6 heads, 6 layers, 3,076,258) against the ResNet's 424,866. No dropout or BatchNorm.
+  the 161 legal features and the source/target tile tokens; tile-less actions read no tile. 1,019,010 parameters
+  (`_wide`: d=192, 6 heads, 6 layers, 3,074,530) against the ResNet's 424,866. No dropout or BatchNorm.
+  Source/target tiles come from `features[43:47]`, except for BUILD_ROAD, DISBAND, BURN_FOREST, DESTROY,
+  MAKE_VETERAN, HEAL_OTHERS (one tile) and CONVERT, INFILTRATE (a pair), whose legal features carry coordinates
+  (0, 0, 0, 0) on both feature paths: their tiles are decoded from the global action id (`action_tiles`). The ResNet
+  reads tile (0, 0) for these eight types and is left unchanged.
 - `agent_factory.py`: the two names. `ppo.py`: its structural check accepts the agent's `kq_action_head` in place of
   `action_scorer` / `action_embedding` (unchanged for every other arch); docstring lists the names.
 - `init_from.py`: a transformer target refuses a warm start across an observation change or an action catalog
@@ -23,13 +27,18 @@ so there is no environment contract bump (older code refuses the new arch name i
   digests of the seeded fresh weights of mlp, spatial_resnet, spatial_resnet_local, spatial_resnet_composed and
   spatial_resnet_composed_wide (coach-v1 and default environments) and of the logits, values and log-probs of
   allfeat 1M and s11 1.5M on synthetic inputs.
-- Tests: `tools/tests/test_transformer_agent.py` (28, CPU) and `tools/tests/test_transformer_integration.py` (5,
+- `tools/arch_golden.py --check` prints each checkpoint entry it skips (file absent on this machine) and
+  `--require-checkpoints` turns a skip into a failure; the unit test passes it whenever both checkpoints exist.
+- Tests: `tools/tests/test_transformer_agent.py` (34: 33 CPU and one MPS bf16 test skipped without MPS) and `tools/tests/test_transformer_integration.py` (5,
   opt-in, in `run_suite.sh combat`: ragged from scratch / `--async-update` / `--init-from`, evaluator smoke, league
   snapshot and the stacked-pool fallback).
 - `tools/bench_transformer_arch.py`: parameter count and forward / train-step cost. Diagnostic, this Mac, batch 170,
   128 legal slots: MPS forward 48.4 ms vs 11.0 ms (ResNet), train step 136.5 vs 20.6 ms; CPU 102.1 vs 30.0 and
   296.8 vs 139.9 ms. A 3-iteration ragged run (4 shards, MPS, 512/4096, async) ran about 100-140 SPS against the
-  ResNet's about 930 at 8 epochs (learner-bound; docs/transformer-policy.md).
+  ResNet's about 930 at 8 epochs (learner-bound; docs/transformer-policy.md). Not like-for-like: the transformer
+  started from fresh weights and the ResNet from s11 1.5M (different games), the ResNet's 930 is one iteration, and
+  the league held only allfeat 1M (the run's own transformer snapshots, which play at batch 1, were not in it). Only
+  the update time at 8 epochs (45-46.5 s vs 10.4 s) compares fairly. Diagnostic.
 
 ## [Batched-L4-Ideas_Benchmark-149] - (2026-12-13)
 

@@ -139,11 +139,13 @@ class TransformerBatchedIntegrationTest(unittest.TestCase):
             from pol_env.Tribes.py.batched.opponents import snapshot_pool as SP
             enc = pe.WrapperEncoder(pe.start_tribes_wrapper(max_turns=4))
             snap = pe.load_snapshot({self.ck!r}, enc)
+            from pol_env.Tribes.py.environment_contract import observation_layout
+            obs_dim = observation_layout(11, 11).expected_obs_dim  # follows the layout (review finding 9)
             rng = np.random.default_rng(0)
             K, D = 40, int(snap.agent.legal_action_feature_dim)
             items = []
             for _ in range(3):
-                vec = rng.random(snap.agent.n_planes + 401).astype(np.float32)
+                vec = rng.random(obs_dim).astype(np.float32)
                 ids = rng.integers(0, 108821, K).astype(np.int64)
                 valid = np.zeros(K, dtype=bool); valid[:25] = True
                 feats = rng.random((K, D)).astype(np.float32)
