@@ -470,8 +470,10 @@ milestone docs.
   - With `--async-update` (section 3), ragged 512/4 reaches 823 time-weighted SPS at a fixed 3 epochs: 2.11x
     `ppo.py`, 1.43x lockstep 512/1 and 1.14x synchronous ragged.
   - The learner thread shares MPS and the GIL with the rollout, so the rollout runs at about half its env rate while
-    the update runs. A learner process, or CPU policy forwards beside an MPS learner, are the next levers (not
-    built).
+    the update runs. A learner process is the next lever (not built). CPU policy forwards beside an MPS learner
+    were tried on an Intel Mac and not kept: +3% async, +1% sync, inside the noise. The overlapped update stayed
+    about 30 s without the actor on MPS, so its slowdown is CPU / GIL contention, not the MPS queue
+    ([ataraxos-speedups.md](ataraxos-speedups.md) section 1).
   - Ragged should also pay off with many cores per learner (the L4); not measured.
 - **Speed numbers are diagnostic.** All were measured on a shared MacBook with other jobs running (noise up to 2x).
   Vec was ahead of legacy in every pair (1.82x at N=512: 739 vs 405 env steps/s, one run of 6 vector steps, inside

@@ -59,18 +59,6 @@ the advantages and value targets, from the stored behaviour logprobs and the lea
 of the update (UpdateBatch.vtrace_fn); --vtrace-ratio target (default) takes PPO's clipped ratio against that policy
 instead of the behaviour policy. Scalars vtrace/rho_mean, rho_clipped_frac, abs_log_rho_mean, abs_log_rho_max.
 
---actor-device cpu (opt-in, CHANGELOG 150): the rollout's policy forwards run on actor_net, a CPU copy of the policy
-beside the simulator, instead of on the learner's device, so an MPS / CUDA learner has the device to itself and the
-rollout never queues behind the update's kernels (Ataraxos keeps its actor on the simulator's device; here the
-simulator is on the CPU). Sync: actor_net loads the agent's parameters after each update. --async-update: the learner
-job publishes a CPU copy of the parameters it produced (on the learner thread, ActorCopies), and the main thread loads
-that copy into actor_net at the acting-version switch, so it never reads the device; the behaviour copies for the
-old-logprob recompute stay on the learner's device (ActingNets). With a CPU learner the kernels are the same, so the
-run is bitwise the run without the flag (tools/tests/test_actor_device.py); with MPS / CUDA the rollout's logits come
-from CPU kernels (measured |dlogp| <= 1e-5 against MPS; the learner's fp32 recompute reports it as recompute_max).
-Refused with --rollout-autocast. POLYVISION_RAGGED_ROLLOUT_DIGEST=1 (test diagnostic) prints a digest of each
-rollout's rows.
-
 Not supported here (refused): --overlap-rollout, --teacher, --norm-returns, --track, actor mode dense_debug.
 --resume works as in ppo.py (resume.py): weights, critic, optimizer, step and iteration, RNG states and the critic
 guard are restored, games in progress are not continued (each slot starts a new game, with the episode counter after
@@ -222,60 +210,6 @@ def rollout_forward_options(opts, device) -> dict:
     if opts.get("rollout_autocast"):
         out["autocast"] = str(opts["rollout_autocast"])
     return out
-
-
-ROLLOUT_DIGEST_ENV = "POLYVISION_RAGGED_ROLLOUT_DIGEST"
-
-
-def rollout_digest(store) -> str:
-    """Test diagnostic (ROLLOUT_DIGEST_ENV): a short digest of a rollout's rows in segment order (observations, legal
-    rows, actions, selected slots, logprobs, values, rewards, dones): equal digests mean bitwise equal rollouts."""
-    import hashlib
-
-    order, seg_off, seg_slots = store.segment_order()
-    h = hashlib.sha256()
-    feats = store.legal_feats[: store.r] if store.legal_feats is not None else np.zeros(0, dtype=np.float32)
-    for a in (order, seg_off, seg_slots, store.obs[order], store.legal_offsets[: store.n + 1],
-              store.legal_gid[: store.r], feats, *(store.col(c)[order] for c in
-                                                  ("action", "selected_slot", "logprob", "value", "reward", "done"))):
-        a = np.ascontiguousarray(np.asarray(a))
-        h.update(f"{a.dtype}{a.shape};".encode())
-        h.update(a.tobytes())
-    if store.priv:
-        h.update(np.ascontiguousarray(store.priv_obs[order]).tobytes())
-    return h.hexdigest()[:16]
-
-
-class ActorCopies:
-    """--actor-device cpu with --async-update: CPU copies of the parameter versions the rollout will act with,
-    published by the learner thread right after the update that produced them (so the main thread never reads the
-    learner's device to refresh the CPU actor). newest_only (--actor-param-refresh-seconds): a put drops every older
-    copy. take(v) returns the copy of version v, or None if it is not (or no longer) here; the caller then copies the
-    device parameters itself (counted in `fallbacks`)."""
-
-    def __init__(self, newest_only: bool = False):
-        self.lock = threading.Lock()
-        self.newest_only = bool(newest_only)
-        self._d = {}
-        self.fallbacks = 0
-
-    def put(self, version: int, state_dict) -> None:
-        with self.lock:
-            if self.newest_only:
-                self._d.clear()
-            self._d[int(version)] = state_dict
-
-    def take(self, version: int):
-        with self.lock:
-            sd = self._d.pop(int(version), None)
-            for v in [v for v in self._d if v < int(version)]:
-                del self._d[v]
-            return sd
-
-
-def cpu_state_dict(net) -> dict:
-    """A CPU copy of a module's parameters and buffers (always a copy, also when they are on the CPU already)."""
-    return {k: v.detach().to("cpu", copy=True) for k, v in net.state_dict().items()}
 
 
 def update_rows_for(B_target: int, slots: int) -> int:
@@ -569,9 +503,6 @@ def main(ppo_argv, opts):
             raise SystemExit("--rollout-autocast needs --recompute-sample-every 1 (the fp32 recompute of every row "
                              "becomes the old logprobs)")
         args.old_logprob_from_recompute = True
-    actor_cpu = opts.get("actor_device") == "cpu"  # --actor-device cpu (CHANGELOG 150)
-    if actor_cpu and opts.get("rollout_autocast"):
-        raise SystemExit("--actor-device cpu runs the rollout forward in fp32 on the CPU: drop --rollout-autocast")
     legal_trim = int(args.trim_legal_padding_multiple) if args.trim_legal_padding else 0
     run_name = f"{args.env_id}__{args.exp_name}__{args.seed}__{int(time.time())}"
     run_dir = os.path.join("runs", run_name)
@@ -684,8 +615,6 @@ def main(ppo_argv, opts):
         meta["training_batched_scheduler"]["pipeline"] = int(opts["pipeline"])
     if opts.get("rollout_autocast"):
         meta["training_batched_scheduler"]["rollout_autocast"] = str(opts["rollout_autocast"])
-    if actor_cpu:
-        meta["training_batched_scheduler"]["actor_device"] = "cpu"
     if update_rows:
         meta["training_batched_scheduler"]["update_rows"] = update_rows
     async_update = bool(args.async_update)
@@ -803,26 +732,11 @@ def main(ppo_argv, opts):
             print("[RAGGED] warning: --vtrace-ratio behaviour is experimental: the V-trace advantages already carry "
                   "min(rho_bar, pi/mu), so the ratio against the behaviour logprobs weighs each row by pi/mu twice",
                   flush=True)
-    actor_net, actor_copies = None, None
-    if actor_cpu:
-        # the rollout acts with a CPU copy (also on a CPU learner, so the bitwise gate covers this path); its training
-        # flag is the agent's, as the ActingNets copies (the forward is the same function either way)
-        actor_net = copy.deepcopy(agent).to("cpu")
-        actor_net.requires_grad_(False)
-        if async_update:
-            actor_copies = ActorCopies(newest_only=refresh_t > 0)
-        policy = TorchRowPolicy(actor_net, torch.device("cpu"), GumbelSampler(CounterRng(args.seed)),
-                                features=args.actor_mode == "legal_features", per_row=bool(opts.get("per_row")),
-                                no_tf32=args.old_logprob_recompute_mode == "grouped", bucket_rows=False)
-        print(f"[RAGGED] --actor-device cpu: rollout forwards on a CPU copy of the policy (learner on {device})",
-              flush=True)
-    else:
-        policy = TorchRowPolicy(policy_net, device, GumbelSampler(CounterRng(args.seed)),
-                                features=args.actor_mode == "legal_features", per_row=bool(opts.get("per_row")),
-                                no_tf32=args.old_logprob_recompute_mode == "grouped",
-                                bucket_rows=device.type != "cpu" and args.old_logprob_recompute_mode != "grouped",
-                                **rollout_forward_options(opts, device))
-    rollout_digests = os.environ.get(ROLLOUT_DIGEST_ENV) == "1"
+    policy = TorchRowPolicy(policy_net, device, GumbelSampler(CounterRng(args.seed)),
+                            features=args.actor_mode == "legal_features", per_row=bool(opts.get("per_row")),
+                            no_tf32=args.old_logprob_recompute_mode == "grouped",
+                            bucket_rows=device.type != "cpu" and args.old_logprob_recompute_mode != "grouped",
+                            **rollout_forward_options(opts, device))
 
     def resume_extras(snap=None) -> dict:
         sst = sched.state()
@@ -943,14 +857,12 @@ def main(ppo_argv, opts):
         except Exception:
             pass
 
-    def learner_job(ub, a, lr_now, it_k, step_k, ready=None, keep_version=False, checkpoint=False,
-                    publish_cpu=False):
+    def learner_job(ub, a, lr_now, it_k, step_k, ready=None, keep_version=False, checkpoint=False):
         """--async-update: the update of rollout it_k, in the learner thread (or inline under the serial reference).
         lr_now is the --anneal-lr rate the serial loop sets for this update (computed by the main thread from the
         step before rollout it_k); only this job touches the optimizer while it is in flight. Decoupled
         (keep_versions): keep_version stores a copy of the resulting parameters for a later acting copy, checkpoint
-        returns take_snapshot() for a checkpoint due at this rollout (later updates may run before it is written).
-        publish_cpu (--actor-device cpu): put a CPU copy of the resulting parameters in actor_copies for the actor."""
+        returns take_snapshot() for a checkpoint due at this rollout (later updates may run before it is written)."""
         with learner_lock:
             if terminating.is_set():  # SIGTERM already saved the state before this update: leave it as it is
                 return None
@@ -965,8 +877,6 @@ def main(ppo_argv, opts):
                     start_digest = params_digest(agent.state_dict())
                 st_ = run_ppo_update(state, ub, a)
                 sn = None
-                if publish_cpu:  # before kept.put: once the main thread can see version it_k, its CPU copy is here
-                    actor_copies.put(it_k, cpu_state_dict(agent))
                 if keep_version:
                     kept.put(it_k, {k: v.detach().clone() for k, v in agent.state_dict().items()})
                 if checkpoint:
@@ -1085,16 +995,12 @@ def main(ppo_argv, opts):
             check_global_rngs_untouched(rng_mark, f"the main thread after the update of iteration {it - 1}")
         t_it = time.perf_counter()
         rng0 = global_rng_states() if async_serial else None
-        acting_digest = (params_digest((actor_net if actor_cpu else policy_net).state_dict()) if param_digest
-                         else None)
+        acting_digest = params_digest(policy_net.state_dict()) if param_digest else None
         batch = sched.collect(policy, B_target)
         t_roll = time.perf_counter() - t_it
         collect_spans.append((t_it, t_it + t_roll))
         if rng0 is not None:
             check_global_rngs_untouched(rng0, f"collect of iteration {it}")
-        if rollout_digests:
-            print(f"[RAGGED] rollout_digest it={it} rows={batch.store.n} digest={rollout_digest(batch.store)}",
-                  flush=True)
         t_in = time.perf_counter()
         R, boot, gae_fn, groups, B_buf, width, legal_csr, B = ragged_update_inputs(batch, device, args, legal_trim,
                                                                                    pad_rows=update_rows,
@@ -1134,21 +1040,12 @@ def main(ppo_argv, opts):
                 policy_net = nets.acquire(new_v, new_sd)
                 nets.release(acting_v)
                 acting_v = new_v
-                if actor_cpu:  # the learner thread's CPU copy of this version (the device is not read here)
-                    cpu_sd = actor_copies.take(new_v)
-                    if cpu_sd is None:
-                        actor_copies.fallbacks += 1
-                        cpu_sd = cpu_state_dict(policy_net)
-                    actor_net.load_state_dict(cpu_sd)
-                else:
-                    policy.agent = policy_net
+                policy.agent = policy_net
             entry = {"it": it, "bv": bv, "info": {"it": it, "global_step": rollout_step}, "ckpts": []}
             job_kw = {}
             if keep_versions:
                 job_kw = {"keep_version": refresh_t > 0 or snapshot_due(it, start_it, refresh_k),
                           "checkpoint": ckpt_due}
-            if actor_cpu:  # every version that can act (Q = K = 1: each update's result acts next)
-                job_kw["publish_cpu"] = job_kw.get("keep_version", True)
             if async_serial:
                 from concurrent.futures import Future
 
@@ -1169,8 +1066,6 @@ def main(ppo_argv, opts):
             inflight.append(entry)
         else:
             stats = run_ppo_update(state, ub, a)
-            if actor_cpu:  # the next rollout acts with the updated parameters
-                actor_net.load_state_dict(agent.state_dict())
         t_up = time.perf_counter() - t_up  # async: the wait for the previous update plus the hand-off
         global_step = rollout_step
         if stats is not None:
@@ -1277,8 +1172,6 @@ def main(ppo_argv, opts):
             encoder.wrapper.close()
     except Exception:
         pass
-    if actor_copies is not None:
-        print(f"[RAGGED] actor-device cpu: {actor_copies.fallbacks} acting copies made on the main thread", flush=True)
     print(f"[RAGGED] done: global_step={global_step} games={games} run_dir={run_dir}", flush=True)
     if stopped_early is not None:
         import sys

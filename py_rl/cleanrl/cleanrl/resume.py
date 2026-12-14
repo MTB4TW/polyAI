@@ -70,13 +70,13 @@ BATCHED_STRUCTURAL_ARGS = ("scheduler", "slots", "rows_per_rollout", "rng")
 BATCHED_INFORMATIONAL_ARGS = ("shards", "kernels", "champion_batch", "snapshot_batch", "snapshot_pool",
                               "engine_workers", "minibatch", "update_rows", "observe_min", "per_row",
                               "pipeline", "pipeline_min_lanes", "rollout_pin_memory", "rollout_autocast",
-                              "rollout_queue", "refresh_updates", "refresh_seconds", "actor_device")
+                              "rollout_queue", "refresh_updates", "refresh_seconds")
 # Ragged --vtrace options: they change the training objective (advantages, value targets, PPO's ratio), not the
 # scheduling. Allowed on a resume (an objective change mid-run is a choice), reported as such.
 BATCHED_OBJECTIVE_ARGS = ("vtrace", "vtrace_rho_bar", "vtrace_c_bar", "vtrace_ratio")
 # Options prepare() records only when they are not the default: a missing key means this value, so turning one on
 # or off across a resume is reported too (the older keys above are reported only when the bundle has them).
-_BATCHED_OPT_DEFAULTS = {"actor_device": "learner", "rollout_queue": 1, "refresh_updates": 1, "refresh_seconds": None, "vtrace": False,
+_BATCHED_OPT_DEFAULTS = {"rollout_queue": 1, "refresh_updates": 1, "refresh_seconds": None, "vtrace": False,
                          "vtrace_rho_bar": None, "vtrace_c_bar": None, "vtrace_ratio": None}
 
 
