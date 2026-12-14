@@ -35,7 +35,7 @@ transformer architecture branch.
   - `teacher_credit` is read from the data (kevinz default kept);
   - for this data only: a hash-stable held-out split by game id (stable across DAgger rounds), and the sidecar
     drops the teacher's own training records.
-- Tests: `tools/tests/test_policy_distill.py`, 19 tests, one of them JVM opt-in (`POLYVISION_RUN_JAVA_TESTS=1`,
+- Tests: `tools/tests/test_policy_distill.py`, 15 tests, one of them JVM opt-in (`POLYVISION_RUN_JAVA_TESTS=1`,
   two real games against s11).
 - Diagnostics (Mac):
   - s11 played through the recording seat reproduces 12/12 reference rows of the coach evaluation (Oumaji);
