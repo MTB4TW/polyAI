@@ -268,6 +268,11 @@ Paired differences in points (SE; games only the baseline won / only the candida
 | transformer 251k vs ResNet 251k | -1.25 (2.95) | -6.50 (3.17) | +0.25 (1.30) |
 | transformer 500k vs ResNet 503k | -20.25 (2.58) | -26.25 (2.74) | -0.25 (1.25) |
 
+The first three rows are stored in the candidates' `paired.json`. The last three are not stored in any `paired.json`:
+they were computed with `evaluate_polybots.paired()` from the committed `episodes.jsonl` files of the two folders
+(re-checked 2026-12-14). For reference, transformer final vs s11 1.5M is -11.75 (2.64) against the champion, -19.50
+(2.93) against champion:sample and +1.25 (1.20) against rush, computed the same way.
+
 **What happened to the transformer against the champion.** By 500k it had changed how it plays the champion. It
 held 0.78 cities at turn 10 (the student 2.2, s11 2.3), and its games lasted about 116 decisions (s11 247) and mostly
 ended in losses. At the final checkpoint: 1.1 cities at turn 10, 133 decisions, 3.7 units lost per game (s11 13.9),

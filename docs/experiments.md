@@ -122,7 +122,7 @@ polybots evaluation yet. Paired by game (same seed, seat and opponent); ± is on
 
 ### 2026-12-14: RL A/B, ResNet (s11 1.5M) vs transformer (distilled student), Mac (Devin's Claude agent, diagnostic)
 
-Polybots diagnostic, not canonical. Ran by Devin (Claude agent), Mac only. Both arms: `tools/batched/ab_arm.py` (batched
+Polybots diagnostic, not canonical. Run by Devin (Claude agent), Mac only. Both arms: `tools/batched/ab_arm.py` (batched
 coach-v1 recipe from `tools/batched/bench_combined.py`, no anchor, league = allfeat 1M only; ragged all-on, 512
 slots, 4 shards, `--async-update`, `--mps`), seed 30801, 750k env steps. ResNet arm from s11 1.5M; transformer arm from
 the distilled student tkq_r1 (`spatial_transformer_kq`). SPS: 482 vs 140. Neither arm diverged: KL max 0.065 vs
