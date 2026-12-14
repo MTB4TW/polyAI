@@ -2390,6 +2390,7 @@ if __name__ == "__main__":
     behaviour_net = agent
     learner_stream = None
     learner_pool = None
+    device_turn = None  # --async-update on MPS: the rollout and the learner take turns on the device (ppo_update.DeviceTurn)
     pending_update = {"future": None, "iteration": None, "global_step": None}
     deferred_checkpoints = []
     class _NoGradScaler:
@@ -2418,6 +2419,14 @@ if __name__ == "__main__":
         learner_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ppo-learner")
         if device.type == "cuda":
             learner_stream = torch.cuda.Stream()
+        elif device.type == "mps":
+            # MPS is not safe for two threads queueing work at once (wrong learner log-probs, then a failed
+            # old-logprob check): one thread on the device at a time; env stepping still overlaps the update.
+            from py_rl.cleanrl.cleanrl.ppo_update import DeviceTurn
+
+            device_turn = DeviceTurn(device)
+            print("[LEARNER] --async-update on MPS: the rollout and the learner take turns on the device "
+                  "(env steps overlap the update; GPU work does not)")
         # Informational (training only): rollout k+1 is collected with the parameters from before update k.
         action_interface_meta["training_async_update"] = {"version": "async_update_v1", "policy_lag_updates": 1}
         print("[LEARNER] --async-update: rollouts act with the parameters one update behind the learner")
@@ -2432,7 +2441,14 @@ if __name__ == "__main__":
         fut = pending_update["future"]
         if fut is not None:
             pending_update["future"] = None
-            logs, _ = fut.result()
+            handover = device_turn is not None and device_turn.held()
+            if handover:
+                device_turn.release()  # the learner needs the device to finish
+            try:
+                logs, _ = fut.result()
+            finally:
+                if handover:
+                    device_turn.acquire()
             for name, value in logs:
                 log_scalar(name, value, pending_update["global_step"])
             speed["update_s"] = dict(logs).get("perf/update_s", 0.0)
@@ -2452,7 +2468,7 @@ if __name__ == "__main__":
         privileged_critic=privileged_critic,
         privileged_critic_guard=privileged_critic_guard if privileged_critic is not None else None,
         privileged_critic_reinits=privileged_critic_reinits if privileged_critic is not None else 0,
-        anchor_agent=anchor_agent, wandb_run=wandb_run, learner_stream=learner_stream,
+        anchor_agent=anchor_agent, wandb_run=wandb_run, learner_stream=learner_stream, device_turn=device_turn,
     )
     update_env_slices = getattr(envs, "slices", None) if args.overlap_rollout else None
 
@@ -2485,6 +2501,8 @@ if __name__ == "__main__":
             args, envs, agent, device, profiler, values, actions, selected_slots, logprobs,
         )
 
+    if device_turn is not None:
+        device_turn.acquire()  # the main thread holds the device except while the envs step or it waits for the learner
     for iteration in range(start_iteration, args.num_iterations + 1):
         t0_rollout_iter = time.perf_counter()
         cpu0_rollout_iter = time.thread_time()  # the main thread's own CPU time: the serial part of a rollout
@@ -2590,7 +2608,13 @@ if __name__ == "__main__":
                 profiler.add("trainer/action_to_numpy", time.perf_counter() - t0_action_numpy)
                 action_host = action_np
                 t0_env_step = time.perf_counter()
-                next_obs, reward, terminations, truncations, infos = envs.step(action_np)
+                if device_turn is not None:
+                    device_turn.release()  # the learner uses the device while the envs step
+                try:
+                    next_obs, reward, terminations, truncations, infos = envs.step(action_np)
+                finally:
+                    if device_turn is not None:
+                        device_turn.acquire()
                 infos = _normalize_final_infos(infos, args.num_envs)
                 profiler.add("trainer/envs_step_wall", time.perf_counter() - t0_env_step)
             profiler.ingest_env_profile_infos(infos, args.num_envs)
@@ -3389,6 +3413,8 @@ if __name__ == "__main__":
     if args.async_update:
         _finish_pending_update()
         learner_pool.shutdown()
+        if device_turn is not None and device_turn.held():
+            device_turn.release()
     stop_requests.restore()
     if args.save_model and stopped_early is None:
         t0_final_save = time.perf_counter()

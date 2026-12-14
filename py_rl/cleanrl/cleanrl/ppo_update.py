@@ -31,6 +31,7 @@ bitwise (tools/tests/test_adv_filter.py). Refused with UpdateBatch.minibatch_ind
 from __future__ import annotations
 
 import contextlib
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, NamedTuple, Optional
@@ -288,6 +289,8 @@ class UpdateState:
     # Taken around the update's draws from torch's global generator (the privileged-critic re-init) when a rollout in
     # this process may save / restore that generator concurrently (ragged --async-update: slot_machine.TORCH_RNG_LOCK).
     torch_rng_lock: Any = None
+    # MPS + --async-update: the learner and the rollout take turns on the device (DeviceTurn); None elsewhere.
+    device_turn: Any = None
 
 
 @dataclass
@@ -337,7 +340,77 @@ class UpdateStats(NamedTuple):
     teacher_stats: tuple
 
 
+class DeviceTurn:
+    """One thread at a time on the device. PyTorch's MPS backend is not safe for two threads queueing work at once:
+    with ppo.py --async-update on MPS, a learner-thread forward run while the rollout thread used the GPU returned
+    wrong log-probs (the old-logprob check failed; the same rows recomputed on the CPU matched the stored ones).
+    The holder synchronizes the device before it hands over, so one thread's kernels are never in flight while the
+    other queues its own. The learner offers the device back between minibatches (yield_) when the rollout waits;
+    the rollout holds it except while the envs step, so env stepping still overlaps the update."""
+
+    def __init__(self, device):
+        self.device = torch.device(device)
+        self._cv = threading.Condition()
+        self._owner = None
+        self._waiters = 0
+        self._gen = 0
+
+    def _sync(self):
+        if self.device.type == "mps":
+            torch.mps.synchronize()
+        elif self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+
+    def held(self) -> bool:
+        return self._owner == threading.get_ident()
+
+    def acquire(self):
+        me = threading.get_ident()
+        with self._cv:
+            if self._owner == me:
+                raise RuntimeError("DeviceTurn.acquire: this thread already holds the device")
+            self._waiters += 1
+            while self._owner is not None:
+                self._cv.wait()
+            self._waiters -= 1
+            self._owner = me
+            self._gen += 1
+            self._cv.notify_all()
+
+    def release(self):
+        if not self.held():
+            raise RuntimeError("DeviceTurn.release: this thread does not hold the device")
+        self._sync()
+        with self._cv:
+            self._owner = None
+            self._cv.notify_all()
+
+    def yield_(self):
+        """Hand the device to a waiting thread for its turn, then take it back (no-op if nobody waits)."""
+        if self._waiters == 0:
+            return
+        gen = self._gen
+        self.release()
+        with self._cv:
+            while self._gen == gen and self._waiters > 0:
+                self._cv.wait()
+        self.acquire()
+
+
 def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
+    """The PPO update (_run_ppo_update_body); with state.device_turn it holds the device for the update, offering it
+    back to the rollout between minibatches."""
+    turn = state.device_turn
+    if turn is None:
+        return _run_ppo_update_body(state, batch, args)
+    turn.acquire()
+    try:
+        return _run_ppo_update_body(state, batch, args)
+    finally:
+        turn.release()
+
+
+def _run_ppo_update_body(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
     """The PPO update on one rollout (buffers R, bootstrap tensors boot) for iteration `it`. Runs in the main
     thread, or with --async-update in the learner thread while the next rollout is collected. Returns the
     scalars to log (at the rollout's step) and the teacher statistics; the main thread does the logging.
@@ -598,6 +671,8 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
             mb_list = [b_inds[start:start + args.minibatch_size]
                        for start in range(0, len(b_inds), args.minibatch_size)]
         for mb_inds in mb_list:
+            if state.device_turn is not None:
+                state.device_turn.yield_()
 
             with (torch.autocast(device_type=device.type, dtype=update_autocast_dtype) if amp_on else contextlib.nullcontext()):
                 if args.actor_mode == "dense_debug":

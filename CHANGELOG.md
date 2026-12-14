@@ -2,6 +2,31 @@
 
 All notable changes to this project are documented in this file.
 
+## [Fix-MPS-Async_Update_Device_Turn-154] - (2026-12-14)
+
+`ppo.py --async-update` on Apple MPS crashed at its first to third update with `old_logprob invariant failed`.
+Cause: the learner thread and the main thread (rollout forwards) queued MPS work at the same time, and PyTorch's MPS
+backend does not support that: results computed under it are wrong. Offline, the learner's stored old logprobs of
+the failing rollout matched a CPU recompute to 1e-5, while the in-run MPS recompute was off by up to 4.7 on 30 of
+4096 rows. So the data and weights were right; the GPU forward was corrupt, and gradients could be too.
+CUDA was never affected, because it keeps the threads apart with a learner stream and an event.
+
+- `ppo_update.DeviceTurn`: only one thread uses the device at a time, and the holder synchronizes the device
+  before handing it over. With `UpdateState.device_turn` set, `run_ppo_update` holds the turn for the update and
+  offers it to a waiting rollout between minibatches. Without it (the default, and on CPU and CUDA), behaviour is
+  unchanged.
+- `ppo.py`: on MPS with `--async-update` only. The main thread holds the turn while collecting, and gives it up
+  during `envs.step` and while it waits for the learner. So the learner's GPU work overlaps env stepping,
+  not the rollout's forwards.
+- Not applied to `ppo_ragged.py --async-update`, which has the same unguarded pattern on MPS (its recompute checks
+  have passed so far).
+- Test: `tools/tests/test_device_turn.py`. No contract change.
+- Check (diagnostic): the repro that crashed at update 1 (32 envs, 128 steps, 3 epochs, grouped recompute,
+  `--async-update --mps`) now completes 3 updates with exit 0 and no invariant failure. Under heavy load (load 47,
+  CPU speed limit 20) a rollout alone took 63 s, and rollouts overlapping an update took 160-230 s against updates
+  of 95-160 s. That is about what sync would cost (rollout plus update): on MPS, guarded async is correct, but it
+  saves little, because the GPU work no longer overlaps.
+
 ## [Batched-Ataraxos-Env_Parallelism_Tuning-153] - (2026-12-14)
 
 Benchmark tooling and a re-tune of env parallelism on Kevin's Intel Mac (docs/batched-pipeline/ataraxos-speedups.md
