@@ -132,4 +132,70 @@ These two rows are not like-for-like, and the SPS is optimistic for a real coach
   s11 smoke shards gave held-out KL 1.37 to 0.42 and top-1 0.20 to 0.58; the checkpoint loads in
   `tools/evaluate_polybots.py` and in `ppo_batched.py --scheduler ragged --init-from`.
 
-Distillation from s11 and the RL A/B are separate work (the design spec's sections 5 and 6).
+The RL A/B is separate work (the design spec's section 6). Distillation from s11 is below.
+
+## Distillation from s11 (Mac, 2026-12-14, diagnostic)
+
+All numbers here are diagnostics: one data seed range, one training seed, 200 games per opponent in the parity check.
+Tooling: `tools/policy_distill/run_generate.sh` (4 workers) and `tools/kevinz_distill/train.py`
+(docs/policy-distill.md). Teacher: coach-v1 s11 1.5M (ours). Learner tribe Oumaji, coach opponent mix
+(champion 0.25, champion `:sample` 0.25, rush 0.175, allfeat 1M sampled 0.325). Data, logs and weights are under
+`runs/policy_distill/` (not in git).
+
+**Throughput.** Pilot, 4 workers × 15 games (seed base 3,900,000, not used for training): about 150-170 positions/s
+per worker, about 98 positions per game, 30.5 legal slots on average. The full round ran slower, about 111
+positions/s per worker.
+
+**Data.**
+
+| round | who plays | games | positions | map seeds | wall time |
+|---|---|---:|---:|---|---|
+| r0 | s11 (argmax in half the games, sampled T=1 otherwise) | 6,000 | 597,552 | 3,000,000 + W·100,000 + g, g < 1,500 | 22.6 min |
+| r1 (DAgger) | the r0 student, sampled, beta 0; s11 labels every position | 1,600 | 161,549 | 4,000,000 + W·100,000 + g, g < 400 | 8.4 min |
+
+s11's labels: mean entropy 1.44 nats, top slot 0.57 of the mass on average, so held-out top-1 cannot reach 1.
+
+**Training** (`--network-arch spatial_transformer_kq`, 1,019,010 parameters, fresh weights, batch 256, weight decay
+1e-4, value coef 0.25 on s11's privileged-critic value standardised by its PopArt statistics, s11's
+`.privileged_critic.pt` copied byte for byte, EMA 0.999, MPS, about 700-770 samples/s).
+
+- r0: 4 epochs = 8,833 steps, lr 5e-4, seed 30001, about 54 min including 2 min of data loading. Held out: 32,277
+  positions (5% of games by id hash).
+- r1: from r0, data r0 + r1, 1.5 epochs = 4,214 steps, lr 2e-4, seed 30002, about 31 min. Held out: 40,036 positions
+  (the 32,277 r0 ones plus 7,759 from student games).
+
+| point | held-out KL (raw / EMA) | top-1 (raw / EMA) | value MSE (std.) | value sign (teacher 0.855) |
+|---|---|---|---:|---:|
+| r0 step 0 | 1.256 | 0.206 | 0.795 | 0.489 |
+| r0 epoch 0.5 | 0.279 / 0.270 | 0.603 / 0.609 | 0.135 | 0.840 |
+| r0 epoch 1.0 | 0.259 / 0.251 | 0.617 / 0.622 | 0.110 | 0.839 |
+| r0 epoch 1.5 | 0.242 / 0.237 | 0.630 / 0.631 | 0.112 | 0.833 |
+| r0 epoch 2.0 | 0.228 / 0.226 | 0.636 / 0.637 | 0.102 | 0.834 |
+| r0 epoch 2.5 | 0.222 / 0.219 | 0.640 / 0.642 | 0.096 | 0.837 |
+| r0 epoch 3.0 | 0.215 / 0.214 | 0.647 / 0.645 | 0.097 | 0.836 |
+| r0 epoch 3.5 | 0.211 / 0.212 | 0.648 / 0.647 | 0.094 | 0.834 |
+| r0 epoch 4.0 (written: raw) | 0.211 / 0.211 | 0.647 / 0.646 | 0.093 | 0.837 |
+| r1 step 0 (r0 weights, r1 held-out set) | 0.215 | 0.653 | 0.095 | 0.839 |
+| r1 epoch 0.5 | 0.217 / 0.213 | 0.652 / 0.655 | 0.097 | 0.840 |
+| r1 epoch 1.0 | 0.210 / 0.208 | 0.657 / 0.658 | 0.092 | 0.841 |
+| r1 epoch 1.5 (written: raw) | 0.208 / 0.208 | 0.659 / 0.660 | 0.092 | 0.839 |
+
+r1 held-out top-1 by opponent: champion 0.653, champion `:sample` 0.633, rush 0.716, allfeat 1M 0.667; on the
+teacher-played positions (the r0 held-out set) 0.654 (r0 ended at 0.647), on the student-played ones 0.682. The r0
+curve was flattening (KL 0.215 to 0.211 over the last epoch); the DAgger round moved the shared held-out
+positions by less than a point of top-1.
+
+**Parity check** (`tools/evaluate_polybots.py`, argmax, Oumaji, DEV-2 seeds 5001-5100, both seats, 200 games per
+opponent; the student paired with `--baseline` against s11 run in the same session on the same seeds):
+
+| opponent | s11 1.5M | student tkq_r1 | paired difference (SE) | only s11 won / only student won |
+|---|---:|---:|---|---|
+| champion_polybots | 26.0% | 30.0% | +4.0 points (4.0) | 28 / 36 |
+| rush | 97.0% | 98.0% | +1.0 points | 2 / 4 |
+
+- The s11 run reproduces the 2026-12-04 reference folder exactly: all 400 rows have the same outcome and decision
+  count as `polybots_diag_coach_devin_coach_v1_modal_s11_1500000_dev_dev2_20261204` on these seeds.
+- The design spec's go rule (student vs champion at least s11 minus 8 points, rush at least 90%) is met. The +4.0 is
+  within 1 SE: the student plays at s11's level on this check, not better.
+- Folders: `outputs/evaluations/polybots_diag_tkq_parity_s11_1500k_dev2_20261214` and
+  `outputs/evaluations/polybots_diag_tkq_parity_tkq_r1_dev2_20261214` (`paired.json`).
