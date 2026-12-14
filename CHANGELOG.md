@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented in this file.
 
+## [Batched-Ataraxos-Env_Parallelism_Tuning-153] - (2026-12-14)
+
+Benchmark tooling and a re-tune of env parallelism on Kevin's Intel Mac (docs/batched-pipeline/ataraxos-speedups.md
+section 4, benchmark.md section 6). No trainer, environment, observation, action space, reward or network change;
+defaults unchanged; no contract bump.
+
+- `tools/batched/bench_combined.py`: every record gains `cpu_speed_limit_before` / `cpu_speed_limit_after`
+  (`CPU_Speed_Limit` from `pmset -g therm`, percent, 100 = not throttled; `None` where pmset is missing), next to
+  `load_before` / `load_after`. New config suffix `_t<T>` (before `_wide`): `--torch-threads T` in place of the
+  recipe's 4, e.g. `ragged_async_t2`, `ragged_async_p2m2_t6`.
+- Diagnostic re-tune, rollout-bound (ragged all-on `--async-update` with `--adv-filter-quantile 0.75
+  --adv-filter-min 0.01 --learner-uploads`, MPS learner, 3 fixed epochs, 1 warm-up + 3 measured iterations, 6 rotated
+  rounds, 45 s cool-downs): median time-weighted SPS per run 317 (range 259-357) at 512 slots / 4 shards /
+  4 torch threads; 352 (338-363) with `--torch-threads 2`, 355 (307-366) with 6, 361 (286-378) at 512 / 8,
+  328 (311-354) with `--ragged-pipeline 2 --ragged-pipeline-min-lanes 2`, 305 (299-320) at 768 / 8 (3 runs),
+  349 (336-350) at 512 / 8 with 2 threads (3 runs). Every alternative but 768 / 8 is within about 10% of the others;
+  the Intel Mac recommendation becomes 512 / 4 with `--torch-threads 2` (6 of 6 pairs above 4 threads, paired median
+  1.10x), with the caveat that 6 threads also beat 4. During every run the CPU speed limit fell from 75-100 to 22-31.
+
 ## [Batched-Ataraxos-Learner_Uploads-152] - (2026-12-14)
 
 Ragged `--async-update`: the update inputs' host-to-device copies move from the main thread to the learner thread,

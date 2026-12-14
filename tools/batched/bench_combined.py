@@ -31,6 +31,8 @@ Configurations (`--configs`):
                    --old-logprob-recompute-tol 0.15 --recompute-sample-every 1 (not exact), e.g. ragged_async_p2_pin_bf16.
                    Full order: _q<Q>, _k<K>, _vt, _p<K>[m<M>], _pin, _bf16, _cpu
   <config>_cpu     any of the above without --mps (learner and rollout forwards on the CPU), e.g. ragged_async_cpu
+  <config>_t<T>    --torch-threads T instead of the recipe's 4 (the main process: rollout forwards, learner
+                   thread's CPU side), before _wide: e.g. ragged_async_p2m2_t6
   <config>_wide    last suffix, env only: POLYVISION_BATCHED_SNAPSHOT_CONV_MODES=wide, the stacked snapshot opponent's
                    pre-145 conv batching (its selftest fails on Linux, so it falls back to batch 1): the A/B for 145
 
@@ -49,6 +51,9 @@ JSON per run on stdout; --out collects all of them. Every per-iteration record i
 sps / rollout of iteration k with the update that overlapped it (k - 1) under --async-update (update_s, epochs,
 wait_s, overlap_s), with the update of rollout k for a synchronous ragged run. --summarize FILE... prints the table
 of benchmark.md from such files (median of the run medians, epoch-bucketed SPS, env rows/s, learner wait / overlap).
+Each record also carries load_before / load_after (1-minute load average) and, on macOS, cpu_speed_limit_before /
+cpu_speed_limit_after (CPU_Speed_Limit from `pmset -g therm`, percent: below 100 means the CPU is thermally throttled;
+None where pmset is missing), so throttled runs can be told apart.
 
     python tools/batched/bench_combined.py --configs async lockstep ragged --slots 128 512 --shards 1 2 4 \\
         --repeats 3 --iterations 12 --warmup 2 --out runs/bench_combined/results.jsonl
@@ -150,6 +155,9 @@ def run_one(config: str, slots: int, shards: int, iterations: int, warmup: int, 
     exp = f"bench_combined_{tag}_{int(time.time())}"
     wide = config.endswith("_wide")  # env only: POLYVISION_BATCHED_SNAPSHOT_CONV_MODES=wide (pre-145 snapshot A/B)
     config_args = config.removesuffix("_wide")
+    threads = re.search(r"_t(\d+)$", config_args)
+    if threads:  # --torch-threads T (replaces the recipe's 4)
+        config_args = config_args[:threads.start()]
     base, cpu = (config_args[:-4], True) if config_args.endswith("_cpu") else (config_args, False)
     if base.endswith("_bf16"):  # --rollout-autocast bf16 (CHANGELOG 144; not exact: needs tol >= 0.15)
         base = base[:-5]
@@ -182,6 +190,8 @@ def run_one(config: str, slots: int, shards: int, iterations: int, warmup: int, 
             raise SystemExit(f"{config}: --rollout-queue needs ragged_async")
         extra = ["--rollout-queue", queue.group(1), *extra]
     rec = recipe(cpu, fixed_epochs)
+    if threads:
+        rec[rec.index("--torch-threads") + 1] = threads.group(1)
     if base == "async":
         T = BATCH // slots
         argv = [str(PPO), *rec, "--num-envs", str(slots), "--num-steps", str(T), "--num-minibatches", "8",
@@ -339,6 +349,16 @@ def load_avg() -> float:
         return -1.0
 
 
+def cpu_speed_limit():
+    """CPU_Speed_Limit (percent) from `pmset -g therm` on macOS (100: no thermal throttling); None elsewhere."""
+    try:
+        out = subprocess.run(["pmset", "-g", "therm"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"CPU_Speed_Limit\s*=\s*(\d+)", out)
+    return int(m.group(1)) if m else None
+
+
 def wait_quiet(limit: float, max_wait_s: float = 900.0) -> float:
     t0 = time.time()
     while load_avg() > limit and time.time() - t0 < max_wait_s:
@@ -392,8 +412,10 @@ def main(argv=None):
         [(r, cell) for cell in cells for r in range(a.repeats)]
     for r, (c, n, s, e) in order:
         before = wait_quiet(a.load_limit)
+        speed_before = cpu_speed_limit()
         res = run_one(c, n, s, a.iterations, a.warmup, a.seed + r, a.log_dir, fixed_epochs=e)
         res["repeat"], res["load_before"], res["load_after"] = r, round(before, 2), round(load_avg(), 2)
+        res["cpu_speed_limit_before"], res["cpu_speed_limit_after"] = speed_before, cpu_speed_limit()
         res["device"] = "cpu" if c.endswith("_cpu") else a.device
         line = json.dumps(res)
         print(line, flush=True)

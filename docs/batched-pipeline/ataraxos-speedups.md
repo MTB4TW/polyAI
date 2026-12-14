@@ -357,3 +357,73 @@ Raw results (scratch, not committed):
 - rollout-bound A/B: `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/lu/ab_advf.jsonl`;
 - the driver: `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/lu/ab.sh`, and the summary script
   `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/lu/summ.py`.
+
+## 4. Size env parallelism to the hardware (shards, lanes, torch threads): re-tuned, tooling kept, no pipeline code
+
+**Technique (paper).** Ataraxos sizes its simulator to saturate the device it runs on: 1536 environments per GPU,
+202 plies per iteration, about 5M transitions per iteration over 16 GPUs, and its environment profiler targets about
+10M state updates per second. The point is not a particular number but that the amount of parallel simulation is
+chosen for the hardware, not carried over from another machine.
+
+**Where it stood.** The knobs already exist: slots and shards (`bench_combined.py` cells `CONFIG:N:S`),
+`--ragged-pipeline K` with `--ragged-pipeline-min-lanes`, and `--torch-threads`. The README's Mac recommendation
+(ragged all-on async, 512 slots / 4 shards) was tuned on Devin's M5 with an update-bound run; on the L4 the big lever
+was more shards (32 on `cpu=16`). On this Intel Mac the run is update-bound by default, but with advantage filtering
+(section 2) the update shrinks to about 6 s against a 12-14 s rollout and the learner never makes the main thread
+wait (`wait_s` 0.0 in every run below), so only the rollout side can move the SPS.
+
+**What changed (CHANGELOG 153).** Tooling only:
+- every `bench_combined.py` record carries `cpu_speed_limit_before` / `cpu_speed_limit_after`, the
+  `CPU_Speed_Limit` percentage from `pmset -g therm` (100 = not throttled; `None` off macOS), next to
+  `load_before` / `load_after`;
+- a config suffix `_t<T>` (before `_wide`) replaces the recipe's `--torch-threads 4` with T.
+
+**Protocol.** Ragged all-on `--async-update`, MPS learner, 3 fixed epochs, every cell with
+`--adv-filter-quantile 0.75 --adv-filter-min 0.01 --learner-uploads` (the branch's rollout-bound configuration).
+Each run is 1 warm-up iteration plus 3 measured iterations from reset; the figure per run is the time-weighted SPS
+(measured rows over measured iteration walls). Six rounds (seeds 30710-30715), the cell order rotated and reversed
+from round to round, a 45 s cool-down between runs, the bench lock held, and a run starts only once the 1-minute load
+is below 4.5. Rounds 0-2 ran 6 cells; rounds 3-5 dropped 768 / 8 and added 512 / 8 with 2 threads. Paired ratios are
+against 512 / 4 with 4 threads in the same round. The CPU speed limit was 75-100 when a run started and 22-31 when it
+ended in every run: under this load the i9 runs thermally capped at roughly a quarter to a third of its limit, and the
+8-shard cells ended lowest (22-25).
+
+| cell (all ragged async + adv filter + learner uploads) | runs | time-weighted SPS per run, median (range) | pooled time-weighted SPS | paired ratio vs 512/4 t4, median (range) | rollout s | update s | policy s / iteration | speed limit at end |
+|---|---|---|---|---|---|---|---|---|
+| 512 slots / 4 shards, 4 threads (README) | 6 | 317 (259-357) | 312 | 1 | 13.7 | 6.4 | 5.8 | 25-31 |
+| 512 / 4, `--torch-threads 2` | 6 | 352 (338-363) | **352** | 1.10 (1.02-1.37), 6 of 6 above | 12.4 | 5.8 | 5.4 | 29-31 |
+| 512 / 4, `--torch-threads 6` | 6 | 355 (307-366) | 348 | 1.09 (0.99-1.40), 5 of 6 above | 12.3 | 5.9 | 5.4 | 25-31 |
+| 512 / 8 | 6 | 361 (286-378) | 336 | 1.08 (0.85-1.46), 4 of 6 above | 12.0 | 7.0 | 7.0 | 22-25 |
+| 512 / 8, `--torch-threads 2` | 3 | 349 (336-350) | 345 | 1.05 (0.98-1.06) | 12.7 | 7.5 | 7.0 | 25 |
+| 512 / 4, `--ragged-pipeline 2 --ragged-pipeline-min-lanes 2` | 6 | 328 (311-354) | 328 | 1.06 (0.93-1.21) | 13.4 | 6.3 | 6.1 | 27-29 |
+| 768 / 8 | 3 | 305 (299-320) | 308 | 1.06 (0.96-1.16) | 14.2 | 9.5 | 7.7 | 25-27 |
+
+(Rollout, update and policy seconds are medians of the per-run means; all numbers diagnostic. The position of a run
+inside its round moved its SPS by about -4% to +3% on average, which the rotation spreads over the cells.)
+
+**What the numbers say.**
+- **Nothing here is a large lever on this Mac.** All cells but 768 / 8 sit within about 10% of each other, which is
+  the run-to-run noise of this machine (the baseline cell alone ranged 259-357).
+- **More shards (8) shortened the rollout (13.7 to 12.0 s) but cost the update and the forwards**: the update grew
+  from 6.4 to 7.0 s and the policy forwards from 5.8 to 7.0 s per iteration, because eight shard processes compete
+  with the main and learner threads for 16 logical cores that are already thermally capped. Its runs were bimodal
+  (two of six at 286-292 SPS, below every 2-thread run). Unlike the L4, where 32 shards on 16 cores was the big win,
+  the Intel Mac has no spare cores or thermal headroom to give them.
+- **768 slots / 8 shards gave nothing**: more slots mean more open segments and a longer update (9.5 s).
+- **Pipelined inference stays within noise** (as in the README's collect-only A/B on the M5): two lanes per shard
+  double the forwards, and the main process is still the busiest part of the rollout.
+- **Torch threads: 2 and 6 both beat 4**, 2 in every pair. Since the effect is not monotonic, part of it is probably
+  the baseline cell's bad luck (its 259 SPS run). Fewer intra-op threads do mean fewer spinning threads beside the
+  shards on a throttled CPU, and the 2-thread runs had the tightest spread.
+
+**Verdict.** No pipeline code was needed; the thermal fields and the `_t<T>` suffix stay in `bench_combined.py`.
+The Intel Mac recommendation (README) becomes ragged all-on `--async-update`, 512 slots / 4 shards with
+`--torch-threads 2` once the run is rollout-bound (advantage filtering on): the highest pooled time-weighted SPS,
+every pair above the 4-thread baseline, and fewer cores and less heat than 8 shards, whose per-run median is about the
+same but whose spread is about four times as wide. The M5 and L4 recommendations are not changed by this; they were not
+re-measured.
+
+Raw results (scratch, not committed):
+- `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/tune/ab.jsonl` (all 36 runs, with the speed limits);
+- the driver `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/tune/ab.sh` and the summary
+  `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/tune/summ.py`.

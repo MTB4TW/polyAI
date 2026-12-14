@@ -570,6 +570,34 @@ for this section. Each call was bounded by `POLYAI_MODAL_BENCH_TIMEOUT_MIN` (35,
 - `policy_s` on the `[RAGGED]` line is cumulative; the "policy s / iteration" column (CHANGELOG 149) differences it.
   Section 4's "policy_s ~2.2-2.7 s" is a running total; the per-iteration value there was about 0.9-1.4 s.
 
+## 6. Env parallelism re-tuned on an Intel Mac (2026-12-14, CHANGELOG 153)
+
+Diagnostic, not canonical. Kevin's MacBook (Intel i9-9880H, 16 logical cores, Radeon Pro 5500M via MPS), not the M5
+of sections 2-3. Learner and league snapshot from `coach_s11_1500k` (the worktree has no `runs/init/allfeat_1m`).
+Ragged all-on `--async-update`, MPS learner, `--fixed-epochs 3`, every cell with `--adv-filter-quantile 0.75
+--adv-filter-min 0.01 --learner-uploads` so that the run is rollout-bound (`wait_s` 0.0 everywhere). 1 warm-up + 3
+measured iterations per run, 6 rounds (seeds 30710-30715) with the cell order rotated, 45 s cool-downs, load limit 4.5.
+New in `bench_combined.py`: `cpu_speed_limit_before` / `_after` in every record (`pmset -g therm`) and the `_t<T>`
+suffix (`--torch-threads T`).
+
+| cell | runs | time-weighted SPS per run, median (range) | paired vs 512/4 t4, median (range) | rollout s | update s |
+|---|---|---|---|---|---|
+| 512 / 4, 4 threads | 6 | 317 (259-357) | 1 | 13.7 | 6.4 |
+| 512 / 4, 2 threads | 6 | **352 (338-363)** | 1.10 (1.02-1.37) | 12.4 | 5.8 |
+| 512 / 4, 6 threads | 6 | 355 (307-366) | 1.09 (0.99-1.40) | 12.3 | 5.9 |
+| 512 / 8 | 6 | 361 (286-378) | 1.08 (0.85-1.46) | 12.0 | 7.0 |
+| 512 / 8, 2 threads | 3 | 349 (336-350) | 1.05 (0.98-1.06) | 12.7 | 7.5 |
+| 512 / 4, pipeline 2, min lanes 2 | 6 | 328 (311-354) | 1.06 (0.93-1.21) | 13.4 | 6.3 |
+| 768 / 8 | 3 | 305 (299-320) | 1.06 (0.96-1.16) | 14.2 | 9.5 |
+
+- The CPU speed limit was 75-100 at the start of every run and 22-31 at its end (8 shards: 22-25), so this machine
+  trains thermally capped; more shards or threads add contention and heat rather than throughput.
+- 8 shards shorten the rollout but lengthen the overlapped update and the policy forwards, and their runs are bimodal.
+  768 slots lengthen the update. The pipeline is within noise, as in the README's M5 A/B.
+- Recommendation for this Mac when rollout-bound: 512 / 4 with `--torch-threads 2` (highest pooled time-weighted SPS,
+  352; tightest spread). 6 threads also beat 4, so part of the gain may be the baseline cell's noise. Details:
+  `ataraxos-speedups.md` section 4.
+
 ## Changelog note (for the integrator)
 
 > Batched pipeline combined gates: every switch on together (`--kernels all=vec`, `--champion-batch pairsafe`,

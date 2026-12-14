@@ -208,6 +208,15 @@ POLYVISION_FAST_ENCODER_EXTRA=1 python py_rl/cleanrl/cleanrl/ppo_batched.py \
   - M3-AB, the statistical A/B, has not been run.
   - Sharded ragged runs are not reproducible run to run (CHANGELOG 141).
   - For a run that must match `ppo.py`, use the conservative command.
+- **Intel Mac (i9-9880H, Radeon Pro 5500M via MPS; benchmark.md section 6, ataraxos-speedups.md section 4;
+  diagnostic, 6 rotated rounds):** once the run is rollout-bound (with `--adv-filter-quantile 0.75
+  --adv-filter-min 0.01 --learner-uploads`, the update is about 6 s against a 12-14 s rollout), keep 512 slots /
+  4 shards and add **`--torch-threads 2`**: 352 time-weighted SPS (median per run, range 338-363) against 317
+  (259-357) with the recipe's 4 threads, above it in 6 of 6 pairs. 6 threads (355), 8 shards (361, but 286-378),
+  `--ragged-pipeline 2 --ragged-pipeline-min-lanes 2` (328) and 768 slots / 8 shards (305) gave nothing beyond the
+  noise. The CPU is thermally capped under this load (`CPU_Speed_Limit` 22-31 at the end of every run, now recorded
+  by `bench_combined.py`), so more shards or threads mainly add contention and heat. Update-bound (no advantage
+  filter), the update dominates and none of these knobs was re-measured.
 - **L4 / Linux (benchmark.md sections 4 and 5; diagnostic, 1 run per cell):** use ragged all-on with
   `--async-update` and **32 shards on the 16-core L4 container** (`cpu=16`; more shards than cores still helps,
   a 32-core container does not). Lockstep with 1 shard is slower than ppo.py on Linux (142 SPS).
