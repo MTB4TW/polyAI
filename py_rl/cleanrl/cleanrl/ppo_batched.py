@@ -39,6 +39,9 @@ Batched flags (all optional):
                             lane is stepping); fewer, larger forwards. Default 1
   --rollout-pin-memory      ragged, CUDA: rollout forward inputs go through pinned host buffers with non_blocking
                             copies (exact; ignored on CPU / MPS)
+  --learner-uploads         ragged --async-update: the main thread only gathers the update inputs on the host; the
+                            learner job uploads them (and builds the CSR legal rows, bootstraps and GAE / V-trace
+                            closures) on the learner thread. Exact (plumbing only; CHANGELOG 152)
   --rollout-autocast bf16   ragged: the rollout forward runs under bf16 autocast (NOT exact: the stored logprobs
                             differ from the learner's fp32 recompute; see --old-logprob-recompute-tol). off (default)
   --rollout-queue Q         ragged --async-update: rollouts the collector may run ahead of the learner (default 1 =
@@ -105,6 +108,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--ragged-pipeline", type=int, default=None)
     p.add_argument("--ragged-pipeline-min-lanes", type=int, default=None)
     p.add_argument("--rollout-pin-memory", action="store_true")
+    p.add_argument("--learner-uploads", action="store_true")
     p.add_argument("--rollout-autocast", default=None, choices=("off", "bf16"))
     p.add_argument("--rollout-queue", type=int, default=None)
     p.add_argument("--actor-param-refresh-updates", type=int, default=None)
@@ -153,6 +157,8 @@ def prepare(argv):
                          "--ragged-observe-min need --scheduler ragged")
     if not ragged and (ns.ragged_pipeline is not None or ns.rollout_pin_memory or ns.rollout_autocast is not None):
         raise SystemExit("--ragged-pipeline / --rollout-pin-memory / --rollout-autocast need --scheduler ragged")
+    if not ragged and ns.learner_uploads:
+        raise SystemExit("--learner-uploads needs --scheduler ragged (and --async-update)")
     pipeline = 1 if ns.ragged_pipeline is None else int(ns.ragged_pipeline)
     if pipeline < 1:
         raise SystemExit(f"--ragged-pipeline {pipeline}: 1 (off) or more lanes per shard")
@@ -216,6 +222,8 @@ def prepare(argv):
             ropts["pipeline_min_lanes"] = min_lanes
         if ns.rollout_pin_memory:
             ropts["rollout_pin_memory"] = True
+        if ns.learner_uploads:  # plumbing only (CHANGELOG 152): bitwise equal to the run without it
+            ropts["learner_uploads"] = True
         if ns.rollout_autocast not in (None, "off"):
             ropts["rollout_autocast"] = ns.rollout_autocast
         # the decoupled actor-learner options are recorded only when they differ from --async-update's (Q = K = 1),

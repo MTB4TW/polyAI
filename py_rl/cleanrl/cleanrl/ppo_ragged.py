@@ -227,6 +227,37 @@ def minibatch_size_for(B: int, num_minibatches: int) -> int:
     return min(mb, int(B))
 
 
+def csr_legal_host(store, order, cap: int, features: bool, pad_rows: int = 0, own: bool = False) -> dict:
+    """The host half of CSRLegalOnDevice: each batch row's start / count into the store's CSR legal arrays, the gid
+    array and the features (None without them), padded as CSRLegalOnDevice documents. own=True copies the store's
+    arrays (start and counts are fresh arrays either way). Raises if a row has more legal actions than cap."""
+    order = np.asarray(order, dtype=np.int64)
+    start = store.legal_offsets[order]
+    counts = (store.legal_offsets[order + 1] - start).astype(np.int64)
+    gid_np = store.legal_gid[: store.r]
+    feats_np = store.legal_feats[: store.r] if (features and store.legal_feats is not None) else None
+    if own:  # a host copy on every device: the upload is not relied on to finish reading before the next collect
+        gid_np = gid_np.copy()
+        feats_np = feats_np.copy() if feats_np is not None else None
+    if pad_rows:
+        # padding rows: one legal entry (gid END_TURN = 0, zero features) after the rollout's entries, selected
+        # slot 0, so every invariant holds for them; their outputs are never used (UpdateBatch.real_rows)
+        start = np.concatenate([start, np.full(int(pad_rows), store.r, dtype=start.dtype)])
+        counts = np.concatenate([counts, np.ones(int(pad_rows), dtype=np.int64)])
+        gid_np = np.concatenate([gid_np, np.zeros(1, dtype=gid_np.dtype)])
+        if feats_np is not None:
+            feats_np = np.concatenate([feats_np, np.zeros((1, feats_np.shape[1]), dtype=feats_np.dtype)])
+    if counts.size and int(counts.max()) > int(cap):
+        raise ValueError(f"a row has {int(counts.max())} legal actions > cap {int(cap)}")
+    return {"start": start, "counts": counts, "gid": gid_np, "feats": feats_np, "cap": int(cap)}
+
+
+def csr_legal_host_nbytes(host: dict) -> int:
+    """CSRLegalOnDevice.nbytes() of the object from_host(host) builds, without building it."""
+    return int(np.asarray(host["gid"]).size * 8 + (np.asarray(host["feats"]).size * 4 if host["feats"] is not None
+                                                     else 0))
+
+
 class CSRLegalOnDevice:
     """UpdateBatch.legal_csr for a RolloutStore: the rollout's CSR legal rows (gid, features) uploaded once in
     compact form; `padded(rows, k)` densifies batch rows `rows` (positions in `order`) on the device to exactly
@@ -237,35 +268,27 @@ class CSRLegalOnDevice:
     and without a copy the numpy gid view (slot_gid) and, on the CPU, the tensors themselves share their memory. The
     serial loop finishes the update before the next collect; --async-update does not, so it passes own=True."""
 
-    def __init__(self, store, order, device, cap: int, features: bool, pad_rows: int = 0, own: bool = False):
-        order = np.asarray(order, dtype=np.int64)
-        start = store.legal_offsets[order]
-        self.counts = (store.legal_offsets[order + 1] - start).astype(np.int64)
-        gid_np = store.legal_gid[: store.r]
-        feats_np = store.legal_feats[: store.r] if (features and store.legal_feats is not None) else None
-        if own:  # a host copy on every device: the upload is not relied on to finish reading before the next collect
-            gid_np = gid_np.copy()
-            feats_np = feats_np.copy() if feats_np is not None else None
-        if pad_rows:
-            # padding rows: one legal entry (gid END_TURN = 0, zero features) after the rollout's entries, selected
-            # slot 0, so every invariant holds for them; their outputs are never used (UpdateBatch.real_rows)
-            start = np.concatenate([start, np.full(int(pad_rows), store.r, dtype=start.dtype)])
-            self.counts = np.concatenate([self.counts, np.ones(int(pad_rows), dtype=np.int64)])
-            gid_np = np.concatenate([gid_np, np.zeros(1, dtype=gid_np.dtype)])
-            if feats_np is not None:
-                feats_np = np.concatenate([feats_np, np.zeros((1, feats_np.shape[1]), dtype=feats_np.dtype)])
-        self.cap = int(cap)
-        if self.counts.size and int(self.counts.max()) > self.cap:
-            raise ValueError(f"a row has {int(self.counts.max())} legal actions > cap {self.cap}")
-        self._gid_np = gid_np
-        self._start_np = start
+    def __init__(self, store, order, device, cap: int, features: bool, pad_rows: int = 0, own: bool = False,
+                 host: dict = None):
+        if host is None:
+            host = csr_legal_host(store, order, cap, features, pad_rows=pad_rows, own=own)
+        self.counts = host["counts"]
+        self.cap = int(host["cap"])
+        self._gid_np = host["gid"]
+        self._start_np = host["start"]
         self.device = device
-        self._start = torch.as_tensor(start, device=device)
+        self._start = torch.as_tensor(host["start"], device=device)
         self._cnt = torch.as_tensor(self.counts, device=device)
         self._gid = torch.as_tensor(np.ascontiguousarray(self._gid_np), device=device).long()
         self._feats = None
-        if feats_np is not None:
-            self._feats = torch.as_tensor(np.ascontiguousarray(feats_np), device=device)
+        if host["feats"] is not None:
+            self._feats = torch.as_tensor(np.ascontiguousarray(host["feats"]), device=device)
+
+    @classmethod
+    def from_host(cls, host: dict, device):
+        """The device half of the constructor, from csr_legal_host()'s arrays (--learner-uploads: the learner thread
+        uploads them; nothing here reads the store)."""
+        return cls(None, None, device, int(host["cap"]), False, host=host)
 
     def nbytes(self) -> int:
         return int(self._gid.numel() * 8 + (self._feats.numel() * 4 if self._feats is not None else 0))
@@ -354,9 +377,20 @@ def ragged_update_inputs(batch, device, args, legal_trim: int, dense_legal: bool
     skips them); gae_fn gives them zero advantages and returns. B is then P (pass real_rows to UpdateBatch).
 
     own=True: nothing returned shares memory with the batch's RolloutStore (--async-update: the next collect reuses
-    the store while the learner still reads these inputs). Every other input is a fresh array already."""
-    from py_rl.cleanrl.cleanrl.gae import compute_gae_ragged
+    the store while the learner still reads these inputs). Every other input is a fresh array already.
 
+    It is ragged_update_host (numpy, reads the store) followed by ragged_update_device (uploads, reads only the host
+    step's arrays); --learner-uploads runs the second half on the learner thread."""
+    h = ragged_update_host(batch, args, legal_trim, dense_legal=dense_legal, pad_rows=pad_rows, own=own)
+    R, boot, gae_fn, legal_csr = ragged_update_device(h, device, args)
+    return R, boot, gae_fn, (h["groups"], h["widths"]), h["B"], h["width"], legal_csr, h["n"]
+
+
+def ragged_update_host(batch, args, legal_trim: int, dense_legal: bool = False, pad_rows: int = 0,
+                       own: bool = False, own_boot: bool = False) -> dict:
+    """The host half of ragged_update_inputs: every array it uploads, gathered in segment order and padded, as a dict
+    (no torch, no device). own=True as there (the CSR legal arrays are copied). own_boot=True also copies the
+    batch's bootstrap arrays (--learner-uploads: they are uploaded on the learner thread, after this returns)."""
     st = batch.store
     order, seg_off, seg_slots = st.segment_order()
     n = int(order.shape[0])
@@ -376,35 +410,66 @@ def ragged_update_inputs(batch, device, args, legal_trim: int, dense_legal: bool
             return a
         return np.concatenate([a, np.full((pad,) + a.shape[1:], fill, dtype=a.dtype)])
 
+    h = {
+        "n": n, "B": B, "pad": pad, "width": width, "dense_legal": bool(dense_legal),
+        "obs": col(st.obs[order]),
+        "actions": col(st.col("action")[order].astype(np.float32)),
+        "logprobs": col(st.col("logprob")[order]),
+        "rewards": col(st.col("reward")[order]),
+        "dones": col(st.col("done")[order].astype(np.float32)),
+        "values": col(st.col("value")[order]),
+        "priv_obs": col(st.priv_obs[order]) if st.priv else None,
+        "selected_slots": col(st.col("selected_slot")[order].astype(np.int64)),
+        "legal": None, "legal_csr": None,
+    }
+    if dense_legal:
+        h["legal"] = st.legal_padded(order, width)
+    else:
+        h["legal_csr"] = csr_legal_host(st, order, cap, features=args.actor_mode == "legal_features", pad_rows=pad,
+                                        own=own)
+    cp = (lambda x: None if x is None else np.array(x, copy=True)) if own_boot else (lambda x: x)  # noqa: E731
+    h["boot_obs"], h["boot_done"], h["boot_priv"] = cp(batch.boot_obs), cp(batch.boot_done), cp(batch.boot_priv)
+    h["ended"] = st.col("ended_turn")[order].copy()  # action == END_TURN_GLOBAL_ID, set by RolloutStore.append
+    h["seg_off"], h["seg_slots"] = seg_off, seg_slots
+    h["groups"] = col(st.col("forward_group_id")[order].astype(np.int64), -1)
+    h["widths"] = col(np.minimum(st.col("group_width")[order].astype(np.int64), width), legal_trim or cap)
+    return h
+
+
+def ragged_update_device(h: dict, device, args):
+    """The device half of ragged_update_inputs: (R, boot, gae_fn, legal_csr) from ragged_update_host's dict, with
+    the same tensors uploaded in the same order as before the split."""
+    from py_rl.cleanrl.cleanrl.gae import compute_gae_ragged
+
+    n, B, pad, width = h["n"], h["B"], h["pad"], h["width"]
     t = lambda a, dt=None: torch.as_tensor(np.ascontiguousarray(a), dtype=dt).to(device)  # noqa: E731
     R = {
-        "obs": t(col(st.obs[order])).view(B, 1, -1),
-        "actions": t(col(st.col("action")[order].astype(np.float32))).view(B, 1),
-        "logprobs": t(col(st.col("logprob")[order])).view(B, 1),
-        "rewards": t(col(st.col("reward")[order])).view(B, 1),
-        "dones": t(col(st.col("done")[order].astype(np.float32))).view(B, 1),
-        "values": t(col(st.col("value")[order])).view(B, 1),
-        "priv_obs": t(col(st.priv_obs[order])).view(B, 1, -1) if st.priv else None,
-        "selected_slots": t(col(st.col("selected_slot")[order].astype(np.int64))).view(B, 1),
+        "obs": t(h["obs"]).view(B, 1, -1),
+        "actions": t(h["actions"]).view(B, 1),
+        "logprobs": t(h["logprobs"]).view(B, 1),
+        "rewards": t(h["rewards"]).view(B, 1),
+        "dones": t(h["dones"]).view(B, 1),
+        "values": t(h["values"]).view(B, 1),
+        "priv_obs": t(h["priv_obs"]).view(B, 1, -1) if h["priv_obs"] is not None else None,
+        "selected_slots": t(h["selected_slots"]).view(B, 1),
         "teacher_slots": None,
         "legal_global_ids": None, "legal_action_valid_mask": None, "legal_action_features": None,
         "action_masks": None,
         "legal_width": [width],
     }
     legal_csr = None
-    if dense_legal:
-        ids, valid, feats = st.legal_padded(order, width)
+    if h["dense_legal"]:
+        ids, valid, feats = h["legal"]
         R["legal_global_ids"] = t(ids).view(B, 1, width)
         R["legal_action_valid_mask"] = t(valid).view(B, 1, width)
         if args.actor_mode == "legal_features":
             R["legal_action_features"] = t(feats).view(B, 1, width, -1)
     else:
-        legal_csr = CSRLegalOnDevice(st, order, device, cap, features=args.actor_mode == "legal_features",
-                                     pad_rows=pad, own=own)
-    boot = {"next_obs": t(batch.boot_obs), "next_done": t(batch.boot_done.astype(np.float32)),
-            "next_priv_obs": t(batch.boot_priv) if batch.boot_priv is not None else None}
-    ended = st.col("ended_turn")[order].copy()  # action == END_TURN_GLOBAL_ID, set by RolloutStore.append
-    seg_slots_t = torch.as_tensor(seg_slots, dtype=torch.long, device=device)
+        legal_csr = CSRLegalOnDevice.from_host(h["legal_csr"], device)
+    boot = {"next_obs": t(h["boot_obs"]), "next_done": t(h["boot_done"].astype(np.float32)),
+            "next_priv_obs": t(h["boot_priv"]) if h["boot_priv"] is not None else None}
+    ended, seg_off = h["ended"], h["seg_off"]
+    seg_slots_t = torch.as_tensor(h["seg_slots"], dtype=torch.long, device=device)
 
     def gae_fn(rewards, values, dones, actions, next_value, next_done):
         bv = next_value.reshape(-1)[seg_slots_t]
@@ -419,9 +484,7 @@ def ragged_update_inputs(batch, device, args, legal_trim: int, dense_legal: bool
             adv, ret = torch.cat([adv, z]), torch.cat([ret, z])
         return adv.view(B, 1), ret.view(B, 1)
 
-    groups = col(st.col("forward_group_id")[order].astype(np.int64), -1)
-    widths = col(np.minimum(st.col("group_width")[order].astype(np.int64), width), legal_trim or cap)
-    return R, boot, gae_fn, (groups, widths), B, width, legal_csr, n
+    return R, boot, gae_fn, legal_csr
 
 
 def ragged_vtrace_fn(batch, device, args, cfg: dict, n: int, B: int):
@@ -429,15 +492,25 @@ def ragged_vtrace_fn(batch, device, args, cfg: dict, n: int, B: int):
     order, then B - n padding rows): gae.compute_vtrace_ragged over the same per-slot segments, bootstraps and
     gamma-per-turn discounts as gae_fn, with cfg's rho_bar / c_bar. Padding rows get zero advantages and returns.
     Everything it keeps is a copy, so it survives the next collect reusing the store (as gae_fn)."""
-    from py_rl.cleanrl.cleanrl.gae import compute_vtrace_ragged
+    return ragged_vtrace_device(ragged_vtrace_host(batch, n), device, args, cfg, n, B)
 
+
+def ragged_vtrace_host(batch, n: int) -> dict:
+    """The host half of ragged_vtrace_fn (copies of the segment layout and the end-of-turn column)."""
     st = batch.store
     order, seg_off, seg_slots = st.segment_order()
     if int(order.shape[0]) != int(n):
         raise RuntimeError(f"vtrace: {int(order.shape[0])} rows, expected {n}")
-    ended = st.col("ended_turn")[order].copy()
-    seg_off = np.asarray(seg_off).copy()
-    seg_slots_t = torch.as_tensor(np.asarray(seg_slots).copy(), dtype=torch.long, device=device)
+    return {"ended": st.col("ended_turn")[order].copy(), "seg_off": np.asarray(seg_off).copy(),
+            "seg_slots": np.asarray(seg_slots).copy()}
+
+
+def ragged_vtrace_device(vh: dict, device, args, cfg: dict, n: int, B: int):
+    """The device half of ragged_vtrace_fn (uploads the segment slots; the closure)."""
+    from py_rl.cleanrl.cleanrl.gae import compute_vtrace_ragged
+
+    ended, seg_off = vh["ended"], vh["seg_off"]
+    seg_slots_t = torch.as_tensor(vh["seg_slots"], dtype=torch.long, device=device)
     pad = int(B) - int(n)
     rho_bar, c_bar = float(cfg.get("rho_bar", 1.0)), float(cfg.get("c_bar", 1.0))
 
@@ -453,6 +526,38 @@ def ragged_vtrace_fn(batch, device, args, cfg: dict, n: int, B: int):
             adv, vs = torch.cat([adv, z]), torch.cat([vs, z])
         return adv.view(B, 1), vs.view(B, 1), [(f"vtrace/{k}", float(val)) for k, val in stats.items()]
     return vtrace_fn
+
+
+class DeferredUpdateBatch:
+    """--learner-uploads: an UpdateBatch whose device inputs are not built yet. The main thread fills it from
+    ragged_update_host (and ragged_vtrace_host) and sets behaviour_net as on an UpdateBatch; the learner job calls
+    build() at its start, which uploads everything (ragged_update_device / ragged_vtrace_device) and returns the
+    UpdateBatch the main thread would have built. build() drops the host arrays, so they are freed once uploaded."""
+
+    def __init__(self, host: dict, args, it: int, rollout_step: int, behaviour_net, minibatch_indices=None,
+                 vtrace_host: dict = None, vtrace_cfg: dict = None):
+        self.host, self.args, self.it, self.rollout_step = host, args, it, rollout_step
+        self.behaviour_net = behaviour_net
+        self.minibatch_indices = minibatch_indices
+        self.vtrace_host, self.vtrace_cfg = vtrace_host, vtrace_cfg
+
+    def build(self, device):
+        from py_rl.cleanrl.cleanrl.ppo_update import UpdateBatch
+
+        h, args = self.host, self.args
+        if h is None:
+            raise RuntimeError("DeferredUpdateBatch.build() called twice")
+        R, boot, gae_fn, legal_csr = ragged_update_device(h, device, args)
+        B, n = h["B"], h["n"]
+        ub = UpdateBatch(R=R, boot=boot, it=self.it, rollout_step=self.rollout_step, teacher_coef_now=0.0,
+                         behaviour_net=self.behaviour_net, gae_fn=gae_fn, forward_groups=(h["groups"], h["widths"]),
+                         legal_csr=legal_csr, minibatch_indices=self.minibatch_indices,
+                         real_rows=n if B != n else None)
+        if self.vtrace_cfg is not None:
+            ub.vtrace_fn = ragged_vtrace_device(self.vtrace_host, device, args, self.vtrace_cfg, n, B)
+            ub.vtrace_ratio_target = self.vtrace_cfg["ratio"] == "target"
+        self.host = self.vtrace_host = None
+        return ub
 
 
 def main(ppo_argv, opts):
@@ -640,6 +745,12 @@ def main(ppo_argv, opts):
                          "--async-update")
     if refresh_t > 0 and async_serial:
         raise SystemExit("--actor-param-refresh-seconds depends on timing: the serial reference cannot reproduce it")
+    # --learner-uploads (CHANGELOG 152): the update inputs' uploads run on the learner thread (DeferredUpdateBatch)
+    learner_uploads = bool(opts.get("learner_uploads"))
+    if learner_uploads and not async_update:
+        raise SystemExit("--learner-uploads needs --async-update (without it the update runs on the main thread)")
+    if learner_uploads:
+        meta["training_batched_scheduler"]["learner_uploads"] = True  # informational: plumbing only, bitwise equal
     # the learner thread keeps copies of the versions that will act (updates may run ahead of the main thread), and
     # the state of the checkpoints due after an update (saved by the main thread once that update is "finished")
     keep_versions = queue_q > 1 or refresh_t > 0
@@ -735,6 +846,9 @@ def main(ppo_argv, opts):
         else:
             print(f"[RAGGED] --async-update: rollouts act with the parameters one update behind the learner"
                   f"{' (serial reference: the update runs inline)' if async_serial else ''}", flush=True)
+        if learner_uploads:
+            print("[RAGGED] --learner-uploads: the update inputs are gathered on the main thread and uploaded by the "
+                  "learner job", flush=True)
     if vtrace_cfg is not None:
         print(f"[RAGGED] --vtrace: V-trace advantages and targets (rho_bar={vtrace_cfg['rho_bar']:g} "
               f"c_bar={vtrace_cfg['c_bar']:g}), PPO ratio against the {vtrace_cfg['ratio']} policy", flush=True)
@@ -883,9 +997,17 @@ def main(ppo_argv, opts):
 
             def run():
                 nonlocal start_digest
+                ub_ = ub
+                t_build = None
+                if isinstance(ub_, DeferredUpdateBatch):  # --learner-uploads: this thread uploads the inputs
+                    t_build = time.perf_counter()
+                    ub_ = ub_.build(device)
+                    t_build = time.perf_counter() - t_build
                 if param_digest:  # the live parameters this update starts from (version it_k - 1)
                     start_digest = params_digest(agent.state_dict())
-                st_ = run_ppo_update(state, ub, a)
+                st_ = run_ppo_update(state, ub_, a)
+                if t_build is not None:
+                    st_.logs.append(("perf/learner_inputs_s", t_build))
                 sn = None
                 if keep_version:
                     kept.put(it_k, {k: v.detach().clone() for k, v in agent.state_dict().items()})
@@ -954,6 +1076,8 @@ def main(ppo_argv, opts):
                     extra += f" lag={lag}"
                 if param_digest:
                     extra += f" acting={info.get('acting_digest')} learner_start={start_digest}"
+                if learner_uploads:
+                    extra += f" learner_inputs_s={float(logs.get('perf/learner_inputs_s', 0.0)):.2f}"
                 print_line(info, logs, float(logs.get("perf/update_s", 0.0)), extra=extra)
             for step in e["ckpts"]:
                 path = os.path.join(run_dir, f"model_checkpoint_{step}.cleanrl_model")
@@ -1012,9 +1136,17 @@ def main(ppo_argv, opts):
         if rng0 is not None:
             check_global_rngs_untouched(rng0, f"collect of iteration {it}")
         t_in = time.perf_counter()
-        R, boot, gae_fn, groups, B_buf, width, legal_csr, B = ragged_update_inputs(batch, device, args, legal_trim,
-                                                                                   pad_rows=update_rows,
-                                                                                   own=async_update)
+        if learner_uploads:  # the host half here (it reads the store the next collect reuses), the uploads later
+            host_in = ragged_update_host(batch, args, legal_trim, pad_rows=update_rows, own=True, own_boot=True)
+            B_buf, width, B = host_in["B"], host_in["width"], host_in["n"]
+            legal_mb = csr_legal_host_nbytes(host_in["legal_csr"]) / 2**20
+            vtrace_host = ragged_vtrace_host(batch, B) if vtrace_cfg is not None else None
+        else:
+            R, boot, gae_fn, groups, B_buf, width, legal_csr, B = ragged_update_inputs(batch, device, args,
+                                                                                       legal_trim,
+                                                                                       pad_rows=update_rows,
+                                                                                       own=async_update)
+            legal_mb = legal_csr.nbytes() / 2**20
         t_in = time.perf_counter() - t_in
         rollout_step = global_step + B
         a = copy.copy(args)
@@ -1031,12 +1163,17 @@ def main(ppo_argv, opts):
             lr_now = (1.0 - global_step / float(args.total_timesteps)) * lr0
             if not async_update:
                 optimizer.param_groups[0]["lr"] = lr_now
-        ub = UpdateBatch(R=R, boot=boot, it=it, rollout_step=rollout_step, teacher_coef_now=0.0, behaviour_net=agent,
-                         gae_fn=gae_fn, forward_groups=groups, legal_csr=legal_csr, minibatch_indices=mb_fn,
-                         real_rows=B if B_buf != B else None)
-        if vtrace_cfg is not None:
-            ub.vtrace_fn = ragged_vtrace_fn(batch, device, args, vtrace_cfg, B, B_buf)
-            ub.vtrace_ratio_target = vtrace_cfg["ratio"] == "target"
+        if learner_uploads:
+            ub = DeferredUpdateBatch(host_in, args, it, rollout_step, agent, minibatch_indices=mb_fn,
+                                     vtrace_host=vtrace_host, vtrace_cfg=vtrace_cfg)
+            host_in = vtrace_host = None  # only the deferred batch holds them (build() frees them once uploaded)
+        else:
+            ub = UpdateBatch(R=R, boot=boot, it=it, rollout_step=rollout_step, teacher_coef_now=0.0,
+                             behaviour_net=agent, gae_fn=gae_fn, forward_groups=groups, legal_csr=legal_csr,
+                             minibatch_indices=mb_fn, real_rows=B if B_buf != B else None)
+            if vtrace_cfg is not None:
+                ub.vtrace_fn = ragged_vtrace_fn(batch, device, args, vtrace_cfg, B, B_buf)
+                ub.vtrace_ratio_target = vtrace_cfg["ratio"] == "target"
         ckpt_due = bool(args.save_model and rollout_step >= next_save)
         stats = None
         t_up = time.perf_counter()
@@ -1105,7 +1242,7 @@ def main(ppo_argv, opts):
         writer.add_scalar("perf/update_inputs_s", t_in, global_step)
         writer.add_scalar("charts/rollout_rows", B, global_step)
         writer.add_scalar("charts/rollout_legal_width", width, global_step)
-        writer.add_scalar("perf/legal_csr_device_mb", legal_csr.nbytes() / 2**20, global_step)
+        writer.add_scalar("perf/legal_csr_device_mb", legal_mb, global_step)
         if returns:
             writer.add_scalar("charts/episodic_return_last100", float(np.mean(returns)), global_step)
         if outcomes:

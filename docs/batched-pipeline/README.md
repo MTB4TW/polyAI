@@ -115,6 +115,7 @@ ppo.py. `precision.no_tf32()` is the thread-safe TF32 guard.
 | `--ragged-pipeline K` | 1 (off) | ragged: each shard runs its slots as K lanes and keeps stepping some lanes while the trainer runs the forward for others (pipelined inference, CHANGELOG 144); K > 1 with `--shards 1` runs one shard process |
 | `--ragged-pipeline-min-lanes M` | 1 | with `--ragged-pipeline`: a forward waits until M lanes have reported (or nothing else is stepping), so forwards stay as large as without the pipeline |
 | `--rollout-pin-memory` | off | ragged, CUDA only: rollout forward inputs through reused pinned host buffers, `non_blocking` uploads (exact; ignored on CPU / MPS) |
+| `--learner-uploads` | off | ragged `--async-update`: the main thread only gathers the update inputs on the host; the learner job uploads them (exact; CHANGELOG 152, [ataraxos-speedups.md](ataraxos-speedups.md) section 3) |
 | `--rollout-autocast bf16` | off | ragged: rollout forward under bf16 autocast. **Not exact**: refused unless `--old-logprob-recompute-tol` >= 0.15 (measured drift: "Pipelined inference" below); the PPO ratio uses the learner's fp32 recompute as the old logprobs, and a recompute difference over tol warns (stops the run only over 10 x tol) |
 | `--rollout-queue Q` | 1 | ragged `--async-update`: rollouts the collector may run ahead of the learner; lag fixed at Q (+ K - 1) by the schedule (CHANGELOG 146) |
 | `--actor-param-refresh-updates K` | 1 | ragged `--async-update`: refresh the acting parameters every K updates; policy lag <= Q + K - 1 |

@@ -2,6 +2,37 @@
 
 All notable changes to this project are documented in this file.
 
+## [Batched-Ataraxos-Learner_Uploads-152] - (2026-12-14)
+
+Ragged `--async-update`: the update inputs' host-to-device copies move from the main thread to the learner thread,
+opt-in (docs/batched-pipeline/ataraxos-speedups.md section 3). Plumbing only: the same tensors are built in the same
+order, so a run with the flag is bitwise equal to one without it. Nothing a checkpoint sees or does changes (no
+contract bump).
+
+- `ppo_batched.py --learner-uploads` (ragged only; `ppo_ragged` refuses it without `--async-update`). Recorded in the
+  options and, informationally, as `training_batched_scheduler.learner_uploads` in the sidecar, only when given; not a
+  resume option.
+- `ppo_ragged.ragged_update_inputs` is now `ragged_update_host` (numpy gathers in segment order, padding, the CSR
+  legal arrays via `csr_legal_host`; reads the RolloutStore) followed by `ragged_update_device` (uploads, CSR legal
+  rows via `CSRLegalOnDevice.from_host`, bootstraps, segment slots, the gae_fn closure). `ragged_vtrace_fn` is split
+  the same way (`ragged_vtrace_host` / `ragged_vtrace_device`). The default path calls both halves back to back, so it
+  is unchanged (checked bitwise against the previous commit).
+- With the flag the main thread runs only the host half (with `own=True` and copies of the bootstrap arrays, since
+  the next collect reuses the store) and hands a `DeferredUpdateBatch` to the learner job, whose first step is
+  `build(device)`. One update's inputs sit on the device at a time instead of two, and the host arrays are dropped
+  once uploaded. The `[RAGGED]` line and TensorBoard gain `learner_inputs_s` / `perf/learner_inputs_s` (the learner
+  thread's build time) only when on; `bench_combined.py` parses it.
+- Gate `tools/tests/test_learner_uploads.py`: build() equals the main-thread UpdateBatch tensor by tensor and closure
+  by closure (CPU and MPS; privileged obs, padding rows, V-trace), one update from each is bitwise equal, the host half
+  survives the store being refilled; trainer gates (opt-in): threaded and serial-reference runs with the flag equal
+  the serial reference without it (checkpoints, scalars, acting / learner-start parameter digests), plain and with
+  `--vtrace --ragged-update-rows -1`.
+- Diagnostic A/B on Kevin's Intel Mac (ragged all-on `--async-update` 512 / 4, MPS learner, 3 fixed epochs,
+  alternating pairs): update-bound, 4 pairs, SPS 151.3 to 170.6 (1.14x, spread 1.01-1.22; main-thread inputs_s 1.68 to
+  0.60 s, learner thread 0.48 s); rollout-bound (with `--adv-filter-quantile 0.75 --adv-filter-min 0.01`), 8 pairs,
+  343.7 to 351.3 (1.03x, spread 0.92-1.15, inside the noise). The host gather stays on the main thread (it must finish
+  before the next collect reuses the store).
+
 ## [Batched-Ataraxos-Advantage_Filtering-151] - (2026-12-14)
 
 Advantage filtering from the Ataraxos Stratego paper, opt-in (docs/batched-pipeline/ataraxos-speedups.md section 2).

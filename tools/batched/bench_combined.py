@@ -90,7 +90,8 @@ LOCK_RE = re.compile(r"^SPS: .*rollout=([0-9.]+)s .*update=([0-9.]+)s wait=([0-9
 RAG_RE = re.compile(r"\[RAGGED\] it=\d+ .*rows=(\d+) .*sps_now=(\d+) rollout_s=([0-9.]+) update_s=([0-9.]+) "
                     r"inputs_s=([0-9.]+) epochs=(\d+) policy_s=([0-9.]+)")
 PATHS_RE = re.compile(r"\[RAGGED\] batched paths: shard=\d+ (.*)$")
-RAG_ASYNC_RE = re.compile(r" wait_s=([0-9.]+) overlap_s=([0-9.]+)(?: lag=\d+)?\s*$")  # the end of a --async-update [RAGGED] line (decoupled: lag=)
+# the end of a --async-update [RAGGED] line (decoupled: lag=; --learner-uploads: learner_inputs_s=)
+RAG_ASYNC_RE = re.compile(r" wait_s=([0-9.]+) overlap_s=([0-9.]+)(?: lag=\d+)?(?: learner_inputs_s=([0-9.]+))?\s*$")
 
 
 def coach_env(fast_encoder: bool) -> dict:
@@ -227,6 +228,8 @@ def run_one(config: str, slots: int, shards: int, iterations: int, warmup: int, 
                 ma = RAG_ASYNC_RE.search(line)
                 if ma:
                     its[-1]["wait_s"], its[-1]["overlap_s"] = float(ma.group(1)), float(ma.group(2))
+                    if ma.group(3) is not None:  # the learner thread's upload time (belongs to the update)
+                        its[-1]["learner_inputs_s"] = float(ma.group(3))
         else:
             m = LOCK_RE.search(line)
             if m:
@@ -238,7 +241,8 @@ def run_one(config: str, slots: int, shards: int, iterations: int, warmup: int, 
         # k - 1) and update k's update_s / epochs / wait_s / overlap_s (printed once update k finished, during
         # rollout k + 1). Shift the update fields by one line so iteration k carries the update that overlapped it,
         # as ppo.py's and lockstep's lines do (line 0: no update yet).
-        upd = [{k: it.pop(k) for k in ("update_s", "epochs", "wait_s", "overlap_s") if k in it} for it in its]
+        upd = [{k: it.pop(k) for k in ("update_s", "epochs", "wait_s", "overlap_s", "learner_inputs_s") if k in it}
+               for it in its]
         for k, it in enumerate(its):
             it.update(upd[k - 1] if k >= 1 else {"update_s": 0.0})
     elif base != "ragged":
@@ -262,7 +266,7 @@ def run_one(config: str, slots: int, shards: int, iterations: int, warmup: int, 
            "argv_extra": list(extra)}
     if steady:
         for k in ("sps", "rollout_s", "update_s", "wait_s", "overlap_s", "epochs", "inputs_s", "policy_s",
-                  "policy_iter_s", "rows_per_s"):
+                  "policy_iter_s", "rows_per_s", "learner_inputs_s"):
             vals = [it[k] for it in steady if k in it]
             if vals:
                 out[f"{k}_median"] = round(float(statistics.median(vals)), 3)

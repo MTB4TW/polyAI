@@ -241,3 +241,119 @@ Raw results (scratch, not committed):
 - the driver: `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/advf/ab.sh`. It runs
   `bench_combined.py` through the s11 wrapper with `BENCH_EXTRA_ARGS="--adv-filter-quantile 0.75
   --adv-filter-min 0.01"` for the "on" arm.
+
+## 3. Update-input uploads on the learner thread (`--learner-uploads`): kept, opt-in, exact
+
+**Technique (paper).** Ataraxos allocates its rollout buffer on the GPU once (the simulator and the buffer are one
+object) and never moves rollout data between host and device during training, so neither collection nor the update
+waits on transfers. Our simulator and rollout store live on the host, so the copies cannot disappear. What can be
+done is to keep them off the thread that drives collection.
+
+**Where it stood.** Under `--async-update`, `ragged_update_inputs` ran on the main thread every iteration: numpy
+gathers in segment order (obs, privileged obs, the scalar columns, padding), then `torch.as_tensor(...).to(device)`
+for eight buffers, `CSRLegalOnDevice` (its own uploads), the bootstrap tensors and the segment slots (and
+`ragged_vtrace_fn` its own copy of those). The main thread did this right after a collect, while the previous
+update's kernels filled the MPS queue. Devin's bench runs show `inputs_s` of 0.53-3.31 s per iteration (diagnostic).
+The same copies take 0.06-0.10 s on an idle MPS, so most of that is waiting behind the learner.
+`--rollout-pin-memory` exists but acts only on CUDA.
+
+**What changed (CHANGELOG 152).**
+
+- `ragged_update_inputs` is split into `ragged_update_host` (numpy only: it reads the RolloutStore, gathers, pads and
+  builds the CSR legal arrays with `csr_legal_host`) and `ragged_update_device` (every upload, `CSRLegalOnDevice
+  .from_host`, the bootstraps, the segment slots and the `gae_fn` closure). `ragged_vtrace_fn` is split the same way.
+  The default path calls the halves back to back, so it builds the same tensors in the same order.
+- New opt-in flag `ppo_batched.py --learner-uploads` (ragged only; `ppo_ragged` exits without `--async-update`). The
+  main thread runs only the host half. It must finish before the next collect reuses the store, so it runs with
+  `own=True` and also copies the bootstrap arrays. The main thread then hands the learner job a `DeferredUpdateBatch`.
+  The job's first step, on the learner thread and inside the CUDA learner stream where there is one, is `build(device)`:
+  it runs the device half and returns the `UpdateBatch` the main thread would have built. `build()` drops the host
+  arrays once they are uploaded.
+- One update's inputs sit on the device at a time instead of two. Without the flag, the main thread uploads rollout
+  k+1's inputs while update k still holds rollout k's.
+- With the flag the `[RAGGED]` line ends with `learner_inputs_s` (the learner thread's build time) and TensorBoard
+  gets `perf/learner_inputs_s`. The sidecar records `training_batched_scheduler.learner_uploads: true`
+  (informational). It is not a resume option, so a run can be resumed with or without it. `bench_combined.py` parses
+  the new field.
+- The CPU actor (section 1) was reverted, so the main thread still runs the rollout's policy forwards on MPS. The
+  flag takes only the update-input copies off it.
+
+**Gates (`tools/tests/test_learner_uploads.py`). All pass on this Mac (7 tests, 16 subtests).**
+
+- `DeferredUpdateBatch.build()` equals the main-thread `UpdateBatch` from `ragged_update_inputs`, tensor by tensor and
+  bitwise: R, boot, forward groups, real_rows, the CSR legal rows densified at widths 32, 64 and 512, `slot_gid`,
+  and `gae_fn` / `vtrace_fn` outputs on the same random inputs. This holds with and without privileged observations,
+  padding rows and V-trace (both ratio modes), on the CPU and on MPS.
+- One `run_ppo_update` from each (CPU, with and without the privileged critic) gives bitwise equal parameters, critic
+  and every non-timing logged scalar.
+- The host half survives the next collect: after the store is cleared and refilled and the batch's bootstrap
+  arrays are overwritten, `build()` still produces the original tensors.
+- Trainer gates (opt-in; run with `POLYVISION_TEST_INIT` set to the s11 checkpoint, CPU, 8 slots, 4 iterations,
+  `POLYVISION_RAGGED_PARAM_DIGEST=1`):
+  - the serial reference with the flag equals the serial reference without it;
+  - threaded `--async-update --learner-uploads` equals the serial reference without the flag.
+  The comparison covers every checkpoint (weights, critic, Adam, RNG states, scheduler counters), every non-timing
+  TensorBoard scalar, and every update's acting and learner-start parameter digests. Only the informational sidecar
+  key differs. The threaded run overlapped every update but the last with the next collect, and printed
+  `learner_inputs_s` for every update. Both gates ran plain and with `--vtrace --ragged-update-rows -1`.
+- Default path against the parent commit (a `git archive` copy of `9a3a2531`; scratch check
+  `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/lu/default_vs_head.py`): sync, threaded async, and
+  threaded async with `--vtrace --ragged-update-rows -1` give 156, 156 and 172 compared items and 0 differences.
+- Existing suites: `test_ragged_update`, `test_ragged_async`, `test_ragged_decoupled`, `test_gae_ragged`,
+  `test_batched_sidecar`, `test_ragged_resume`, `test_ragged_ideas_combined`, `test_adv_filter`,
+  `test_ragged_pipeline` and `test_ppo_update_extraction` give 48 passed, 29 skipped (trainer gates that need
+  `runs/init/allfeat_1m`) and 1 failed. The failure is `test_ragged_update::test_padded_rows_equal_unpadded`, which
+  fails the same way on the parent commit (section 2).
+
+**Measured (diagnostic).** Paired, alternating A/B with the bench lock held: the order flips each round, and each run
+is 1 warm-up iteration plus 3 measured iterations at a fixed 3 epochs. The setup is ragged all-on `--async-update`,
+512 slots / 4 shards, MPS learner, as at the top of this page; the "on" arm adds `--learner-uploads`. Time-weighted
+SPS is the measured rows divided by the measured iteration wall time. The other columns are means per measured
+iteration: `inputs` is the main thread's update-input time (`inputs_s`), `learner` the learner thread's build time
+(`learner_inputs_s`). Dropbox, Messages and Spotlight kept the 1-minute load at 5-6.5 during this session, so the
+first rounds waited for the load limit and the later ones ran with it raised to 7.5.
+
+Update-bound (no advantage filter), 4 pairs, seeds 30700-30703:
+
+| seed | SPS off | SPS on | ratio | inputs s off / on | learner s on | update s off / on | rollout s off / on |
+|---|---|---|---|---|---|---|---|
+| 30700 | 149 | 182 | 1.22 | 1.71 / 0.51 | 0.45 | 30.6 / 24.2 | 20.5 / 17.5 |
+| 30701 | 127 | 155 | 1.22 | 2.51 / 0.42 | 0.47 | 35.6 / 28.2 | 25.5 / 20.3 |
+| 30702 | 156 | 170 | 1.09 | 1.08 / 0.83 | 0.55 | 28.9 / 26.3 | 19.9 / 18.5 |
+| 30703 | 174 | 176 | 1.01 | 1.42 / 0.64 | 0.46 | 25.9 / 25.3 | 17.8 / 18.8 |
+| **mean** | 151.3 | 170.6 | **1.14** (spread 1.01-1.22) | 1.68 / 0.60 | 0.48 | 30.2 / 26.0 | 20.9 / 18.8 |
+
+Rollout-bound (with `--adv-filter-quantile 0.75 --adv-filter-min 0.01` in both arms), 8 pairs, seeds 30700-30707:
+
+| | SPS off | SPS on | ratio | inputs s off / on | learner s on | update s off / on | rollout s off / on |
+|---|---|---|---|---|---|---|---|
+| **mean** | 343.7 | 351.3 | **1.03** (spread 0.92-1.15; 4 of 8 pairs gained) | 1.06 / 0.60 | 0.45 | 6.1 / 5.8 | 12.2 / 12.4 |
+
+- **The main thread's input time fell by 0.5-1.1 s per iteration** (median 1.60 to 0.47 s update-bound, 1.06 to
+  0.71 s rollout-bound). The learner thread pays 0.41-0.55 s for the uploads, now off the critical path.
+- **What stays on the main thread is the host gather itself**, 0.2-1.25 s per iteration: numpy fancy indexing of
+  about 4.5k rows of observations and privileged observations, plus the CSR copies that `own=True` needs. It must
+  finish before the next collect reuses the store. Moving it as well would need a double-buffered RolloutStore, so
+  the collect can write one store while the learner gathers from the other.
+- **Update-bound, every pair gained (+1% to +22%, mean +14%).** That is more than the 1.1 s saved on the main
+  thread. The overlapped update (30.2 to 26.0 s) and the rollout's policy forwards (11.1 to 9.8 s) were both faster.
+  A plausible cause is that only one update's inputs now sit on the 8 GB Radeon at a time, where before the main
+  thread uploaded rollout k+1's inputs while update k still held rollout k's. The upload calls also no longer queue
+  the main thread behind the learner's MPS work. Neither effect was isolated. Pair 30703 gained only 1%, so the size
+  of the gain is uncertain.
+- **Rollout-bound, no measurable gain (+3%, inside the noise, 4 of 8 pairs lost).** With advantage filtering the
+  update is short (6 s), so the uploads were rarely stuck behind it. The 0.5 s saved is about 4% of a 13 s
+  iteration, and the run-to-run noise here is larger than that. The task's estimate of +5-20% once rollout-bound did
+  not hold, because the host gather (most of `inputs_s` in that regime) still runs on the main thread.
+
+**Verdict.** Kept as an opt-in flag. It is exact (gated bitwise), lowers peak GPU memory, and gave a consistent gain in
+the update-bound configuration this Mac runs by default (+14%, every pair positive). It does nothing measurable once
+advantage filtering makes the run rollout-bound. A follow-up with more effect there is a double-buffered RolloutStore
+that also moves the host gather off the main thread.
+
+Raw results (scratch, not committed):
+
+- update-bound A/B: `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/lu/ab_plain.jsonl`;
+- rollout-bound A/B: `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/lu/ab_advf.jsonl`;
+- the driver: `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/lu/ab.sh`, and the summary script
+  `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/lu/summ.py`.
