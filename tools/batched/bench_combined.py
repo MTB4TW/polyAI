@@ -29,7 +29,9 @@ Configurations (`--configs`):
   <config>_k<K>    after _q: --actor-param-refresh-updates K (policy lag <= Q + K - 1), e.g. ragged_async_q2_k2_vt
   <config>_pin     after _p: --rollout-pin-memory (CUDA, exact); _bf16 after _pin: --rollout-autocast bf16 with
                    --old-logprob-recompute-tol 0.15 --recompute-sample-every 1 (not exact), e.g. ragged_async_p2_pin_bf16.
-                   Full order: _q<Q>, _k<K>, _vt, _p<K>[m<M>], _pin, _bf16, _cpu
+                   Full order: _q<Q>, _k<K>, _vt, _p<K>[m<M>], _pin, _bf16, _cpuact, _cpu
+  <config>_cpuact  a ragged config with --actor-device cpu (rollout forwards on a CPU copy of the policy, the GPU for
+                   the learner alone; CHANGELOG 150), e.g. ragged_async_cpuact
   <config>_cpu     any of the above without --mps (learner and rollout forwards on the CPU), e.g. ragged_async_cpu
   <config>_wide    last suffix, env only: POLYVISION_BATCHED_SNAPSHOT_CONV_MODES=wide, the stacked snapshot opponent's
                    pre-145 conv batching (its selftest fails on Linux, so it falls back to batch 1): the A/B for 145
@@ -150,6 +152,11 @@ def run_one(config: str, slots: int, shards: int, iterations: int, warmup: int, 
     wide = config.endswith("_wide")  # env only: POLYVISION_BATCHED_SNAPSHOT_CONV_MODES=wide (pre-145 snapshot A/B)
     config_args = config.removesuffix("_wide")
     base, cpu = (config_args[:-4], True) if config_args.endswith("_cpu") else (config_args, False)
+    if base.endswith("_cpuact"):  # --actor-device cpu (CHANGELOG 150; exact on a CPU learner)
+        base = base[:-7]
+        if not base.startswith("ragged"):
+            raise SystemExit(f"{config}: --actor-device needs a ragged config")
+        extra = ["--actor-device", "cpu", *extra]
     if base.endswith("_bf16"):  # --rollout-autocast bf16 (CHANGELOG 144; not exact: needs tol >= 0.15)
         base = base[:-5]
         extra = ["--rollout-autocast", "bf16", "--old-logprob-recompute-tol", "0.15", "--recompute-sample-every", "1",

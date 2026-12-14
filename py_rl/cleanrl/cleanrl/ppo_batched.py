@@ -58,6 +58,10 @@ Batched flags (all optional):
                             PPO's ratio against the learner's policy at the start of the update, or against the
                             stored behaviour logprobs; behaviour is experimental: the advantages already carry
                             min(rho_bar, pi/mu), so pi/mu weighs each row twice)
+  --actor-device learner    ragged: where the rollout's policy forwards run. learner (default): on the learner's device
+                            (cuda > mps > cpu), as before. cpu: on a CPU copy of the policy beside the simulator, so the
+                            GPU runs only the learner (CHANGELOG 150). Exact on a CPU learner; on MPS / CUDA the
+                            rollout's arithmetic moves to CPU kernels (logprobs within ~1e-5 of the device's)
   --kernels all=legacy      kernels/__init__.py flag syntax (batched/wiring.py): all=legacy runs the oracle's per-slot
                             code; all=vec runs every available vec kernel through the shard's observation pipeline
   --champion-batch exact    exact | batched | pairsafe (opponents/champion_slots.py; exact for evaluation and parity)
@@ -110,6 +114,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--vtrace-rho-bar", type=float, default=None)
     p.add_argument("--vtrace-c-bar", type=float, default=None)
     p.add_argument("--vtrace-ratio", default=None, choices=("target", "behaviour"))
+    p.add_argument("--actor-device", default=None, choices=("learner", "cpu"))
     p.add_argument("--kernels", default="all=legacy")
     p.add_argument("--champion-batch", default="exact", choices=("exact", "batched", "pairsafe"))
     p.add_argument("--snapshot-batch", default="batch1", choices=("batch1", "stacked", "grouped"))
@@ -150,6 +155,8 @@ def prepare(argv):
                          "--ragged-observe-min need --scheduler ragged")
     if not ragged and (ns.ragged_pipeline is not None or ns.rollout_pin_memory or ns.rollout_autocast is not None):
         raise SystemExit("--ragged-pipeline / --rollout-pin-memory / --rollout-autocast need --scheduler ragged")
+    if not ragged and ns.actor_device is not None:
+        raise SystemExit("--actor-device needs --scheduler ragged")
     pipeline = 1 if ns.ragged_pipeline is None else int(ns.ragged_pipeline)
     if pipeline < 1:
         raise SystemExit(f"--ragged-pipeline {pipeline}: 1 (off) or more lanes per shard")
@@ -215,6 +222,8 @@ def prepare(argv):
             ropts["rollout_pin_memory"] = True
         if ns.rollout_autocast not in (None, "off"):
             ropts["rollout_autocast"] = ns.rollout_autocast
+        if ns.actor_device == "cpu":  # --actor-device learner (the default) records nothing
+            ropts["actor_device"] = "cpu"
         # the decoupled actor-learner options are recorded only when they differ from --async-update's (Q = K = 1),
         # so a run that spells out the defaults writes exactly what a run without them writes
         if ns.rollout_queue is not None and int(ns.rollout_queue) != 1:
