@@ -815,5 +815,237 @@ class LargerBoards(unittest.TestCase):
         self.assertTrue(ab.PolicyEncoder.supports_size(enc, 11))
         self.assertFalse(ab.PolicyEncoder.supports_size(enc, 14))
 
+
+# --- monuments (POLYVISION_POLYBOTS_MONUMENTS=1, CHANGELOG 123) ---------------------------------------------------
+
+MONUMENT_NAMES = ("ALTAR_OF_PEACE", "EMPERORS_TOMB", "EYE_OF_GOD", "GATE_OF_POWER", "GRAND_BAZAR", "PARK_OF_FORTUNE",
+                  "TOWER_OF_WISDOM")
+POLYBOTS_ENV = {"POLYVISION_ENGINE": "polybots", "POLYVISION_PHASE": "2", "POLYVISION_COMBAT_MODE": "1"}
+
+
+def monument_scenario():
+    """scenario() with a Gate of Power (27) built at (1, 1) in our territory; row 12 offers improvement 23 at (1, 3)."""
+    turn = scenario()
+    turn.tiles = turn.tiles.copy()
+    turn.tiles[TILE_PLANES.index("improvement"), tile(1, 1)] = 27
+    return turn
+
+
+class Monuments(unittest.TestCase):
+    def setUp(self):
+        patcher = unittest.mock.patch.dict(os.environ, {"POLYVISION_POLYBOTS_MONUMENTS": ""})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_table_is_a_one_to_one_map_of_the_seven_monuments(self):
+        self.assertEqual(sorted(ab.MONUMENT_TO_BUILDING), list(range(23, 30)))
+        self.assertEqual(sorted(ab.MONUMENT_TO_BUILDING.values()), list(MONUMENT_NAMES))
+        self.assertTrue(set(MONUMENT_NAMES) <= set(ab.SUPPORTED_BUILDINGS))
+        self.assertTrue(set(ab.IMPROVEMENT_TO_BUILDING).isdisjoint(ab.MONUMENT_TO_BUILDING))  # off by default
+        self.assertEqual((ab.MONUMENT_TO_BUILDING[27], ab.MONUMENT_TO_BUILDING[28], ab.MONUMENT_TO_BUILDING[29]),
+                         ("GATE_OF_POWER", "PARK_OF_FORTUNE", "EYE_OF_GOD"))  # what the engine shows (RealEngine below)
+
+    def test_off_by_default_nothing_changes(self):
+        tr = ab.translate(monument_scenario())
+        self.assertNotIn(12, tr.arena_index)
+        self.assertEqual(tr.unmapped.get("Build"), 1)
+        self.assertEqual(tr.obs["board"]["building"][1][1], -1)
+        self.assertEqual(tr.notes.get("improvement_27"), 1)
+        self.assertEqual(ab.translate(monument_scenario(), monuments=False).arena_index, tr.arena_index)
+
+    def test_flag_offers_the_build_and_shows_the_building(self):
+        tr = ab.translate(monument_scenario(), monuments=True)
+        by_index = dict(zip(tr.arena_index, tr.legal))
+        a = by_index[12]
+        self.assertEqual((a["type"], a["building_type"], a["star_cost"], a["target_x"], a["target_y"], a["city_id"]),
+                         ("BUILD", "ALTAR_OF_PEACE", 20, 1, 3, ab.city_id_at(2, 2, N)))
+        self.assertNotIn("Build", tr.unmapped)
+        self.assertEqual(tr.obs["board"]["building"][1][1], ab.SUPPORTED_BUILDINGS.index("GATE_OF_POWER"))
+        self.assertNotIn("improvement_27", tr.notes)
+        # everything else is what the translation without monuments gives
+        off = ab.translate(monument_scenario())
+        self.assertEqual([i for i in tr.arena_index if i != 12], off.arena_index)
+
+    def test_the_environment_variable_decides_by_default(self):
+        with unittest.mock.patch.dict(os.environ, {**POLYBOTS_ENV, "POLYVISION_POLYBOTS_MONUMENTS": "1"}):
+            self.assertTrue(ab.monuments_enabled())
+            self.assertIn(12, ab.translate(monument_scenario()).arena_index)
+            self.assertNotIn(12, ab.translate(monument_scenario(), monuments=False).arena_index)
+        with unittest.mock.patch.dict(os.environ, {"POLYVISION_POLYBOTS_MONUMENTS": "yes"}):
+            with self.assertRaises(ValueError):
+                ab.translate(monument_scenario())
+        with unittest.mock.patch.dict(os.environ, {"POLYVISION_ENGINE": "tribes", "POLYVISION_POLYBOTS_MONUMENTS": "1"}):
+            with self.assertRaises(ValueError):
+                ab.monuments_enabled()
+
+    def test_version_suffix_follows_the_engine_marker(self):
+        from pol_env.Tribes.py import polybots_env as pe
+
+        base = "combat_v5_x+unit_status_v1+wrapper_rules_off_unit2_backtrack+rules_polytopia_2_15_r2"
+        on = pe.polybots_environment_version(base, monuments=True)
+        self.assertEqual(on, "combat_v5_x+unit_status_v1" + pe.VERSION_MARKER + "+monuments_v1"
+                         "+wrapper_rules_off_unit2_backtrack+rules_polytopia_2_15_r2")
+        self.assertEqual(pe.polybots_environment_version(on, monuments=True), on)  # loading back keeps it
+        off = pe.polybots_environment_version(on, monuments=False)
+        self.assertEqual(off, pe.polybots_environment_version(base, monuments=False))
+        self.assertEqual(pe.without_monuments_version(on), off)
+        with unittest.mock.patch.dict(os.environ, {**POLYBOTS_ENV, "POLYVISION_POLYBOTS_MONUMENTS": "1"}):
+            self.assertEqual(pe.polybots_environment_version(base), on)
+        self.assertEqual(pe.polybots_environment_version(base), off)
+
+    def test_checkpoint_interface_carries_monuments_and_a_warm_start_may_add_them(self):
+        from pol_env.Tribes.py import polybots_env as pe
+        from pol_env.Tribes.py.environment_contract import MONUMENTS_ENV_VAR
+
+        old = {"phase1_environment_version": "combat_v5_x" + pe.VERSION_MARKER + "+rules_polytopia_2_15_r2"}
+        new = {"phase1_environment_version": "combat_v5_x" + pe.VERSION_MARKER + "+monuments_v1+rules_polytopia_2_15_r2"}
+        self.assertEqual(pe.checkpoint_interface(old)[MONUMENTS_ENV_VAR], "0")
+        self.assertEqual(pe.checkpoint_interface(new)[MONUMENTS_ENV_VAR], "1")
+        quiet = contextlib.redirect_stdout(io.StringIO())
+        with quiet:
+            env = {}
+            pe.use_checkpoint_interface(new, environ=env)  # the bot / an evaluator: set from the checkpoint
+            self.assertEqual(env[MONUMENTS_ENV_VAR], "1")
+            env = {}
+            pe.use_checkpoint_interface(old, environ=env)
+            self.assertEqual(env[MONUMENTS_ENV_VAR], "0")
+            with self.assertRaises(SystemExit):  # an old checkpoint is never evaluated with monuments
+                pe.use_checkpoint_interface(old, environ={MONUMENTS_ENV_VAR: "1"})
+            with self.assertRaises(SystemExit):  # nor a monuments checkpoint without them
+                pe.use_checkpoint_interface(new, environ={MONUMENTS_ENV_VAR: "0"})
+            env = {MONUMENTS_ENV_VAR: "1"}
+            wanted = pe.use_checkpoint_interface(old, environ=env, growable=(MONUMENTS_ENV_VAR,))  # --init-from
+            self.assertEqual((env[MONUMENTS_ENV_VAR], wanted[MONUMENTS_ENV_VAR]), ("1", "1"))
+
+    def test_ppo_warm_start_lists_monuments_as_growable_and_init_from_keeps_the_critic(self):
+        from py_rl.cleanrl.cleanrl import init_from
+
+        src = (ROOT / "py_rl/cleanrl/cleanrl/ppo.py").read_text()
+        start = src.index("def _polybots_interface_from_init")
+        self.assertIn("MONUMENTS_ENV_VAR", src[start:src.index("\ndef ", start + 10)])
+        v = "combat_v5_x+polybots_r124_v1+rules_polytopia_2_15_r2"
+        self.assertEqual(init_from._reward_version(v.replace("_v1+", "_v1+monuments_v1+", 1)), init_from._reward_version(v))
+
+    def test_turn_memo_key_depends_on_the_flag(self):
+        from pol_env.Tribes.py import polybots_env as pe
+
+        turn = monument_scenario()
+        off = pe._turn_key(turn, 3)
+        with unittest.mock.patch.dict(os.environ, {**POLYBOTS_ENV, "POLYVISION_POLYBOTS_MONUMENTS": "1"}):
+            self.assertNotEqual(pe._turn_key(turn, 3), off)
+
+    def test_old_snapshot_is_never_offered_a_monument_build(self):
+        from pol_env.Tribes.py import polybots_env as pe
+
+        # catalog stand-in: BUILD block at 100, 4 tiles, buildings sorted as the wrapper's catalog sorts them
+        names = sorted(ab.SUPPORTED_BUILDINGS)
+        cat = SimpleNamespace(total_size=100 + 4 * len(names) + 10, offsets={"BUILD": 100}, n_tiles=4,
+                              building_to_idx={k: i for i, k in enumerate(names)})
+        wrapper = SimpleNamespace(_catalog=cat)
+        mask = pe.monument_build_mask(wrapper)
+        self.assertEqual(int(mask.sum()), 7 * 4)
+        gate = 100 + names.index("GATE_OF_POWER") * 4 + 2
+        farm = 100 + names.index("FARM") * 4 + 2
+        self.assertTrue(mask[gate])
+        self.assertFalse(mask[farm] or mask[:100].any())
+        snap = pe.hide_monument_builds(SimpleNamespace(id_map=None), wrapper)
+        ids, keep = snap.id_map(np.array([0, gate, farm, 0]))
+        np.testing.assert_array_equal(ids, [0, gate, farm, 0])
+        np.testing.assert_array_equal(keep, [True, False, True, True])
+        # on top of a snapshot's own id map (fewer extra action families)
+        inner = SimpleNamespace(id_map=lambda run: (np.asarray(run) + 1, np.asarray(run) != farm))
+        ids, keep = pe.hide_monument_builds(inner, wrapper).id_map(np.array([5, gate, farm]))
+        np.testing.assert_array_equal(ids, [6, gate + 1, farm + 1])
+        np.testing.assert_array_equal(keep, [True, False, False])
+
+
+def _engine_and_champion():
+    try:
+        import importlib.util
+
+        from tools.kevinz_bot import champion
+
+        if importlib.util.find_spec("engine_fast") is None or not champion.weights_path().exists():
+            return None
+        import engine_fast
+
+        engine_fast.Batch(games=1, size=11)
+        return engine_fast
+    except Exception:  # noqa: BLE001
+        return None
+
+
+@unittest.skipUnless(_engine_and_champion() is not None, "engine_fast 0.2.0+ and the champion's weights (KEVINZ_BOT_SRC)")
+class MonumentsOnTheEngine(unittest.TestCase):
+    """A real game (champion self-play, dev seed 3) up to the first legal monument Build: translated with the flag it
+    is a BUILD of GATE_OF_POWER (the kill task's counter has just reached 10), without it nothing; played, the engine
+    builds it and the building channel shows it. With POLYVISION_RUN_JAVA_TESTS=1 the wrapper's encoder offers it."""
+
+    @classmethod
+    def setUpClass(cls):
+        from pol_env.Tribes.py import polybots_env as pe
+        from tools.kevinz_bot.champion import ChampionSeat, parse_progression, progression_row
+
+        ef = pe.import_engine()
+        cls.game = g = pe.EngineGame(pe.make_batch(ef, 11), ef)
+        build = int(dict(ef.KINDS)["Build"])
+        g.reset(3, [pe.TRIBE_OUMAJI, pe.TRIBE_IMPERIUS], map_preset=1)
+        seats = {1: ChampionSeat(sample=True), 2: ChampionSeat(sample=True)}
+        for k, v in seats.items():
+            v.reset(30 + k)
+        cls.found = None
+        while g.playing() and min(g.turns_ended.values()) < 20:
+            t = g.turn()
+            mv = np.asarray(t.moves)
+            rows = np.flatnonzero((mv[:, 0] == build) & (mv[:, 3] >= 23) & (mv[:, 3] <= 29))
+            if len(rows):
+                prog = parse_progression(progression_row(g))
+                cls.found = (t, g.mover(), g.turns_ended[g.mover()], int(rows[0]), prog)
+                break
+            g.play(seats[g.mover()].move_game(g))
+
+    def test_first_monument_is_the_gate_of_power_after_ten_kills(self):
+        self.assertIsNotNone(self.found, "no monument offered within 20 turns on dev seed 3")
+        t, me, te, row, prog = self.found
+        self.assertEqual(int(np.asarray(t.moves)[row, 3]), 27)
+        counters = [(int(k), int(done), int(n)) for k, done, n in prog["tasks"] if int(k) > 0 and int(n) >= 0]
+        self.assertIn(10, [n for _, done, n in counters if done])
+
+    def test_translated_offered_and_applied(self):
+        t, me, te, row, _ = self.found
+        self.assertNotIn(row, ab.translate(t, te, monuments=False).arena_index)
+        tr = ab.translate(t, te, monuments=True)
+        a = tr.legal[tr.arena_index.index(row)]
+        self.assertEqual((a["type"], a["building_type"]), ("BUILD", "GATE_OF_POWER"))
+        if os.environ.get("POLYVISION_RUN_JAVA_TESTS") == "1":
+            self._encoder_offers(t, te, tr, tr.arena_index.index(row))
+        g = self.game
+        g.play(row)
+        self.assertEqual(g.mover(), me)
+        after = ab.translate(g.turn(), te, monuments=True)
+        self.assertEqual(after.obs["board"]["building"][a["target_x"]][a["target_y"]],
+                         ab.SUPPORTED_BUILDINGS.index("GATE_OF_POWER"))
+
+    def _encoder_offers(self, t, te, tr, raw):
+        from pol_env.Tribes.py import polybots_env as pe
+        from pol_env.Tribes.py import polybots_fast_encoder as fe
+
+        saved = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(saved)))
+        os.environ.update({**POLYBOTS_ENV, "POLYVISION_POLYBOTS_MONUMENTS": "1", "POLYVISION_FOG_MEMORY": "0"})
+        encoder = pe.WrapperEncoder(pe.start_tribes_wrapper(max_turns=20, max_legal_actions=512))
+        self.addCleanup(encoder.wrapper.close)
+        self.assertIn("+monuments_v1", encoder.info_metadata()["phase1_environment_version"])
+        enc = encoder.encode(tr.obs, tr.legal, te)
+        slots = [s for s in np.flatnonzero(enc.valid) if enc.id_to_raw[int(enc.ids[s])] == raw]
+        self.assertEqual(len(slots), 1)
+        self.assertTrue(pe.monument_build_mask(encoder.wrapper)[int(enc.ids[slots[0]])])
+        with unittest.mock.patch.object(fe, "fast_encoder_enabled", return_value=False):  # fast path == slow path
+            slow = encoder.encode(tr.obs, tr.legal, te)
+        np.testing.assert_array_equal(slow.vec, enc.vec)
+        np.testing.assert_array_equal(slow.ids, enc.ids)
+        np.testing.assert_allclose(slow.feats, enc.feats)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -263,7 +263,8 @@ def synthetic_turn(tr, s, rng, n_rows: int, names: dict):
     planes = {n: i for i, n in enumerate(names["tile_planes"])}
     kinds = sorted(int(v) for v in names["kinds"].values())
     opts = sorted(set(ab.UNIT_TO_OURS) | set(ab.TECH_TO_OURS) | set(ab.REWARD_TO_OURS) | set(ab.HARVEST_TO_RESOURCE)
-                  | set(ab.IMPROVEMENT_TO_BUILDING) | {ab.IMPROVEMENT_ROAD, ab.IMPROVEMENT_BURN_FOREST, 0, 99})
+                  | set(ab.IMPROVEMENT_TO_BUILDING) | set(ab.MONUMENT_TO_BUILDING)  # CHANGELOG 155
+                  | {ab.IMPROVEMENT_ROAD, ab.IMPROVEMENT_BURN_FOREST, 0, 99})
     rows = []
     for _ in range(n_rows):
         k = kinds[rng.integers(len(kinds))]

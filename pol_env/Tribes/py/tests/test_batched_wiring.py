@@ -161,6 +161,22 @@ class WiredVecEnvParityTest(unittest.TestCase):
         self.assertGreater(fb["slots"], 0)
         self.assertLess(fb["fallback"], fb["slots"], fb)
 
+    def test_l3_random_full_comprehension_all_vec(self):
+        """POLYVISION_POLYBOTS_MONUMENTS=1 and POLYVISION_POLYBOTS_DIPLOMACY_TECH=1 (CHANGELOG 155, 157): full 20-turn
+        random games reach monument Build moves and the DIPLOMACY research (and take some); the vec catalog, base_obs
+        and pbx tables follow the flags, bitwise, with zero fallbacks."""
+        from tools.batched import vecenv_parity as V
+        os.environ["POLYVISION_BATCHED_KERNELS"] = "all=vec"
+        out = V.run("random_full", n=4, steps=int(os.environ.get("POLYVISION_WIRING_L3_FULL_STEPS", "1500")),
+                    verbose=False)
+        self.assertIsNone(out["mismatch"], out["mismatch"])
+        self.assertIsNone(out["rng_leak"])
+        for name in ("monument_builds", "diplomacy_research"):
+            self.assertGreater(out[name]["offered"], 0, (name, out[name]))
+            self.assertGreater(out[name]["chosen"], 0, (name, out[name]))
+        for name, v in out["batched_stats"][0]["kernels"]["fallback"].items():
+            self.assertEqual(v["fallback"], 0, name)
+
     def test_l3_league_lazy_translate(self):
         """League snapshot seats (PolicySeat) read only the legal rows' engine moves: with every encode component
         vec they skip translate (RowTranslation from the CSR), and L3 still holds bitwise."""

@@ -109,9 +109,17 @@ class CatalogSpec:
     max_legal: int
     action_n: int
     fingerprint: str = ""
+    # POLYVISION_POLYBOTS_MONUMENTS=1 (CHANGELOG 155): monument Build options are BUILD rows (arena_bot.building_table)
+    monuments: bool = False
+    # POLYVISION_POLYBOTS_DIPLOMACY_TECH=1 (CHANGELOG 157): the DIPLOMACY Research row is RESEARCH_TECH
+    diplomacy_tech: bool = False
 
     @classmethod
     def from_catalog(cls, cat, **wrapper_settings) -> "CatalogSpec":
+        from tools import arena_bot as ab
+
+        wrapper_settings.setdefault("monuments", ab.monuments_enabled())
+        wrapper_settings.setdefault("diplomacy_tech", ab.diplomacy_tech_enabled())
         return cls(width=int(cat.width), height=int(cat.height), tech_types=tuple(cat.tech_types),
                    train_unit_types=tuple(cat.train_unit_types), resource_types=tuple(cat.resource_types),
                    building_types=tuple(cat.building_types), levelup_choices=tuple(cat.levelup_choices),
@@ -163,7 +171,8 @@ class CatalogSpec:
             max_legal = TribesGymWrapper.MAX_LEGAL_ACTIONS_DEFAULT
         return cls.from_catalog(cat, allowed_types=tuple(sorted(allowed)), rules_off=tuple(sorted(rules_off)),
                                 fishing_mask=map_type == "DRYLANDS" and "fishing_mask" not in rules_off,
-                                rg_filter=rg_on, max_legal=max_legal, action_n=int(cat.total_size))
+                                rg_filter=rg_on, max_legal=max_legal, action_n=int(cat.total_size),
+                                monuments=ec.resolve_monuments(e), diplomacy_tech=ec.resolve_diplomacy_tech(e))
 
     def catalog(self):
         from pol_env.Tribes.py.register_env import GlobalActionCatalog
@@ -286,15 +295,16 @@ class CatalogTables:
         put("Destroy", "DESTROY", C_C_RULED)
         put("Capture", "CAPTURE_CITY", C_S)      # CAPTURE_VILLAGE where the captured tile is not a city
         put("Train", "SPAWN", C_D, list(ab.UNIT_TO_OURS))
-        put("Research", "RESEARCH_TECH", C_NONE, [o for o, n in ab.TECH_TO_OURS.items() if n != "DIPLOMACY"])
+        put("Research", "RESEARCH_TECH", C_NONE, list(ab.research_options(spec.diplomacy_tech)))
         put("Recover", "RECOVER", C_S)
         put("Promote", "MAKE_VETERAN", C_S)
         put("ExamineRuins", "EXAMINE", C_S)
         put("CityReward", "LEVEL_UP", C_C, list(ab.REWARD_TO_OURS))
         put("Build", "RESOURCE_GATHERING", C_T_RULED, list(ab.HARVEST_TO_RESOURCE))
-        put("Build", "BUILD", C_T_RULED, list(ab.IMPROVEMENT_TO_BUILDING))
-        if set(ab.HARVEST_TO_RESOURCE) & set(ab.IMPROVEMENT_TO_BUILDING) or \
-                {ab.IMPROVEMENT_ROAD, ab.IMPROVEMENT_BURN_FOREST} & (set(ab.HARVEST_TO_RESOURCE) | set(ab.IMPROVEMENT_TO_BUILDING)):
+        buildings = ab.building_table(spec.monuments)
+        put("Build", "BUILD", C_T_RULED, list(buildings))
+        if set(ab.HARVEST_TO_RESOURCE) & set(buildings) or \
+                {ab.IMPROVEMENT_ROAD, ab.IMPROVEMENT_BURN_FOREST} & (set(ab.HARVEST_TO_RESOURCE) | set(buildings)):
             raise RuntimeError("Build option sets overlap: the [kind, option] table cannot express translate_moves")
 
         # one flat id table: per family a block indexed by (option, A, B)
@@ -312,7 +322,7 @@ class CatalogTables:
             if wtype not in allowed:
                 tab[...] = DROPPED
             else:
-                opts = [o for o in range(n_opt) if o in _family_options(fam, ab)] if use_o else [None]
+                opts = [o for o in range(n_opt) if o in _family_options(fam, ab, buildings)] if use_o else [None]
                 if use_o:
                     tab[...] = DROPPED  # options the [kind, option] table never sends here
                 for o in opts:
@@ -320,7 +330,8 @@ class CatalogTables:
                         for eb in (range(NT) if use_b else [None]):
                             ix = tuple(v for v in (o, ea, eb) if v is not None) or (0,)
                             tab[ix] = _family_id(cat, fam, o, None if ea is None else _ct(ea),
-                                                 None if eb is None else _ct(eb), wall_mask, spec.fishing_mask, ab)
+                                                 None if eb is None else _ct(eb), wall_mask, spec.fishing_mask, ab,
+                                                 buildings, spec.diplomacy_tech)
             fam_base[F[fam]] = cur
             fam_asel[F[fam]] = _A_SEL[a]
             if use_b:
@@ -346,12 +357,12 @@ class CatalogTables:
                    village_gate=spec.village_rules_on(), backtrack_gate=spec.backtrack_on(), _turn_names=names)
 
 
-def _family_options(fam, ab) -> set:
+def _family_options(fam, ab, buildings) -> set:
     return {"SPAWN": set(ab.UNIT_TO_OURS), "RESEARCH_TECH": set(ab.TECH_TO_OURS), "LEVEL_UP": set(ab.REWARD_TO_OURS),
-            "RESOURCE_GATHERING": set(ab.HARVEST_TO_RESOURCE), "BUILD": set(ab.IMPROVEMENT_TO_BUILDING)}[fam]
+            "RESOURCE_GATHERING": set(ab.HARVEST_TO_RESOURCE), "BUILD": set(buildings)}[fam]
 
 
-def _family_id(cat, fam, o, A, B, wall_mask, fishing_mask, ab) -> int:
+def _family_id(cat, fam, o, A, B, wall_mask, fishing_mask, ab, buildings, diplomacy_tech=False) -> int:
     """The id the legacy path gives a row of this family (A, B catalog tiles), DROPPED where the wrapper's filter
     removes it before canonicalizing, NO_ID where the canonicalizer returns None."""
     v = None
@@ -379,7 +390,7 @@ def _family_id(cat, fam, o, A, B, wall_mask, fishing_mask, ab) -> int:
         v = cat.id_train(ab.UNIT_TO_OURS[o], A)
     elif fam == "RESEARCH_TECH":
         name = ab.TECH_TO_OURS.get(o)
-        if name is None or name == "DIPLOMACY":
+        if name is None or (name == "DIPLOMACY" and not diplomacy_tech):
             return DROPPED
         if fishing_mask and name == "FISHING":
             return DROPPED
@@ -401,7 +412,7 @@ def _family_id(cat, fam, o, A, B, wall_mask, fishing_mask, ab) -> int:
             return DROPPED
         v = cat.id_resource(name, A)
     elif fam == "BUILD":
-        name = ab.IMPROVEMENT_TO_BUILDING.get(o)
+        name = buildings.get(o)
         if name is None:
             return DROPPED
         v = cat.id_build(name, A)

@@ -189,7 +189,8 @@ def synthetic_state(turn, rng, n_rows: int, names: dict, perturb_board: bool):
                 tiles[P["capital_of"], c[0]] = me
     kinds = sorted(int(v) for v in names["kinds"].values())
     opts = sorted(set(ab.UNIT_TO_OURS) | set(ab.TECH_TO_OURS) | set(ab.REWARD_TO_OURS) | set(ab.HARVEST_TO_RESOURCE)
-                  | set(ab.IMPROVEMENT_TO_BUILDING) | {ab.IMPROVEMENT_ROAD, ab.IMPROVEMENT_BURN_FOREST, 0, 99})
+                  | set(ab.IMPROVEMENT_TO_BUILDING) | set(ab.MONUMENT_TO_BUILDING)  # CHANGELOG 155
+                  | {ab.IMPROVEMENT_ROAD, ab.IMPROVEMENT_BURN_FOREST, 0, 99})
     rows, prev, seen = [], [], set()
     train = int(names["kinds"]["Train"])
     for _ in range(n_rows):

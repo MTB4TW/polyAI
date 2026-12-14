@@ -2,6 +2,102 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Polybots_Diplomacy_Research-157] - (2026-12-14)
+
+Opt-in `POLYVISION_POLYBOTS_DIPLOMACY_TECH=1` (combat on `POLYVISION_ENGINE=polybots` only): the game's Research move
+for Diplomacy (tech 38) becomes the legal action RESEARCH_TECH DIPLOMACY. Without it, `tools/arena_bot.translate`
+leaves that move out (as before), so the learner can never research Diplomacy or train cloaks (Train 38 is mapped
+but locked behind the tech). The action-coverage audit for the A/B found it offered 397 times and never takeable in
+22.5k random-play decisions (diagnostic). Catalog, observation and legal-feature layout are unchanged (the catalog
+id exists); only what is legal changes.
+
+- Contract: the version gains `+diplomacy_tech_v1` right after the engine marker and any `+monuments_v1`
+  (`environment_contract.DIPLOMACY_TECH_ENV_VAR` / `resolve_diplomacy_tech` / `diplomacy_tech_of_version`,
+  `polybots_env.polybots_environment_version`). A checkpoint without the suffix is refused under the flag
+  (`use_checkpoint_interface`), except by `--init-from`, which may add it (`ppo._polybots_interface_from_init`
+  growable list; `init_from._reward_version` keeps the critic). As a league snapshot, an older checkpoint is checked
+  against the version it expects and is never offered the DIPLOMACY research (`load_snapshot`,
+  `diplomacy_research_mask`, `hide_ids`). `arena_bot.PolicyEncoder` (bot, evaluators) takes the flag from the
+  checkpoint. The turn memo key (`_turn_key`) depends on the flag; it is unchanged with the flag off.
+- Batched kernels follow the flag: `CatalogSpec.diplomacy_tech` (part of the tables' cache key; the [Research, 38]
+  entry is RESEARCH_TECH only with it), `pbx/actions` `_IN_TECH_DIPLO`, `pbx/units` `_RESEARCH_T_DIPLO`,
+  `pbx/threat` `opt_research_diplo`. With the flag off every table is the one used before.
+- `batched/spec.expected_interface(monuments, diplomacy_tech)`; `assert_interface` reads both from the sidecar.
+- Not mapped (medium effort or a catalog change, left for later): PeaceTreaty (offer peace), PeaceRequestResponse
+  (accept peace: the learner still auto-declines through `heuristic_move`), EstablishEmbassy, Clear / Grow Forest
+  (Build 10 / 14: they need new pbx row types and legal-feature rows in every vec kernel), Ramming.
+- Tests (diagnostic sizes): `pol_env/Tribes/py/tests/test_batched_new_actions.py` (no JVM: vec `pbx.actions` /
+  `pbx.cities` equal the reference bitwise on smoke-trace boards with planted rows, each flag off and on; catalog
+  tables; version / interface / warm start / snapshot mask). `fuzz_catalog --mode synthetic` (600 states),
+  `fuzz_legal_features --mode synthetic` (400), `fuzz_pbx_actions` (3000 real + 376 synthetic states): 0
+  mismatches with both flags off and on. L3 (`vecenv_parity` config `random_full`, monuments and diplomacy on, 4
+  envs x 1500 steps, all components vec): bitwise, 0 fallbacks, DIPLOMACY research offered 117 times and taken 5
+  times; JVM test `test_batched_wiring.test_l3_random_full_comprehension_all_vec`.
+- Review fix: `pbx/opponent` `_RESEARCH_AID_DIPLO`. Opponent legal feature 0 (a research of a tech the enemy is
+  known to have) now credits DIPLOMACY under the flag, as the reference does. Before the fix, `pbx_m5e.fuzz` on the
+  opponent group with the enemy known to have Diplomacy (seeds 33000-33059) showed 57 mismatches; it now shows 0,
+  and 0 with the flag off.
+
+## [Fix-MPS-Ragged_Async_Device_Turn-156] - (2026-12-14)
+
+`ppo_ragged.py --async-update` on Apple MPS gets the same guard `ppo.py` got in CHANGELOG 154: the main thread
+(rollout forwards) and the learner thread no longer queue MPS work at the same time. CPU, CUDA and sync runs are
+unchanged (no turn is created).
+
+- `ppo_ragged.main`: on MPS with threaded `--async-update` it creates `ppo_update.DeviceTurn` and passes it as
+  `UpdateState.device_turn` (the learner holds it for `run_ppo_update`, offering it back between minibatches).
+  Unlike ppo.py, the main thread takes the turn only around its own device sections, never across scheduler waits,
+  env stepping or the wait for the learner: each rollout forward (`TorchRowPolicy.device_turn`), the update-input
+  uploads (`ragged_update_inputs`, `ragged_vtrace_fn`), the acting-copy refresh (`nets.acquire`), the parameter
+  digest and checkpoint writes. The learner job also takes it for its own device work outside the update
+  (`--learner-uploads` build, digest, kept parameter copies, `take_snapshot`).
+- `batched_sampler.release_fair`: a forward that hands the device back waits until a queued learner has taken it,
+  so back-to-back forwards cannot starve the learner for a whole collect; each forward waits at most one learner
+  minibatch.
+- SIGTERM: the handler hands the turn over if the signal landed inside a forward, and waits for the learner while
+  taking and returning the turn in a loop (a learner offering the device to a main thread that was queued for it
+  when the signal arrived would otherwise wait forever).
+- Expected cost: GPU forwards no longer overlap the learner's GPU work; env stepping and encoding still do. Not
+  benchmarked yet (compare sync vs guarded async with `tools/batched/bench_combined.py`).
+- Tests: `tools/tests/test_ragged_device_turn.py` (turn taken and returned per forward, re-entrant bucketed calls,
+  released on error, no overlap with a yielding learner thread, an MPS forward, the wiring in ppo_ragged).
+  No contract change.
+
+## [Phase2-Polybots_Monuments_Batched-155] - (2026-12-14)
+
+Port of exp/kevin-winter-overnight 90bbe128's monuments (its CHANGELOG 123) to this branch, plus the batched
+kernels. Opt-in `POLYVISION_POLYBOTS_MONUMENTS=1` (polybots only): the game's monument Build moves (improvements
+23-29) become BUILD actions on catalog ids that already exist (`arena_bot.MONUMENT_TO_BUILDING`: 23 ALTAR_OF_PEACE,
+24 TOWER_OF_WISDOM, 25 GRAND_BAZAR, 26 EMPERORS_TOMB, 27 GATE_OF_POWER, 28 PARK_OF_FORTUNE, 29 EYE_OF_GOD; 27-29 are
+checked against the engine, 23-26 follow kevinz917's unlock conditions), and built monuments show in the building
+channels. Observation size, catalog (fingerprint 95ed48..., 108821 ids) and legal-feature layout are unchanged.
+The contract suffix is the winter branch's `+monuments_v1` (after the engine marker), so winter checkpoints stay
+compatible. Only the action/observation half is ported: not the winter rewards (124), metrics (125) or the
+`PolybotsCombatEnv.step` hook, so the batched slot machine's pinned oracle methods are untouched.
+
+- Reference path (as 90bbe128): `arena_bot.building_table`, `translate(monuments=)`, `translate_moves(buildings)`,
+  `PolicyEncoder` takes the flag from the checkpoint; `environment_contract.resolve_monuments`,
+  `monuments_of_version`; `polybots_env` version suffix, `without_monuments_version`, `checkpoint_interface`,
+  `_turn_key`, `load_snapshot` + `hide_monument_builds` (an older league snapshot is never offered a monument
+  BUILD; such a snapshot goes to the batched exact, batch-1 opponent path); `ppo._polybots_interface_from_init`
+  lists the flag as growable, so `--init-from` allfeat_1m works with it on (no weight growth; "added" is printed);
+  `init_from._reward_version` keeps the critic.
+- Batched kernels follow the flag: `CatalogSpec.monuments` (tables cache key; BUILD option set from
+  `building_table`), `BaseObsConfig.monuments` (`BUILDING_LUTS`; also the privileged critic's merged view),
+  `pbx/actions` `_IN_BUILDING_BY`, `pbx/cities` `_CITY_BUILD_MON`, `pbx/threat` `opt_building_mon`. `pbx/terrain`
+  and `legal_features` need no change (as the reference). With the flag off every table is the one used before.
+- `batched/spec.expected_interface(monuments)`; `assert_interface` reads the flag from the sidecar.
+  `vecenv_parity` configs `random_monuments` / `random_full` (20-turn random games, which reach monument moves)
+  count monument BUILDs offered and chosen. Fuzzer option pools include 23-29.
+- Without the flag: bitwise unchanged (flag-off batched kernel tests and fuzzers as before; the committed golden
+  traces still match, apart from the known pbx.threat 1-ulp failures).
+- Tests (diagnostic sizes): ported `Monuments` / `MonumentsOnTheEngine` (tools/tests/test_arena_bot.py) and the
+  `test_default_interface` update; `test_batched_new_actions.py` (see 157). L3 `random_monuments` (4 envs x 1500
+  steps, all components vec): bitwise, 0 fallbacks, monument BUILD offered 271 times and chosen 14 times;
+  `fuzz_catalog` / `fuzz_legal_features` / `fuzz_pbx_actions` with the flag: 0 mismatches. JVM test
+  `test_batched_wiring.test_l3_random_full_comprehension_all_vec`. The golden traces were not re-recorded with
+  monuments (their recorded arrays are flag-off); the flag-on parity is against the live reference instead.
+
 ## [Fix-MPS-Async_Update_Device_Turn-154] - (2026-12-14)
 
 `ppo.py --async-update` on Apple MPS crashed at its first to third update with `old_logprob invariant failed`.

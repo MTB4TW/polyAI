@@ -16,7 +16,7 @@ opened.
 
 from __future__ import annotations
 
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 
@@ -145,9 +145,26 @@ TRANSPOSE.setflags(write=False)
 del _xy
 
 
-def assert_interface(sidecar: dict) -> None:
-    """Raise unless a checkpoint sidecar (.action_interface.json contents) carries the coach-v1 interface."""
-    bad = {k: (sidecar.get(k), v) for k, v in EXPECTED_INTERFACE.items() if str(sidecar.get(k)) != str(v)}
+def expected_interface(monuments: bool = False, diplomacy_tech: bool = False) -> Dict[str, object]:
+    """EXPECTED_INTERFACE, or with POLYVISION_POLYBOTS_MONUMENTS=1 (CHANGELOG 155) / POLYVISION_POLYBOTS_DIPLOMACY_TECH=1
+    (CHANGELOG 157) its version with "+monuments_v1" / "+diplomacy_tech_v1" right after the engine marker
+    (polybots_env.polybots_environment_version). Catalog, observation and legal features are the same."""
+    marker = "+polybots_r124_v1"
+    add = ("+monuments_v1" if monuments else "") + ("+diplomacy_tech_v1" if diplomacy_tech else "")
+    v = str(EXPECTED_INTERFACE["phase1_environment_version"])
+    return dict(EXPECTED_INTERFACE, phase1_environment_version=v.replace(marker, marker + add))
+
+
+def assert_interface(sidecar: dict, monuments: Optional[bool] = None, diplomacy_tech: Optional[bool] = None) -> None:
+    """Raise unless a checkpoint sidecar (.action_interface.json contents) carries the coach-v1 interface
+    (monuments / diplomacy_tech: default from the sidecar's version)."""
+    version = str(sidecar.get("phase1_environment_version", ""))
+    if monuments is None:
+        monuments = "+monuments_v1" in version
+    if diplomacy_tech is None:
+        diplomacy_tech = "+diplomacy_tech_v1" in version
+    want = expected_interface(monuments, diplomacy_tech)
+    bad = {k: (sidecar.get(k), v) for k, v in want.items() if str(sidecar.get(k)) != str(v)}
     if bad:
         lines = "; ".join(f"{k}: {a!r} != {b!r}" for k, (a, b) in bad.items())
         raise ValueError(f"checkpoint interface differs from the batched pipeline's: {lines}")

@@ -43,6 +43,14 @@ CONFIGS = {
     # village captures (deferred captures at END_TURN) and the catalog's per-slot refusals (kernel wiring)
     "rush_villages": {"POLYVISION_COMBAT_LEAGUE": "0", "POLYVISION_POLYBOTS_OPPONENT": "rush",
                       "POLYVISION_MAX_TURNS": "8", "POLYVISION_COMBAT_RULES_OFF": "city_wall_mask"},
+    # monuments on (POLYVISION_POLYBOTS_MONUMENTS=1, CHANGELOG 155), full 20-turn games so monument Build moves
+    # (first offered around turn 11-14) are reached: the vec catalog / base_obs / pbx tables follow the flag
+    "random_monuments": {"POLYVISION_COMBAT_LEAGUE": "0", "POLYVISION_POLYBOTS_OPPONENT": "random",
+                         "POLYVISION_MAX_TURNS": "20", "POLYVISION_POLYBOTS_MONUMENTS": "1"},
+    # monuments and DIPLOMACY research on (CHANGELOG 155, 157): the A/B's "full comprehension" settings
+    "random_full": {"POLYVISION_COMBAT_LEAGUE": "0", "POLYVISION_POLYBOTS_OPPONENT": "random",
+                    "POLYVISION_MAX_TURNS": "20", "POLYVISION_POLYBOTS_MONUMENTS": "1",
+                    "POLYVISION_POLYBOTS_DIPLOMACY_TECH": "1"},
 }
 
 
@@ -229,14 +237,38 @@ def _probe(probes, lo, li, bo, bi, n, where: str, out: dict) -> Optional[str]:
     return None
 
 
-def choose_actions(infos: dict, n: int, rng: np.random.Generator) -> np.ndarray:
+def legal_ids(infos: dict, n: int) -> list:
     if "legal_compact" in infos:
         rows = infos["legal_compact"]
-        ids = [np.asarray(rows[i][0]) for i in range(n)]
-    else:
-        ids = [np.asarray(infos["legal_global_ids_padded"][i])[np.asarray(infos["legal_action_valid_mask"][i])]
-               for i in range(n)]
+        return [np.asarray(rows[i][0]) for i in range(n)]
+    return [np.asarray(infos["legal_global_ids_padded"][i])[np.asarray(infos["legal_action_valid_mask"][i])]
+            for i in range(n)]
+
+
+def choose_actions(infos: dict, n: int, rng: np.random.Generator) -> np.ndarray:
+    ids = legal_ids(infos, n)
     return np.array([int(x[int(rng.integers(0, len(x)))]) for x in ids], dtype=np.int64)
+
+
+def _new_action_masks() -> dict:
+    """Per global id, for each opt-in action flag that is on: monument BUILDs (POLYVISION_POLYBOTS_MONUMENTS=1,
+    "monument_builds") and RESEARCH_TECH DIPLOMACY (POLYVISION_POLYBOTS_DIPLOMACY_TECH=1, "diplomacy_research")."""
+    from tools import arena_bot as ab
+
+    if not (ab.monuments_enabled() or ab.diplomacy_tech_enabled()):
+        return {}
+    from types import SimpleNamespace
+
+    from pol_env.Tribes.py.batched.kernels.catalog import CatalogSpec
+    from pol_env.Tribes.py.polybots_env import diplomacy_research_mask, monument_build_mask
+
+    w = SimpleNamespace(_catalog=CatalogSpec.from_env().catalog())
+    out = {}
+    if ab.monuments_enabled():
+        out["monument_builds"] = monument_build_mask(w)
+    if ab.diplomacy_tech_enabled():
+        out["diplomacy_research"] = diplomacy_research_mask(w)
+    return out
 
 
 def run(config: str, n: int = 8, steps: int = 200, seed: int = 30400, league_seed: int = 30401,
@@ -261,6 +293,9 @@ def run(config: str, n: int = 8, steps: int = 200, seed: int = 30400, league_see
            "step_s": {"legacy": 0.0, "batched": 0.0}, "policy_states": 0}
     probes = [PolicyProbe(p, batched) for p in policies]
     out["rng_leak"] = None
+    masks = _new_action_masks()
+    for name in masks:
+        out[name] = {"offered": 0, "chosen": 0}
     try:
         lo, li = legacy.reset(seed=seed)
         g0 = global_rng_state()
@@ -275,6 +310,9 @@ def run(config: str, n: int = 8, steps: int = 200, seed: int = 30400, league_see
         rng = np.random.default_rng([seed, 3])
         for t in range(steps):
             acts = choose_actions(li, n, rng)
+            for name, mask in masks.items():
+                out[name]["offered"] += int(sum(mask[x].sum() for x in legal_ids(li, n)))
+                out[name]["chosen"] += int(mask[acts].sum())
             t1 = time.perf_counter()
             lr = legacy.step(acts)
             t2 = time.perf_counter()

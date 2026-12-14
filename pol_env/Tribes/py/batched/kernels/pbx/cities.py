@@ -88,6 +88,8 @@ _REWARD_TO_OURS = np.zeros(256, dtype=bool)
 _REWARD_TO_OURS[list(ab.REWARD_TO_OURS)] = True
 _CITY_BUILD = np.zeros(256, dtype=bool)   # Build options that become a city action when the target is ruled
 _CITY_BUILD[list(ab.HARVEST_TO_RESOURCE) + list(ab.IMPROVEMENT_TO_BUILDING)] = True
+_CITY_BUILD_MON = _CITY_BUILD.copy()      # POLYVISION_POLYBOTS_MONUMENTS=1: monument builds too (CHANGELOG 155)
+_CITY_BUILD_MON[list(ab.MONUMENT_TO_BUILDING)] = True
 
 
 class _Layout:
@@ -288,7 +290,7 @@ def compute_batch(tick, sel, names: dict, move_rows: Optional[np.ndarray] = None
     is_burn = ~is_road & ((is_build & (opt == ab.IMPROVEMENT_BURN_FOREST)) | (kind == k["Destroy"])) \
         & (bt >= 0) & (rul_bt >= 0)
     rul_dst = np.where(d_ok, rul_flat[rslot * NT + np.maximum(dst, 0)], -1)
-    is_cbuild = ~is_road & ~is_burn & is_build & d_ok & opt_in & _CITY_BUILD[optc] & (rul_dst >= 0)
+    is_cbuild = ~is_road & ~is_burn & is_build & d_ok & opt_in & (_CITY_BUILD_MON if ab.monuments_enabled() else _CITY_BUILD)[optc] & (rul_dst >= 0)
     city_act = is_train | is_reward | is_burn | is_cbuild
 
     tgt = np.full(len(mv), -1, dtype=np.int64)

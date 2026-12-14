@@ -559,8 +559,8 @@ def _polybots_interface_from_init(args):
     if str(os.environ.get("POLYVISION_ENGINE", "") or "").strip().lower() != "polybots":
         return None
     from pol_env.Tribes.py.environment_contract import (
-        COMBAT_EXTRA_ACTIONS_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR, POLYBOTS_EXTRA_ENV_VAR, UNIT_STATUS_ENV_VAR,
-        read_checkpoint_metadata,
+        COMBAT_EXTRA_ACTIONS_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR, DIPLOMACY_TECH_ENV_VAR, MONUMENTS_ENV_VAR,
+        POLYBOTS_EXTRA_ENV_VAR, UNIT_STATUS_ENV_VAR, read_checkpoint_metadata,
     )
     from pol_env.Tribes.py.polybots_env import use_checkpoint_interface
 
@@ -572,7 +572,8 @@ def _polybots_interface_from_init(args):
     # POLYVISION_UNIT_STATUS=1 may be added to a checkpoint without it (CHANGELOG 115: zero-weight inputs).
     return use_checkpoint_interface(read_checkpoint_metadata(args.init_from), source="--init-from checkpoint",
                                     growable=(UNIT_STATUS_ENV_VAR, POLYBOTS_EXTRA_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR,
-                                              COMBAT_EXTRA_ACTIONS_ENV_VAR))
+                                              COMBAT_EXTRA_ACTIONS_ENV_VAR, MONUMENTS_ENV_VAR,  # CHANGELOG 155
+                                              DIPLOMACY_TECH_ENV_VAR))  # CHANGELOG 157
 
 
 def _configure_polybots_engine(args):

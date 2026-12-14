@@ -78,11 +78,56 @@ OUR_UNIT_KEYS = {"WARRIOR": 0, "RIDER": 1, "DEFENDER": 2, "SWORDMAN": 3, "ARCHER
 # Arena improvement kinds: 1 city (a village is a city that does not rule its own tile), 2 ruin.
 IMPROVEMENT_CITY, IMPROVEMENT_RUIN = 1, 2
 # Arena improvement -> our building (SUPPORTED_BUILDINGS), shown in the building channels and offered as BUILD.
-# The market (50) replaced our Customs House in 2.8 and stands in for it. Monuments (23-29) are not mapped: the
-# rule data does not say which monument is which.
+# The market (50) replaced our Customs House in 2.8 and stands in for it. Monuments (23-29) are in
+# MONUMENT_TO_BUILDING, used only with POLYVISION_POLYBOTS_MONUMENTS=1.
 IMPROVEMENT_TO_BUILDING = {8: "PORT", 21: "MINE", 22: "FORGE", 5: "FARM", 6: "WINDMILL", 50: "CUSTOMS_HOUSE",
                            12: "LUMBER_HUT", 13: "SAWMILL", 17: "TEMPLE", 19: "WATER_TEMPLE", 18: "FOREST_TEMPLE",
                            20: "MOUNTAIN_TEMPLE"}
+# Monument improvements -> our monument buildings (CHANGELOG 123; translated only with POLYVISION_POLYBOTS_MONUMENTS=1,
+# environment_contract.MONUMENTS_ENV_VAR, which the checkpoint's version records). The rule data is not read for
+# this. The order follows the unlock conditions engine_fast's own outputs show (champion games on dev seeds 1-100,
+# its progression tasks at the first offer): 27 is first offered when the task whose counter counts to 10 completes
+# (kills: Gate of Power), 28 when a city reaches level 5 (Park of Fortune), 29 when all four map corners are explored
+# (Eye of God). 23-26 (23 seen 3 times in 200 seat-games, 24-26 never, within 20 turns) take the order of kevinz917's
+# engine conditions: 23 meditation + peace (Altar of Peace), 24 every tech (Tower of Wisdom), 25 roads + 5 connected
+# cities (Grand Bazaar), 26 trade + 100 stars (Emperor's Tomb). A fresh fine-tune would learn any fixed one-to-one
+# order; this one keeps each catalog id on the monument it names. tools/tests/test_arena_bot.py checks 27-29.
+MONUMENT_TO_BUILDING = {23: "ALTAR_OF_PEACE", 24: "TOWER_OF_WISDOM", 25: "GRAND_BAZAR", 26: "EMPERORS_TOMB",
+                        27: "GATE_OF_POWER", 28: "PARK_OF_FORTUNE", 29: "EYE_OF_GOD"}
+IMPROVEMENT_TO_BUILDING_WITH_MONUMENTS = {**IMPROVEMENT_TO_BUILDING, **MONUMENT_TO_BUILDING}
+
+
+def monuments_enabled(environ=None) -> bool:
+    """POLYVISION_POLYBOTS_MONUMENTS=1 (environment_contract.resolve_monuments). Set from the checkpoint's version by
+    polybots_env.use_checkpoint_interface, so the bot and the evaluators follow the checkpoint."""
+    raw = str((os.environ if environ is None else environ).get("POLYVISION_POLYBOTS_MONUMENTS", "") or "").strip()
+    if raw in ("", "0"):
+        return False
+    from pol_env.Tribes.py.environment_contract import resolve_monuments
+
+    return resolve_monuments(environ)
+
+
+def building_table(monuments: bool) -> dict:
+    return IMPROVEMENT_TO_BUILDING_WITH_MONUMENTS if monuments else IMPROVEMENT_TO_BUILDING
+
+
+def diplomacy_tech_enabled(environ=None) -> bool:
+    """POLYVISION_POLYBOTS_DIPLOMACY_TECH=1 (environment_contract.resolve_diplomacy_tech; CHANGELOG 157): the Research
+    move for DIPLOMACY is a legal RESEARCH_TECH. Set from the checkpoint's version like the monuments flag."""
+    raw = str((os.environ if environ is None else environ).get("POLYVISION_POLYBOTS_DIPLOMACY_TECH", "") or "").strip()
+    if raw in ("", "0"):
+        return False
+    from pol_env.Tribes.py.environment_contract import resolve_diplomacy_tech
+
+    return resolve_diplomacy_tech(environ)
+
+
+def research_options(diplomacy_tech: bool) -> dict:
+    """Research options translated as RESEARCH_TECH: TECH_TO_OURS without DIPLOMACY unless the flag is on."""
+    return dict(TECH_TO_OURS) if diplomacy_tech else {k: v for k, v in TECH_TO_OURS.items() if v != "DIPLOMACY"}
+
+
 # Arena harvest improvements -> the resource our RESOURCE_GATHERING takes: 9 hunting, 15 harvest fruit, 7 fishing.
 HARVEST_TO_RESOURCE = {9: "ANIMAL", 15: "FRUIT", 7: "FISH"}
 # Build moves that are actions of their own in our engine: road (our BUILD_ROAD) and burn forest (BURN_FOREST).
@@ -315,16 +360,20 @@ def city_grid_mask(p: Planes) -> np.ndarray:
             & ((ruling < 0) | (ruling == tile_index_grid(p.size))))
 
 
-def translate(turn, turn_count: int = 0, with_moves: bool = True) -> Translation:
+def translate(turn, turn_count: int = 0, with_moves: bool = True, monuments: bool | None = None,
+              diplomacy_tech: bool | None = None) -> Translation:
     """Rebuild our combat observation dict and legal actions from an arena `turn` (see the module docstring).
 
     Our tribe is always 0 and the opponent 1, as in our engine's observation of the learner. `with_moves=False`
-    skips the legal actions (the privileged critic's input needs only the observation).
+    skips the legal actions (the privileged critic's input needs only the observation). `monuments` (default:
+    POLYVISION_POLYBOTS_MONUMENTS, `monuments_enabled`) adds the monuments to the building channels and their Build
+    moves to the legal actions (MONUMENT_TO_BUILDING).
 
     Board-wide work is done with numpy; units and cities are visited in x-major order (x outer, y inner), so the
     dicts are built in the same order as a tile-by-tile loop would build them."""
     p = planes(turn)
     size = p.size
+    buildings = building_table(monuments_enabled() if monuments is None else bool(monuments))
     me = int(_field(turn, "scalar_fields", turn.scalars, "viewer"))
     stars = int(_field(turn, "scalar_fields", turn.scalars, "stars"))
     notes: dict[str, int] = {}
@@ -360,8 +409,8 @@ def translate(turn, turn_count: int = 0, with_moves: bool = True) -> Translation
     other_imp = rest & (imp > 0) & (imp != IMPROVEMENT_CITY) & (imp != IMPROVEMENT_RUIN)
     for v in np.unique(imp[other_imp]).tolist():
         at = other_imp & (imp == v)
-        if v in IMPROVEMENT_TO_BUILDING:
-            building[at] = SUPPORTED_BUILDINGS.index(IMPROVEMENT_TO_BUILDING[v])
+        if v in buildings:
+            building[at] = SUPPORTED_BUILDINGS.index(buildings[v])
         else:
             note(f"improvement_{v}", int(at.sum()))
     r_raw = p["resource"]
@@ -493,7 +542,8 @@ def translate(turn, turn_count: int = 0, with_moves: bool = True) -> Translation
         note("owned_city_over_cap", len(hidden))
     if not with_moves:
         return Translation(obs=obs, legal=[], arena_index=[], unmapped={}, notes=notes)
-    legal, arena_index, unmapped = translate_moves(turn, p, obs)
+    legal, arena_index, unmapped = translate_moves(
+        turn, p, obs, buildings, diplomacy_tech_enabled() if diplomacy_tech is None else bool(diplomacy_tech))
     if hidden:  # the policy cannot see these cities, so it is not offered their actions
         keep = [i for i, a in enumerate(legal) if a.get("city_id") not in hidden]
         legal, arena_index = [legal[i] for i in keep], [arena_index[i] for i in keep]
@@ -541,8 +591,12 @@ def _city_reward_names(turn, p: Planes, rows: list[int]) -> dict[int, str]:
     return out
 
 
-def translate_moves(turn, p: Planes, obs: dict) -> tuple[list[dict], list[int], dict[str, int]]:
-    """Our legal-action dicts (Java PythonEnv format) for the arena moves we can express, and their move indices."""
+def translate_moves(turn, p: Planes, obs: dict, buildings: dict | None = None,
+                    diplomacy_tech: bool = False) -> tuple[list[dict], list[int], dict[str, int]]:
+    """Our legal-action dicts (Java PythonEnv format) for the arena moves we can express, and their move indices.
+    `buildings`: the Build options offered as BUILD (default IMPROVEMENT_TO_BUILDING; `building_table(True)` adds the
+    monuments)."""
+    buildings = IMPROVEMENT_TO_BUILDING if buildings is None else buildings
     size = p.size
     kinds = _kind_names(turn)
     moves = np.asarray(turn.moves).tolist()  # rows of Python ints: cheaper to index than numpy rows
@@ -622,7 +676,7 @@ def translate_moves(turn, p: Planes, obs: dict) -> tuple[list[dict], list[int], 
             name = UNIT_TO_OURS[option]
             add(i, {"type": "SPAWN", "repr": f"SPAWN by city {city_id_at(cx, cy, size)} : {name}", "unit_type": name,
                     "star_cost": price, "target_x": cx, "target_y": cy, **city_fields(cx, cy)})
-        elif kind == "Research" and option in TECH_TO_OURS and TECH_TO_OURS[option] != "DIPLOMACY":
+        elif kind == "Research" and option in TECH_TO_OURS and (diplomacy_tech or TECH_TO_OURS[option] != "DIPLOMACY"):
             name = TECH_TO_OURS[option]
             add(i, {"type": "RESEARCH_TECH", "repr": f"RESEARCH_TECH by tribe 0 : {name}", "tribe_id": 0,
                     "tech_type": name, "star_cost": price})
@@ -650,9 +704,9 @@ def translate_moves(turn, p: Planes, obs: dict) -> tuple[list[dict], list[int], 
             add(i, {"type": "RESOURCE_GATHERING", "repr": f"RESOURCE_GATHERED by city {city_id_at(cx, cy, size)} : {name}",
                     "resource_type": name, "star_cost": price, "target_x": tx, "target_y": ty,
                     "target_tile": tx * size + ty, **city_fields(cx, cy)})
-        elif kind == "Build" and dst >= 0 and option in IMPROVEMENT_TO_BUILDING and int(p["ruling_city"][tx, ty]) >= 0:
+        elif kind == "Build" and dst >= 0 and option in buildings and int(p["ruling_city"][tx, ty]) >= 0:
             cx, cy = p.xy(int(p["ruling_city"][tx, ty]))
-            name = IMPROVEMENT_TO_BUILDING[option]
+            name = buildings[option]
             add(i, {"type": "BUILD", "repr": f"BUILD by city {city_id_at(cx, cy, size)} at {tx} : {ty} : {name}",
                     "building_type": name, "star_cost": price, "target_x": tx, "target_y": ty,
                     "target_tile": tx * size + ty, **city_fields(cx, cy)})
@@ -702,7 +756,7 @@ class PolicyEncoder:
         from pol_env.Tribes.py.environment_contract import (
             COMBAT_RULES_OFF_ENV_VAR, environment_compatibility_metadata, extra_actions_of_version,
             fog_memory_of_version, read_checkpoint_metadata, rules_off_of_version, unit_status_of_version,
-            validate_checkpoint_compatibility,
+            validate_checkpoint_compatibility, monuments_of_version, diplomacy_tech_of_version,
         )
         from tools.evaluate_combat import clear_training_only_environment, environment_settings
 
@@ -733,6 +787,10 @@ class PolicyEncoder:
             "POLYVISION_UNIT_STATUS": "1" if self.unit_status else "0",
             COMBAT_RULES_OFF_ENV_VAR: ",".join(self.rules_off),
             "POLYVISION_COMBAT_EXTRA_ACTIONS": ",".join(self.extra_actions),
+            # monuments only for a checkpoint that trained with them (translate reads this; CHANGELOG 123)
+            "POLYVISION_POLYBOTS_MONUMENTS": "1" if monuments_of_version(version or "") else "0",
+            # DIPLOMACY research likewise (CHANGELOG 157)
+            "POLYVISION_POLYBOTS_DIPLOMACY_TECH": "1" if diplomacy_tech_of_version(version or "") else "0",
         }
         os.environ.update(self._env)
         from pol_env.Tribes.py.register_env import TribesGymWrapper

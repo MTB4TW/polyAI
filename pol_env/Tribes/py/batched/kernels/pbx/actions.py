@@ -107,9 +107,13 @@ def _table(d, fill, dtype):
 
 _IN_UNIT = _table({k: True for k in ab.UNIT_TO_OURS}, False, bool)
 _IN_TECH = _table({k: True for k, v in ab.TECH_TO_OURS.items() if v != "DIPLOMACY"}, False, bool)
+_IN_TECH_DIPLO = _table({k: True for k in ab.TECH_TO_OURS}, False, bool)  # DIPLOMACY_TECH=1 (CHANGELOG 157)
 _IN_REWARD = _table({k: True for k in ab.REWARD_TO_OURS}, False, bool)
 _IN_HARVEST = _table({k: True for k in ab.HARVEST_TO_RESOURCE}, False, bool)
 _IN_BUILDING = _table({k: True for k in ab.IMPROVEMENT_TO_BUILDING}, False, bool)
+# POLYVISION_POLYBOTS_MONUMENTS=1: monument Build options are BUILD rows too (translate's buildings; CHANGELOG 155)
+_IN_BUILDING_BY = {False: _IN_BUILDING,
+                   True: _table({k: True for k in ab.IMPROVEMENT_TO_BUILDING_WITH_MONUMENTS}, False, bool)}
 _POP_FLAT = _table(A.POP_FLAT, 0, np.int64)
 _UP_BASE = _table({b: base for b, (base, per) in A.UPGRADES.items()}, -1, np.int64)
 _UP_PER = _table({b: per for b, (base, per) in A.UPGRADES.items()}, 0, np.int64)
@@ -356,13 +360,15 @@ def compute_arrays(tiles, scalars, moves_off, moves, sel, names) -> PbxActions:
         (build & (opt == ab.IMPROVEMENT_BURN_FOREST) & teff_ok & (rul_teff >= 0), T["BURN_FOREST"]),
         (k("Capture") & src_ok, T["CAPTURE"]),
         (k("Train") & opt_ok & _IN_UNIT[opt_c] & (src_ok | dst_ok), T["SPAWN"]),
-        (k("Research") & opt_ok & _IN_TECH[opt_c], T["RESEARCH_TECH"]),
+        (k("Research") & opt_ok & (_IN_TECH_DIPLO if ab.diplomacy_tech_enabled() else _IN_TECH)[opt_c],
+         T["RESEARCH_TECH"]),
         (k("Recover") & src_ok, T["RECOVER"]),
         (k("Promote") & src_ok, T["MAKE_VETERAN"]),
         (k("ExamineRuins") & src_ok, T["EXAMINE"]),
         (k("CityReward") & opt_ok & _IN_REWARD[opt_c] & teff_ok, T["LEVEL_UP"]),
         (build & dst_ok & opt_ok & _IN_HARVEST[opt_c] & (rul_teff >= 0), T["RESOURCE_GATHERING"]),
-        (build & dst_ok & opt_ok & _IN_BUILDING[opt_c] & (rul_teff >= 0), T["BUILD"]),
+        (build & dst_ok & opt_ok & _IN_BUILDING_BY[ab.monuments_enabled()][opt_c] & (rul_teff >= 0),
+         T["BUILD"]),
     ]
     typ_all = np.select([c for c, _ in conds], [v for _, v in conds], SKIP) if total else np.zeros(0, np.int64)
     keep = typ_all >= 0

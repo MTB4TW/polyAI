@@ -35,10 +35,18 @@ _U64 = np.uint64
 _ENEMY_TECH_AID = np.array(O._ENEMY_TECH_ARENA, np.int64)
 _N_ENEMY_TECH = len(_ENEMY_TECH_AID)
 # Research option (arena tech id) -> the arena id its tech_type maps back to (-1 / 0: never credited)
-_RESEARCH_AID = np.full(64, -1, np.int64)
-for _opt, _name in O.ab.TECH_TO_OURS.items():
-    if _name != "DIPLOMACY" and 0 <= _opt < 64:
-        _RESEARCH_AID[_opt] = O._OURS_TO_ARENA.get(_name, -1)
+# (with POLYVISION_POLYBOTS_DIPLOMACY_TECH=1, CHANGELOG 157, DIPLOMACY is a legal RESEARCH_TECH and is credited
+# like the reference's _OURS_TO_ARENA[tech_type]; without it no DIPLOMACY row exists)
+def _research_aid(diplomacy_tech: bool) -> np.ndarray:
+    aid = np.full(64, -1, np.int64)
+    for opt, name in O.ab.research_options(diplomacy_tech).items():
+        if 0 <= opt < 64:
+            aid[opt] = O._OURS_TO_ARENA.get(name, -1)
+    return aid
+
+
+_RESEARCH_AID = _research_aid(False)
+_RESEARCH_AID_DIPLO = _research_aid(True)
 _ROADS_BIT = _U64(1) << _U64(O.T_ROADS)
 COVER = {"slots": 0, "met": 0, "listed": 0, "special_enemy_tribe": 0, "road_evidence": 0, "known_nonzero": 0,
          "research_hits": 0, "memory": 0, "peace": 0}
@@ -207,7 +215,7 @@ def compute_batch(inp: C.PbxInputs):
     if inp.R:
         res = inp.kind == inp.tb.k_research
         opt = inp.option
-        raid = np.where(res & (opt >= 0) & (opt < 64), _RESEARCH_AID[np.clip(opt, 0, 63)], -1)
+        raid = np.where(res & (opt >= 0) & (opt < 64), (_RESEARCH_AID_DIPLO if O.ab.diplomacy_tech_enabled() else _RESEARCH_AID)[np.clip(opt, 0, 63)], -1)
         kr = known[inp.row_pos]
         hit = (raid > 0) & (((kr >> np.maximum(raid, 0).astype(_U64)) & _U64(1)) == 1)
         lg[:, 0] = hit

@@ -95,6 +95,8 @@ def _option_table(options: np.ndarray) -> np.ndarray:
 
 
 _REWARD_T, _RESEARCH_T, _TRAIN_T = (_option_table(o) for o in (_REWARD_OPTIONS, _RESEARCH_OPTIONS, _TRAIN_OPTIONS))
+# POLYVISION_POLYBOTS_DIPLOMACY_TECH=1 (CHANGELOG 157): the DIPLOMACY research row is expressed too
+_RESEARCH_T_DIPLO = _option_table(np.array(sorted(U.ab.TECH_TO_OURS), np.int64))
 _P = U._P
 _S = U._SIDX
 _L = U._LIDX
@@ -270,7 +272,7 @@ def compute_batch(ctx, sel, bank=None) -> Tuple[np.ndarray, np.ndarray, np.ndarr
         <= U.ab.MAX_OWNED_CITIES
     city_ok = few_cities[seg]
     sure |= city_ok & (m_kind == nm.k_reward) & _REWARD_T[opt_ix] & ((m_dst >= 0) | (m_src >= 0))
-    sure |= (m_kind == nm.k_research) & _RESEARCH_T[opt_ix]
+    sure |= (m_kind == nm.k_research) & (_RESEARCH_T_DIPLO if U.ab.diplomacy_tech_enabled() else _RESEARCH_T)[opt_ix]
     sure |= city_ok & (m_kind == nm.k_train) & _TRAIN_T[opt_ix] & ((m_dst >= 0) | (m_src >= 0))
     sure |= (m_kind == nm.k_build) & (m_dst >= 0) & (m_opt == U.ab.IMPROVEMENT_ROAD)
     known = np.bincount(seg[sure], minlength=g) > 0

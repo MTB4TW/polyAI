@@ -794,11 +794,36 @@ def main(ppo_argv, opts):
     learner_stream = None
     if async_update and not async_serial and device.type == "cuda":
         learner_stream = torch.cuda.Stream()  # the learner's kernels on their own stream (as ppo.py)
+    # --async-update on MPS (CHANGELOG 156): MPS is not safe for two threads queueing work at once (ppo.py, CHANGELOG
+    # 154), so the main thread and the learner take turns on the device (ppo_update.DeviceTurn). The main thread
+    # takes it only around its device sections (each rollout forward, the update-input uploads, the acting-copy
+    # refresh, checkpoint writes), never across scheduler waits, env stepping or the wait for the learner; the
+    # learner holds it for its update (offering it back between minibatches) and for its own uploads and copies.
+    # CPU and CUDA: None, unchanged.
+    device_turn = None
+    if async_update and not async_serial and device.type == "mps":
+        from py_rl.cleanrl.cleanrl.ppo_update import DeviceTurn
+
+        device_turn = DeviceTurn(device)
+        print("[RAGGED] --async-update on MPS: the rollout and the learner take turns on the device (DeviceTurn)",
+              flush=True)
+
+    @contextlib.contextmanager
+    def on_device():
+        """Hold device_turn for one device section of the calling thread (no-op without it, or if already held)."""
+        if device_turn is None or device_turn.held():
+            yield
+            return
+        device_turn.acquire()
+        try:
+            yield
+        finally:
+            device_turn.release()
     state = UpdateState(agent=agent, optimizer=optimizer, device=device, obs_shape=obs_space.shape,
                         action_shape=act_space.shape, action_n=act_space.n, legal_trim=legal_trim,
                         grad_scaler=scaler, update_autocast_dtype=autocast, non_critic_params=non_critic,
                         profiler=_Prof(), privileged_critic=privileged_critic, privileged_critic_guard=guard,
-                        learner_stream=learner_stream)
+                        learner_stream=learner_stream, device_turn=device_turn)
 
     if resume_state is not None:
         agent.load_state_dict(torch.load(resume_checkpoint, map_location=device, weights_only=True))
@@ -861,6 +886,7 @@ def main(ppo_argv, opts):
                             no_tf32=args.old_logprob_recompute_mode == "grouped",
                             bucket_rows=device.type != "cpu" and args.old_logprob_recompute_mode != "grouped",
                             **rollout_forward_options(opts, device))
+    policy.device_turn = device_turn  # each rollout forward takes the device (MPS --async-update only)
 
     def resume_extras(snap=None) -> dict:
         sst = sched.state()
@@ -942,6 +968,33 @@ def main(ppo_argv, opts):
         # (the executor's non-reentrant shutdown lock). So it never logs to the writer and never calls into the
         # executor: it waits for the update in flight, then saves under the job's lock.
         terminating.set()  # a job still queued (submitted, not started) returns without updating
+        # MPS --async-update: the signal may land inside a rollout forward that holds the device; hand it to the
+        # learner, which needs it to finish (as ppo.py), and take it back afterwards for the interrupted forward
+        handover = device_turn is not None and device_turn.held()
+        if handover:
+            device_turn.release()
+        try:
+            _save_on_terminate_body()
+        finally:
+            if handover:
+                device_turn.acquire()
+
+    def _wait_learner(fut):
+        """fut.exception(), waiting. MPS --async-update: the signal may also have landed while the main thread was
+        queued for the device (DeviceTurn.acquire), where a learner offering the device back between minibatches
+        waits for that queued acquire to go through, which cannot happen while this handler runs. So take and hand
+        back the device in a loop while waiting: each turn lets the learner's offer complete."""
+        if device_turn is None:
+            return fut.exception()
+        from concurrent.futures import wait as _wait
+
+        while not fut.done():
+            device_turn.acquire()
+            device_turn.release()
+            _wait([fut], timeout=0.05)
+        return fut.exception()
+
+    def _save_on_terminate_body():
         if args.save_model:
             ok = True
             futs = [e["future"] for e in list(inflight)] if async_update else []
@@ -949,7 +1002,7 @@ def main(ppo_argv, opts):
                 print("[RESUME] SIGTERM: waiting for the update in flight", flush=True)
             for fut in futs:
                 try:
-                    exc = fut.exception()  # waits; never saves weights the learner thread is still changing
+                    exc = _wait_learner(fut)  # waits; never saves weights the learner thread is still changing
                 except BaseException as e:  # noqa: BLE001  (cancelled: cannot happen, nothing cancels it)
                     exc = e
                 if exc is not None:
@@ -970,11 +1023,13 @@ def main(ppo_argv, opts):
                         for step in e["ckpts"]:
                             if step != resume_point["global_step"]:
                                 print(f"[RESUME] SIGTERM: writing the checkpoint owed by update {e['it']}", flush=True)
-                                save_snapshot(os.path.join(run_dir, f"model_checkpoint_{step}.cleanrl_model"),
-                                              res[3])
+                                with on_device():
+                                    save_snapshot(os.path.join(run_dir, f"model_checkpoint_{step}.cleanrl_model"),
+                                                  res[3])
                 with learner_lock:
                     p = os.path.join(run_dir, f"model_checkpoint_{resume_point['global_step']}.cleanrl_model")
-                    save(p, resume_point["completed"], resume_point["global_step"], "SIGTERM")
+                    with on_device():
+                        save(p, resume_point["completed"], resume_point["global_step"], "SIGTERM")
         try:  # shard processes ignore SIGTERM and may owe a tick reply: stop them without talking to them
             if hasattr(sched, "_procs"):
                 sched.close(terminate=True)
@@ -999,20 +1054,22 @@ def main(ppo_argv, opts):
                 nonlocal start_digest
                 ub_ = ub
                 t_build = None
-                if isinstance(ub_, DeferredUpdateBatch):  # --learner-uploads: this thread uploads the inputs
-                    t_build = time.perf_counter()
-                    ub_ = ub_.build(device)
-                    t_build = time.perf_counter() - t_build
-                if param_digest:  # the live parameters this update starts from (version it_k - 1)
-                    start_digest = params_digest(agent.state_dict())
-                st_ = run_ppo_update(state, ub_, a)
+                with on_device():  # MPS: the uploads and the digest inside the learner's turn
+                    if isinstance(ub_, DeferredUpdateBatch):  # --learner-uploads: this thread uploads the inputs
+                        t_build = time.perf_counter()
+                        ub_ = ub_.build(device)
+                        t_build = time.perf_counter() - t_build
+                    if param_digest:  # the live parameters this update starts from (version it_k - 1)
+                        start_digest = params_digest(agent.state_dict())
+                st_ = run_ppo_update(state, ub_, a)  # takes the device itself (state.device_turn)
                 if t_build is not None:
                     st_.logs.append(("perf/learner_inputs_s", t_build))
                 sn = None
-                if keep_version:
-                    kept.put(it_k, {k: v.detach().clone() for k, v in agent.state_dict().items()})
-                if checkpoint:
-                    sn = take_snapshot(it_k, step_k)
+                with on_device():  # MPS: the parameter copies inside the learner's turn
+                    if keep_version:
+                        kept.put(it_k, {k: v.detach().clone() for k, v in agent.state_dict().items()})
+                    if checkpoint:
+                        sn = take_snapshot(it_k, step_k)
                 if learner_stream is not None and (keep_version or checkpoint):
                     learner_stream.synchronize()  # the copies are complete before the main thread reads them
                 return st_, sn
@@ -1081,12 +1138,13 @@ def main(ppo_argv, opts):
                 print_line(info, logs, float(logs.get("perf/update_s", 0.0)), extra=extra)
             for step in e["ckpts"]:
                 path = os.path.join(run_dir, f"model_checkpoint_{step}.cleanrl_model")
-                if keep_versions:
-                    if snap is None:  # skipped by a SIGTERM (which saved the state itself)
-                        continue
-                    save_snapshot(path, snap)
-                else:
-                    save(path, resume_point["completed"], resume_point["global_step"])
+                with on_device():  # decoupled: later updates may be running
+                    if keep_versions:
+                        if snap is None:  # skipped by a SIGTERM (which saved the state itself)
+                            continue
+                        save_snapshot(path, snap)
+                    else:
+                        save(path, resume_point["completed"], resume_point["global_step"])
                 last_saved = step
 
     def next_acting_version(it_next):
@@ -1129,7 +1187,10 @@ def main(ppo_argv, opts):
             check_global_rngs_untouched(rng_mark, f"the main thread after the update of iteration {it - 1}")
         t_it = time.perf_counter()
         rng0 = global_rng_states() if async_serial else None
-        acting_digest = params_digest(policy_net.state_dict()) if param_digest else None
+        acting_digest = None
+        if param_digest:
+            with on_device():
+                acting_digest = params_digest(policy_net.state_dict())
         batch = sched.collect(policy, B_target)
         t_roll = time.perf_counter() - t_it
         collect_spans.append((t_it, t_it + t_roll))
@@ -1142,10 +1203,11 @@ def main(ppo_argv, opts):
             legal_mb = csr_legal_host_nbytes(host_in["legal_csr"]) / 2**20
             vtrace_host = ragged_vtrace_host(batch, B) if vtrace_cfg is not None else None
         else:
-            R, boot, gae_fn, groups, B_buf, width, legal_csr, B = ragged_update_inputs(batch, device, args,
-                                                                                       legal_trim,
-                                                                                       pad_rows=update_rows,
-                                                                                       own=async_update)
+            with on_device():  # MPS --async-update: the uploads must not run beside the previous update
+                R, boot, gae_fn, groups, B_buf, width, legal_csr, B = ragged_update_inputs(batch, device, args,
+                                                                                           legal_trim,
+                                                                                           pad_rows=update_rows,
+                                                                                           own=async_update)
             legal_mb = legal_csr.nbytes() / 2**20
         t_in = time.perf_counter() - t_in
         rollout_step = global_step + B
@@ -1172,7 +1234,8 @@ def main(ppo_argv, opts):
                              behaviour_net=agent, gae_fn=gae_fn, forward_groups=groups, legal_csr=legal_csr,
                              minibatch_indices=mb_fn, real_rows=B if B_buf != B else None)
             if vtrace_cfg is not None:
-                ub.vtrace_fn = ragged_vtrace_fn(batch, device, args, vtrace_cfg, B, B_buf)
+                with on_device():
+                    ub.vtrace_fn = ragged_vtrace_fn(batch, device, args, vtrace_cfg, B, B_buf)
                 ub.vtrace_ratio_target = vtrace_cfg["ratio"] == "target"
         ckpt_due = bool(args.save_model and rollout_step >= next_save)
         stats = None
@@ -1181,13 +1244,14 @@ def main(ppo_argv, opts):
             # the updates up to rollout it - Q (Q = 1: the previous rollout's; logs, line, deferred checkpoints)
             finish_through(wait_through(it, queue_q))
             bv = acting_v  # the parameters that collected this rollout
-            ub.behaviour_net = nets.acquire(bv)  # held until this update is finished
-            new_v, new_sd = next_acting_version(it + 1)
-            if new_sd is not None:  # the next rollout acts with them (Q = K = 1: one update behind)
-                policy_net = nets.acquire(new_v, new_sd)
-                nets.release(acting_v)
-                acting_v = new_v
-                policy.agent = policy_net
+            with on_device():  # MPS: decoupled, an update may be running while the acting copy is refreshed
+                ub.behaviour_net = nets.acquire(bv)  # held until this update is finished
+                new_v, new_sd = next_acting_version(it + 1)
+                if new_sd is not None:  # the next rollout acts with them (Q = K = 1: one update behind)
+                    policy_net = nets.acquire(new_v, new_sd)
+                    nets.release(acting_v)
+                    acting_v = new_v
+                    policy.agent = policy_net
             entry = {"it": it, "bv": bv, "info": {"it": it, "global_step": rollout_step}, "ckpts": []}
             job_kw = {}
             if keep_versions:
@@ -1274,8 +1338,9 @@ def main(ppo_argv, opts):
             if async_update:
                 finish_through(it)  # every update in flight: the resume point is then (it, global_step)
             if args.save_model and last_saved != global_step:
-                save(os.path.join(run_dir, f"model_checkpoint_{global_step}.cleanrl_model"), it, global_step,
-                     stop_reason)
+                with on_device():
+                    save(os.path.join(run_dir, f"model_checkpoint_{global_step}.cleanrl_model"), it, global_step,
+                         stop_reason)
                 last_saved = global_step
             print(f"[RESUME] stopped after iteration {it} at step {global_step} ({stop_reason}); continue with "
                   f"--resume {run_dir}", flush=True)

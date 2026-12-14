@@ -127,15 +127,32 @@ class _Names:
                 self.branch[kinds[nm]] = b
         self.opt_train = np.array(sorted(ab.UNIT_TO_OURS), np.int64)
         self.opt_research = np.array(sorted(o for o, n in ab.TECH_TO_OURS.items() if n != "DIPLOMACY"), np.int64)
+        self.opt_research_diplo = np.array(sorted(ab.TECH_TO_OURS), np.int64)  # CHANGELOG 157
         self.opt_reward = np.array(sorted(ab.REWARD_TO_OURS), np.int64)
         self.opt_harvest = np.array(sorted(ab.HARVEST_TO_RESOURCE), np.int64)
         self.opt_building = np.array(sorted(ab.IMPROVEMENT_TO_BUILDING), np.int64)
+        # POLYVISION_POLYBOTS_MONUMENTS=1 (CHANGELOG 155): monument builds are expressed rows too
+        self.opt_building_mon = np.array(sorted(ab.IMPROVEMENT_TO_BUILDING_WITH_MONUMENTS), np.int64)
         self.road, self.burn = int(ab.IMPROVEMENT_ROAD), int(ab.IMPROVEMENT_BURN_FOREST)
         self.mind_bender = int(ab.UNIT_MIND_BENDER)
         self.city = int(ab.IMPROVEMENT_CITY)
 
 
 _NAMES_CACHE: dict = {}
+
+
+def _diplomacy_tech() -> bool:
+    """POLYVISION_POLYBOTS_DIPLOMACY_TECH (arena_bot.diplomacy_tech_enabled; CHANGELOG 157)."""
+    from tools import arena_bot as ab
+
+    return ab.diplomacy_tech_enabled()
+
+
+def _monuments() -> bool:
+    """POLYVISION_POLYBOTS_MONUMENTS (arena_bot.monuments_enabled, what translate's default reads)."""
+    from tools import arena_bot as ab
+
+    return ab.monuments_enabled()
 
 
 def _names(names: Optional[dict]) -> _Names:
@@ -353,9 +370,10 @@ def _classify(ta, sel, nm: _Names, B):
     e |= build & tg & (o == nm.road)
     e |= ((build & (o == nm.burn)) | (br == 7)) & (c >= 0) & (rul_c >= 0)
     e |= (br == 8) & np.isin(o, nm.opt_train) & (sg | tg)
-    e |= (br == 9) & np.isin(o, nm.opt_research)
+    e |= (br == 9) & np.isin(o, nm.opt_research_diplo if _diplomacy_tech() else nm.opt_research)
     e |= (br == 10) & np.isin(o, nm.opt_reward) & (c >= 0)
-    e |= build & tg & (rul_t >= 0) & (np.isin(o, nm.opt_harvest) | np.isin(o, nm.opt_building))
+    opt_building = nm.opt_building_mon if _monuments() else nm.opt_building  # CHANGELOG 155
+    e |= build & tg & (rul_t >= 0) & (np.isin(o, nm.opt_harvest) | np.isin(o, opt_building))
     code = np.zeros(R, np.int64)
     code[move] = 1
     code[attack] = 2

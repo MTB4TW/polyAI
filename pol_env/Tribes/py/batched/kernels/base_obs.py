@@ -109,6 +109,10 @@ def _apply(table: np.ndarray, values: np.ndarray, default: int) -> np.ndarray:
 TERRAIN_LUT = _lut(ab.TERRAIN_TO_OURS, ab.OUR_PLAIN)
 UNIT_KEY_LUT = _lut({k: ab.OUR_UNIT_KEYS[n] for k, n in ab.UNIT_TO_OURS.items()}, ab.OUR_UNIT_KEYS["WARRIOR"])
 BUILDING_LUT = _lut({k: SUPPORTED_BUILDINGS.index(n) for k, n in ab.IMPROVEMENT_TO_BUILDING.items()}, -1)
+# with POLYVISION_POLYBOTS_MONUMENTS=1 built monuments show in the building channels too (CHANGELOG 155)
+BUILDING_LUTS = {False: BUILDING_LUT,
+                 True: _lut({k: SUPPORTED_BUILDINGS.index(n)
+                             for k, n in ab.IMPROVEMENT_TO_BUILDING_WITH_MONUMENTS.items()}, -1)}
 RESOURCE_LUT = _lut({k: ab.OUR_RESOURCE_KEYS[n] for k, n in ab.RESOURCE_TO_OURS.items()}, -1)
 TECH_LUT = _lut({k: ab.OUR_TECH_ORDER.index(n) for k, n in ab.TECH_TO_OURS.items()}, -1)
 # max_health without the engine output: UNIT_STATS[kind][2] // 10, 10 for a kind without stats
@@ -160,18 +164,21 @@ class BaseObsConfig:
     COMBAT_LEGACY_SCALAR_SCALES for the six legacy scalars."""
     max_turns: float = 20.0
     legacy_scales: Tuple[float, ...] = (50.0, 1000.0, 6.0, 10.0, 20.0, 1.0)
+    monuments: bool = False  # POLYVISION_POLYBOTS_MONUMENTS (arena_bot.building_table; CHANGELOG 155)
 
     @classmethod
     def from_env(cls, environ=None) -> "BaseObsConfig":
         """What TribesGymWrapper.__init__ sets in combat: MAX_TURNS = POLYVISION_MAX_TURNS (default 20)."""
         e = os.environ if environ is None else environ
         mt = int(e.get("POLYVISION_MAX_TURNS", "20"))
-        return cls(float(max(1, mt)), (50.0, 1000.0, 6.0, 10.0, float(mt), 1.0))
+        from pol_env.Tribes.py.environment_contract import resolve_monuments
+
+        return cls(float(max(1, mt)), (50.0, 1000.0, 6.0, 10.0, float(mt), 1.0), bool(resolve_monuments(e)))
 
     @classmethod
     def from_wrapper(cls, w) -> "BaseObsConfig":
         return cls(float(max(1, int(getattr(w, "MAX_TURNS", 10)))),
-                   tuple(float(s) for s in w.COMBAT_LEGACY_SCALAR_SCALES))
+                   tuple(float(s) for s in w.COMBAT_LEGACY_SCALAR_SCALES), bool(ab.monuments_enabled()))
 
 
 _DEFAULT_CFG: Optional[BaseObsConfig] = None
@@ -179,7 +186,7 @@ _DEFAULT_CFG: Optional[BaseObsConfig] = None
 
 def default_config() -> BaseObsConfig:
     global _DEFAULT_CFG
-    if _DEFAULT_CFG is None:
+    if _DEFAULT_CFG is None or _DEFAULT_CFG.monuments != ab.monuments_enabled():
         _DEFAULT_CFG = BaseObsConfig.from_env()
     return _DEFAULT_CFG
 
@@ -248,8 +255,9 @@ def compute(T: np.ndarray, me: np.ndarray, stars: np.ndarray, players: np.ndarra
     other_imp = rest & (imp > 0) & (imp != ab.IMPROVEMENT_CITY) & (imp != ab.IMPROVEMENT_RUIN)
     gi, ci = np.nonzero(other_imp)
     if len(gi):
-        b = BUILDING_LUT[np.clip(imp[gi, ci].astype(np.int64), 0, len(BUILDING_LUT) - 1)]
-        b = np.where(imp[gi, ci] < len(BUILDING_LUT), b, -1)
+        lut = BUILDING_LUTS[bool(cfg.monuments)]
+        b = lut[np.clip(imp[gi, ci].astype(np.int64), 0, len(lut) - 1)]
+        b = np.where(imp[gi, ci] < len(lut), b, -1)
         k = b >= 0
         P[gi[k], CH_BLD + b[k], ci[k]] = 1.0
 

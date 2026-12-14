@@ -79,6 +79,18 @@ def policy_act(agent, obs: torch.Tensor, ids: torch.Tensor, valid: torch.Tensor,
     return ActOut(gid, sel_t, logp, value)
 
 
+def release_fair(turn) -> None:
+    """DeviceTurn.release, then, if another thread is queued for the device (the learner, back from offering it
+    between minibatches or about to start its update), wait until it has taken it. Back-to-back rollout forwards
+    would otherwise re-take the device before the woken learner runs and starve it for a whole collect; with this
+    the two alternate, each forward waiting at most one learner minibatch (CHANGELOG 156)."""
+    gen = turn._gen  # stable while this thread holds the device
+    turn.release()
+    with turn._cv:
+        while turn._gen == gen and turn._waiters > 0:
+            turn._cv.wait()
+
+
 class TorchRowPolicy:
     """The scheduler-side policy (RaggedScheduler / lockstep_rows protocol): numpy rows in, numpy (selected slot,
     gid, logprob, value) out. `agent` is ppo.py's agent (or ObsNormalizedAgent); legal features are passed only
@@ -102,8 +114,22 @@ class TorchRowPolicy:
         # GPU/MPS backend sees a handful of batch shapes instead of one per group size (MPS compiles per shape).
         # Rows are independent in the network, so the real rows' outputs only change by batch-size effects.
         self.bucket_rows = bool(bucket_rows) and not self.per_row
+        # device_turn (ppo_update.DeviceTurn; ppo_ragged --async-update on MPS): each call takes the device for its
+        # uploads, forward and output copies, so it never queues work while the learner thread runs on the device
+        # (CHANGELOG 156). None (default): no locking, as before.
+        self.device_turn = None
 
     def __call__(self, obs, legal, keys):
+        turn = self.device_turn
+        if turn is None or turn.held():  # (a bucketed call re-enters here while holding it)
+            return self._act(obs, legal, keys)
+        turn.acquire()
+        try:
+            return self._act(obs, legal, keys)
+        finally:
+            release_fair(turn)
+
+    def _act(self, obs, legal, keys):
         from py_rl.cleanrl.cleanrl.precision import no_tf32 as _no_tf32
 
         ids, valid, feats = legal
