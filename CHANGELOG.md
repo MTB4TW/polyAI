@@ -2,6 +2,47 @@
 
 All notable changes to this project are documented in this file.
 
+## [Policy-Distill-Our_Teacher_Data_And_Any_Arch_Fit-151] - (2026-12-13)
+
+Distillation of one of OUR checkpoints (e.g. coach-v1 s11 1.5M) into any network (docs/policy-distill.md): the data
+side and the training side of section 5 of the transformer design spec. Tooling only: no change to the environment,
+observation, action space, reward, network or training loop, and no contract bump. Number 150 is left to the
+transformer architecture branch.
+
+- New `tools/policy_distill/generate.py` (+ `run_generate.sh`, N workers as one background job). It plays
+  polybots-engine games with the `evaluate_polybots.py` setup, with the teacher checkpoint's interface. The learner
+  seat (seats alternate, `--learner-tribe`, default Oumaji: coach-v1 trained and was evaluated as Oumaji) faces the
+  coach opponent mix (`--opponent-weights`: champion argmax/sampled, rush, league snapshot allfeat 1M sampled). At
+  every policy decision it records the teacher's full distribution over the valid slots, the teacher's
+  privileged-critic value of the merged view (return units), its actor value, the privileged observation, the slot
+  played, the opponent code and the outcome. Teacher mode is argmax or sampled per game (`--teacher-greedy-prob`).
+  Student (DAgger) mode lets a `--student` checkpoint play, with `--beta` mixing in the teacher's samples. Map
+  seeds are `--seed-base + worker * 100,000 + g`, and anything below 1,000,000 (evaluation 1-100 / 5001-5100,
+  held-out 20000-29999) is refused. The generator asserts the encoder's environment version equals the teacher's.
+- `tools/kevinz_distill/generate.py`: `ShardWriter(extra_fields=None)`, opt-in extra per-position fields. Without
+  them the shard format is unchanged.
+- `tools/kevinz_distill/train.py`, opt-in only, with the kevinz defaults unchanged:
+  - `--network-arch` takes any name `agent_factory.make_agent` builds (refused there, not by a fixed list);
+  - `losses()` uses `get_action_and_value(..., return_distribution=True)` for any architecture, bitwise the old
+    `encode_state` / `_distribution` / `critic(combined)` arithmetic for the spatial ResNets (tested with
+    `torch.equal`);
+  - `--value-norm-from` standardises the value loss by a privileged-critic file's PopArt mean/std;
+  - `--copy-privileged-critic` copies the teacher's critic byte for byte (sidecar `copied:<sha256>`);
+  - `--ema-decay` writes EMA weights when their held-out KL is lower;
+  - `--interface-env` applies the interface checkpoint's wrapper settings, automatically for `tools/policy_distill`
+    data;
+  - top-1 agreement per opponent and per role on the held-out set;
+  - `teacher_credit` is read from the data (kevinz default kept);
+  - for this data only: a hash-stable held-out split by game id (stable across DAgger rounds), and the sidecar
+    drops the teacher's own training records.
+- Tests: `tools/tests/test_policy_distill.py`, 19 tests, one of them JVM opt-in (`POLYVISION_RUN_JAVA_TESTS=1`,
+  two real games against s11).
+- Diagnostics (Mac):
+  - s11 played through the recording seat reproduces 12/12 reference rows of the coach evaluation (Oumaji);
+  - 240 coach-mix games gave 25,356 positions in 2 min 43 s on 4 workers;
+  - s11 into a fresh `spatial_resnet_composed`, 374 steps: held-out KL 1.26 to 0.47, top-1 0.14 to 0.53, too little
+    data to judge the method.
+
 ## [Batched-L4-Ideas_Benchmark-149] - (2026-12-13)
 
 L4 benchmark of the five AlphaStar-style ideas (docs/batched-pipeline/benchmark.md section 5) and the tooling it

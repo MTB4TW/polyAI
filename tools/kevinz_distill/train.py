@@ -14,6 +14,19 @@ environment version, any --network-arch); its weights start fresh, or from --ini
 Writes X.cleanrl_model, X.cleanrl_model.action_interface.json (the interface checkpoint's sidecar, with this
 network and a "distillation" record) and X.cleanrl_model.privileged_critic.pt, plus X.train.json with the held-out
 metrics per epoch. Held out: 5% of the games (by game id), never trained on.
+
+The same trainer distils one of OUR checkpoints (tools/policy_distill/generate.py shards, e.g. coach-v1 s11; see
+docs/policy-distill.md). Opt-in flags for that (the defaults keep the kevinz recipe unchanged):
+  --network-arch          any architecture agent_factory.make_agent builds (checked there, not by a fixed list)
+  --value-norm-from P     standardise the value loss by the return statistics (PopArt mean/std) in the privileged-
+                          critic file P: MSE((v - target) / std), for value targets in return units
+  --copy-privileged-critic P  (with --no-priv-critic) copy P byte for byte as X.cleanrl_model.privileged_critic.pt
+  --ema-decay F           keep an exponential moving average of the weights; at each checkpoint the EMA weights are
+                          written when their held-out KL is lower (the history records both)
+  --interface-env         set the interface checkpoint's wrapper settings (unit status, polybots extra, extra action
+                          families; POLYVISION_COMBAT_MODE=1) before building the network; automatic for shards whose
+                          meta says "interface_env": "checkpoint" (tools/policy_distill)
+Positions carrying an `opponent` code (tools/policy_distill) also get held-out top-1 agreement per opponent.
 """
 
 from __future__ import annotations
@@ -43,7 +56,7 @@ def parse_args(argv=None):
     p.add_argument("--out", type=Path, required=True, help="X: writes X.cleanrl_model and its sidecar files")
     p.add_argument("--interface", type=Path, required=True, help="the checkpoint whose interface the data was encoded with")
     p.add_argument("--network-arch", default="spatial_resnet_composed",
-                   choices=["spatial_resnet_composed", "spatial_resnet_composed_wide", "spatial_resnet_local"])
+                   help="any architecture agent_factory.make_agent builds (an unknown name is refused there)")
     p.add_argument("--init-from", type=Path, default=None, help="start from these weights (same architecture)")
     p.add_argument("--epochs", type=float, default=6.0)
     p.add_argument("--batch-size", type=int, default=256)
@@ -60,7 +73,19 @@ def parse_args(argv=None):
     p.add_argument("--eval-every", type=float, default=0.5, help="epochs between held-out evaluations")
     p.add_argument("--max-positions", type=int, default=0, help="use at most this many positions (0: all)")
     p.add_argument("--seed", type=int, default=1)
-    return p.parse_args(argv)
+    p.add_argument("--value-norm-from", type=Path, default=None,
+                   help="privileged-critic file whose return_mean/return_sq_mean standardise the value loss")
+    p.add_argument("--copy-privileged-critic", type=Path, default=None,
+                   help="with --no-priv-critic: copy this privileged-critic file next to the checkpoint")
+    p.add_argument("--ema-decay", type=float, default=0.0, help="EMA of the weights (0: off)")
+    p.add_argument("--interface-env", action="store_true",
+                   help="set the interface checkpoint's wrapper settings before building the network")
+    args = p.parse_args(argv)
+    if args.copy_privileged_critic is not None and not args.no_priv_critic:
+        p.error("--copy-privileged-critic needs --no-priv-critic (the copied critic replaces the distilled one)")
+    if not 0.0 <= args.ema_decay < 1.0:
+        p.error("--ema-decay must be in [0, 1)")
+    return args
 
 
 # --- data ------------------------------------------------------------------------------------------------------------
@@ -102,6 +127,7 @@ class Data:
         leg = {"ids": [], "feats": [], "teacher": [], "count": []}
         self.obs = self.priv = None
         have_priv = True
+        opponents, have_opponent = [], True
         n = 0
         for f in files:
             d = np.load(f)
@@ -119,6 +145,9 @@ class Data:
                 self.priv.add(d["priv"])
             for k in scal:
                 scal[k].append(d[k])
+            have_opponent = have_opponent and "opponent" in d.files
+            if have_opponent:
+                opponents.append(d["opponent"].astype(np.int64))
             leg["ids"].append(d["ids"])
             leg["feats"].append(d["feats"].astype(np.float16))
             leg["teacher"].append(d["teacher"])
@@ -133,6 +162,8 @@ class Data:
             self.priv = None
         for k, v in scal.items():
             setattr(self, k, np.concatenate(v))
+        # tools/policy_distill shards: the opponent code of each position (None for kevinz data)
+        self.opponent = np.concatenate(opponents) if have_opponent and opponents else None
         self.ids = np.concatenate(leg["ids"])
         self.feats = np.concatenate(leg["feats"])
         self.teacher = np.concatenate(leg["teacher"])
@@ -173,12 +204,20 @@ def make_networks(args, meta, torch):
     from py_rl.cleanrl.cleanrl.init_from import rules_of_version
 
     os.environ["POLYVISION_RULES"] = rules_of_version(str(meta["phase1_environment_version"]))
+    if getattr(args, "interface_env", False):
+        from pol_env.Tribes.py.polybots_env import use_checkpoint_interface
+
+        os.environ.setdefault("POLYVISION_COMBAT_MODE", "1")
+        use_checkpoint_interface(meta, source="interface checkpoint")
     adapter = SimpleNamespace(
         single_observation_space=gym.spaces.Box(-np.inf, np.inf, (int(meta["observation_dim"]),), np.float32),
         single_action_space=gym.spaces.Discrete(int(meta["action_space_n"])))
-    agent = make_agent(adapter, network_arch=args.network_arch, actor_mode=meta["actor_mode"],
-                       max_legal_actions=int(meta["max_legal_actions"]),
-                       legal_action_feature_dim=int(meta["legal_action_feature_dim"]))
+    try:
+        agent = make_agent(adapter, network_arch=args.network_arch, actor_mode=meta["actor_mode"],
+                           max_legal_actions=int(meta["max_legal_actions"]),
+                           legal_action_feature_dim=int(meta["legal_action_feature_dim"]))
+    except ValueError as e:
+        raise SystemExit(f"--network-arch {args.network_arch}: {e}")
     if args.init_from is not None:
         agent.load_state_dict(torch.load(args.init_from, map_location="cpu", weights_only=True))
     critic = None
@@ -190,17 +229,23 @@ def make_networks(args, meta, torch):
 
 def losses(agent, critic, b, args, torch):
     F = torch.nn.functional
-    h, combined, grid = agent.encode_state(b.obs, return_grid=True)
-    dist = agent._distribution(h, grid, b.ids, b.valid, b.feats)
+    # The trainers' interface (any architecture): for the spatial ResNets this is exactly encode_state +
+    # _distribution + critic(combined), the arithmetic this function used before (tools/tests/test_policy_distill).
+    zeros = torch.zeros(b.ids.shape[0], dtype=torch.long, device=b.ids.device)
+    _, _, _, _, v, dist = agent.get_action_and_value(b.obs, legal_global_ids=b.ids, legal_action_valid_mask=b.valid,
+                                                     legal_action_features=b.feats, selected_slot=zeros,
+                                                     return_distribution=True)
+    v = v.view(-1)
     logp = torch.log_softmax(dist.logits, dim=-1)
     q = b.teacher / b.teacher.sum(-1, keepdim=True).clamp_min(1e-8)
     ce = -(q * torch.where(b.valid, logp, torch.zeros_like(logp))).sum(-1)
     ent_q = -(q * torch.log(q.clamp_min(1e-12))).sum(-1)
     w = b.expressed * torch.where(b.role == 1, args.student_weight, 1.0)
     target = args.value_scale * (args.value_mix * b.value + (1 - args.value_mix) * b.outcome)
-    v = agent.critic(combined).view(-1)
+    norm = getattr(args, "value_norm", None)  # (mean, std) from --value-norm-from: the loss in standardised units
+    value_mse = F.mse_loss(v, target) if norm is None else F.mse_loss((v - target) / norm[1], torch.zeros_like(v))
     out = {"ce": (w * ce).sum() / w.sum(), "kl": (w * (ce - ent_q)).sum() / w.sum(),
-           "value_mse": F.mse_loss(v, target),
+           "value_mse": value_mse,
            "top1": ((dist.logits.argmax(-1) == q.argmax(-1)).float() * w).sum() / w.sum(),
            "value_sign": ((v * b.outcome > 0).float()[b.outcome != 0]).mean() if bool((b.outcome != 0).any()) else v.new_zeros(()),
            "teacher_value_sign": ((b.value * b.outcome > 0).float()[b.outcome != 0]).mean() if bool((b.outcome != 0).any()) else v.new_zeros(())}
@@ -211,6 +256,14 @@ def losses(agent, critic, b, args, torch):
         total = total + args.value_coef * out["priv_value_mse"]
     out["total"] = total
     return out
+
+
+def stable_held_out(games: np.ndarray, share: float = 0.05) -> np.ndarray:
+    """The games held out by id alone (about `share` of them, at least one): a hash of each id, not the run's rng."""
+    games = np.asarray(games, np.int64)
+    h = (games.astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)) >> np.uint64(40)
+    held = games[(h % np.uint64(10_000)).astype(np.int64) < int(round(share * 10_000))]
+    return held if len(held) else games[:1]
 
 
 def evaluate(agent, critic, data, rows, args, torch, device):
@@ -231,19 +284,101 @@ def evaluate(agent, critic, data, rows, args, torch, device):
     return {k: round(v / max(1, n), 5) for k, v in sums.items()}
 
 
-def write_checkpoint(path: Path, agent, critic, meta_src: dict, args, data: Data, history: list, torch):
+def row_top1(agent, data, rows, torch, device) -> np.ndarray:
+    """Per held-out row: 1 when the student's highest logit is the teacher's most likely slot."""
+    agent.eval()
+    hits = []
+    with torch.no_grad():
+        for i in range(0, len(rows), 1024):
+            b = data.batch(rows[i:i + 1024], torch, device)
+            dist = agent.get_action_distribution(b.obs, legal_global_ids=b.ids, legal_action_valid_mask=b.valid,
+                                                 legal_action_features=b.feats)
+            hits.append((dist.logits.argmax(-1) == b.teacher.argmax(-1)).cpu().numpy())
+    agent.train()
+    return np.concatenate(hits) if hits else np.zeros(0, bool)
+
+
+def top1_by_group(agent, data, rows, torch, device) -> dict:
+    """Held-out top-1 agreement by opponent code (tools/policy_distill shards) and by role; {} without codes."""
+    if data.opponent is None or len(rows) == 0:
+        return {}
+    hits = row_top1(agent, data, rows, torch, device)
+    names = {int(v): k for k, v in (data.meta.get("opponent_codes") or {}).items()}
+    out = {"by_opponent": {}, "by_role": {}}
+    for code in np.unique(data.opponent[rows]):
+        m = data.opponent[rows] == code
+        out["by_opponent"][names.get(int(code), str(int(code)))] = {"positions": int(m.sum()),
+                                                                    "top1": round(float(hits[m].mean()), 5)}
+    for role in np.unique(data.role[rows]):
+        m = data.role[rows] == role
+        out["by_role"]["student" if int(role) == 1 else "teacher"] = {"positions": int(m.sum()),
+                                                                     "top1": round(float(hits[m].mean()), 5)}
+    return out
+
+
+def value_norm_from(path: Path, torch) -> tuple:
+    """(mean, std) of the returns from a privileged-critic file's PopArt statistics (std floored at 1, as the
+    critic's own value_norm_min_std)."""
+    state = torch.load(path, map_location="cpu")
+    if "return_mean" not in state or "return_sq_mean" not in state:
+        raise SystemExit(f"{path} has no return statistics (return_mean, return_sq_mean)")
+    mean = float(state["return_mean"])
+    std = max(1.0, math.sqrt(max(0.0, float(state["return_sq_mean"]) - mean * mean)))
+    return mean, std
+
+
+def ema_update(ema, agent, decay: float, torch):
+    with torch.no_grad():
+        for pe_, p in zip(ema.parameters(), agent.parameters()):
+            pe_.mul_(decay).add_(p.detach(), alpha=1.0 - decay)
+        for be, b in zip(ema.buffers(), agent.buffers()):
+            be.copy_(b)
+
+
+def file_sha256(path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# sidecar entries that describe the interface checkpoint's own training, not the distilled network
+_OWN_TRAINING_KEYS = ("resumed_from", "training_async_update", "training_legal_padding")
+
+
+def write_checkpoint(path: Path, agent, critic, meta_src: dict, args, data: Data, history: list, torch,
+                     weights: str = "raw"):
     path.parent.mkdir(parents=True, exist_ok=True)
     model = Path(str(path) + ".cleanrl_model")
     torch.save(agent.state_dict(), model)
     side = {k: v for k, v in meta_src.items() if k not in ("init_from", "privileged_critic_init", "training_teacher")}
+    ours = data.meta.get("interface_env") == "checkpoint"  # tools/policy_distill data (a checkpoint of ours teaches)
+    if ours:
+        for k in _OWN_TRAINING_KEYS:
+            side.pop(k, None)
     side["network_arch"] = args.network_arch
     side["distillation"] = {
         "version": DISTILL_VERSION, "teacher": data.meta.get("teacher"), "teacher_path": data.meta.get("teacher_path"),
-        "teacher_credit": "kevinz917/superhuman-polytopia-bot (Apache-2.0), champion weights",
+        "teacher_credit": data.meta.get("teacher_credit",
+                                        "kevinz917/superhuman-polytopia-bot (Apache-2.0), champion weights"),
         "data": [str(d) for d in args.data], "positions": int(data.n), "epochs": args.epochs, "lr": args.lr,
         "value_mix": args.value_mix, "value_scale": args.value_scale, "init_from": str(args.init_from or ""),
         "held_out": history[-1] if history else None}
-    if critic is not None:
+    if ours:
+        side["distillation"].update({"teacher_sha256": data.meta.get("teacher_sha256"), "weights": weights,
+                                     "network_arch": args.network_arch, "value_coef": args.value_coef,
+                                     "value_norm_from": str(args.value_norm_from or ""),
+                                     "ema_decay": args.ema_decay, "label": "diagnostic distillation"})
+    if args.copy_privileged_critic is not None:
+        import shutil
+
+        shutil.copyfile(args.copy_privileged_critic, str(model) + ".privileged_critic.pt")
+        side["privileged_critic"] = meta_src.get("privileged_critic", "privileged_critic_v2")
+        side["privileged_critic_init"] = "copied:" + file_sha256(args.copy_privileged_critic)
+    elif critic is not None:
         torch.save(critic.state_dict(), str(model) + ".privileged_critic.pt")
         side["privileged_critic"] = meta_src.get("privileged_critic", "privileged_critic_v2")
         side["privileged_critic_init"] = "distilled"
@@ -277,11 +412,18 @@ def main(argv=None):
                       "student_positions": int((data.role == 1).sum()), "expressed_mean": round(float(data.expressed.mean()), 4)}),
           flush=True)
     games = np.unique(data.game)
-    held = set(rng.choice(games, size=max(1, len(games) // 20), replace=False).tolist())
+    if data.meta.get("interface_env") == "checkpoint":
+        # tools/policy_distill: game ids are map seeds, unique across rounds, so the held-out games are a fixed
+        # function of the id (stable when a later round adds data: no game trained on earlier is held out later)
+        held = set(stable_held_out(games).tolist())
+    else:
+        held = set(rng.choice(games, size=max(1, len(games) // 20), replace=False).tolist())
     is_held = np.isin(data.game, list(held))
     keep = data.expressed >= args.min_expressed
     train_rows = np.flatnonzero(~is_held & keep)
     held_rows = np.flatnonzero(is_held & keep)
+    args.interface_env = bool(args.interface_env or data.meta.get("interface_env") == "checkpoint")
+    args.value_norm = value_norm_from(args.value_norm_from, torch) if args.value_norm_from is not None else None
     if data.priv is None and not args.no_priv_critic:
         print("[DISTILL] the data has no privileged observations: no privileged critic")
         args.no_priv_critic = True
@@ -293,6 +435,21 @@ def main(argv=None):
         critic.to(device)
         params += list(critic.parameters())
     opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay)
+    ema = None
+    if args.ema_decay > 0:
+        import copy
+
+        ema = copy.deepcopy(agent)
+        for p in ema.parameters():
+            p.requires_grad_(False)
+
+    def chosen():
+        """The weights to write: the EMA's when its last held-out KL is lower than the raw weights'."""
+        last = history[-1] if history else {}
+        if ema is not None and "ema" in last and last["ema"].get("kl", math.inf) < last.get("kl", math.inf):
+            return ema, "ema"
+        return agent, "raw"
+
     steps = int(math.ceil(args.epochs * len(train_rows) / args.batch_size))
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / 200) * 0.5 * (1 + math.cos(math.pi * min(1.0, s / steps))))
     eval_every = max(1, int(args.eval_every * len(train_rows) / args.batch_size))
@@ -314,6 +471,8 @@ def main(argv=None):
         torch.nn.utils.clip_grad_norm_(params, 1.0)
         opt.step()
         sched.step()
+        if ema is not None:
+            ema_update(ema, agent, args.ema_decay, torch)
         for k, v in out.items():
             run[k] = run.get(k, 0.0) + float(v.detach())
         if step % 200 == 0:
@@ -324,17 +483,28 @@ def main(argv=None):
         if step % eval_every == 0 or step == steps:
             history.append({"step": step, "epoch": round(step * args.batch_size / len(train_rows), 3),
                             **evaluate(agent, critic, data, held_rows, args, torch, device)})
+            if ema is not None:
+                history[-1]["ema"] = evaluate(ema, critic, data, held_rows, args, torch, device)
             print(json.dumps({"event": "eval", **history[-1]}), flush=True)
-            write_checkpoint(args.out, agent.cpu(), critic.cpu() if critic is not None else None, meta_src, args,
-                             data, history, torch)
+            net, weights = chosen()
+            write_checkpoint(args.out, net.cpu(), critic.cpu() if critic is not None else None, meta_src, args,
+                             data, history, torch, weights)
+            net.to(device)
             agent.to(device)
             if critic is not None:
                 critic.to(device)
-    model = write_checkpoint(args.out, agent.cpu(), critic.cpu() if critic is not None else None, meta_src, args, data,
-                             history, torch)
+    net, weights = chosen()
+    net.to(device)
+    groups = top1_by_group(net, data, held_rows, torch, device)
+    if groups:
+        print(json.dumps({"event": "held_out_top1", "weights": weights, **groups}), flush=True)
+    model = write_checkpoint(args.out, net.cpu(), critic.cpu() if critic is not None else None, meta_src, args, data,
+                             history, torch, weights)
+    extra = {"weights": weights, "held_out_top1_groups": groups} if (groups or ema is not None) else {}
     Path(str(args.out) + ".train.json").write_text(json.dumps(
         {"args": {k: str(v) for k, v in vars(args).items()}, "positions": data.n, "train": len(train_rows),
-         "held_out": len(held_rows), "history": history, "seconds": round(time.time() - started, 1)}, indent=2) + "\n")
+         "held_out": len(held_rows), "history": history, "seconds": round(time.time() - started, 1), **extra},
+        indent=2) + "\n")
     print(f"wrote {model}")
 
 

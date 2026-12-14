@@ -8,6 +8,9 @@ than our compute budget. Distilling it gives a strong starting policy for a few 
 afterwards is how we might go beyond it. Their code and weights are read from a local clone at run time and never
 committed (THIRD_PARTY_NOTICES.md).
 
+To distil one of **our** checkpoints instead (for example coach-v1 s11, on polybots-engine, into any
+`--network-arch`), see docs/policy-distill.md; it reuses `train.py` below with opt-in flags.
+
 All results here are **kevinz diagnostics**: fixed engine seeds on their engine (rules 123, Bardur mirror, 11×11
 Drylands, win = last city), not the canonical Tribes validation pool (CLAUDE.md rule 2).
 
