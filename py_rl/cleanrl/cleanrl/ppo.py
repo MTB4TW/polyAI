@@ -131,7 +131,8 @@ class Args:
     env_id: str = "Tribes-v0"
     """the id of the environment"""
     network_arch: str = "mlp"
-    """neural network architecture ('mlp', 'spatial_resnet', or experimental 'spatial_resnet_local' / 'spatial_resnet_composed')"""
+    """neural network architecture ('mlp', 'spatial_resnet', or experimental 'spatial_resnet_local' / 'spatial_resnet_composed'
+    / 'spatial_resnet_composed_wide' / 'spatial_transformer_kq' / 'spatial_transformer_kq_wide')"""
     total_timesteps: int = 500000
     """total timesteps of the experiments"""
     learning_rate: float = 2.5e-4
@@ -2245,7 +2246,7 @@ if __name__ == "__main__":
                 f"ppo_policy_output_dim={agent_net.actor[-1].out_features} does not match env.action_space.n={envs.single_action_space.n}"
             )
     else:
-        if getattr(agent_net, "composed_actions", False):
+        if getattr(agent_net, "composed_actions", False) or getattr(agent_net, "kq_action_head", False):
             pass  # No per-ID table; the agent checked its type table against action_space.n.
         elif agent_net.action_embedding is None:
             raise RuntimeError("legal action modes require action_embedding to be initialized.")
@@ -2255,7 +2256,8 @@ if __name__ == "__main__":
                 f"does not match env.action_space.n={envs.single_action_space.n}"
             )
         if args.actor_mode == "legal_features":
-            if agent_net.action_feature_encoder is None or agent_net.action_scorer is None:
+            kq_head = getattr(agent_net, "kq_action_head", False)  # transformer: KQ head instead of action_scorer
+            if agent_net.action_feature_encoder is None or (not kq_head and agent_net.action_scorer is None):
                 raise RuntimeError("legal_features mode requires action_feature_encoder and action_scorer.")
             if int(agent_net.legal_action_feature_dim) != int(args.legal_action_feature_dim):
                 raise RuntimeError(

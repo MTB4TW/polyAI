@@ -2,6 +2,35 @@
 
 All notable changes to this project are documented in this file.
 
+## [Transformer-KQ-Architecture-150] - (2026-12-13)
+
+New opt-in network architecture `spatial_transformer_kq` (and `spatial_transformer_kq_wide`): an encoder-only
+transformer over board tokens with a key-query move head, inspired by Ataraxos (docs/transformer-policy.md).
+Existing architectures and checkpoints are bitwise unchanged; the observation and action interface do not change,
+so there is no environment contract bump (older code refuses the new arch name in the sidecar).
+
+- `py_rl/cleanrl/cleanrl/transformer_agent.py`: `SpatialTransformerKQAgent` (not a `SpatialResNetAgent` subclass).
+  Tokens: CLS, 121 tiles (182 grid-plane values each, learned absolute positions), 20 scalar-block tokens under the
+  coach-v1 interface (11 under the default layout); 4 pre-LN blocks d=128, 4 heads, ff 512. Move logit = KQ pair term
+  (query from the source tile plus a per-type query, key from the target tile) plus an MLP over CLS, action type,
+  the 161 legal features and the source/target tile tokens; tile-less actions read no tile. 1,020,162 parameters
+  (`_wide`: d=192, 6 heads, 6 layers, 3,076,258) against the ResNet's 424,866. No dropout or BatchNorm.
+- `agent_factory.py`: the two names. `ppo.py`: its structural check accepts the agent's `kq_action_head` in place of
+  `action_scorer` / `action_embedding` (unchanged for every other arch); docstring lists the names.
+- `init_from.py`: a transformer target refuses a warm start across an observation change or an action catalog
+  change (`InitFromError`); a ResNet source was already refused by the arch check. Other archs unchanged.
+- `tools/arch_golden.py` and `tools/tests/data/arch_golden.json` (recorded on 63311b6e before any code change):
+  digests of the seeded fresh weights of mlp, spatial_resnet, spatial_resnet_local, spatial_resnet_composed and
+  spatial_resnet_composed_wide (coach-v1 and default environments) and of the logits, values and log-probs of
+  allfeat 1M and s11 1.5M on synthetic inputs.
+- Tests: `tools/tests/test_transformer_agent.py` (28, CPU) and `tools/tests/test_transformer_integration.py` (5,
+  opt-in, in `run_suite.sh combat`: ragged from scratch / `--async-update` / `--init-from`, evaluator smoke, league
+  snapshot and the stacked-pool fallback).
+- `tools/bench_transformer_arch.py`: parameter count and forward / train-step cost. Diagnostic, this Mac, batch 170,
+  128 legal slots: MPS forward 48.4 ms vs 11.0 ms (ResNet), train step 136.5 vs 20.6 ms; CPU 102.1 vs 30.0 and
+  296.8 vs 139.9 ms. A 3-iteration ragged run (4 shards, MPS, 512/4096, async) ran about 100-140 SPS against the
+  ResNet's about 930 at 8 epochs (learner-bound; docs/transformer-policy.md).
+
 ## [Batched-L4-Ideas_Benchmark-149] - (2026-12-13)
 
 L4 benchmark of the five AlphaStar-style ideas (docs/batched-pipeline/benchmark.md section 5) and the tooling it
