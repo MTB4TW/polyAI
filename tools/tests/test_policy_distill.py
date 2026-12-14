@@ -350,7 +350,25 @@ class HeldOutTest(unittest.TestCase):
         h0, h1 = set(T.stable_held_out(r0).tolist()), set(T.stable_held_out(both).tolist())
         self.assertAlmostEqual(len(h0) / len(r0), 0.05, delta=0.015)
         self.assertEqual(h1 & set(r0.tolist()), h0)  # adding a round never moves an earlier game into held-out
-        self.assertEqual(len(T.stable_held_out(np.array([3_000_001]))), 1)
+
+
+    def test_no_fallback_game_for_small_rounds(self):
+        """Review finding 3: a small round where nothing hashes in held out games[:1], which became training data once
+        combined with a bigger round. Now each game is held out in every data set containing it, or in none."""
+        small = np.arange(4_000_000, 4_000_012)
+        big = np.arange(3_000_000, 3_004_000)
+        hashed = set(T.stable_held_out(np.concatenate([small, big])).tolist())
+        alone = set(T.stable_held_out(small).tolist())
+        self.assertEqual(alone, hashed & set(small.tolist()))
+        lone = next(g for g in range(4_000_000, 4_100_000) if g not in set(T.stable_held_out(np.array([g])).tolist()))
+        self.assertEqual(len(T.stable_held_out(np.array([lone]))), 0)
+
+    def test_missing_held_out_groups_reported(self):
+        data = SimpleNamespace(role=np.array([0, 0, 1, 1, 0]), opponent=np.array([0, 1, 2, 2, 0]),
+                               meta={"opponent_codes": G.OPPONENT_CODES})
+        out = T.held_out_missing(data, np.array([0, 1, 2, 3]), np.array([4]))
+        self.assertEqual(out, {"roles": ["student"], "opponents": ["champion_polybots:sample", "rush"]})
+        self.assertEqual(T.held_out_missing(data, np.array([0]), np.array([4])), {})
 
 
 class TrainEndToEndTest(unittest.TestCase):
@@ -403,6 +421,212 @@ class TrainEndToEndTest(unittest.TestCase):
                 self.assertTrue(set(report["held_out_top1_groups"]["by_opponent"]) <= set(G.OPPONENT_CODES))
                 agent = coach_agent(side["network_arch"])
                 agent.load_state_dict(torch.load(model, map_location="cpu", weights_only=True))
+
+
+def policy_meta(**kw):
+    meta = {"schema": "kevinz_distill_v1", "phase1_environment_version": COACH_VERSION, "engine": "polybots",
+            "interface_env": "checkpoint", "teacher": "teacher", "teacher_sha256": "abc",
+            "opponent_codes": G.OPPONENT_CODES, "worker": 0}
+    meta.update(kw)
+    return meta
+
+
+class ValueDefaultsTest(unittest.TestCase):
+    """Review finding 1: kevinz value defaults (--value-mix 0.5, no standardisation) on return-unit targets."""
+
+    def _args(self, *extra):
+        return T.parse_args(["--data", "d", "--out", "o", "--interface", "i", *extra])
+
+    def test_kevinz_default_unchanged(self):
+        self.assertEqual(T.resolve_value_args(self._args(), {"schema": "kevinz_distill_v1"}).value_mix, 0.5)
+        self.assertEqual(T.resolve_value_args(self._args("--value-mix", "0.3"), {}).value_mix, 0.3)
+
+    def test_policy_distill_data(self):
+        ours = {"interface_env": "checkpoint"}
+        with self.assertRaises(SystemExit):  # the default value loss in return units, unstandardised
+            T.resolve_value_args(self._args(), ours)
+        with self.assertRaises(SystemExit):  # mixing return units with +-1 outcomes
+            T.resolve_value_args(self._args("--value-mix", "0.5", "--value-norm-from", "pc.pt"), ours)
+        self.assertEqual(T.resolve_value_args(self._args("--value-norm-from", "pc.pt"), ours).value_mix, 1.0)
+        self.assertEqual(T.resolve_value_args(self._args("--value-coef", "0"), ours).value_mix, 1.0)
+
+    def test_main_refuses_before_training(self):
+        rows = synthetic_positions(10, np.random.default_rng(1))
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            iface = tmp / "teacher.cleanrl_model"
+            iface.write_bytes(b"")
+            Path(str(iface) + ".action_interface.json").write_text(json.dumps(COACH_META))
+            write_shards(tmp / "data", rows, policy_meta())
+            with self.assertRaises(SystemExit) as cm:
+                T.main(["--data", str(tmp / "data"), "--out", str(tmp / "s"), "--interface", str(iface)])
+            self.assertIn("--value-norm-from", str(cm.exception))
+            self.assertFalse(Path(str(tmp / "s") + ".cleanrl_model").exists())
+
+    def test_privileged_critic_loss_standardised_too(self):
+        import torch
+
+        with coach_environ():
+            agent = coach_agent()
+            b = LossTest()._batch()
+            critic = torch.nn.Linear(22423, 1)
+            args = SimpleNamespace(student_weight=1.0, value_scale=1.0, value_mix=1.0, value_coef=0.25,
+                                   value_norm=(5.0, 40.0))
+            out = T.losses(agent, critic, b, args, torch)
+            pv = critic(b.priv).view(-1)
+        torch.testing.assert_close(out["priv_value_mse"], (((pv - b.value) / 40.0) ** 2).mean())
+
+
+class StaleShardsTest(unittest.TestCase):
+    """Review finding 2 (and 8: overlapping seed ranges): stale or foreign shards are refused, not silently mixed."""
+
+    def test_generator_refuses_a_folder_with_this_workers_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            G.prepare_out(out / "missing", 0, False)  # a new folder is fine
+            (out / "w000_s0005.npz").write_bytes(b"")
+            (out / "w001_s0000.npz").write_bytes(b"")
+            with self.assertRaises(SystemExit):
+                G.prepare_out(out, 0, False)
+            G.prepare_out(out, 2, False)  # another worker's files are not this worker's
+            G.prepare_out(out, 0, True)
+            self.assertEqual(sorted(f.name for f in out.iterdir()), ["w001_s0000.npz"])
+
+    def test_data_refuses_two_runs_of_one_worker(self):
+        rng = np.random.default_rng(2)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "r0"
+            w = ShardWriter(folder, 0, 10_000, policy_meta(run_id="new"), extra_fields=G.EXTRA_FIELDS)
+            w.add(synthetic_positions(10, rng)); w.flush()
+            stale = ShardWriter(folder, 0, 10_000, policy_meta(run_id="old"), extra_fields=G.EXTRA_FIELDS)
+            stale.index = 5
+            stale.add(synthetic_positions(10, rng, game_base=3_000_050)); stale.flush()
+            with self.assertRaises(SystemExit) as cm:
+                T.Data([str(folder)])
+            self.assertIn("stale", str(cm.exception))
+
+    def test_data_refuses_mixed_teachers_and_overlapping_games(self):
+        rng = np.random.default_rng(3)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            write_shards(tmp / "a", synthetic_positions(10, rng), policy_meta(run_id="a"))
+            write_shards(tmp / "b", synthetic_positions(10, rng, game_base=4_000_000),
+                         policy_meta(run_id="b", teacher_sha256="other"))
+            write_shards(tmp / "c", synthetic_positions(10, rng), policy_meta(run_id="c"))  # same map seeds as a
+            write_shards(tmp / "d", synthetic_positions(10, rng, game_base=5_000_000), policy_meta(run_id="d"))
+            with self.assertRaises(SystemExit) as cm:
+                T.Data([str(tmp / "a"), str(tmp / "b")])
+            self.assertIn("teacher", str(cm.exception))
+            with self.assertRaises(SystemExit) as cm:
+                T.Data([str(tmp / "a"), str(tmp / "c")])
+            self.assertIn("game", str(cm.exception))
+            self.assertEqual(T.Data([str(tmp / "a"), str(tmp / "d")]).n, 20)
+
+    def test_shards_without_run_id_still_load(self):
+        rng = np.random.default_rng(4)
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = policy_meta()
+            meta.pop("worker")
+            write_shards(Path(tmp), synthetic_positions(10, rng), meta)
+            self.assertEqual(T.Data([tmp]).n, 10)
+
+    def test_kevinz_data_unchecked(self):
+        rng = np.random.default_rng(5)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            rows = synthetic_positions(10, rng)
+            for d in ("a", "b"):  # the same game ids twice: kevinz data keeps its old (unchecked) behaviour
+                write_shards(tmp / d, rows, {"schema": "kevinz_distill_v1", "phase1_environment_version": "v",
+                                             "teacher_sha256": d}, extra=False)
+            self.assertEqual(T.Data([str(tmp / "a"), str(tmp / "b")]).n, 20)
+
+
+class SeedBoundTest(unittest.TestCase):
+    def test_seed_must_fit_int32(self):
+        """Review finding 8: a seed base past int32 failed only at the first flush, after the games were played."""
+        self.assertEqual(G.check_seed(2**31 - 1), 2**31 - 1)
+        with self.assertRaises(ValueError):
+            G.check_seed(2**31)
+        with self.assertRaises(SystemExit):
+            G.parse_args(["--teacher", "t", "--out", "o", "--seed-base", str(2**31 - 5), "--games", "10"])
+
+
+class EmaTest(unittest.TestCase):
+    """Review finding 4: EMA warm-up and the sidecar's metrics of the weights actually written."""
+
+    def test_decay_warm_up(self):
+        self.assertAlmostEqual(T.ema_decay_at(0.999, 1), 2 / 11)
+        self.assertAlmostEqual(T.ema_decay_at(0.999, 100_000), 0.999)
+        init_share = np.prod([T.ema_decay_at(0.999, s) for s in range(1, 375)])
+        self.assertLess(init_share, 1e-3)  # a plain EMA keeps 0.999**374 ~ 0.69 on the random init
+        self.assertGreater(0.999 ** 374, 0.68)
+
+    def test_held_out_of_written_weights(self):
+        h = [{"step": 10, "epoch": 0.5, "kl": 0.9, "top1": 0.4, "ema": {"kl": 0.8, "top1": 0.45}}]
+        self.assertEqual(T.held_out_of(h, "raw"), h[-1])
+        ema = T.held_out_of(h, "ema")
+        self.assertEqual((ema["kl"], ema["top1"], ema["step"]), (0.8, 0.45, 10))
+        self.assertEqual(ema["raw"], {"kl": 0.9, "top1": 0.4})
+        self.assertIsNone(T.held_out_of([], "raw"))
+
+
+class FeatsDtypeTest(unittest.TestCase):
+    def test_float32_keeps_teacher_features(self):
+        """Review finding 5: float16 storage rounds the features the teacher labelled; --feats-dtype float32 keeps them."""
+        rows = synthetic_positions(6, np.random.default_rng(6))
+        for r in rows:
+            r["feats"][:, 0] = 1.0 + 1e-3 * np.arange(len(r["feats"]))  # not representable in float16
+        with tempfile.TemporaryDirectory() as tmp:
+            write_shards(Path(tmp), rows, policy_meta())
+            exact = np.concatenate([r["feats"] for r in rows])
+            self.assertGreater(np.abs(T.Data([tmp]).feats.astype(np.float32) - exact).max(), 1e-4)  # default: float16
+            np.testing.assert_array_equal(T.Data([tmp], feats_dtype="float32").feats, exact)
+        self.assertEqual(T.parse_args(["--data", "d", "--out", "o", "--interface", "i"]).feats_dtype, "float16")
+
+
+class AgentInterfaceTest(unittest.TestCase):
+    def test_architecture_without_the_trainer_interface_refused(self):
+        """Review finding 10: an architecture without the calls train.py makes is refused when built, not mid-run."""
+        class NoDistribution:
+            def get_action_and_value(self, x, action=None, selected_slot=None):
+                return None
+
+        with self.assertRaises(SystemExit) as cm:
+            T.check_agent_interface(NoDistribution(), "toy")
+        self.assertIn("return_distribution", str(cm.exception))
+        self.assertIn("get_action_distribution", str(cm.exception))
+        with coach_environ():
+            T.check_agent_interface(coach_agent(), "spatial_resnet_composed")  # the ResNet passes
+
+
+class SnapshotParityTest(unittest.TestCase):
+    def test_slot_probs_match_snapshot_opponent_act(self):
+        """Review finding 6: the labels against SnapshotOpponent.act itself (argmax, and a sample with the same
+        generator state), not against a copy of the same call."""
+        import torch
+        from pol_env.Tribes.py.combat_selfplay import SnapshotOpponent
+
+        with coach_environ():
+            agent = coach_agent(seed=4).eval()
+            snap = SnapshotOpponent.__new__(SnapshotOpponent)
+            snap.agent, snap._torch, snap.strip, snap.id_map = agent, torch, None, None
+            snap.temperature, snap.pick_rank = 1.0, 0
+            snap.generator = torch.Generator().manual_seed(0)
+            rng = np.random.default_rng(8)
+            for r in synthetic_positions(5, rng):
+                k = len(r["ids"])
+                ids = np.zeros(12, np.int64); ids[:k] = r["ids"]
+                valid = np.arange(12) < k
+                feats = np.zeros((12, 161), np.float32); feats[:k] = r["feats"]
+                probs, top = G.slot_probs(agent, r["obs"], ids, valid, feats, torch)
+                snap.deterministic = True
+                self.assertEqual(snap.act(r["obs"], ids, valid, feats), int(ids[top]))
+                snap.deterministic = False
+                snap.reseed(77)
+                sampled = snap.act(r["obs"], ids, valid, feats)
+                expect = int(torch.multinomial(torch.as_tensor(probs), 1,
+                                               generator=torch.Generator().manual_seed(77)).item())
+                self.assertEqual(sampled, int(ids[expect]))
 
 
 @unittest.skipUnless(os.environ.get("POLYVISION_RUN_JAVA_TESTS") == "1", "set POLYVISION_RUN_JAVA_TESTS=1 (starts the JVM)")

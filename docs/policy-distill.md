@@ -69,16 +69,34 @@ Data lives under `runs/` and never goes in git.
 
 All of these flags are opt-in. With the defaults, the kevinz recipe is unchanged.
 
+Value target guard (this data only, `resolve_value_args`): the teacher value is in return units (about -50 to +90)
+and outcomes are ±1, so `--value-mix` defaults to 1.0 here and any other value is refused; with a value loss
+(`--value-coef` > 0) `--value-norm-from` is required (otherwise the MSE, ~10^2, swamps the policy CE of ~2). The
+privileged critic's loss is standardised the same way.
+
+Data checks (this data only): all shards must name the same `teacher_sha256`; the shards of one worker in one folder
+must come from one generator run (`run_id` in the meta; stale shards of an earlier run are refused); a game id (map
+seed) must come from one run only (catches reruns and overlapping seed ranges of two rounds). The generator refuses
+an `--out` that already holds its worker's files unless `--overwrite`; `run_generate.sh` refuses a round folder
+with shards unless `OVERWRITE=1` (which deletes them first). Seeds must fit int32 (the shards' `game` field).
+
+Held-out split (this data only): a game is held out when the hash of its id falls in the 5% band, with no fallback,
+so it is held out in every data set that contains it or in none. A small round can therefore contribute no
+held-out positions: train.py warns (`held_out_missing`, also in X.train.json) when a role or opponent present in
+training has none held out.
+
 | flag | effect |
 |---|---|
 | `--network-arch NAME` | any name `make_agent` builds; an unknown name is refused there (no fixed list) |
 | `--interface-env` | sets the interface checkpoint's wrapper settings (unit status, polybots extra, extra action families, `POLYVISION_COMBAT_MODE=1`) before building the network; automatic for this data |
 | `--value-norm-from P` | value loss `MSE((v - target) / std)` with the PopArt mean/std in the privileged-critic file P (std floored at 1); use with `--value-mix 1.0` so the target is the teacher's privileged-critic value |
 | `--copy-privileged-critic P` | with `--no-priv-critic`: copies P byte for byte as `X.cleanrl_model.privileged_critic.pt`; the sidecar says `privileged_critic_init: copied:<sha256>` |
-| `--ema-decay F` | keeps an EMA of the weights; at each checkpoint the EMA weights are written when their held-out KL is lower (`distillation.weights` says which; the history has both) |
+| `--ema-decay F` | keeps an EMA of the weights, with warm-up decay `min(F, (1+t)/(10+t))`; at each checkpoint the EMA weights are written when their held-out KL is lower (`distillation.weights` says which; `distillation.held_out` holds the written weights' metrics, the raw ones under `raw`; the choice is made on the same held-out set, so those metrics read slightly optimistic) |
+| `--feats-dtype float32` | keeps the legal-action features in float32 in memory (default float16 rounds them by up to ~5e-4) |
 
 The loss calls the trainers' own interface, `get_action_and_value(..., selected_slot, return_distribution=True)`, so
-it works for any architecture. For the spatial ResNets this is exactly the arithmetic the loss used before
+it works for any architecture that implements it and `get_action_distribution` (checked when the network is
+built: `check_agent_interface`). For the spatial ResNets this is exactly the arithmetic the loss used before
 (`tools/tests/test_policy_distill.py` checks `torch.equal`). For this data the sidecar drops the teacher's own
 training records (`resumed_from`, `training_async_update`, `training_legal_padding`) and credits the teacher named
 in the data.

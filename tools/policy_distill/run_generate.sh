@@ -7,6 +7,7 @@
 #   SEED_BASE         >= 1,000,000 (training seeds); worker W plays SEED_BASE + W * 100,000 + g
 #
 # Environment: TEACHER (default: the coach-v1 s11 1.5M checkpoint, tools/batched/record_traces.S11_DEFAULT),
+# OVERWRITE=1 (delete every earlier shard and stats file of the round first; default: refuse a folder that holds shards),
 # WORKERS (default 4), PYTHON (default <repo>/.venv, then ~/repos/polyAI/.venv), JDK11_HOME (default: the first
 # .runtime/jdk-11* found), KEVINZ_CHAMPION_WEIGHTS (default ~/repos/kevinz-bot/.../final.npz; never copy them).
 # Example, DAgger round 1 (the student plays sampled, the teacher labels):
@@ -38,6 +39,13 @@ fi
 TEACHER="${TEACHER:-$("$PYTHON" -c 'import sys; sys.path.insert(0, "."); from tools.batched.record_traces import S11_DEFAULT; print(S11_DEFAULT)')}"
 OUT="runs/policy_distill/data/$ROUND"
 LOGS="runs/policy_distill/logs"
+if ls "$OUT"/*.npz >/dev/null 2>&1 && [ "${OVERWRITE:-0}" != "1" ]; then
+  echo "[run_generate] $OUT already holds shards: pick a new ROUND, or OVERWRITE=1 to delete the old shards first" >&2
+  exit 2
+fi
+if [ "${OVERWRITE:-0}" = "1" ]; then  # every worker's old output, also of workers beyond this WORKERS
+  rm -f "$OUT"/w*_s*.npz "$OUT"/w*_stats.json
+fi
 mkdir -p "$OUT" "$LOGS"
 echo "[run_generate] round=$ROUND workers=$WORKERS games/worker=$GAMES seed_base=$SEED_BASE teacher=$TEACHER"
 pids=()

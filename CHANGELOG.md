@@ -35,7 +35,22 @@ transformer architecture branch.
   - `teacher_credit` is read from the data (kevinz default kept);
   - for this data only: a hash-stable held-out split by game id (stable across DAgger rounds), and the sidecar
     drops the teacher's own training records.
-- Tests: `tools/tests/test_policy_distill.py`, 15 tests, one of them JVM opt-in (`POLYVISION_RUN_JAVA_TESTS=1`,
+- Review follow-ups (same branch, tooling only; kevinz defaults still unchanged):
+  - train.py refuses the kevinz value defaults on this data: `--value-mix` defaults to 1.0 here (0.5 for kevinz
+    data, as before), anything else is refused, and `--value-norm-from` is required when `--value-coef` > 0 (the
+    unstandardised target had E[t^2] ~ 458 on the smoke data). The privileged critic's loss is standardised too.
+  - Stale or foreign data is refused: the generator will not write into a folder holding its worker's files
+    (`--overwrite` deletes them), `run_generate.sh` refuses a round folder with shards (`OVERWRITE=1`), shards carry a
+    `run_id`, and train.Data checks one teacher sha256, one run per (folder, worker) and one run per game id.
+  - Seeds above int32 are refused before any game is played.
+  - Held-out split: no `games[:1]` fallback (it was not stable across rounds); a warning and `held_out_missing` in
+    X.train.json when a role or opponent has no held-out positions.
+  - EMA: warm-up decay `min(decay, (1+t)/(10+t))`; the sidecar's `distillation.held_out` holds the written weights'
+    metrics (raw ones under `raw`) and notes the selection bias.
+  - `--feats-dtype float32` (opt-in; default float16 as before).
+  - `check_agent_interface`: an architecture without `get_action_and_value(..., return_distribution=True)` and
+    `get_action_distribution` is refused when built.
+- Tests: `tools/tests/test_policy_distill.py`, 32 tests, one of them JVM opt-in (`POLYVISION_RUN_JAVA_TESTS=1`,
   two real games against s11).
 - Diagnostics (Mac):
   - s11 played through the recording seat reproduces 12/12 reference rows of the coach evaluation (Oumaji);

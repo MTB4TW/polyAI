@@ -37,8 +37,10 @@ opponent code; and when the game ends, its outcome for the learner (+1 win, -1 l
 
 Seeds: game g of worker W plays map seed --seed-base + W * 100,000 + g. Every seed must be a training seed
 (>= polybots_env.TRAINING_SEED_BASE): never an evaluation seed (1-100, 5001-5100) or a held-out one (20000-29999).
-The shard's `game` field is the map seed, so game ids stay unique across rounds with different seed bases.
-Data never goes in git (write it under runs/).
+Seeds must also fit the shard's int32 `game` field. The `game` field is the map seed, so game ids stay unique across
+rounds whose seed ranges do not overlap (with W workers a round spans W * 100,000 seeds: space the bases by more);
+train.py refuses a game id that comes from two runs. --out must not already hold this worker's files (--overwrite
+deletes them); every shard's meta carries the run's `run_id`. Data never goes in git (write it under runs/).
 """
 
 from __future__ import annotations
@@ -49,6 +51,7 @@ import json
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -66,6 +69,7 @@ EXTRA_FIELDS = {"actor_value": np.float32, "opponent": np.int8, "teacher_top_pro
 SEEDS_PER_WORKER = 100_000
 # Seeds no training game may use: the development evaluation seeds and the held-out block.
 FORBIDDEN_SEEDS = (range(1, 101), range(5001, 5101), range(20000, 30000))
+MAX_SEED = 2**31 - 1  # the shard's `game` field is int32
 
 
 def parse_args(argv=None):
@@ -90,6 +94,8 @@ def parse_args(argv=None):
     p.add_argument("--max-turns", type=int, default=20, help="each side's own turns (the coach horizon)")
     p.add_argument("--shard-positions", type=int, default=2000)
     p.add_argument("--threads", type=int, default=1)
+    p.add_argument("--overwrite", action="store_true",
+                   help="delete this worker's earlier shards and stats in --out first (default: refuse to start)")
     args = p.parse_args(argv)
     if args.mode == "student" and args.student is None:
         p.error("--mode student needs --student")
@@ -147,7 +153,27 @@ def check_seed(seed: int) -> int:
             raise ValueError(f"seed {seed} is reserved ({r.start}-{r.stop - 1}): never generate training data on it")
     if seed < pe.TRAINING_SEED_BASE:
         raise ValueError(f"seed {seed} is below the training seeds (>= {pe.TRAINING_SEED_BASE})")
+    if seed > MAX_SEED:
+        raise ValueError(f"seed {seed} does not fit the shards' int32 game id (<= {MAX_SEED})")
     return seed
+
+
+def worker_files(out: Path, worker: int) -> list:
+    """This worker's shards and stats already in `out` (a rerun would mix them with the new ones)."""
+    out = Path(out)
+    if not out.is_dir():
+        return []
+    return sorted([*out.glob(f"w{int(worker):03d}_s*.npz"), *out.glob(f"w{int(worker):03d}_stats.json")])
+
+
+def prepare_out(out: Path, worker: int, overwrite: bool) -> None:
+    """Refuse to write into a folder that holds this worker's earlier output, unless --overwrite (then delete it)."""
+    old = worker_files(out, worker)
+    if old and not overwrite:
+        raise SystemExit(f"{out} already holds {len(old)} file(s) of worker {worker} (e.g. {old[0].name}): use a new "
+                         "--out, or --overwrite to delete them first")
+    for f in old:
+        f.unlink()
 
 
 def opponent_tribe(opponent: str, seed: int) -> int:
@@ -303,6 +329,7 @@ def load_teacher_critic(teacher: Path, obs_dim: int, torch):
 
 def main(argv=None):
     args = parse_args(argv)
+    prepare_out(args.out, args.worker, args.overwrite)
     import torch
 
     from pol_env.Tribes.py.environment_contract import read_checkpoint_metadata
@@ -361,6 +388,7 @@ def main(argv=None):
         "phase1_environment_version": env_meta["phase1_environment_version"],
         "action_catalog_fingerprint": env_meta.get("action_catalog_fingerprint"), "encoder_horizon": horizon,
         "max_turns": args.max_turns, "learner_tribe": args.learner_tribe, "worker": args.worker, "seed_base": args.seed_base,
+        "run_id": uuid.uuid4().hex,
         "seeds": [game_seed(args.seed_base, args.worker, 0), game_seed(args.seed_base, args.worker, args.games - 1)],
         "removed_training_settings": removed}
     writer = ShardWriter(args.out, args.worker, args.shard_positions, shard_meta, extra_fields=EXTRA_FIELDS)
