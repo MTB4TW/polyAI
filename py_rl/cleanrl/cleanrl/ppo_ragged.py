@@ -487,6 +487,14 @@ def main(ppo_argv, opts):
         if update_rows < B_target:
             raise SystemExit(f"--ragged-update-rows {update_rows} < --rows-per-rollout {B_target}")
         mb_mode = "fixed"  # padding rows must never enter a minibatch
+    from py_rl.cleanrl.cleanrl.ppo_update import ADV_FILTER_VERSION, adv_filter_config
+    try:
+        adv_filter = adv_filter_config(args)
+    except ValueError as e:
+        raise SystemExit(str(e))
+    if adv_filter is not None and mb_mode == "fixed":
+        raise SystemExit("--adv-filter-quantile / --adv-filter-min need --ragged-minibatch ceil (not fixed, not "
+                         "--ragged-update-rows)")
     if args.old_logprob_recompute_mode not in RECOMPUTE_MODES:
         raise SystemExit(f"--old-logprob-recompute-mode must be one of {RECOMPUTE_MODES}")
     if args.update_precision not in ("fp32", "bf16", "fp16"):
@@ -617,6 +625,8 @@ def main(ppo_argv, opts):
         meta["training_batched_scheduler"]["rollout_autocast"] = str(opts["rollout_autocast"])
     if update_rows:
         meta["training_batched_scheduler"]["update_rows"] = update_rows
+    if adv_filter is not None:  # opt-in (CHANGELOG 151): informational, it changes which rows train
+        meta["training_adv_filter"] = {"version": ADV_FILTER_VERSION, "quantile": adv_filter[0], "min": adv_filter[1]}
     async_update = bool(args.async_update)
     async_serial = async_update and os.environ.get(ASYNC_SERIAL_ENV) == "1"
     # Decoupled actor-learner (async_schedule.py): up to Q rollouts queued ahead of the learner, acting parameters

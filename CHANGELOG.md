@@ -2,6 +2,31 @@
 
 All notable changes to this project are documented in this file.
 
+## [Batched-Ataraxos-Advantage_Filtering-151] - (2026-12-14)
+
+Advantage filtering from the Ataraxos Stratego paper, opt-in (docs/batched-pipeline/ataraxos-speedups.md section 2).
+A training-loop change: it changes which rows train when switched on. With both flags absent nothing changes. It does
+not change what a checkpoint sees or does, so there is no contract bump.
+
+- `ppo.py` Args `--adv-filter-quantile q` / `--adv-filter-min m` (default `None` = off; either one turns it on, the
+  other then defaults to 0; q in [0, 1), m >= 0, checked at start-up by ppo.py and ppo_ragged.py). They pass through
+  `ppo_batched.py` like every ppo.py flag.
+- `ppo_update.run_ppo_update`: after GAE / V-trace and the old-logprob check, `adv_filter_rows` keeps the rows with
+  |adv| >= max(np.quantile(|adv|, q), m) (as Ataraxos' `adv_mask`), padded with the next-largest-|adv| rows to whole
+  minibatches (one shape on MPS). Each epoch shuffles those rows instead of `np.arange(batch_size)`, so the policy,
+  value and privileged-critic losses see only them. The recompute, critic values, GAE and all statistics still use
+  every row. Refused with `UpdateBatch.minibatch_indices` (`--ragged-minibatch fixed`, `--ragged-update-rows`).
+- Logged only when on: `losses/adv_filter_kept_frac`, `losses/adv_filter_rows_frac`, `losses/adv_filter_threshold`.
+  Sidecar `training_adv_filter` {version `abs_adv_quantile_v1`, quantile, min} only when on (ppo.py and ppo_ragged).
+- Gate `tools/tests/test_adv_filter.py`: q = 0, m = 0 bitwise equal to off (parameters, critic, every non-timing
+  scalar; grouped and legacy recompute, with and without the privileged critic); the kept rows match a torch.quantile
+  reference; with q = 0.75 the gradient forwards see exactly the selected rows once per epoch; refusals.
+- Diagnostic A/B on Kevin's Intel Mac (ragged all-on 512 / 4, MPS learner, 3 fixed epochs, 4 alternating pairs, q 0.75,
+  m 0.01): 25% of rows train (6 instead of 24 minibatches per update); update 20.1 to 4.6 s (sync) and 29.5 to 5.9 s
+  (async); end-to-end SPS 2.22x sync (133.8 to 296.8, spread 2.03-2.34) and 2.30x async (153.8 to 351.9, spread
+  2.17-2.49). The learning effect is untested: the last update's approx_kl was 2-4x lower (the policy moves less per update). It needs a learning A/B on the coach
+  recipe (dev-seed win-rate diagnostics) before it is used in a run.
+
 ## [Batched-L4-Ideas_Benchmark-149] - (2026-12-13)
 
 L4 benchmark of the five AlphaStar-style ideas (docs/batched-pipeline/benchmark.md section 5) and the tooling it

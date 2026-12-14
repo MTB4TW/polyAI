@@ -121,3 +121,123 @@ Raw results (scratch, not committed):
 - async A/B: `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/actor/ab.jsonl`;
 - sync A/B: `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/actor/ab_sync.jsonl`;
 - the patch: `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/actor/actor_device.patch`.
+
+## 2. Advantage filtering (`--adv-filter-quantile q --adv-filter-min m`): kept, opt-in, learning effect untested
+
+**Technique (paper).** After GAE, Ataraxos keeps only the transitions whose |advantage| is at least
+max(quantile_0.75(|advantage|), 0.01) (`adv_filt_rate` 0.75 and `adv_filt_thresh` 0.01; the buffer builds `adv_mask`
+and the learner applies the policy, value and KL losses to the masked rows only). Rows with a small advantage carry
+little policy-gradient signal, so the learner skips about 75% of the rows. The paper reports about 2.5x less wall
+clock per iteration with equal or better sample efficiency. That is a Stratego result.
+
+**What changed (CHANGELOG 151).**
+
+- `ppo.py` Args: `--adv-filter-quantile q` and `--adv-filter-min m`, both `None` by default. Filtering is on when
+  either is given (the other defaults to 0). `q` must be in [0, 1) and `m` finite and >= 0. Both trainers check the
+  values at start-up. They are ordinary ppo.py flags, so `ppo_batched.py` passes them through only when given.
+- `ppo_update.run_ppo_update`: once the advantages are final (GAE, or V-trace under `--vtrace`) and after the
+  old-logprob check, one host copy of |advantage| gives `adv_filter_rows`:
+  - `thr = max(np.quantile(|adv|[:n_real], q), m)` (numpy's linear quantile, the definition torch.quantile uses);
+  - the kept rows are those with |adv| >= thr, as Ataraxos' `adv_mask`;
+  - to keep one minibatch shape on MPS, they are padded with the next-largest-|adv| rows up to a whole number of
+    minibatches (Ataraxos keeps its minibatch count and lets each masked minibatch shrink instead; on MPS a few
+    full minibatches are cheaper than many small ones of changing size);
+  - if `m` is above every |adv|, one minibatch of the largest rows trains (Ataraxos would assert).
+  Each epoch shuffles the kept rows instead of `np.arange(batch_size)`. The policy, value and privileged-critic
+  losses (and the anchor KL or teacher loss, where used) therefore see only those rows. The old-logprob recompute,
+  the critic values, GAE / V-trace, the return and observation statistics and the logged value statistics still use
+  every row. `--norm-adv` normalises within each (filtered) minibatch, as before.
+- Logged only when on: `losses/adv_filter_kept_frac` (rows over the threshold / rows), `losses/adv_filter_rows_frac`
+  (after the padding) and `losses/adv_filter_threshold`. The sidecar gets `training_adv_filter` = {version
+  `abs_adv_quantile_v1`, quantile, min} only when on. Nothing changes what a checkpoint sees or does, so there is no
+  contract bump.
+- Refused with fixed ragged minibatches (`--ragged-minibatch fixed`, and so `--ragged-update-rows`, which implies
+  them): `ppo_ragged` exits at start-up and `run_ppo_update` raises if `UpdateBatch.minibatch_indices` is set.
+- Not exact: it changes which rows train. It is an opt-in training change.
+
+**Gate (`tools/tests/test_adv_filter.py`, 6 tests, all pass on this Mac).**
+
+- q = 0, m = 0 is bitwise equal to the flags absent on the ragged CSR update. Every row is kept, `b_inds` is
+  `np.arange(B)` and the shuffle has the same length, so the global numpy stream is drawn the same way. The test
+  compares all parameters, every non-timing logged scalar and, with the privileged critic, the critic's weights,
+  PopArt statistics and observation normaliser. It covers the grouped and the legacy recompute, with and without
+  the privileged critic and `--norm-obs`.
+- `adv_filter_rows` matches an independent reference over 300 random cases, including ties, zeros, every q and m
+  and odd minibatch sizes. The reference uses torch.quantile in float64, the `>=` mask and a lexsort for the padding.
+- With q = 0.75 and m = 0.01, a spy on the agent's forwards with gradients on shows exactly
+  epochs x (rows / minibatch) forwards of `minibatch_size` rows, every selected row once per epoch and no other row.
+  The logged fraction and threshold match the reference, and the parameters differ from the unfiltered update.
+- Fixed minibatches and out-of-range values are refused.
+- Existing tests: `test_ragged_update`, `test_ppo_update_extraction`, `test_gae`, `test_gae_ragged`,
+  `test_batched_sidecar`, `test_learner_speed` and `test_anchor_kl` give 40 passed, 5 skipped and 1 failed. The
+  failure is `test_ragged_update::test_padded_rows_equal_unpadded` (its privileged-critic + `--norm-obs` part,
+  `policy.state_encoder.0.weight` differs). It fails the same way on the parent commit `37ab622d` (run from a
+  `git archive` copy), so it predates this change (presumably this Intel Mac's CPU kernels). That test uses fixed
+  minibatches and no filter flag, so none of the new code runs in it. On the default path the only changed line,
+  `range(0, len(b_inds), ...)`, equals the old `range(0, batch_size, ...)` because `b_inds` is still
+  `np.arange(batch_size)`.
+
+**Measured (diagnostic).** Paired, alternating A/B with the bench lock held: seeds 30700-30703, the order flips each
+round, 1 warm-up plus 3 measured iterations at a fixed 3 epochs. The setup is the one at the top of this page
+(ragged all-on, 512 slots / 4 shards, MPS learner). The "on" arm adds `--adv-filter-quantile 0.75 --adv-filter-min
+0.01`. Time-weighted SPS is the measured rows divided by the measured iteration wall time. The other columns are means
+per measured iteration.
+
+ragged all-on `--async-update`:
+
+| seed | SPS off | SPS on | ratio | update s off / on | rollout s off / on | learner wait s off / on |
+|---|---|---|---|---|---|---|
+| 30700 | 137 | 342 | 2.49 | 33.0 / 6.1 | 22.7 / 12.5 | 8.5 / 0 |
+| 30701 | 155 | 358 | 2.31 | 29.1 / 5.7 | 20.0 / 12.1 | 7.4 / 0 |
+| 30702 | 166 | 360 | 2.17 | 27.1 / 5.8 | 18.5 / 11.7 | 7.4 / 0 |
+| 30703 | 157 | 348 | 2.21 | 28.7 / 6.0 | 19.1 / 12.1 | 8.1 / 0 |
+| **mean** | 153.8 | 351.9 | **2.30** (spread 2.17-2.49) | 29.5 / 5.9 | 20.1 / 12.1 | 7.9 / 0 |
+
+ragged all-on, synchronous update:
+
+| seed | SPS off | SPS on | ratio | update s off / on | rollout s off / on |
+|---|---|---|---|---|---|
+| 30700 | 135 | 315 | 2.34 | 20.0 / 4.3 | 12.9 / 9.2 |
+| 30701 | 126 | 272 | 2.16 | 21.1 / 5.1 | 13.8 / 10.6 |
+| 30702 | 139 | 326 | 2.34 | 19.6 / 4.1 | 12.2 / 9.0 |
+| 30703 | 136 | 275 | 2.03 | 19.8 / 5.0 | 12.8 / 10.6 |
+| **mean** | 133.8 | 296.8 | **2.22** (spread 2.03-2.34) | 20.1 / 4.6 | 12.9 / 9.9 |
+
+- **Kept rows.** `adv_filter_kept_frac` was 0.250 in every update and `rows_frac` 0.250-0.2504. Of about 4.5k rows,
+  about 1.15k train, which is 2 minibatches of 574 rows per epoch instead of 8, so 6 optimizer steps per update
+  instead of 24. The threshold was 9.8-13.1 in advantage units, so the 0.01 floor never mattered on this reward
+  scale.
+- **Update.** The update fell 4.4-5x (sync 20.1 to 4.6 s, async 29.5 to 5.9 s), slightly more than the 4x fewer
+  minibatches. The full-batch passes (critic values, grouped recompute) are a small part of the update here.
+- **Async becomes rollout-bound.** With filtering the learner never waited (wait 0, against 7.9 s), and the
+  overlapped update no longer slows the rollout as much: rollout 20.1 to 12.1 s and policy forward 10.4 to 5.2 s per
+  iteration. Most of the async slowdown that section 1 traced to sharing the machine with a long update disappears
+  because the update is short.
+- **Sync rollouts got faster too** (12.9 to 9.9 s, policy forward 3.4 to 2.8 s), although nothing in the rollout
+  changed. The likely cause is heat: this MacBook's CPU and GPU share one thermal budget, and the "on" arm runs the
+  GPU about 4x less. The policy also moves less (below), so the games may differ slightly. This part is not isolated.
+- Both arms slow down over the 3 measured iterations as games reach later turns, as in every earlier benchmark on
+  this page. Short runs from reset overstate steady-state SPS in both arms alike.
+
+**Learning effect: unknown, needs an A/B before anyone adopts it.** Each update now takes 6 gradient steps on the
+top-25% rows instead of 24 on all rows. `approx_kl` and `clipfrac` are logged from the last minibatch of each
+update. At the last update of each run they were:
+
+- async: 0.002-0.005 and 0.04-0.05 with the filter, against 0.009-0.013 and 0.13-0.17 without;
+- sync: 0.001-0.002 and under 0.005, against 0.003-0.004 and 0.02-0.03.
+
+The means over all 4 updates were closer: 0.011-0.016 against 0.012-0.021. These numbers come from the kept rows
+only, so they are not strictly comparable. Still, the policy most likely moves less per update. Whether it learns as much per sample (the paper's claim for Stratego) has to be measured on the coach recipe
+with dev-seed win-rate diagnostics. Possible follow-ups: more epochs (they are cheap now), or a lower q such as 0.5.
+
+**Verdict.** Kept as an opt-in flag (default off, default path unchanged, gate passes). It is a large and consistent
+speed-up on this Mac: 2.2-2.3x end to end in both sync and async, and every pair gained at least 2.03x. Do not turn
+it on in a real run until the learning A/B is done.
+
+Raw results (scratch, not committed):
+
+- async A/B: `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/advf/ab.jsonl`;
+- sync A/B: `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/advf/ab_sync.jsonl`;
+- the driver: `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/advf/ab.sh`. It runs
+  `bench_combined.py` through the s11 wrapper with `BENCH_EXTRA_ARGS="--adv-filter-quantile 0.75
+  --adv-filter-min 0.01"` for the "on" arm.

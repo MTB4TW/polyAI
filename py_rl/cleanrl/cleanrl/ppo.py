@@ -199,6 +199,13 @@ class Args:
     """the maximum norm for the gradient clipping"""
     target_kl: Optional[float] = None
     """the target KL divergence threshold"""
+    adv_filter_quantile: Optional[float] = None
+    """advantage filtering (Ataraxos, CHANGELOG 151; off when this and --adv-filter-min are unset): the PPO epochs train
+    only on rows with |advantage| >= max(quantile q of |advantage|, --adv-filter-min), padded with the next-largest
+    rows to whole minibatches. Not exact: it changes which rows train (q = 0 with min 0 equals off, bitwise)"""
+    adv_filter_min: Optional[float] = None
+    """advantage filtering: the floor of the |advantage| threshold (default 0 when only --adv-filter-quantile is given;
+    Ataraxos used q 0.75 and min 0.01 on its own reward scale)"""
     startup_jitter_min_s: float = 0.1
     """minimum randomized startup delay (seconds) before each env launches its JVM"""
     startup_jitter_max_s: float = 2.0
@@ -1782,6 +1789,12 @@ if __name__ == "__main__":
     args.batch_size = int(args.num_envs * args.num_steps)
     args.minibatch_size = int(args.batch_size // args.num_minibatches)
     args.num_iterations = args.total_timesteps // args.batch_size
+    if args.adv_filter_quantile is not None or args.adv_filter_min is not None:
+        from py_rl.cleanrl.cleanrl.ppo_update import adv_filter_config
+        try:
+            adv_filter_config(args)
+        except ValueError as e:
+            raise SystemExit(str(e))
     resume_checkpoint, resume_state = None, None
     if args.resume:
         if args.init_from:
@@ -2301,6 +2314,12 @@ if __name__ == "__main__":
             "mode": teacher_mode, "coef": float(args.teacher_coef), "decay_frac": float(args.teacher_decay_frac),
             "loss": "kickstart_cross_entropy_v1",
         }
+    if args.adv_filter_quantile is not None or args.adv_filter_min is not None:
+        # Informational only (CHANGELOG 151): advantage filtering changes which rows train, not inference.
+        from py_rl.cleanrl.cleanrl.ppo_update import ADV_FILTER_VERSION, adv_filter_config
+        _afq, _afm = adv_filter_config(args)
+        action_interface_meta["training_adv_filter"] = {"version": ADV_FILTER_VERSION, "quantile": _afq,
+                                                        "min": _afm}
     if anchor_teacher:
         action_interface_meta["training_teacher"] = {
             "mode": "checkpoint", "path": anchor_teacher, "coef": float(args.teacher_coef),

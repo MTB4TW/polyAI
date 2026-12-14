@@ -21,6 +21,12 @@ fp32 recompute with behaviour_net as the old logprobs (epoch-0 ratios are 1 up t
 approx_kl and --target-kl see no bf16 offset), and a recompute difference over the tolerance only prints a warning
 with the margin; it still stops the run when the maximum is not finite or exceeds 10 x tol (a real mismatch, not
 rounding). Needs every row recomputed (grouped mode with --recompute-sample-every 1).
+
+Advantage filtering (--adv-filter-quantile q / --adv-filter-min m; both unset = off, the unchanged path; CHANGELOG 151):
+after GAE or V-trace the epochs train only on the rows with |advantage| >= max(quantile_q(|advantage|), m), as
+Ataraxos' adv_mask, padded with the next-largest rows to whole minibatches (adv_filter_rows). The old-logprob check, the
+critic values and the advantages still use every row. Not exact (it changes which rows train); q = 0, m = 0 equals off
+bitwise (tools/tests/test_adv_filter.py). Refused with UpdateBatch.minibatch_indices (fixed ragged minibatches).
 """
 from __future__ import annotations
 
@@ -218,6 +224,45 @@ def sampled_group_ids(num_groups: int, every: int, offset: int = 0):
 
 
 # ----------------------------------------------------------------------------------------------------------------
+# Advantage filtering (Ataraxos, CHANGELOG 151; opt-in, --adv-filter-quantile / --adv-filter-min).
+
+ADV_FILTER_VERSION = "abs_adv_quantile_v1"
+
+
+def adv_filter_config(args):
+    """(q, m) when advantage filtering is on (either flag given), else None. Raises ValueError on bad values."""
+    q = getattr(args, "adv_filter_quantile", None)
+    m = getattr(args, "adv_filter_min", None)
+    if q is None and m is None:
+        return None
+    q = 0.0 if q is None else float(q)
+    m = 0.0 if m is None else float(m)
+    if not (0.0 <= q < 1.0):
+        raise ValueError(f"--adv-filter-quantile must be in [0, 1), got {q}")
+    if not (m >= 0.0 and np.isfinite(m)):
+        raise ValueError(f"--adv-filter-min must be a finite number >= 0, got {m}")
+    return q, m
+
+
+def adv_filter_rows(abs_adv: np.ndarray, n_real: int, q: float, m: float, minibatch_size: int):
+    """The rows the PPO epochs train on under advantage filtering: (rows ascending, threshold, kept count).
+
+    thr = max(np.quantile(|adv|[:n_real], q) (linear, as torch.quantile), m); the kept rows are those of the first
+    n_real with |adv| >= thr (as Ataraxos' adv_mask). So that every minibatch has minibatch_size rows (one shape on
+    MPS), the kept rows are padded with the next-largest-|adv| rows up to a whole number of minibatches (at most
+    n_real rows). With no row over the threshold (m above every |adv|), one minibatch of the largest rows trains.
+    q = 0, m = 0 keeps every row: rows == np.arange(n_real)."""
+    a = np.asarray(abs_adv)[: int(n_real)]
+    n = int(a.shape[0])
+    thr = max(float(np.quantile(a.astype(np.float64), float(q))), float(m))
+    n_kept = int((a >= thr).sum())
+    mb = max(1, int(minibatch_size))
+    n_take = min(n, max(1, -(-n_kept // mb)) * mb)
+    order = np.argsort(-a, kind="stable")  # largest |adv| first; ties by row index
+    return np.sort(order[:n_take]).astype(np.int64), thr, n_kept
+
+
+# ----------------------------------------------------------------------------------------------------------------
 # The update.
 
 @dataclass
@@ -311,6 +356,10 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
     from_recompute = bool(getattr(args, "old_logprob_from_recompute", False))
     if from_recompute and args.actor_mode not in ("legal_only", "legal_features"):
         raise ValueError("old_logprob_from_recompute needs a legal actor mode (the recompute runs only there)")
+    adv_filter = adv_filter_config(args)
+    if adv_filter is not None and batch.minibatch_indices is not None:
+        raise ValueError("advantage filtering (--adv-filter-*) needs the shuffled minibatches (not --ragged-minibatch "
+                         "fixed or --ragged-update-rows)")
     t0_update = time.perf_counter()
     out = []
     # Annealing the rate if instructed to do so.
@@ -526,6 +575,14 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
     # Optimizing the policy and value network
     t0_ppo_update = time.perf_counter()
     b_inds = np.arange(args.batch_size)
+    if adv_filter is not None:
+        # Advantage filtering (Ataraxos): the epochs train on the rows with large |advantage| only; the old-logprob
+        # check, the critic values and GAE / V-trace above used every row. q = 0, m = 0 keeps b_inds as it is.
+        b_inds, adv_thr, adv_kept = adv_filter_rows(b_advantages.detach().abs().float().cpu().numpy(), n_real,
+                                                    adv_filter[0], adv_filter[1], args.minibatch_size)
+        out.append(("losses/adv_filter_kept_frac", adv_kept / max(1, n_real)))
+        out.append(("losses/adv_filter_rows_frac", len(b_inds) / max(1, n_real)))
+        out.append(("losses/adv_filter_threshold", adv_thr))
     clipfracs = []
     pcritic_grad_norms = []
     epochs_completed = 0
@@ -539,7 +596,7 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
         else:
             np.random.shuffle(b_inds)
             mb_list = [b_inds[start:start + args.minibatch_size]
-                       for start in range(0, args.batch_size, args.minibatch_size)]
+                       for start in range(0, len(b_inds), args.minibatch_size)]
         for mb_inds in mb_list:
 
             with (torch.autocast(device_type=device.type, dtype=update_autocast_dtype) if amp_on else contextlib.nullcontext()):

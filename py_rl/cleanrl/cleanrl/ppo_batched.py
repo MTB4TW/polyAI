@@ -64,6 +64,9 @@ Batched flags (all optional):
   --snapshot-batch batch1   batch1 | stacked (exact, M5h) | grouped (opponents/snapshot_pool.py)
   --snapshot-pool           one model per league snapshot shared by every slot (a Generator per slot)
   --engine-workers W        engine_fast Batch worker threads per shard (default 1)
+
+ppo.py flags pass through unchanged, among them --adv-filter-quantile q / --adv-filter-min m (advantage filtering,
+CHANGELOG 151; ragged: needs --ragged-minibatch ceil, so not with --ragged-update-rows).
 """
 
 from __future__ import annotations
