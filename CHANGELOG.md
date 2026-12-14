@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented in this file.
 
+## [Transformer-RL-AB-Mac-153] - (2026-12-14)
+
+RL A/B of `spatial_transformer_kq` (the distilled student tkq_r1) against `spatial_resnet_composed` (s11 1.5M) on the
+Mac. All results are diagnostics: docs/transformer-policy.md "RL A/B on the Mac" and docs/experiments.md. This entry
+is tooling only. The environment, observation, action space, reward, network and training loop are unchanged, and no
+contract is bumped.
+
+- New `tools/batched/ab_arm.py`: one arm of the A/B. It runs `ppo_batched.py` with `bench_combined.recipe()` and
+  `coach_env(True)` unchanged, in the README's fastest Mac configuration (ragged all-on, 512 slots, 4096 rows,
+  `--async-update`, `--mps`). Only `--init-from`, `--network-arch`, the seed, the step budget and the checkpoint
+  frequency change, and it adds `--save-model` (bench_combined saves none).
+- Results, 750k steps per arm, seed 30801, 400 games per opponent: the transformer final is -7.50 points (SE 2.50)
+  against the champion versus the ResNet final, and -17.25 (2.89) against champion:sample. The student before RL
+  is +3.00 (2.89) versus s11 1.5M against the champion. Nine evaluation folders `polybots_diag_tab_*_20261214`.
+- New `tools/tests/test_ab_arm.py` (1 test): the two arms' commands differ only in the two swapped values.
+
 ## [Transformer-Distill-Integration-152] - (2026-12-13)
 
 Merge of feat/s11-distill (CHANGELOG 151) into feat/transformer-policy (CHANGELOG 150). Code is unchanged by the merge

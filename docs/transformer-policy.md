@@ -199,3 +199,92 @@ opponent; the student paired with `--baseline` against s11 run in the same sessi
   within 1 SE: the student plays at s11's level on this check, not better.
 - Folders: `outputs/evaluations/polybots_diag_tkq_parity_s11_1500k_dev2_20261214` and
   `outputs/evaluations/polybots_diag_tkq_parity_tkq_r1_dev2_20261214` (`paired.json`).
+
+## RL A/B on the Mac: ResNet vs transformer (2026-12-14, diagnostic)
+
+All numbers here are diagnostics: one training seed per arm, one evaluation seed set, policy lag 1, no replicates.
+
+**Setup.** `tools/batched/ab_arm.py` runs `ppo_batched.py` with the batched coach-v1 recipe of
+`tools/batched/bench_combined.py` (`recipe()`: s11's arguments; `coach_env(True)`: the coach opponent mix of
+`cluster/combat_coach_v1.env` without the anchor, champion scripted p 0.5, rush 0.35 of the rest, league = the
+allfeat 1M snapshot only, seat swap 0.5, 20 turns), ragged all-on, 512 slots, 4 shards, 4096 rows per rollout,
+`--async-update`, `--mps`, lr 2.5e-4 annealed to 0, 8 epochs capped by target_kl 0.02, ent 0.01. Seed 30801 and
+750k env steps for both arms, checkpoints every 250k. The two arms differ only in `--init-from` / `--network-arch`:
+
+- ResNet arm: s11 1.5M, `spatial_resnet_composed` (424,866 parameters).
+- Transformer arm: the distilled student `tkq_r1`, `spatial_transformer_kq` (1,019,010 parameters).
+
+Both arms load s11's privileged critic (the student's critic file is a byte copy of s11's) and start from a fresh
+Adam state.
+
+**Budget choice.** I measured each arm first over 8 iterations (about 36k steps). The ResNet reached 833 cumulative
+SPS and the transformer 245. The transformer's 8-epoch updates took about 50 s per 4.5k rows (about 90 SPS when every
+update runs 8 epochs). At that worst case, 750k steps take about 0.5 h (ResNet) plus 2.3 h (transformer), plus about
+5 min per 1,200-game evaluation. That fits the 8-hour window, so I used the default 750k for both arms.
+
+**Training** (TensorBoard scalars; "first/last 10%" are means over that share of the run's steps):
+
+| | ResNet arm | transformer arm |
+|---|---:|---:|
+| wall time | 26 min | 90 min |
+| cumulative SPS at the end | 482 | 140 |
+| iterations / mean epochs per update | 165 / 4.70 | 166 / 3.87 |
+| approx_kl max / last 10% / final | 0.065 / 0.0047 / 0.0002 | 0.085 / 0.0086 / 0.0010 |
+| entropy first 10% / last 10% / final | 1.169 / 1.263 / 1.387 | 1.352 / 1.238 / 1.235 |
+| explained variance last 10% | 0.919 | 0.915 |
+| training win rate (last 100 games) first 10% / last 10% / final | 0.561 / 0.361 / 0.40 | 0.546 / 0.389 / 0.37 |
+| old-logprob recompute max (log lines) | 1.9e-06 | 1.9e-06 |
+| kernel fallbacks | 0 | 0 |
+
+The transformer arm did not diverge: no NaN, the KL stayed under 0.09, and the entropy never collapsed (lowest
+around 1.2). The training win rate mixes every opponent, and the early numbers lean towards short games (wins
+against rush finish first), so a falling curve does not by itself mean the policy got worse. A first ResNet run with
+the same settings saved no checkpoints: the launcher lacked `--save-model`, which is now fixed. That run reached 501
+SPS, final entropy 1.273 and a last-10% training win rate of 0.349. It is kept under `runs/tab/nosave_tab_resnet_run`
+and was not evaluated.
+
+**Evaluation** (`tools/evaluate_polybots.py`, argmax, Oumaji, DEV 1-100 + DEV-2 5001-5100, both seats, 400 games per
+opponent; the 2026-12-04 coach-table protocol, run as two workers merged with `tools/merge_polybots_evals.py`):
+
+| checkpoint | vs champion | vs champion:sample | vs rush | folder (`outputs/evaluations/`) |
+|---|---:|---:|---:|---|
+| s11 1.5M (2026-12-04 reference) | 26.75% | 38.75% | 96.5% | `polybots_diag_coach_devin_coach_v1_modal_s11_1500000_dev_dev2_20261204` |
+| student tkq_r1 (before RL) | 29.75% | 41.0% | 98.5% | `polybots_diag_tab_tkq_r1_student_dev_dev2_20261214` |
+| ResNet arm 251k | 29.75% | 39.75% | 95.75% | `polybots_diag_tab_resnet_rl_251434_dev_dev2_20261214` |
+| ResNet arm 503k | 30.0% | 38.25% | 96.5% | `polybots_diag_tab_resnet_rl_502758_dev_dev2_20261214` |
+| ResNet arm 754k (final) | 22.5% | 36.5% | 94.0% | `polybots_diag_tab_resnet_rl_753604_dev_dev2_20261214` |
+| transformer arm 251k | 28.5% | 33.25% | 96.0% | `polybots_diag_tab_tkq_rl_250532_dev_dev2_20261214` |
+| transformer arm 500k | 9.75% | 12.0% | 96.25% | `polybots_diag_tab_tkq_rl_500262_dev_dev2_20261214` |
+| transformer arm 754k (final) | 15.0% | 19.25% | 97.75% | `polybots_diag_tab_tkq_rl_753596_dev_dev2_20261214` |
+
+Paired differences in points (SE; games only the baseline won / only the candidate won):
+
+| candidate vs baseline | champion | champion:sample | rush |
+|---|---|---|---|
+| student vs s11 1.5M | +3.00 (2.89; 61 / 73) | +2.25 (3.13; 74 / 83) | +2.00 (0.93; 3 / 11) |
+| **transformer final vs ResNet final** | **-7.50 (2.50; 66 / 36)** | **-17.25 (2.89; 107 / 38)** | +3.75 (1.38; 8 / 23) |
+| ResNet final vs s11 1.5M | -4.25 (2.77; 70 / 53) | -2.25 (3.13; 83 / 74) | -2.50 (1.41; 21 / 11) |
+| transformer final vs student | -14.75 (2.72; 93 / 34) | -21.75 (2.92; 121 / 34) | -0.75 (0.90; 8 / 5) |
+| transformer 251k vs ResNet 251k | -1.25 (2.95) | -6.50 (3.17) | +0.25 (1.30) |
+| transformer 500k vs ResNet 503k | -20.25 (2.58) | -26.25 (2.74) | -0.25 (1.25) |
+
+**What happened to the transformer against the champion.** By 500k it had changed how it plays the champion. It
+held 0.78 cities at turn 10 (the student 2.2, s11 2.3), and its games lasted about 116 decisions (s11 247) and mostly
+ended in losses. At the final checkpoint: 1.1 cities at turn 10, 133 decisions, 3.7 units lost per game (s11 13.9),
+loss rate 84.5%. Against rush it plays as before (3.3 cities, about 96 decisions, 97.75% wins). This is not an argmax
+artefact. A sampled-policy check against the champion (`--policy sampled --seed 42`, the same 400 games;
+`polybots_diag_tab_{resnet_rl_753604,tkq_rl_753596}_sampled_vs_champion_dev_dev2_20261214`) gave the transformer
+7.75% with 0.87 cities at turn 10, and the ResNet final 13.0% with 1.79 cities (paired -5.25, SE 2.00).
+
+The overall training win rate does not show this collapse (last 10%: 0.389 transformer vs 0.361 ResNet). The
+training logs have no per-opponent win rate, so I could not check whether the training champion games went the same
+way. The cause is not established.
+
+**Reading** (diagnostic):
+- The distilled student is at s11's level on the full 400-game protocol (+3.0 points against the champion, within
+  noise).
+- Under this RL recipe the transformer got worse against the champion after 250k steps, while the ResNet stayed
+  within noise of s11 up to 503k. The ResNet's 754k checkpoint is 4.25 points below s11 (1.5 SE).
+- On this evidence, the A/B does not support replacing the ResNet with the transformer for RL fine-tuning on the Mac
+  with this recipe. The student itself is a usable policy.
+- The transformer trains about 3.4x slower on this Mac (140 vs 482 SPS).

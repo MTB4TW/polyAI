@@ -1,0 +1,160 @@
+[
+  {
+    "baseline": "outputs/evaluations/polybots_diag_tab_tkq_r1_student_dev_dev2_20261214",
+    "by_opponent": {
+      "champion_polybots": {
+        "baseline_only_wins": 98,
+        "baseline_win_rate": 0.2975,
+        "candidate_only_wins": 18,
+        "candidate_win_rate": 0.0975,
+        "difference": -0.2,
+        "games": 400,
+        "metrics": {
+          "cities_turn10": {
+            "difference": -1.42,
+            "games": 400,
+            "standard_error": 0.0719161304893513
+          },
+          "city_levels_turn15": {
+            "difference": -2.9525,
+            "games": 400,
+            "standard_error": 0.20212061059691605
+          },
+          "exposed_end_turn": {
+            "difference": -12.35,
+            "games": 400,
+            "standard_error": 0.5763020563475163
+          },
+          "giants_gained": {
+            "difference": -0.01,
+            "games": 400,
+            "standard_error": 0.004981167541368988
+          },
+          "lost_after_exposed_move": {
+            "difference": -4.41,
+            "games": 400,
+            "standard_error": 0.19856565866736628
+          },
+          "lost_after_threatened_move": {
+            "difference": -5.285,
+            "games": 400,
+            "standard_error": 0.2286978229795574
+          },
+          "monuments": {
+            "difference": -0.0375,
+            "games": 400,
+            "standard_error": 0.01074817114477591
+          },
+          "units_lost": {
+            "difference": -10.7675,
+            "games": 400,
+            "standard_error": 0.42793566304324376
+          }
+        },
+        "standard_error": 0.025031308716087948
+      },
+      "champion_polybots:sample": {
+        "baseline_only_wins": 135,
+        "baseline_win_rate": 0.41,
+        "candidate_only_wins": 19,
+        "candidate_win_rate": 0.12,
+        "difference": -0.29,
+        "games": 400,
+        "metrics": {
+          "cities_turn10": {
+            "difference": -1.5875,
+            "games": 400,
+            "standard_error": 0.07935112398191334
+          },
+          "city_levels_turn15": {
+            "difference": -4.69,
+            "games": 400,
+            "standard_error": 0.20201925514322033
+          },
+          "exposed_end_turn": {
+            "difference": -16.41,
+            "games": 400,
+            "standard_error": 0.7757798243313621
+          },
+          "giants_gained": {
+            "difference": -0.0075,
+            "games": 400,
+            "standard_error": 0.0043192609365022136
+          },
+          "lost_after_exposed_move": {
+            "difference": -5.0075,
+            "games": 400,
+            "standard_error": 0.23976515112550362
+          },
+          "lost_after_threatened_move": {
+            "difference": -6.0525,
+            "games": 400,
+            "standard_error": 0.2758888290416539
+          },
+          "monuments": {
+            "difference": -0.045,
+            "games": 400,
+            "standard_error": 0.011522561501632233
+          },
+          "units_lost": {
+            "difference": -12.1825,
+            "games": 400,
+            "standard_error": 0.5228948574569148
+          }
+        },
+        "standard_error": 0.027461524690844546
+      },
+      "rush": {
+        "baseline_only_wins": 13,
+        "baseline_win_rate": 0.985,
+        "candidate_only_wins": 4,
+        "candidate_win_rate": 0.9625,
+        "difference": -0.0225,
+        "games": 400,
+        "metrics": {
+          "cities_turn10": {
+            "difference": -0.155,
+            "games": 400,
+            "standard_error": 0.061129202911714406
+          },
+          "city_levels_turn15": {
+            "difference": -0.095,
+            "games": 400,
+            "standard_error": 0.1189024051686391
+          },
+          "exposed_end_turn": {
+            "difference": -0.3575,
+            "games": 400,
+            "standard_error": 0.1797707656864395
+          },
+          "giants_gained": {
+            "difference": 0.0,
+            "games": 400,
+            "standard_error": 0.0
+          },
+          "lost_after_exposed_move": {
+            "difference": -0.2975,
+            "games": 400,
+            "standard_error": 0.11723627953025137
+          },
+          "lost_after_threatened_move": {
+            "difference": -0.315,
+            "games": 400,
+            "standard_error": 0.13293274723791934
+          },
+          "monuments": {
+            "difference": 0.0,
+            "games": 400,
+            "standard_error": 0.0
+          },
+          "units_lost": {
+            "difference": -0.0825,
+            "games": 400,
+            "standard_error": 0.20913171581901085
+          }
+        },
+        "standard_error": 0.010259020115699933
+      }
+    }
+  }
+]
