@@ -286,6 +286,9 @@ def slot_env_class():
                     self.opponent_seat_policy = None
                 if self.kevinz_game:
                     self.episode_info["polybots_opponent"] = self.kevinz_spec
+                # info only (logging): which opponent family this episode faced
+                self.episode_info["polybots_opponent_kind"] = ("snapshot" if self.snapshot is not None else
+                                                               str(self.kevinz_spec) if self.kevinz_game else "builtin")
                 self._opp_rng = np.random.default_rng(map_seed)
                 self.decisions = 0
                 self.decisions_this_turn = 0

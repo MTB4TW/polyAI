@@ -31,6 +31,8 @@ def build(args) -> tuple[list, dict]:
     rec[rec.index("--init-from") + 1] = str(Path(args.init_from).resolve())
     rec[rec.index("--network-arch") + 1] = args.arch
     rec[rec.index("--save-frequency") + 1] = str(int(args.save_frequency))
+    if args.learning_rate is not None:
+        rec[rec.index("--learning-rate") + 1] = str(args.learning_rate)
     argv = [str(bc.BATCHED), *bc.ALL_ON, "--shards", str(args.shards), *rec,
             "--num-envs", str(args.slots), "--num-steps", str(max(1, bc.BATCH // args.slots)),
             "--num-minibatches", "8", "--scheduler", "ragged", "--slots", str(args.slots),
@@ -50,6 +52,7 @@ def main(argv=None):
     p.add_argument("--save-frequency", type=int, default=250_000)
     p.add_argument("--shards", type=int, default=4)
     p.add_argument("--slots", type=int, default=512)
+    p.add_argument("--learning-rate", default=None, help="override the recipe's 2.5e-4 (both arms must match)")
     p.add_argument("--cpu", action="store_true", help="no --mps (learner on the CPU)")
     p.add_argument("--dry-run", action="store_true", help="print the command and exit")
     args = p.parse_args(argv)

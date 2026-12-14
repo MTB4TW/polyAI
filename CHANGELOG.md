@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## [Ragged-Per_Opponent_Win_Logging-154] - (2026-12-14)
+
+- `ppo_ragged.py` logs `combat_by_opponent/<kind>_win_rate_last200` and prints `win_by_opp=` on each `[RAGGED]` line.
+  The batched slot machine adds an info-only `polybots_opponent_kind` (`snapshot`, the kevinz spec, or `builtin`)
+  to the episode info. Logging only: observations, actions, rewards and checkpoints are unchanged, so no contract bump.
+- `tools/batched/ab_arm.py --learning-rate` overrides the recipe's 2.5e-4 (for the lower-LR transformer rerun).
+
 ## [Transformer-RL-AB-Mac-153] - (2026-12-14)
 
 RL A/B of `spatial_transformer_kq` (the distilled student tkq_r1) against `spatial_resnet_composed` (s11 1.5M) on the
