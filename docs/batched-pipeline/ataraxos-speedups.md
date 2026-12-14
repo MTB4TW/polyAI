@@ -11,6 +11,64 @@ initialised from `coach_s11_1500k` because the worktree has no `runs/init/allfea
 whole time and the 1-minute load was 3-5, so expect run-to-run noise of up to about 2x. These are not canonical
 evaluations, and nothing here was evaluated on any held-out seed pool.
 
+## Summary
+
+**Was the authors' code found? Yes, but it cannot be reused.** The paper's own code is public at
+github.com/AtaraxosAI/stratego (MIT licence). The CUDA simulator is in `src/env/*.cu` and is exposed through pybind
+as `pystratego.StrategoRolloutBuffer`. The trainer is in `pyengine/core`. It was read, but no code was copied, for
+three reasons:
+
+- the kernels hard-code Stratego (10x10 board, 1800 actions, a fixed board struct, the two-square and chase rules);
+- it needs Linux and CUDA 11.8, and this Mac has no CUDA (Radeon Pro 5500M, 4 GB, through MPS);
+- our engine's own GPU backend (engine_fast `Batch.step_device` / `device_arrays` / `restart_finished`) exists only
+  in its Linux CUDA wheel.
+
+The authors' Hanabi and Doudizhu engines are CPU engines (RELA-style batchers, a numpy `EnvBatch`), so they do not
+use the GPU simulator either. The design was therefore ported onto Devin's batched pipeline, which already had the
+CPU equivalents of most of the paper's techniques (table below).
+
+**Where it stands.** Four techniques were built and measured on this branch, all opt-in with defaults unchanged:
+
+| change | flag | exact? | measured effect here (diagnostic) | kept? |
+|---|---|---|---|---|
+| CPU actor beside the MPS learner (section 1) | `--actor-device cpu` | bitwise on a CPU learner | +3% async, +1% sync, inside the noise | no, reverted (commit `0c4fd35b` keeps it for a retry) |
+| Advantage filtering (section 2) | `--adv-filter-quantile 0.75 --adv-filter-min 0.01` | no: it changes which rows train (q = 0, m = 0 is bitwise equal to off) | 2.30x async, 2.22x sync | yes, opt-in; **its effect on learning is untested** |
+| Update-input uploads on the learner thread (section 3) | `--learner-uploads` | yes, gated bitwise | +14% update-bound, +3% (noise) rollout-bound | yes, opt-in |
+| Env parallelism re-tune (section 4) | `--torch-threads 2` (no new code) | per-slot trajectories unchanged | +10% paired median once rollout-bound | yes, as a recommendation, plus bench tooling |
+
+End to end (section 5, diagnostic, 3 rotated rounds): 292 time-weighted SPS with every kept flag, against 128 for Devin's best (2.36x paired) and 77 for plain ppo.py (3.81x). The big lever is advantage filtering, and nobody should turn
+it on in a real run before a learning A/B on dev seeds shows it learns as well per sample.
+
+### Every paper technique and its status
+
+Status values: **done tonight** (built on this branch), **already in Devin's pipeline**, **CUDA only** (needs a CUDA
+machine such as the L4; not possible on this Mac), **not worth it** (here, with the reason).
+
+| technique (paper) | status | why |
+|---|---|---|
+| Actor next to the simulator, GPU for the learner only | done tonight, not kept | `--actor-device cpu` passed every gate but gained 1-3% (noise). The overlapped update's slowdown is CPU / GIL contention, not the MPS queue (section 1). |
+| Advantage filtering (`adv_mask`: \|adv\| >= max(q0.75, 0.01)) | done tonight | 2.2-2.3x end to end; learning effect untested (section 2). |
+| No host-device copies on the collect path | done tonight | `--learner-uploads` moves the uploads to the learner thread; +14% while update-bound (section 3). |
+| Size the simulator parallelism to the hardware | done tonight | re-tuned: 512 slots / 4 shards with `--torch-threads 2`; thermal fields in `bench_combined.py` (section 4). |
+| One epoch, very large minibatches | not worth it as a speed patch | a 1024-row MPS step takes 2.0-2.2x a 512-row step, so larger minibatches buy nothing on this GPU. Fewer epochs is a learning change for an A/B, not a speed patch. |
+| Compact board states, expand late | not worth it tonight | lossless uint8 codebooks would work (obs are 3% nonzero), but host copies and uploads are ~0.1-0.3 s of a 12+ s iteration: 5-10% at most, 3-4 h of work. Worth it later if the 4 GB GPU runs short. |
+| Simulator and rollout buffer as one object (rebuild infostates at update time) | not worth it | the encoder runs on the CPU in the shards; rebuilding observations at update time adds CPU work and heat on the critical path to save host RAM that is not scarce. |
+| GPU-resident simulator (legality, step, reward, reset, observations as kernels) | CUDA only | engine_fast has a CUDA backend in its Linux wheel, but our observation encoders, opponents and slot drivers are CPU Python, and the engine itself is under 2% of shard time. An L4 project of weeks, with a CPU-vs-GPU action-equality gate. |
+| Per-env auto-reset (desynchronised boards) | already in Devin's pipeline | the ragged scheduler restarts each slot's game as soon as it ends. |
+| One batched actor forward per tick | already in Devin's pipeline | `ShardedRaggedScheduler._serve`, `--ragged-observe-min`, pipelined lanes. |
+| GAE / TD(lambda) on the device | already in Devin's pipeline | `compute_gae_ragged` / `compute_vtrace_ragged`, under 0.1 s per iteration. |
+| Hot-swapping actor weights (Hanabi model lock) | already in Devin's pipeline | `ActingNets`, acting versions, `--actor-param-refresh-*`. |
+| Compressed log-probs over legal actions | already in Devin's pipeline (storage); packed scorer not worth it | the store keeps CSR legal sets and one logprob per row. A packed legal-only scorer was bitwise on MPS but no faster (269-431 vs 281-360 ms per step); a candidate for CUDA. |
+| bf16 / fp16 autocast | already in Devin's pipeline (flags); not worth it here | `--update-precision`, `--rollout-autocast`. Half precision is 4.4x slower on the Radeon Pro 5500M; keep for CUDA (the L4 has bf16 tensor cores). |
+| torch.compile, CUDA graphs, fixed shapes | fixed shapes already in Devin's pipeline; compile not worth it here; CUDA graphs CUDA only | bucketed rows and widths already bound the MPS shapes. Compile measured 11.9 vs 13.1 ms per forward on MPS, not bitwise; ~1-4% end to end. |
+| Device-resident metrics (only logging syncs) | not worth it | ~1% (300 vs 304 ms per 512-row step). |
+| No allocation after construction | mostly already in Devin's pipeline | fixed shm buffers, a reused store, `ActingNets`; freeing the MPS cache changed nothing, so the allocator is not a bottleneck. |
+| RELA-style actors inside the env workers | not worth it tonight | 5-8 h, not bitwise against the central actor, and it splits 16 throttled cores further; gain uncertain (0-1.4x on the rollout). |
+| Batched opponents with no per-env slow path | not done (small) | on this x86 Mac the stacked-snapshot and champion GEMM selftests fail, so opponents use per-state fallbacks; fixing it is worth ~2-5% of shard time. |
+| Data-parallel learners (DDP over NCCL) | not applicable | one GPU here, one L4 in the cloud setup. |
+| EMA of weights, search on the simulator buffer, Stratego rule kernels | out of scope | model quality, test-time search (Devin's lane) and Stratego-specific rules, not training speed. |
+| Thermal budget (not in the paper) | advice only | the i9 throttles to a CPU speed limit of 20-31 within minutes under this load; sustained SPS is 2-4x below first-minute SPS. Quit busy background apps and raise the laptop during long runs. |
+
 ## 1. CPU actor beside the MPS learner (`--actor-device cpu`): tried, not kept
 
 **Technique (paper).** Ataraxos runs the actor's forward pass on the same device as its simulator:
@@ -101,7 +159,7 @@ The per-iteration breakdown for the same runs:
 
 - **The update is not slowed by sharing the MPS queue.** With the CPU actor the overlapped update still took 30 s,
   against 12-25 s when it runs alone. So the async update's 1.5-3.5x slowdown comes from the CPU side: the 4 shard
-  processes, the main thread's encoding and forwards, the learner thread's Python and GIL time. The 8 GB Radeon's
+  processes, the main thread's encoding and forwards, the learner thread's Python and GIL time. The 4 GB Radeon's
   queue is not the cause, and taking the actor off MPS cannot fix it.
 - **The CPU forward competes with the shards.** It was 25% cheaper than an MPS forward made while an update was
   running. It was 73% dearer than an MPS forward on an idle GPU (the sync case), because it competes with the shard
@@ -337,7 +395,7 @@ Rollout-bound (with `--adv-filter-quantile 0.75 --adv-filter-min 0.01` in both a
   the collect can write one store while the learner gathers from the other.
 - **Update-bound, every pair gained (+1% to +22%, mean +14%).** That is more than the 1.1 s saved on the main
   thread. The overlapped update (30.2 to 26.0 s) and the rollout's policy forwards (11.1 to 9.8 s) were both faster.
-  A plausible cause is that only one update's inputs now sit on the 8 GB Radeon at a time, where before the main
+  A plausible cause is that only one update's inputs now sit on the 4 GB Radeon at a time, where before the main
   thread uploaded rollout k+1's inputs while update k still held rollout k's. The upload calls also no longer queue
   the main thread behind the learner's MPS work. Neither effect was isolated. Pair 30703 gained only 1%, so the size
   of the gain is uncertain.
@@ -427,3 +485,76 @@ Raw results (scratch, not committed):
 - `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/tune/ab.jsonl` (all 36 runs, with the speed limits);
 - the driver `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/tune/ab.sh` and the summary
   `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/tune/summ.py`.
+
+## 5. Final end-to-end benchmark and the recommended command
+
+**Protocol (diagnostic).** Three cells on this Intel Mac, MPS learner, coach-v1 recipe from `bench_combined.py`,
+3 fixed epochs, 1 warm-up plus 3 measured iterations per run, 3 rounds (seeds 30720-30722), cell order rotated and
+reversed each round, 45 s cool-down, a run starts only once the 1-minute load is under 5, bench lock held. The figure
+per run is the time-weighted SPS over the 3 measured iterations.
+
+- **plain ppo.py**: `bench_combined.py` cell `async:32:1` (ppo.py, async env backend, N = 32 x 128 steps,
+  `--shm-privileged-obs`) with `--old-logprob-recompute-mode grouped --no-async-update`. The grouped recompute avoids
+  an MPS out-of-memory in the legacy dense recompute. The update runs synchronously because ppo.py's own
+  `--async-update` fails on this Mac (see the note below).
+- **Devin's best**: cell `ragged_async:512:4`, the README's fastest measured configuration (ragged all-on,
+  `--async-update`, 512 slots / 4 shards, 4 torch threads).
+- **Devin's best + every kept flag**: cell `ragged_async_t2:512:4` plus `--adv-filter-quantile 0.75
+  --adv-filter-min 0.01 --learner-uploads`.
+
+| configuration | time-weighted SPS per run | median | vs plain ppo.py, paired median (range) | vs Devin's best, paired median (range) | rollout s | update s | learner wait s | CPU speed limit start -> end |
+|---|---|---|---|---|---|---|---|---|
+| plain ppo.py (sync update, N = 32) | 77 / 82 / 75 | 77 | 1 | 0.62x (0.54-0.64) | 38.2 | 15.4 | - | 75->31, 75->33, 75->29 |
+| Devin's best: ragged async 512/4 | 123 / 128 / 139 | 128 | 1.61x (1.56-1.86) | 1 | 24.9 | 35.4 | 8.2 | 72->20, 72->22, 89->20 |
+| Devin's best + kept flags | 292 / 307 / 287 | **292** | **3.81x (3.73-3.83)** | **2.36x (2.06-2.39)** | 14.8 | 7.0 | 0.0 | 75->25, 75->27, 81->25 |
+
+(Rollout, update and wait seconds are medians of the per-run means over the measured iterations. All numbers
+diagnostic.)
+
+**What the numbers say.**
+- Devin's best collapses within a run on this Mac. Per-iteration SPS went from 361-426 in the warm-up to 91-99 in
+  the last measured iteration, while the CPU speed limit fell to 20-22. The overlapped 3-epoch update grows to ~35 s
+  and the rollout waits for it. That is the update-bound regime of sections 2-3.
+- With the kept flags the update is ~7 s, the learner never makes the rollout wait, and the last iteration still runs
+  at 229-256 SPS. Almost all of the 2.36x comes from advantage filtering (training on a quarter of the rows); the
+  learner-thread uploads and 2 torch threads add up to about 10% together (sections 3-4).
+- Plain ppo.py is steady at 75-82 SPS, slow but with no overlap to lose.
+
+**Note: ppo.py `--async-update` on this Mac.** With the s11 recipe (`async:32:1`, `--async-update`, MPS), ppo.py stops
+at its second or third update with `Pre-update old_logprob invariant failed` (max |diff| 6.8-8.8 against tol 0.02).
+With the tolerance raised it fails instead with "Each policy decision requires at least one valid legal action". It
+also happened in the design-phase runs on the branch base (before any commit here), so it predates this branch. It
+looks like a race between ppo.py's learner thread and the main thread on MPS, but it was not investigated. Devin's
+ragged `--async-update` path is not affected (it ran every benchmark here).
+
+**Recommended command.** For a real run today, use only exact changes (no learning effect):
+
+```
+POLYVISION_FAST_ENCODER_EXTRA=1 python py_rl/cleanrl/cleanrl/ppo_batched.py \
+    --kernels all=vec --champion-batch pairsafe --snapshot-batch stacked --snapshot-pool \
+    --scheduler ragged --slots 512 --num-envs 512 --num-steps 8 --rows-per-rollout 4096 --shards 4 \
+    --num-minibatches 8 --async-update --learner-uploads \
+    <the usual coach ppo.py flags: --mps, --trim-legal-padding, --update-epochs 8, --target-kl 0.02, ...>
+```
+
+Once a learning A/B (dev-seed win-rate diagnostics against the command above, equal samples) shows advantage
+filtering learns as well per sample, use the fastest measured command, which is the one benchmarked as "Devin's best
++ kept flags" (keep the usual flags, with `--torch-threads 2` instead of 4):
+
+```
+POLYVISION_FAST_ENCODER_EXTRA=1 python py_rl/cleanrl/cleanrl/ppo_batched.py \
+    --kernels all=vec --champion-batch pairsafe --snapshot-batch stacked --snapshot-pool \
+    --scheduler ragged --slots 512 --num-envs 512 --num-steps 8 --rows-per-rollout 4096 --shards 4 \
+    --num-minibatches 8 --async-update --learner-uploads \
+    --adv-filter-quantile 0.75 --adv-filter-min 0.01 --torch-threads 2 \
+    <the usual coach ppo.py flags: --mps, --trim-legal-padding, --update-epochs 8, --target-kl 0.02, ...>
+```
+
+Advantage filtering needs the default `--ragged-minibatch ceil` (it is refused with `--ragged-minibatch fixed` and
+`--ragged-update-rows`). On the L4 none of this was measured; keep the README's L4 recommendation (32 shards) and add
+`--learner-uploads` there only after an A/B.
+
+Raw results (scratch, not committed): `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/final/ab.jsonl`,
+the driver `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/final/run.sh`, the summary
+`/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/final/summ.py`, and the failing ppo.py `--async-update`
+probe `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/final/probe_ppo.jsonl`.
