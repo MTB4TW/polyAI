@@ -293,3 +293,52 @@ way. The cause is not established.
 - On this evidence, the A/B does not support replacing the ResNet with the transformer for RL fine-tuning on the Mac
   with this recipe. The student itself is a usable policy.
 - The transformer trains about 3.4x slower on this Mac (140 vs 482 SPS).
+
+### Lower-LR rerun of the transformer arm (2026-12-14, diagnostic)
+
+Same as the transformer arm above (start tkq_r1, seed 30801, 750k steps, same recipe and evaluation) except
+`--learning-rate 1e-4` instead of 2.5e-4 (`tools/batched/ab_arm.py --learning-rate`), and with the per-opponent
+training win rates of CHANGELOG 154. Run dir `runs/PolybotsCombat-v0__tab_tkq_lr1e4__30801__1797264837` (local).
+Wall time 3 h 26 min (61 SPS at the end): the Mac was short of memory (trainer about 30 GB footprint on 24 GB of RAM,
+13-14 GB of swap), so this run's speed is not comparable with the 140 SPS above. approx_kl max 0.040 (2.5e-4 arm:
+0.085).
+
+| checkpoint | vs champion | vs champion:sample | vs rush | cities at turn 10 (vs champion) | folder (`outputs/evaluations/`) |
+|---|---:|---:|---:|---:|---|
+| student tkq_r1 (start) | 29.75% | 41.0% | 98.5% | 2.20 | `polybots_diag_tab_tkq_r1_student_dev_dev2_20261214` |
+| lr 1e-4, 250k | 21.5% | 24.0% | 97.75% | 1.70 | `polybots_diag_tab_tkq_lr1e4_rl_250090_dev_dev2_20261214` |
+| lr 1e-4, 500k | 11.25% | 18.5% | 97.75% | 1.03 | `polybots_diag_tab_tkq_lr1e4_rl_500093_dev_dev2_20261214` |
+| lr 1e-4, 750k | 11.5% | 17.0% | 97.5% | 0.98 | `polybots_diag_tab_tkq_lr1e4_rl_750218_dev_dev2_20261214` |
+
+Paired differences in points (SE), computed with `evaluate_polybots.paired()` from the committed `episodes.jsonl`
+files (the 250k/500k folders' `paired.json` hold the comparison with the student, the 750k folder's with the ResNet
+arm's final checkpoint):
+
+| candidate vs baseline | champion | champion:sample | rush |
+|---|---|---|---|
+| lr 1e-4 250k vs lr 2.5e-4 251k | -7.00 (2.85) | -9.25 (2.83) | +1.75 (1.09) |
+| lr 1e-4 500k vs lr 2.5e-4 500k | +1.50 (1.90) | +6.50 (2.38) | +1.50 (1.06) |
+| lr 1e-4 750k vs lr 2.5e-4 754k | -3.50 (2.34) | -2.25 (2.63) | -0.25 (0.97) |
+| lr 1e-4 750k vs ResNet arm 754k | **-11.00 (2.54)** | **-19.50 (2.93)** | +3.50 (1.31) |
+| lr 1e-4 250k vs student | -8.25 (2.79) | -17.00 (2.90) | -0.75 (0.83) |
+| lr 1e-4 500k vs student | -18.50 (2.68) | -22.50 (3.00) | -0.75 (0.83) |
+| lr 1e-4 750k vs student | -18.25 (2.72) | -24.00 (2.99) | -1.00 (0.87) |
+
+Training win rates per opponent family (last 200 games, sampled policy):
+
+| step | snapshot (allfeat 1M) | champion | built-in (rush) |
+|---|---:|---:|---:|
+| 45k | 0.559 | 0.379 | 0.968 |
+| 182k | 0.565 | 0.105 | 0.920 |
+| 364k | 0.665 | 0.085 | 0.965 |
+| 546k | 0.690 | 0.080 | 0.955 |
+| 750k | 0.660 | 0.075 | 0.975 |
+
+**Reading** (diagnostic, one seed):
+- The lower learning rate did not prevent the collapse: it reached the same place (about one city at turn 10 against
+  the champion, 11.5% wins) and was already lower at 250k. The step size is not the cause.
+- The new logging shows the drop happens in the training games too: champion win rate down from about 0.38 to under
+  0.11 by 182k, while the snapshot win rate rose from 0.56 to about 0.69. The policy moves towards a play that beats
+  the allfeat snapshot and rush but loses to the champion. The ResNet under the same recipe does not do this.
+- (Correction to an earlier summary: the 2.5e-4 arm's approx_kl peaked at 0.085, and its first updates were
+  0.02-0.03, not 0.08-0.13.)
