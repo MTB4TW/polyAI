@@ -2,6 +2,27 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Critic_Actor_Extra_Inputs-173] - (2026-12-15)
+
+Opt-in, ragged trainer only (`POLYVISION_PRIVILEGED_CRITIC_ACTOR_PBX=1`, needs `--privileged-critic` and
+`POLYVISION_POLYBOTS_EXTRA=1`). The privileged critic's input is the unfogged merged view, but its extra polybots block
+(123 planes and 240 scalars: unit kills and stats, threat maps, city levels and `own_city_connected`, enemy techs,
+memory, legal-move counts including road tiles) was always zero, to save a third of a step. With this on, that block
+is copied from the actor's own observation of the same row (fogged, but already computed, so no extra cost) when the
+update batch is built (`ragged_update_host`, rollout rows and bootstrap rows). The rest of the input stays unfogged.
+At `--init-from`, a loaded critic saved without it gets its first-layer weights on the block zeroed
+(`zero_actor_pbx_weights`; a critic that never saw the block already has them at zero), so V(s) is unchanged at the
+start (with `--norm-obs`, the block's normaliser statistics restart at mean 0 / var 1). The critic version in the
+checkpoint sidecar gains `+actor_pbx_v1`, and a critic saved with it is refused (`--init-from` or `--resume`, ragged
+trainer and `ppo.py`) unless the run merges the block too, so it never silently reads zeros there. Training only: the
+policy, its checkpoint and evaluation are unchanged. `ppo.py` does not merge the block.
+`py_rl/cleanrl/cleanrl/privileged_critic.py`, `py_rl/cleanrl/cleanrl/ppo_ragged.py`; tests
+`tools/tests/test_critic_actor_pbx.py`.
+
+Why: the critic had no input saying whether a city is connected, so it had to infer connections from the road plane
+and city territory, through 3 small conv blocks. That is a weak value signal for road building, the behaviour the econ
+rewards (CHANGELOG 167-172) are trying to teach.
+
 ## [Phase2-Anchor_Boost_Families-172] - (2026-12-15)
 
 The anchor exploration boost (CHANGELOG 171) takes several groups, each with its own eps, applied in turn: a later

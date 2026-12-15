@@ -2028,9 +2028,11 @@ if __name__ == "__main__":
               f"flat_check: patience={int(args.privileged_critic_flat_patience)} action={args.privileged_critic_flat_action}")
         print(f"[PRIVILEGED_CRITIC] {sum(p.numel() for p in privileged_critic.parameters())} critic parameters")
         if args.init_from:
-            from py_rl.cleanrl.cleanrl.privileged_critic import load_privileged_critic_for_init
+            from py_rl.cleanrl.cleanrl.privileged_critic import check_actor_pbx_source, load_privileged_critic_for_init
             # Load the source run's critic when it saved one (then no --critic-warmup-steps is needed).
             privileged_critic_loaded = load_privileged_critic_for_init(privileged_critic, args.init_from, map_location=device)
+            if privileged_critic_loaded:  # ppo.py never merges the actor pbx block (CHANGELOG 173)
+                check_actor_pbx_source(args.init_from, merging=False)
     trainable_params = list(agent.parameters()) + (list(privileged_critic.parameters()) if privileged_critic is not None else [])
     optimizer = optim.Adam(trainable_params, lr=args.learning_rate, eps=1e-5)
     # --critic-warmup-steps: everything except the critic head stays frozen during the warm-up.
@@ -2114,6 +2116,8 @@ if __name__ == "__main__":
             pc_path = privileged_critic_path(resume_checkpoint)
             if not os.path.isfile(pc_path):
                 raise SystemExit(f"--resume: {pc_path} is missing")
+            from py_rl.cleanrl.cleanrl.privileged_critic import check_actor_pbx_source
+            check_actor_pbx_source(resume_checkpoint, merging=False)  # ppo.py never merges it (CHANGELOG 173)
             privileged_critic.load_state_dict(torch.load(pc_path, map_location=device, weights_only=True))
         optimizer.load_state_dict(resume_state["optimizer"])
         resume_lib.restore_return_normalizer(return_normalizer, resume_state["return_normalizer"])

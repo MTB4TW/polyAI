@@ -521,6 +521,11 @@ def ragged_update_host(batch, args, legal_trim: int, dense_legal: bool = False, 
     (no torch, no device). own=True as there (the CSR legal arrays are copied). own_boot=True also copies the
     batch's bootstrap arrays (--learner-uploads: they are uploaded on the learner thread, after this returns)."""
     st = batch.store
+    pbx = getattr(args, "critic_actor_pbx_ranges", None) or []  # CHANGELOG 173: critic input gets the actor's pbx block
+    if pbx:
+        from py_rl.cleanrl.cleanrl.privileged_critic import merge_actor_pbx
+    else:
+        merge_actor_pbx = lambda priv, _obs, _r: priv  # noqa: E731
     order, seg_off, seg_slots = st.segment_order()
     n = int(order.shape[0])
     P = int(pad_rows) if pad_rows and int(pad_rows) > n else n
@@ -547,7 +552,7 @@ def ragged_update_host(batch, args, legal_trim: int, dense_legal: bool = False, 
         "rewards": col(st.col("reward")[order]),
         "dones": col(st.col("done")[order].astype(np.float32)),
         "values": col(st.col("value")[order]),
-        "priv_obs": col(st.priv_obs[order]) if st.priv else None,
+        "priv_obs": col(merge_actor_pbx(st.priv_obs[order], st.obs[order], pbx)) if st.priv else None,
         "selected_slots": col(st.col("selected_slot")[order].astype(np.int64)),
         "legal": None, "legal_csr": None,
     }
@@ -558,6 +563,8 @@ def ragged_update_host(batch, args, legal_trim: int, dense_legal: bool = False, 
                                         own=own)
     cp = (lambda x: None if x is None else np.array(x, copy=True)) if own_boot else (lambda x: x)  # noqa: E731
     h["boot_obs"], h["boot_done"], h["boot_priv"] = cp(batch.boot_obs), cp(batch.boot_done), cp(batch.boot_priv)
+    if pbx and h["boot_priv"] is not None:  # a new array: never writes into the batch's own bootstrap arrays
+        h["boot_priv"] = merge_actor_pbx(h["boot_priv"], h["boot_obs"], pbx)
     h["ended"] = st.col("ended_turn")[order].copy()  # action == END_TURN_GLOBAL_ID, set by RolloutStore.append
     h["seg_off"], h["seg_slots"] = seg_off, seg_slots
     h["groups"] = col(st.col("forward_group_id")[order].astype(np.int64), -1)
@@ -830,13 +837,39 @@ def main(ppo_argv, opts):
                        observation_normalization=OBS_NORMALIZATION_VERSION if args.norm_obs else None).to(device)
     privileged_critic, guard, pc_loaded = None, None, False
     if args.privileged_critic:
-        from py_rl.cleanrl.cleanrl.privileged_critic import (PRIVILEGED_CRITIC_VERSION, FlatCriticGuard,
-                                                             PrivilegedCritic, load_privileged_critic_for_init)
+        from py_rl.cleanrl.cleanrl.privileged_critic import (ACTOR_PBX_ENV_VAR, ACTOR_PBX_SUFFIX,
+                                                             PRIVILEGED_CRITIC_VERSION, FlatCriticGuard,
+                                                             PrivilegedCritic, actor_pbx_ranges,
+                                                             check_actor_pbx_source,
+                                                             load_privileged_critic_for_init,
+                                                             privileged_critic_source_meta, zero_actor_pbx_weights)
+        from py_rl.cleanrl.cleanrl.spatial_agent import BOARD_HEIGHT, BOARD_WIDTH
         privileged_critic = PrivilegedCritic(int(np.prod(obs_space.shape)), norm_obs=bool(args.norm_obs),
                                              value_norm=bool(args.privileged_critic_value_norm)).to(device)
         guard = FlatCriticGuard(int(args.privileged_critic_flat_patience))
+        actor_pbx_on = os.environ.get(ACTOR_PBX_ENV_VAR, "").strip() not in ("", "0")
         if args.init_from:
             pc_loaded = load_privileged_critic_for_init(privileged_critic, args.init_from, map_location=device)
+            if pc_loaded:
+                check_actor_pbx_source(args.init_from, merging=actor_pbx_on)
+        if actor_pbx_on:  # CHANGELOG 173
+            from pol_env.Tribes.py.environment_contract import observation_layout
+            lay = observation_layout(BOARD_WIDTH, BOARD_HEIGHT)
+            if int(lay.expected_obs_dim) != int(np.prod(obs_space.shape)):
+                raise SystemExit(f"{ACTOR_PBX_ENV_VAR}: layout {lay.expected_obs_dim} != observation "
+                                 f"{int(np.prod(obs_space.shape))}")
+            args.critic_actor_pbx_ranges = actor_pbx_ranges(lay)
+            if not args.critic_actor_pbx_ranges:
+                raise SystemExit(f"{ACTOR_PBX_ENV_VAR}=1 needs POLYVISION_POLYBOTS_EXTRA=1 (no extra block to copy)")
+            src_version = str(privileged_critic_source_meta(args.init_from).get("privileged_critic", "")) \
+                if pc_loaded else ""
+            if pc_loaded and ACTOR_PBX_SUFFIX not in src_version:
+                removed = zero_actor_pbx_weights(privileged_critic, lay)
+                print(f"[PRIVILEGED_CRITIC] actor pbx: zeroed the loaded critic's weights on the extra block "
+                      f"(|w| removed {removed:.4g}); V(s) unchanged at start", flush=True)
+            n_cols = sum(hi - lo for lo, hi in args.critic_actor_pbx_ranges)
+            print(f"[PRIVILEGED_CRITIC] actor pbx: critic input takes {n_cols} columns from the actor's observation "
+                  f"{args.critic_actor_pbx_ranges}", flush=True)
     params = list(agent.parameters()) + (list(privileged_critic.parameters()) if privileged_critic is not None else [])
     optimizer = torch.optim.Adam(params, lr=args.learning_rate, eps=1e-5)
     non_critic = [p for n, p in agent.named_parameters() if not ("." + n).count(".critic.")]
@@ -852,7 +885,8 @@ def main(ppo_argv, opts):
         meta["init_from"] = {k: v for k, v in rep.items() if k != "kept_fresh"}
         meta["init_from"]["kept_fresh_count"] = len(rep["kept_fresh"])
     if privileged_critic is not None:
-        meta["privileged_critic"] = PRIVILEGED_CRITIC_VERSION
+        meta["privileged_critic"] = PRIVILEGED_CRITIC_VERSION + (ACTOR_PBX_SUFFIX if getattr(
+            args, "critic_actor_pbx_ranges", None) else "")
         if args.init_from:
             meta["privileged_critic_init"] = "loaded" if pc_loaded else "fresh"
     if args.trim_legal_padding:
@@ -1047,6 +1081,7 @@ def main(ppo_argv, opts):
             pc_path = privileged_critic_path(resume_checkpoint)
             if not os.path.isfile(pc_path):
                 raise SystemExit(f"--resume: {pc_path} is missing")
+            check_actor_pbx_source(resume_checkpoint, merging=bool(getattr(args, "critic_actor_pbx_ranges", None)))
             privileged_critic.load_state_dict(torch.load(pc_path, map_location=device, weights_only=True))
         optimizer.load_state_dict(resume_state["optimizer"])
         extras = resume_state.get("extras") or {}

@@ -29,6 +29,85 @@ from py_rl.cleanrl.cleanrl.spatial_agent import (
 PRIVILEGED_CRITIC_VERSION = "privileged_critic_v2"
 PRIVILEGED_CRITIC_SUFFIX = ".privileged_critic.pt"
 
+# CHANGELOG 173 (opt-in, POLYVISION_PRIVILEGED_CRITIC_ACTOR_PBX=1, ragged trainer): the merged (unfogged) view leaves
+# the extra polybots block (POLYVISION_POLYBOTS_EXTRA: unit kills/stats, threat maps, city levels and connections,
+# enemy techs, memory, legal-move counts) at zero, to save a third of a step. With this on, the critic's input takes
+# that block from the actor's own observation of the same row (fogged, but already computed). The critic's version
+# gains the suffix; a critic saved without it has zero input weights on that block (it never saw non-zero values
+# there), and `zero_actor_pbx_weights` makes sure of that at --init-from, so V(s) is unchanged when it is switched on.
+ACTOR_PBX_ENV_VAR = "POLYVISION_PRIVILEGED_CRITIC_ACTOR_PBX"
+ACTOR_PBX_SUFFIX = "+actor_pbx_v1"
+
+
+def actor_pbx_ranges(layout) -> list:
+    """[(start, end)] of the extra polybots block (planes, then scalars) in the flat observation; [] when it is off."""
+    out = []
+    for lo, hi in ((layout.polybots_extra_start, layout.polybots_extra_end),
+                   (layout.polybots_extra_scalar_start, layout.polybots_extra_scalar_end)):
+        if int(hi) > int(lo):
+            out.append((int(lo), int(hi)))
+    return out
+
+
+def merge_actor_pbx(priv, obs, ranges):
+    """A copy of `priv` ([N, D] numpy) with the `ranges` columns taken from `obs` (same shape); None stays None."""
+    if priv is None or not ranges:
+        return priv
+    if obs is None or tuple(obs.shape) != tuple(priv.shape):
+        raise ValueError(f"actor pbx merge: obs {None if obs is None else tuple(obs.shape)} vs priv {tuple(priv.shape)}")
+    out = np.array(priv, copy=True)
+    for lo, hi in ranges:
+        out[..., lo:hi] = obs[..., lo:hi]
+    return out
+
+
+def privileged_critic_source_meta(init_from: str) -> dict:
+    """The checkpoint sidecar (X.action_interface.json) of --init-from X, {} without one."""
+    import json
+    import os
+
+    path = init_from + ".action_interface.json"
+    if not os.path.isfile(path):
+        return {}
+    with open(path, encoding="utf-8") as fh:
+        meta = json.load(fh)
+    return meta if isinstance(meta, dict) else {}
+
+
+def check_actor_pbx_source(model_path: str, merging: bool) -> None:
+    """Refuse a critic saved with the actor pbx block (its sidecar's version has ACTOR_PBX_SUFFIX) when this run does
+    not merge it: the critic would read zeros where it was trained on the actor's values (V and advantages biased)."""
+    version = str(privileged_critic_source_meta(model_path).get("privileged_critic", ""))
+    if ACTOR_PBX_SUFFIX in version and not merging:
+        raise SystemExit(f"[PRIVILEGED_CRITIC] {model_path}: its critic was trained with the actor's extra polybots "
+                         f"inputs ({version}); set {ACTOR_PBX_ENV_VAR}=1 (ragged trainer) to load it")
+
+
+@torch.no_grad()
+def zero_actor_pbx_weights(critic, layout) -> float:
+    """Zero the critic's first-layer weights that read the extra polybots block (stem conv input channels, scalar MLP
+    input columns), and with --norm-obs reset the block's normaliser statistics to mean 0 / var 1. Returns the absolute
+    weight removed (0 for a critic that never saw the block)."""
+    n = int(layout.n_tiles)
+    removed = 0.0
+    stem = critic.spatial_backbone.stem[0].weight
+    if layout.polybots_extra_end > layout.polybots_extra_start:
+        c0, c1 = layout.polybots_extra_start // n, layout.polybots_extra_end // n
+        removed += float(stem[:, c0:c1].abs().sum())
+        stem[:, c0:c1] = 0.0
+    lin = critic.scalar_backbone[0].weight
+    if layout.polybots_extra_scalar_end > layout.polybots_extra_scalar_start:
+        s0 = layout.polybots_extra_scalar_start - layout.legacy_scalar_start
+        s1 = layout.polybots_extra_scalar_end - layout.legacy_scalar_start
+        removed += float(lin[:, s0:s1].abs().sum())
+        lin[:, s0:s1] = 0.0
+    norm = getattr(critic, "obs_normalizer", None)
+    if norm is not None:  # --norm-obs: the block's statistics are degenerate (always zero, var ~0): start them at 0/1
+        for lo, hi in actor_pbx_ranges(layout):
+            norm.mean[lo:hi] = 0.0
+            norm.var[lo:hi] = 1.0
+    return removed
+
 
 def privileged_critic_path(model_path: str) -> str:
     return f"{model_path}{PRIVILEGED_CRITIC_SUFFIX}"
