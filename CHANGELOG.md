@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-WandB_Step_Is_Global_Step-174] - (2026-12-15)
+
+`--track` (CHANGELOG 166) and `tools/wandb_backfill_tb.py` log every W&B row with `step=global_step`, so W&B's own Step
+axis is the environment step instead of the number of rows logged (one per iteration, about 4,500 steps). The
+`global_step` metric and `define_metric("*", step_metric="global_step")` stay. Rows go out in step order and a resumed
+run sends only steps after its checkpoint, so the steps W&B receives always increase. A run that already logged rows
+the old way keeps them at its first few Step values. Logging only: training is unchanged.
+`py_rl/cleanrl/cleanrl/wandb_track.py`, `tools/wandb_backfill_tb.py`; test `tools/tests/test_wandb_track.py`.
+
 ## [Phase2-Critic_Actor_Extra_Inputs-173] - (2026-12-15)
 
 Opt-in, ragged trainer only (`POLYVISION_PRIVILEGED_CRITIC_ACTOR_PBX=1`, needs `--privileged-critic` and

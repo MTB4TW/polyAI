@@ -41,10 +41,13 @@ class FakeConfig(dict):
 class FakeRun:
     def __init__(self, **kw):
         self.kw, self.rows, self.metrics, self.finished = kw, [], [], None
+        self.steps = []
         self.config = FakeConfig(kw.get("config") or {})
         self.id, self.entity, self.project = kw.get("id"), kw.get("entity"), kw.get("project")
 
-    def log(self, row):
+    def log(self, row, step=None):
+        assert step is not None and step == row["global_step"], (step, row)  # CHANGELOG 174: Step = env step
+        self.steps.append(step)
         self.rows.append(dict(row))
 
     def define_metric(self, name, step_metric=None):

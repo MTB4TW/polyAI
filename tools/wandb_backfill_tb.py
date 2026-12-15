@@ -202,8 +202,8 @@ def backfill(run_dir: Path, project: str, entity, tags, dry_run=False, force=Fal
                name=run_dir.name, job_type="train", tags=list(tags), config=config)
     run.define_metric("global_step")
     run.define_metric("*", step_metric="global_step")
-    for row in rows:
-        run.log(row)
+    for row in rows:  # step=: W&B's Step axis is the environment step (CHANGELOG 174)
+        run.log(row, step=int(row["global_step"]))
     url = getattr(run, "url", None)
     run.finish()
     mark.write_text(json.dumps({"url": url, "id": getattr(run, "id", None), **report}, indent=1) + "\n")

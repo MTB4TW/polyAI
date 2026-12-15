@@ -151,7 +151,8 @@ class WandbTee:
         if upto is None:
             upto = self._covered if self._defer else (self._newest if self._newest is not None else -1)
         for step in sorted(s for s in self._rows if s <= upto):
-            self._run.log({"global_step": int(step), **self._rows.pop(step)})
+            # step=: W&B's own Step axis is the environment step, not the row count (CHANGELOG 174)
+            self._run.log({"global_step": int(step), **self._rows.pop(step)}, step=int(step))
 
     def flush(self):
         """Send every row a checkpoint covers (every row without --save-model)."""
