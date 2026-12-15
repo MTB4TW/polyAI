@@ -883,6 +883,25 @@ def main(ppo_argv, opts):
         rng_cpu = torch.get_rng_state()
         anchor_agent = load_anchor(anchor_teacher, spaces, device, expected_meta=meta)
         torch.set_rng_state(rng_cpu)
+        boost_techs = [t.strip().upper() for t in os.environ.get("POLYVISION_ANCHOR_BOOST_TECHS", "").split(",")
+                       if t.strip()]
+        if boost_techs:  # exploration boost on the anchor (CHANGELOG 171, anchor_kl.set_boost)
+            from pol_env.Tribes.py import environment_contract as ec
+            from py_rl.cleanrl.cleanrl.action_types import build_global_action_catalog
+            from py_rl.cleanrl.cleanrl.anchor_kl import set_boost
+            size = int(meta.get("map_width") or 11)  # the run's catalog, as the batched kernels build it
+            cat = build_global_action_catalog(size, size, True, ec.resolve_rules_version(),
+                                              ec.resolve_combat_extra_actions())
+            if int(cat.total_size) != int(act_space.n):
+                raise SystemExit(f"POLYVISION_ANCHOR_BOOST_TECHS: catalog size {cat.total_size} != action space {act_space.n}")
+            ids = [cat.id_research(t) for t in boost_techs]
+            if any(i is None for i in ids):
+                raise SystemExit(f"POLYVISION_ANCHOR_BOOST_TECHS: unknown tech in {boost_techs}")
+            eps = float(os.environ.get("POLYVISION_ANCHOR_BOOST_EPS", "0.1"))
+            set_boost(anchor_agent, ids, eps)
+            meta["training_teacher"]["boost"] = {"techs": boost_techs, "ids": ids, "eps": eps}
+            print(f"[RAGGED] anchor exploration boost: eps={eps:g} on RESEARCH {','.join(boost_techs)} (ids {ids})",
+                  flush=True)
         print(f"[RAGGED] --teacher checkpoint:{anchor_teacher}: KL anchor coef={float(args.teacher_coef):g} "
               f"decay_frac={float(args.teacher_decay_frac):g} (by step)", flush=True)
     # --human-bc-data (CHANGELOG 162): human positions loaded once, refused unless they match this run's interface

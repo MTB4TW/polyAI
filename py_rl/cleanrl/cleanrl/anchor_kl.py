@@ -10,6 +10,13 @@ where the anchor is a frozen copy of a checkpoint (normally the distilled start)
 --teacher-coef / --teacher-decay-frac schedule (linear to 0). The anchor runs in the learner only, on the
 minibatch the PPO update already holds (one forward without gradients), so it costs no env time and works on any
 engine (Tribes, polybots-engine, kevinz917's) and device. Training only: the checkpoint format is unchanged.
+
+Exploration boost (CHANGELOG 171, opt-in): `set_boost(anchor, ids, eps)` moves eps of the anchor's probability onto
+the given global action ids (split evenly over those legal in the row), on rows where any of them is legal; other
+rows are unchanged. The KL then pulls the policy toward probability ~eps on those actions, which RL alone cannot do
+for an action the policy gives ~1e-9 (it is never sampled, so its reward is never seen). With the --teacher-coef
+schedule decaying to 0, the reward takes over. ppo_ragged sets it from POLYVISION_ANCHOR_BOOST_TECHS (research
+techs, e.g. ROADS,FARMING) and POLYVISION_ANCHOR_BOOST_EPS (default 0.1).
 """
 from __future__ import annotations
 
@@ -82,18 +89,45 @@ def load_anchor(path: str, envs, device, expected_meta: Optional[dict] = None):
     return agent
 
 
+def set_boost(anchor, ids, eps: float) -> None:
+    """Exploration boost on the anchor (see the module docstring): eps of its probability onto `ids` where legal."""
+    eps = float(eps)
+    if not 0.0 < eps < 1.0:
+        raise ValueError(f"anchor boost eps must be in (0, 1), got {eps}")
+    ids = sorted({int(i) for i in ids})
+    if not ids:
+        raise ValueError("anchor boost needs at least one action id")
+    anchor._boost = (ids, eps)
+
+
+def boosted(a_p: torch.Tensor, legal_ids: torch.Tensor, valid: torch.Tensor, ids, eps: float) -> torch.Tensor:
+    """a_p with eps of each row's mass moved evenly onto the legal slots whose global id is in `ids` (rows with
+    none of them unchanged)."""
+    target = torch.as_tensor(ids, dtype=legal_ids.dtype, device=legal_ids.device)
+    hit = torch.isin(legal_ids, target) & valid
+    n = hit.sum(-1, keepdim=True)
+    rows = n > 0
+    share = hit.float() / n.clamp(min=1).float()
+    mixed = (1.0 - eps) * a_p + eps * share
+    return torch.where(rows, mixed, a_p)
+
+
 def anchor_kl(anchor, dist: torch.distributions.Categorical, obs, legal_ids, legal_valid, legal_features):
     """Mean over the minibatch of KL(anchor || pi) over the valid legal slots; `dist` is the policy's distribution
     on the same rows (agent.get_action_and_value(..., return_distribution=True))."""
+    valid = legal_valid.bool()
     with torch.no_grad():
         a = anchor.get_action_distribution(obs, legal_global_ids=legal_ids, legal_action_valid_mask=legal_valid,
                                            legal_action_features=legal_features)
         a_logp = torch.log_softmax(a.logits.float(), dim=-1)
         a_p = a_logp.exp()
+        boost = getattr(anchor, "_boost", None)
+        if boost is not None:
+            a_p = boosted(a_p, legal_ids, valid, *boost)
+            a_logp = torch.where(valid, torch.log(a_p.clamp_min(1e-30)), a_logp)
     logp = torch.log_softmax(dist.logits.float(), dim=-1)
-    valid = legal_valid.bool()
     kl = torch.where(valid, a_p * (a_logp - logp), torch.zeros_like(logp)).sum(-1)
     return kl.mean()
 
 
-__all__ = ["ANCHOR_PREFIX", "anchor_path", "anchor_kl", "check_interface", "load_anchor"]
+__all__ = ["ANCHOR_PREFIX", "anchor_path", "anchor_kl", "boosted", "check_interface", "load_anchor", "set_boost"]

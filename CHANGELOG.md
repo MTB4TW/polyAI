@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Anchor_Exploration_Boost-171] - (2026-12-15)
+
+Opt-in targeted exploration for the ragged trainer's KL anchor (`--teacher checkpoint:PATH`, CHANGELOG 160).
+`POLYVISION_ANCHOR_BOOST_TECHS` (comma-separated research techs) and `POLYVISION_ANCHOR_BOOST_EPS` (default 0.1)
+move eps of the anchor's probability onto those RESEARCH actions, split over the ones legal in the row, on rows where
+any is legal. The KL(anchor || pi) term then pulls the policy's probability on them toward eps, and decays with
+`--teacher-coef` / `--teacher-decay-frac`. Training only: no checkpoint, observation, action or reward change. Without
+the variables, nothing changes. Ids come from the run's catalog, checked against the action space size.
+`py_rl/cleanrl/cleanrl/anchor_kl.py` (`set_boost`, `boosted`); tests `tools/tests/test_anchor_boost.py`.
+
+Why: with the econ rewards (CHANGELOG 167-170), v1-v3 never bought Roads or Farming. A diagnostic on v2's 572k
+checkpoint (sampled policy vs champion, seeds 5001-5010, both seats) found 689 decisions in turns 4-14 with Roads or
+Farming offered. The policy's median probability on them was ~1e-9, and 100% of those decisions were below 0.1%, so
+the action was never sampled and its reward never seen. A larger global entropy coefficient would barely move that.
+
 ## [Phase2-Econ_Missed_Fallback-170] - (2026-12-15)
 
 `econ_tech_missed` (CHANGELOG 167): when the tech due next is not offered yet (Roads needs Riding, Farming needs
