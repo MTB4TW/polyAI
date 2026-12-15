@@ -30,6 +30,36 @@ Settings (environment variables, read by the wrapper in combat mode):
                                               of HenBOMB/polyfish's move scorer); unset (default): none
   POLYVISION_COMBAT_LEAGUE_SCRIPTED_PROB      share of games against it (default 0.25 when SCRIPTED is set); drawn
                                               first, then SIMPLE_PROB and the snapshots share the remaining games
+  POLYVISION_COMBAT_LEAGUE_MIX                AlphaStar main-agent matchmaking (MainPlayer.get_match in the AlphaStar
+                                              pseudocode, Vinyals et al. 2019), "SELF,PFSP,VERIFY": three shares
+                                              summing to 1, e.g. 0.35,0.50,0.15. Unset (default): the league above,
+                                              its random stream exactly as before. See "League mix" below.
+  POLYVISION_COMBAT_LEAGUE_ANCESTOR           with a mix: the learner's starting checkpoint (--init-from), its oldest
+                                              historical snapshot (verification and curriculum; also a PFSP member)
+  POLYVISION_COMBAT_LEAGUE_CACHE              with a mix: loaded snapshots kept per worker, least recently used
+                                              evicted (default 8)
+
+League mix (POLYVISION_COMBAT_LEAGUE_MIX="SELF,PFSP,VERIFY"; AlphaStar's main agent, one draw u ~ U(0,1) per game):
+- u < PFSP: PFSP branch. "All historical players" = every own checkpoint in SELF_DIR (not capped by MAX_SELF or
+  MAX_SNAPSHOTS), the ANCESTOR, every GLOB snapshot, and the fixed bots as members: the "simple" opponent (choose()
+  returns None; included unless SIMPLE_PROB is 0) and, when the polybots env plays kevinz917's champion
+  (add_fixed_bot(CHAMPION_KEY, CHAMPION); included unless SCRIPTED_PROB is 0). Weight (1 - x)^PFSP_POWER ('squared'
+  at the default 2), x = the learner's smoothed win rate (wins + 1) / (games + 2) against that member (0.5 unplayed).
+  SIMPLE_PROB and SCRIPTED_PROB are not shares any more (one line says so at the first pick).
+- u < PFSP + VERIFY: verification branch. Own historical snapshots (ANCESTOR, then own checkpoints by the step in
+  the file name), with AlphaStar's remove_monotonic_suffix; if any is left and the lowest win rate is below 0.7, one
+  of them by 'squared' PFSP; otherwise it falls through to self-play. (AlphaStar first checks its exploiters: there
+  are none here, stage A2.)
+- otherwise: self-play against the learner's CURRENT weights, SELF_DIR/latest.cleanrl_model (ppo.py
+  --league-latest-every writes it; reloaded when its mtime or size changes). If the learner's smoothed win rate over
+  its last 50 games against 'latest' is <= 0.3: curriculum, own historical snapshots weighted x(1 - x)
+  ('self_curriculum'); only once there are >= MIN_LATEST_GAMES results, and each curriculum game forgets the oldest
+  one, so 'latest' keeps being played (a deviation: literally the window would freeze and trap the worker).
+  Missing or unloadable latest: the newest own historical snapshot ('self_fallback_newest'), then PFSP
+  ('self_fallback_pfsp').
+last_branch is 'pfsp', 'verify', 'self', 'self_curriculum' or a fallback. Results against every member (fixed bots
+included) go to `stats`; results against 'latest' to a rolling window. With a mix a result is a score: win 1,
+loss 0, no winner (timeout) 0.5, as AlphaStar's payoff counts a draw. Not with the Tribes Java SCRIPTED opponent.
 
 Seat swap: in a swapped game Java's controlled tribe is 1 (`PythonEnv.setControlledTribe`), the opponent moves
 first, and `TribesGymEnv` relabels every observation, legal action, score and combat state so the learner still
@@ -42,6 +72,8 @@ from __future__ import annotations
 import copy
 import glob
 import os
+import re
+from collections import OrderedDict, deque
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Sequence
 
@@ -53,6 +85,85 @@ SIMPLE_OPPONENT = "simple"
 SCRIPTED_OPPONENTS = ("polyfish",)
 # League labels that are fixed scripted opponents, not snapshots (no PFSP weight).
 FIXED_LABELS = (SIMPLE_OPPONENT,) + SCRIPTED_OPPONENTS
+# With a league mix the simple opponent is a PFSP member; only 'latest' is never a PFSP draw.
+_NO_PFSP_LABELS_MIX = ("self/latest",)
+LEAGUE_MIX_ENV_VAR = "POLYVISION_COMBAT_LEAGUE_MIX"
+LEAGUE_ANCESTOR_ENV_VAR = "POLYVISION_COMBAT_LEAGUE_ANCESTOR"
+# With a mix: stats keys of the fixed bots that are PFSP members (not file paths).
+SIMPLE_KEY = "<simple>"
+CHAMPION_KEY = "<champion>"
+# The learner's current weights (ppo.py --league-latest-every); never matches model_checkpoint_*.cleanrl_model.
+LATEST_NAME = "latest.cleanrl_model"
+LATEST_WINDOW = 50          # rolling window of games against 'latest' (the same evolving agent across reloads)
+SELFPLAY_THRESHOLD = 0.3    # AlphaStar _selfplay_branch: play the current weights while win rate > 0.3
+# Deliberate deviation (see docs/winter/a1-alphastar-league.md): the curriculum needs this many recent games vs
+# 'latest' before it can trigger, and each curriculum game forgets the oldest of them, so 'latest' is measured again
+# and a worker cannot get stuck in the curriculum (the window only changes when 'latest' is played).
+MIN_LATEST_GAMES = 20
+VERIFY_THRESHOLD = 0.7      # AlphaStar _verification_branch: own history while its lowest win rate < 0.7
+_ANNOUNCED: set = set()  # league mix settings already announced in this process
+_CHECKPOINT_STEP = re.compile(r"model_checkpoint_(\d+)\.cleanrl_model$")
+
+
+def parse_league_mix(raw) -> Optional[tuple]:
+    """POLYVISION_COMBAT_LEAGUE_MIX "SELF,PFSP,VERIFY" -> three shares (non-negative, summing to 1); unset or
+    empty -> None (the plain PFSP league)."""
+    raw = str(raw or "").strip()
+    if not raw:
+        return None
+    try:
+        shares = tuple(float(x) for x in raw.split(","))
+    except ValueError:
+        raise ValueError(f"{LEAGUE_MIX_ENV_VAR}={raw!r}: expected three numbers SELF,PFSP,VERIFY") from None
+    if len(shares) != 3 or min(shares) < 0.0 or abs(sum(shares) - 1.0) > 1e-6:
+        raise ValueError(f"{LEAGUE_MIX_ENV_VAR}={raw!r}: expected three non-negative shares SELF,PFSP,VERIFY "
+                         "summing to 1")
+    return shares
+
+
+def remove_monotonic_suffix(win_rates, players):
+    """AlphaStar pseudocode (league.py): drop the suffix of `players` (oldest -> newest) along which the win rate
+    does not increase; everything if it never increases (all decreasing, or a single player)."""
+    win_rates, players = list(win_rates), list(players)
+    if not win_rates:
+        return win_rates, players
+    for i in range(len(win_rates) - 1, 0, -1):
+        if win_rates[i - 1] < win_rates[i]:
+            return win_rates[:i + 1], players[:i + 1]
+    return [], []
+
+
+def pfsp_probs(win_rates, weighting: str = "squared", power: float = 2.0) -> np.ndarray:
+    """AlphaStar pfsp(): 'squared' (1 - x)^power (power 2 = AlphaStar), 'variance' x(1 - x), 'linear' 1 - x;
+    uniform when every weight is ~0."""
+    x = np.asarray(win_rates, dtype=np.float64)
+    if weighting == "squared":
+        w = (1.0 - x) ** float(power)
+    elif weighting == "variance":
+        w = x * (1.0 - x)
+    elif weighting == "linear":
+        w = 1.0 - x
+    else:
+        raise ValueError(f"unknown PFSP weighting {weighting!r}")
+    total = float(w.sum())
+    return w / total if total > 1e-10 else np.full(len(x), 1.0 / max(1, len(x)))
+
+
+class FixedBot:
+    """A fixed bot the league can return with a mix (not a snapshot): CHAMPION = kevinz917's champion, played by
+    the polybots env itself (reset sees is_champion and plays its kevinz seat)."""
+
+    path = None
+
+    def __init__(self, name: str, is_champion: bool = False):
+        self.name = name
+        self.is_champion = bool(is_champion)
+
+    def __repr__(self):
+        return f"FixedBot({self.name})"
+
+
+CHAMPION = FixedBot("champion", is_champion=True)
 
 
 class ScriptedOpponent:
@@ -468,20 +579,57 @@ class CombatLeague:
         self.scripted_prob = float(environ.get("POLYVISION_COMBAT_LEAGUE_SCRIPTED_PROB", "0.25")) if scripted else 0.0
         if not 0.0 <= self.scripted_prob <= 1.0:
             raise ValueError("POLYVISION_COMBAT_LEAGUE_SCRIPTED_PROB must be between 0 and 1")
+        self.mix = parse_league_mix(environ.get(LEAGUE_MIX_ENV_VAR))
         self.rng = rng if rng is not None else np.random.default_rng()
-        self.stats: Dict[str, List[int]] = {}   # path -> [games, learner wins]
-        self.loaded: Dict[str, SnapshotOpponent] = {}
+        # the branch of the last choose(): "scripted", "simple", "pfsp"; with a mix "pfsp", "verify", "self",
+        # "self_curriculum", "self_fallback_newest", "self_fallback_pfsp" or "empty"
+        self.last_branch: Optional[str] = None
+        self.stats: Dict[str, List[int]] = {}   # path (with a mix also SIMPLE_KEY / CHAMPION_KEY) -> [games, wins]
+        self.loaded: "OrderedDict[str, SnapshotOpponent]" = OrderedDict()
         self.rejected: Dict[str, str] = {}
         self.pool: List[str] = []
         self._games_since_refresh = 10**9
+        # --- with a mix only (AlphaStar main agent) ---
+        self.fixed_bots: Dict[str, object] = {}  # PFSP members that are not snapshots: key -> what choose() returns
+        ancestor = str(environ.get(LEAGUE_ANCESTOR_ENV_VAR, "") or "").strip()
+        self.ancestor = os.path.abspath(ancestor) if ancestor else None
+        self.cache_size = max(1, int(environ.get("POLYVISION_COMBAT_LEAGUE_CACHE", "8")))
+        self.latest_results = deque(maxlen=LATEST_WINDOW)  # learner scores (1 win, 0.5 timeout, 0 loss) vs 'latest'
+        self.latest_loads = 0
+        self._latest = None          # (stat signature, loaded opponent) of SELF_DIR/latest.cleanrl_model
+        self._latest_failed = None   # signature that failed to load (not retried until the file changes)
+        self._announced = False
+        if self.mix is not None:
+            if self.scripted is not None:
+                raise ValueError(f"{LEAGUE_MIX_ENV_VAR} does not support POLYVISION_COMBAT_LEAGUE_SCRIPTED="
+                                 f"{scripted!r} (a Tribes Java opponent)")
+            if self.simple_prob > 0.0:
+                self.fixed_bots[SIMPLE_KEY] = None
+
+    def _usable(self, paths) -> List[str]:
+        return sorted({p for p in paths if os.path.isfile(p + ".action_interface.json") and p not in self.rejected},
+                      key=lambda p: (os.path.getmtime(p), p))
+
+    def share_stats(self, other: "CombatLeague") -> None:
+        """With a mix, batched path (slot_machine.build_shard): use `other`'s win-rate table and its window of results
+        against 'latest', so every slot league of a shard samples PFSP from one table (one per shard process, as the
+        legacy trainer keeps one per env worker) instead of one per slot (a slot plays few games)."""
+        if self.mix is None:
+            raise ValueError(f"shared league statistics need {LEAGUE_MIX_ENV_VAR}")
+        self.stats = other.stats
+        self.latest_results = other.latest_results
+
+    def own_checkpoints(self) -> List[str]:
+        """The learner's own usable checkpoints in self_dir, oldest first."""
+        if not self.self_dir:
+            return []
+        return self._usable(glob.glob(os.path.join(self.self_dir, "model_checkpoint_*.cleanrl_model")))
 
     def candidates(self) -> List[str]:
-        def usable(paths):
-            paths = sorted({p for p in paths if os.path.isfile(p + ".action_interface.json") and p not in self.rejected},
-                           key=lambda p: (os.path.getmtime(p), p))
-            return paths
-
-        own = usable(glob.glob(os.path.join(self.self_dir, "model_checkpoint_*.cleanrl_model"))) if self.self_dir else []
+        if self.mix is not None:
+            return self.mix_candidates()
+        usable = self._usable
+        own = self.own_checkpoints()
         fixed = usable(p for pattern in self.globs for p in glob.glob(pattern))
         if self.max_self > 0:
             own_set = set(own)
@@ -493,6 +641,215 @@ class CombatLeague:
         self.pool = self.candidates()
         self._games_since_refresh = 0
 
+    # --- the league mix (AlphaStar main agent) ------------------------------------------------------------------
+
+    def add_fixed_bot(self, key: str, opponent) -> None:
+        """With a mix: a fixed bot (e.g. CHAMPION_KEY -> CHAMPION, played by the polybots env) joins the PFSP pool."""
+        if self.mix is None:
+            raise ValueError(f"fixed bots join the PFSP pool only with {LEAGUE_MIX_ENV_VAR}")
+        self.fixed_bots[str(key)] = opponent
+        self._games_since_refresh = 10**9  # in the pool from the next pick
+
+    def _sidecar_ok(self, path: str) -> bool:
+        return path not in self.rejected and os.path.isfile(path) and os.path.isfile(path + ".action_interface.json")
+
+    def own_history(self) -> List[str]:
+        """The learner's own historical snapshots, oldest first (absolute paths): the ANCESTOR, then its
+        model_checkpoint_<step> files in self_dir ordered by step (not mtime: a resume rewrites mtimes)."""
+        out = []
+        if self.ancestor and self._sidecar_ok(self.ancestor):
+            out.append(self.ancestor)
+        if self.self_dir:
+            own = []
+            for p in glob.glob(os.path.join(self.self_dir, "model_checkpoint_*.cleanrl_model")):
+                m = _CHECKPOINT_STEP.search(os.path.basename(p))
+                p = os.path.abspath(p)
+                if m and self._sidecar_ok(p):
+                    own.append((int(m.group(1)), p))
+            out += [p for _, p in sorted(own) if p not in out]
+        return out
+
+    def mix_candidates(self) -> List[str]:
+        """All historical players: own history (uncapped), GLOB snapshots, then the fixed bots' keys."""
+        out = self.own_history()
+        seen = set(out)
+        for pattern in self.globs:
+            for p in sorted(glob.glob(pattern)):
+                p = os.path.abspath(p)
+                if p not in seen and self._sidecar_ok(p):
+                    out.append(p)
+                    seen.add(p)
+        return out + list(self.fixed_bots)
+
+    def latest_path(self) -> Optional[str]:
+        return os.path.join(os.path.abspath(self.self_dir), LATEST_NAME) if self.self_dir else None
+
+    def _is_latest(self, path) -> bool:
+        return bool(self.self_dir) and path is not None and os.path.abspath(str(path)) == self.latest_path()
+
+    def win_rate(self, key: str) -> float:
+        """The learner's smoothed win rate against a member, (wins + 1) / (games + 2): 0.5 before any game."""
+        games, wins = self.stats.get(key, [0, 0])
+        return (wins + 1.0) / (games + 2.0)
+
+    def latest_win_rate(self) -> float:
+        return (sum(self.latest_results) + 1.0) / (len(self.latest_results) + 2.0)
+
+    def _announce(self):
+        if self._announced:
+            return
+        self._announced = True
+        s, p, v = self.mix
+        bots = ", ".join(k.strip("<>") for k in self.fixed_bots) or "none"
+        key = (self.mix, bots)
+        if key in _ANNOUNCED:  # once per process (the batched path has one league per slot)
+            return
+        _ANNOUNCED.add(key)
+        print(f"[LEAGUE] {LEAGUE_MIX_ENV_VAR}={s:g},{p:g},{v:g}: AlphaStar main-agent matchmaking (PFSP {p:g}, "
+              f"verification {v:g}, self-play vs latest {s:g}); fixed bots ({bots}) are PFSP members, so "
+              "POLYVISION_COMBAT_LEAGUE_SIMPLE_PROB and _SCRIPTED_PROB shares are not used", flush=True)
+
+    def _choose_alphastar(self, wrapper):
+        """MainPlayer.get_match: PFSP, else verification (falls through when it has nothing), else self-play."""
+        self_share, pfsp_share, verify_share = self.mix
+        u = self.rng.random()
+        if u < pfsp_share:
+            return self._pfsp_branch(wrapper)
+        if u < pfsp_share + verify_share:
+            opponent = self._verification_branch(wrapper)
+            if opponent is not None:
+                return opponent
+        return self._selfplay_branch(wrapper)
+
+    def _pfsp_branch(self, wrapper, branch: str = "pfsp"):
+        while self.pool:
+            probs = pfsp_probs([self.win_rate(k) for k in self.pool], "squared", self.power)
+            key = self.pool[int(self.rng.choice(len(self.pool), p=probs))]
+            self.last_branch = branch
+            if key in self.fixed_bots:
+                return self.fixed_bots[key]
+            opponent = self._load_cached(key, wrapper)
+            if opponent is not None:
+                return opponent
+        self.last_branch = "empty"  # nothing left at all: the simple opponent plays
+        return None
+
+    def _pick_history(self, wrapper, history, rates, weighting, branch):
+        history, rates = list(history), list(rates)
+        while history:
+            i = int(self.rng.choice(len(history), p=pfsp_probs(rates, weighting, self.power)))
+            opponent = self._load_cached(history[i], wrapper)
+            if opponent is not None:
+                self.last_branch = branch
+                return opponent
+            del history[i], rates[i]
+        return None
+
+    def _verification_branch(self, wrapper):
+        history = self.own_history()
+        rates, history = remove_monotonic_suffix([self.win_rate(p) for p in history], history)
+        if history and min(rates) < VERIFY_THRESHOLD:
+            return self._pick_history(wrapper, history, rates, "squared", "verify")
+        return None
+
+    def _selfplay_branch(self, wrapper):
+        if len(self.latest_results) >= MIN_LATEST_GAMES and self.latest_win_rate() <= SELFPLAY_THRESHOLD:
+            # the current weights are too strong: curriculum over own history (non-absorbing, see MIN_LATEST_GAMES)
+            history = self.own_history()
+            opponent = self._pick_history(wrapper, history, [self.win_rate(p) for p in history], "variance",
+                                          "self_curriculum")
+            if opponent is not None:
+                self.latest_results.popleft()
+                return opponent
+        opponent = self._load_latest(wrapper)
+        if opponent is not None:
+            self.last_branch = "self"
+            return opponent
+        for path in reversed(self.own_history()):
+            opponent = self._load_cached(path, wrapper)
+            if opponent is not None:
+                self.last_branch = "self_fallback_newest"
+                return opponent
+        return self._pfsp_branch(wrapper, branch="self_fallback_pfsp")
+
+    def _load_latest(self, wrapper):
+        """SELF_DIR/latest.cleanrl_model, reloaded when its mtime or size changes; None if absent. A load failure
+        (e.g. a race with the writer) keeps the previous load, if any, and is not retried until the file changes."""
+        path = self.latest_path()
+        if path is None:
+            return None
+        try:
+            st = os.stat(path)
+            if not os.path.isfile(path + ".action_interface.json"):
+                return None
+        except OSError:
+            return self._latest[1] if self._latest is not None else None
+        sig = (st.st_mtime_ns, st.st_size)
+        if self._latest is not None and self._latest[0] == sig:
+            return self._latest[1]
+        if self._latest_failed == sig:
+            return self._latest[1] if self._latest is not None else None
+        try:
+            opponent = self.loader(path, wrapper)
+        except Exception as exc:  # never crash a worker on the writer's race: keep what we had
+            self._latest_failed = sig
+            print(f"[LEAGUE] latest weights not loadable, keeping the previous ones: {type(exc).__name__}: {exc}",
+                  flush=True)
+            return self._latest[1] if self._latest is not None else None
+        self._latest = (sig, opponent)
+        self.latest_loads += 1
+        return opponent
+
+    def _load_cached(self, path: str, wrapper):
+        """With a mix: the snapshot at path from a least-recently-used cache of cache_size (the pool is uncapped);
+        None if it cannot load (then it is rejected and never offered again)."""
+        if path in self.loaded:
+            self.loaded.move_to_end(path)
+            return self.loaded[path]
+        try:
+            opponent = self.loader(path, wrapper)
+        except Exception as exc:
+            self._reject(path, exc)
+            return None
+        self.loaded[path] = opponent
+        while len(self.loaded) > self.cache_size:
+            self.loaded.popitem(last=False)
+        return opponent
+
+    def _reject(self, path: str, exc: Exception):
+        self.rejected[path] = f"{type(exc).__name__}: {exc}"
+        if path in self.pool:
+            self.pool.remove(path)
+        # Once per path (it is never offered again), so a fixed LEAGUE_GLOB opponent cannot vanish quietly.
+        print(f"[LEAGUE] snapshot rejected, not offered again: {path}: {self.rejected[path]}", flush=True)
+
+    # --- choosing --------------------------------------------------------------------------------------------
+
+    def choose(self, wrapper):
+        """None = SimpleAgent; a ScriptedOpponent (POLYVISION_COMBAT_LEAGUE_SCRIPTED); otherwise a loaded snapshot.
+        With a mix also CHAMPION (a fixed bot added with add_fixed_bot). Without a scripted opponent and without a
+        mix the random stream is the same as before either existed."""
+        if self._games_since_refresh >= self.refresh_every:
+            self.refresh()
+        self._games_since_refresh += 1
+        if self.mix is not None:
+            self._announce()
+            return self._choose_alphastar(wrapper)
+        if self.scripted is not None and self.rng.random() < self.scripted_prob:
+            self.last_branch = "scripted"
+            return self.scripted
+        if not self.pool or self.rng.random() < self.simple_prob:
+            self.last_branch = "simple"
+            return None
+        self.last_branch = "pfsp"
+        while self.pool:
+            path = self.pool[int(self.rng.choice(len(self.pool), p=self.weights(self.pool)))]
+            opponent = self._load(path, wrapper)
+            if opponent is not None:
+                return opponent
+        self.last_branch = "simple"
+        return None
+
     def weights(self, paths: Sequence[str]) -> np.ndarray:
         """PFSP 'hard' weighting: (1 - smoothed learner win rate)^p."""
         w = []
@@ -502,31 +859,19 @@ class CombatLeague:
         w = np.asarray(w, dtype=np.float64)
         return w / w.sum() if w.sum() > 0 else np.full(len(paths), 1.0 / max(1, len(paths)))
 
-    def choose(self, wrapper):
-        """None = SimpleAgent; a ScriptedOpponent (POLYVISION_COMBAT_LEAGUE_SCRIPTED); otherwise a loaded snapshot.
-        Without a scripted opponent the random stream is the same as before it existed."""
-        if self._games_since_refresh >= self.refresh_every:
-            self.refresh()
-        self._games_since_refresh += 1
-        if self.scripted is not None and self.rng.random() < self.scripted_prob:
-            return self.scripted
-        if not self.pool or self.rng.random() < self.simple_prob:
+    def _load(self, path: str, wrapper):
+        """Without a mix: the loaded snapshot at path (cached while it is in the pool), or None if it cannot load
+        (then it is rejected and never offered again)."""
+        if path in self.loaded:
+            return self.loaded[path]
+        try:
+            self.loaded[path] = self.loader(path, wrapper)
+            for old in [p for p in self.loaded if p not in self.pool and p != path]:
+                del self.loaded[old]
+            return self.loaded[path]
+        except Exception as exc:  # incompatible or unreadable snapshot: never offer it again
+            self._reject(path, exc)
             return None
-        while self.pool:
-            path = self.pool[int(self.rng.choice(len(self.pool), p=self.weights(self.pool)))]
-            if path in self.loaded:
-                return self.loaded[path]
-            try:
-                self.loaded[path] = self.loader(path, wrapper)
-                for old in [p for p in self.loaded if p not in self.pool]:
-                    del self.loaded[old]
-                return self.loaded[path]
-            except Exception as exc:  # incompatible or unreadable snapshot: never offer it again
-                self.rejected[path] = f"{type(exc).__name__}: {exc}"
-                self.pool.remove(path)
-                # Once per path (it is never offered again), so a fixed LEAGUE_GLOB opponent cannot vanish quietly.
-                print(f"[LEAGUE] snapshot rejected, not offered again: {path}: {self.rejected[path]}", flush=True)
-        return None
 
     def choose_seat(self) -> int:
         """The learner's tribe this game: 1 (second to move, the opponent's usual seat) with probability
@@ -561,7 +906,24 @@ class CombatLeague:
             run = parts[1]
         return f"{run}/{stem}" if stem != run and not stem.startswith(run) else stem
 
-    def record(self, path: Optional[str], learner_won: bool):
+    def record(self, path: Optional[str], learner_won):
+        """The learner's result against path. Without a mix None (SimpleAgent) is not recorded and learner_won is
+        taken as a bool; with a mix None is the simple opponent (SIMPLE_KEY), CHAMPION_KEY the champion, 'latest'
+        goes to its rolling window, and learner_won is a score in [0, 1] (AlphaStar's payoff: a draw, here a
+        timeout, counts 0.5; polybots_env passes 0.5 for a game that ended without a winner)."""
+        if self.mix is not None:
+            result = min(1.0, max(0.0, float(learner_won)))
+            if path is None:
+                if SIMPLE_KEY not in self.fixed_bots:  # simple configured out (SIMPLE_PROB 0), only an 'empty' fallback
+                    return
+                path = SIMPLE_KEY
+            elif self._is_latest(path):
+                self.latest_results.append(result)
+                return
+            cell = self.stats.setdefault(path, [0, 0])
+            cell[0] += 1
+            cell[1] += result
+            return
         if path is None:
             return
         cell = self.stats.setdefault(path, [0, 0])
@@ -584,6 +946,7 @@ class LeagueStatsTracker:
 
         self.total: Dict[str, List[int]] = {}        # label -> [games, learner wins]
         self.recent = deque(maxlen=int(window))      # (label, seat, won)
+        self.recent_branches = deque(maxlen=int(window))  # combat_league_branch of games that report one (league mix)
         self.power = float(power)
 
     def add(self, row: dict) -> bool:
@@ -596,6 +959,8 @@ class LeagueStatsTracker:
         cell[0] += 1
         cell[1] += won
         self.recent.append((label, seat, won))
+        if row.get("combat_league_branch"):
+            self.recent_branches.append(str(row["combat_league_branch"]))
         return True
 
     def scalars(self) -> Dict[str, float]:
@@ -615,15 +980,17 @@ class LeagueStatsTracker:
             s = seats.setdefault(seat, [0, 0])
             s[0] += 1
             s[1] += won
-        snap_games = sum(g for lab, (g, _) in games.items() if lab not in FIXED_LABELS)
+        # with a league mix (games report a branch) 'simple' is a PFSP member; only 'latest' is not
+        no_pfsp = _NO_PFSP_LABELS_MIX if self.recent_branches else FIXED_LABELS
+        snap_games = sum(g for lab, (g, _) in games.items() if lab not in no_pfsp)
         weights = {lab: (1.0 - (w + 1.0) / (g + 2.0)) ** self.power for lab, (g, w) in games.items()
-                   if lab not in FIXED_LABELS}
+                   if lab not in no_pfsp}
         wsum = sum(weights.values())
         for label, (g, w) in games.items():
             key = label.replace(" ", "_")
             out[f"league/pick_share/{key}"] = g / n
             out[f"league/win_rate/{key}"] = w / g
-            if label not in FIXED_LABELS and snap_games:
+            if label not in no_pfsp and snap_games:
                 out[f"league/snapshot_pick_share/{key}"] = g / snap_games
                 if wsum > 0:
                     out[f"league/pfsp_weight/{key}"] = weights[label] / wsum
@@ -633,6 +1000,11 @@ class LeagueStatsTracker:
             out[f"league/win_rate_seat{seat}"] = w / g
             out[f"league/seat{seat}_share"] = g / n
         out["league/opponents_seen"] = float(len(self.total))
+        # POLYVISION_COMBAT_LEAGUE_MIX: share of games by the league branch that picked the opponent
+        if self.recent_branches:
+            nb = len(self.recent_branches)
+            for branch in sorted(set(self.recent_branches)):
+                out[f"league/branch_share/{branch}"] = self.recent_branches.count(branch) / nb
         return out
 
     def table(self) -> List[dict]:

@@ -29,11 +29,13 @@ the network decision so the machine can group requests across slots.
 from __future__ import annotations
 
 import copy
+import os
 from typing import Callable, Dict, List, Literal, Optional, Sequence
 
 import numpy as np
 
 Mode = Literal["batch1", "stacked", "grouped"]
+LATEST_NAME = "latest.cleanrl_model"  # combat_selfplay.LATEST_NAME: the learner's current weights (league mix)
 GROUPED_STATS = {"decisions": 0, "forwards": 0, "checked": 0, "agree": 0, "max_abs_prob_diff": 0.0,
                  "legacy_route": 0}
 
@@ -44,12 +46,31 @@ class SnapshotPool:
     def __init__(self, encoder):
         self.encoder = encoder
         self.base: Dict[str, object] = {}
+        self.latest: Dict[str, tuple] = {}  # latest.cleanrl_model path -> ((mtime_ns, size), model); league mix only
+        self.latest_loads = 0
 
     def shared(self, path: str):
+        if os.path.basename(str(path)) == LATEST_NAME:
+            return self._shared_latest(path)
         if path not in self.base:
             from pol_env.Tribes.py import polybots_env as pe
             self.base[path] = pe.load_snapshot(path, self.encoder, memo=False)
         return self.base[path]
+
+    def _shared_latest(self, path: str):
+        """POLYVISION_COMBAT_LEAGUE_MIX self-play (CHANGELOG 161): <run dir>/latest.cleanrl_model is rewritten by the
+        trainer (--league-latest-every), so its shared model is keyed by the file's (mtime, size) and reloaded when
+        it changes; the previous model is dropped from the pool (slots still playing it keep their own reference)."""
+        st = os.stat(path)
+        sig = (st.st_mtime_ns, st.st_size)
+        cur = self.latest.get(path)
+        if cur is None or cur[0] != sig:
+            from pol_env.Tribes.py import polybots_env as pe
+            self.latest[path] = (sig, pe.load_snapshot(path, self.encoder, memo=False))
+            self.latest_loads += 1
+            print(f"[LEAGUE] snapshot pool: latest weights loaded (load {self.latest_loads}, pid {os.getpid()}): "
+                  f"{path}", flush=True)
+        return self.latest[path][1]
 
     def slot_copy(self, path: str):
         """A per-slot SnapshotOpponent: the shared model and settings, its own Generator."""

@@ -137,6 +137,106 @@ def build_args(ppo_argv):
     return args
 
 
+LEAGUE_LATEST_NAME = "latest.cleanrl_model"  # combat_selfplay.LATEST_NAME; never matches model_checkpoint_*
+
+
+def league_mix_setup(args, opts, run_dir, environ=None):
+    """POLYVISION_COMBAT_LEAGUE_MIX (AlphaStar main-agent league, CHANGELOG 161; winter CHANGELOG 130). Before the
+    shards are built (spawned shard processes inherit the environment): the mix's own history and its 'latest'
+    weights live in the run folder, so POLYVISION_COMBAT_LEAGUE_SELF_DIR defaults to it, and
+    POLYVISION_COMBAT_LEAGUE_ANCESTOR to --init-from. Returns (mix shares or None, the folder latest.cleanrl_model
+    is written to every --league-latest-every rollouts, or None). Without a mix nothing is changed (and
+    --league-latest-every is refused)."""
+    from pol_env.Tribes.py.combat_selfplay import LEAGUE_ANCESTOR_ENV_VAR, LEAGUE_MIX_ENV_VAR, parse_league_mix
+
+    env = os.environ if environ is None else environ
+    every = int(opts.get("league_latest_every", 0) or 0)
+    try:
+        mix = parse_league_mix(env.get(LEAGUE_MIX_ENV_VAR))
+    except ValueError as e:
+        raise SystemExit(str(e))
+    if mix is None:
+        if every > 0:
+            raise SystemExit(f"--league-latest-every needs the league mix ({LEAGUE_MIX_ENV_VAR}=SELF,PFSP,VERIFY)")
+        return None, None
+    if str(env.get("POLYVISION_COMBAT_LEAGUE", "0")).strip() not in ("1", "true"):
+        raise SystemExit(f"{LEAGUE_MIX_ENV_VAR} needs the combat league (POLYVISION_COMBAT_LEAGUE=1)")
+    if not str(env.get("POLYVISION_COMBAT_LEAGUE_SELF_DIR", "") or "").strip():
+        env["POLYVISION_COMBAT_LEAGUE_SELF_DIR"] = os.path.abspath(run_dir)
+    self_dir = os.path.abspath(env["POLYVISION_COMBAT_LEAGUE_SELF_DIR"])
+    if not str(env.get(LEAGUE_ANCESTOR_ENV_VAR, "") or "").strip():
+        if args.init_from:
+            env[LEAGUE_ANCESTOR_ENV_VAR] = os.path.abspath(args.init_from)
+        else:
+            print(f"[LEAGUE] warning: {LEAGUE_ANCESTOR_ENV_VAR} is not set (and no --init-from, e.g. on --resume): "
+                  "the verification branch has only this run's own checkpoints", flush=True)
+    s, p, v = mix
+    print(f"[LEAGUE] {LEAGUE_MIX_ENV_VAR}={s:g},{p:g},{v:g}: own history in {self_dir} (+ ancestor "
+          f"{env.get(LEAGUE_ANCESTOR_ENV_VAR) or 'none'}); "
+          + (f"latest weights written every {every} rollout(s)" if every > 0 else
+             "no --league-latest-every: the self-play branch falls back to the newest own checkpoint"), flush=True)
+    return mix, (self_dir if every > 0 else None)
+
+
+def write_latest_weights(run_dir, state_dict, meta, name=LEAGUE_LATEST_NAME):
+    """--league-latest-every: the weights as <run_dir>/latest.cleanrl_model plus its sidecar, for the league's
+    self-play branch. The sidecar goes first and each file is written to a temporary name and moved into place with
+    os.replace, so a shard never reads a half-written file. Returns the weights' path."""
+    path = os.path.join(run_dir, name)
+    sidecar = path + ".action_interface.json"
+    tmp = f"{sidecar}.tmp{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2, sort_keys=True, default=str)
+    os.replace(tmp, sidecar)
+    tmp = f"{path}.tmp{os.getpid()}"
+    torch.save({k: v.detach().to("cpu") for k, v in state_dict.items()}, tmp)
+    os.replace(tmp, path)
+    return path
+
+
+def remove_latest_weights(run_dir, name=LEAGUE_LATEST_NAME):
+    """End of training: delete what write_latest_weights wrote (weights first, then the sidecar), so tools that pick
+    the newest runs/**/*.cleanrl_model find the final checkpoint. Never raises."""
+    path = os.path.join(run_dir, name)
+    for p in (path, path + ".action_interface.json"):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+class LeagueMixLog:
+    """POLYVISION_COMBAT_LEAGUE_MIX: per-rollout and cumulative counts of the finished league games by the branch
+    that picked the opponent and by the opponent (combat_league_branch / combat_league_opponent infos), printed as
+    one [LEAGUE] line per rollout and logged as league/* scalars (combat_selfplay.LeagueStatsTracker)."""
+
+    def __init__(self):
+        from collections import Counter
+
+        from pol_env.Tribes.py.combat_selfplay import LeagueStatsTracker
+
+        self.tracker = LeagueStatsTracker()
+        self.branches, self.opponents = Counter(), Counter()
+
+    def add(self, final_infos):
+        from collections import Counter
+
+        nb, no = Counter(), Counter()
+        for _slot, info in final_infos:
+            if not isinstance(info, dict) or "combat_league_opponent" not in info:
+                continue
+            self.tracker.add(info)
+            nb[str(info.get("combat_league_branch"))] += 1
+            no[str(info["combat_league_opponent"])] += 1
+        self.branches.update(nb)
+        self.opponents.update(no)
+        return nb, no
+
+    @staticmethod
+    def fmt(c) -> str:
+        return ",".join(f"{k}:{v}" for k, v in sorted(c.items())) or "-"
+
+
 def interface_meta(args, infos, obs_space, act_space) -> dict:
     """ppo.py's action_interface_meta (same keys, same values) from the slots' reset infos."""
     import gymnasium as gym
@@ -694,6 +794,10 @@ def main(ppo_argv, opts):
         os.environ.pop(PRIVILEGED_OBS_ENV_VAR, None)
     print(f"[RAGGED] device={device} slots={G} rows_per_rollout={B_target} iterations={args.num_iterations} "
           f"opts={opts}", flush=True)
+    # POLYVISION_COMBAT_LEAGUE_MIX (CHANGELOG 161): before the shards are built; (None, None) without a mix
+    league_mix, league_latest_dir = league_mix_setup(args, opts, run_dir)
+    league_log = LeagueMixLog() if league_mix is not None else None
+    league_latest_every = int(opts.get("league_latest_every", 0) or 0)
 
     t0 = time.perf_counter()
     sched, encoder = build_scheduler(args, opts, legal_trim)
@@ -1248,6 +1352,16 @@ def main(ppo_argv, opts):
         it += 1
         if rng_mark is not None:
             check_global_rngs_untouched(rng_mark, f"the main thread after the update of iteration {it - 1}")
+        if league_latest_dir and (it - start_it - 1) % league_latest_every == 0:
+            # --league-latest-every (CHANGELOG 161): the weights this rollout acts with, for the league mix's
+            # self-play branch in the shards (the first write is before the first rollout, after --init-from /
+            # --resume were applied). Never stops training: the leagues keep the previous file.
+            try:
+                with on_device():
+                    lp = write_latest_weights(league_latest_dir, policy_net.state_dict(), meta)
+                print(f"[LEAGUE] latest weights written before rollout {it} (version {acting_v}): {lp}", flush=True)
+            except Exception as e:
+                print(f"[LEAGUE] warning: could not write the league's latest weights: {e}", flush=True)
         t_it = time.perf_counter()
         rng0 = global_rng_states() if async_serial else None
         acting_digest = None
@@ -1375,6 +1489,13 @@ def main(ppo_argv, opts):
             if o in ("win", "loss", "timeout"):
                 outcomes.append(o)
                 games += 1
+        if league_log is not None:  # POLYVISION_COMBAT_LEAGUE_MIX: which branch and opponent each game had
+            nb, no = league_log.add(batch.final_infos)
+            print(f"[LEAGUE] it={it} games={sum(nb.values())} branch={league_log.fmt(nb)} "
+                  f"opponent={league_log.fmt(no)} | total branch={league_log.fmt(league_log.branches)} "
+                  f"opponent={league_log.fmt(league_log.opponents)}", flush=True)
+            for name, value in league_log.tracker.scalars().items():
+                writer.add_scalar(name, value, rollout_step)
         elapsed = time.perf_counter() - t_start
         sps = int(global_step / max(elapsed, 1e-9))
         sps_now = int(B / max(time.perf_counter() - t_it, 1e-9))
@@ -1459,6 +1580,8 @@ def main(ppo_argv, opts):
         sched.close()
     except Exception:
         pass
+    if league_latest_dir:  # the shards are gone (CHANGELOG 161); a resume writes it again
+        remove_latest_weights(league_latest_dir)
     try:
         if encoder is not None and hasattr(encoder, "wrapper") and hasattr(encoder.wrapper, "close"):
             encoder.wrapper.close()

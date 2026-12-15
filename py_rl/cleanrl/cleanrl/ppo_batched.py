@@ -69,6 +69,10 @@ Batched flags (all optional):
                             any POLYVISION_COMBAT_REWARD_SHAPING_SCALE. Logged as charts/shaping_scale, written to the
                             sidecar (training_shaping_scale_schedule); --resume continues it from the restored step.
                             Off (default) = unchanged (CHANGELOG 159)
+  --league-latest-every N   ragged, POLYVISION_COMBAT_LEAGUE_MIX (AlphaStar main-agent league, CHANGELOG 161): write the
+                            weights the next rollout acts with as <run dir>/latest.cleanrl_model (+ sidecar) before
+                            the first rollout and every N rollouts; the shards' leagues play it in the mix's self-play
+                            branch (reloaded when the file changes). Default: off
   --kernels all=legacy      kernels/__init__.py flag syntax (batched/wiring.py): all=legacy runs the oracle's per-slot
                             code; all=vec runs every available vec kernel through the shard's observation pipeline
   --champion-batch exact    exact | batched | pairsafe (opponents/champion_slots.py; exact for evaluation and parity)
@@ -121,6 +125,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--rollout-queue", type=int, default=None)
     p.add_argument("--actor-param-refresh-updates", type=int, default=None)
     p.add_argument("--actor-param-refresh-seconds", type=float, default=None)
+    p.add_argument("--league-latest-every", type=int, default=None)
     p.add_argument("--vtrace", action="store_true")
     p.add_argument("--vtrace-rho-bar", type=float, default=None)
     p.add_argument("--vtrace-c-bar", type=float, default=None)
@@ -185,6 +190,8 @@ def prepare(argv):
     decoupled_flags = (ns.rollout_queue is not None or ns.actor_param_refresh_updates is not None
                        or ns.actor_param_refresh_seconds is not None or ns.vtrace or ns.vtrace_rho_bar is not None
                        or ns.vtrace_c_bar is not None or ns.vtrace_ratio is not None)
+    if not ragged and ns.league_latest_every is not None:
+        raise SystemExit("--league-latest-every needs --scheduler ragged (ppo.py's league mix is not ported here)")
     if not ragged and decoupled_flags:
         raise SystemExit("--rollout-queue / --actor-param-refresh-* / --vtrace* need --scheduler ragged")
     if not ns.vtrace and (ns.vtrace_rho_bar is not None or ns.vtrace_c_bar is not None or ns.vtrace_ratio is not None):
@@ -253,6 +260,13 @@ def prepare(argv):
             ropts["refresh_updates"] = int(ns.actor_param_refresh_updates)
         if ns.actor_param_refresh_seconds is not None:
             ropts["refresh_seconds"] = float(ns.actor_param_refresh_seconds)
+        if ns.league_latest_every is not None:
+            # POLYVISION_COMBAT_LEAGUE_MIX self-play (CHANGELOG 161): write the acting weights as <run dir>/
+            # latest.cleanrl_model every N updates for the shards' leagues. Opt-in: only recorded when given.
+            if int(ns.league_latest_every) < 0:
+                raise SystemExit("--league-latest-every must be >= 0")
+            if int(ns.league_latest_every) > 0:
+                ropts["league_latest_every"] = int(ns.league_latest_every)
         if ns.vtrace:
             ropts["vtrace"] = True
             ropts["vtrace_rho_bar"] = float(1.0 if ns.vtrace_rho_bar is None else ns.vtrace_rho_bar)
