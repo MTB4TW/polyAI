@@ -2,6 +2,30 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Ragged_Combat_Charts-168] - (2026-12-15)
+
+The fast trainer (ppo_ragged.py) now logs the per-game combat charts ppo.py logs. The lever runs had 91 W&B keys
+against 315 for a winter ppo.py run. The finished games' final infos already reached the trainer
+(`RaggedBatch.final_infos`); only combat/*_rate_last100 was read from them. Logging only: no reward, observation,
+action or update change, and no contract change.
+
+- `py_rl/cleanrl/cleanrl/combat_metrics.py` (`CombatMetrics`) is ppo.py's finished-game block, ported:
+  combat_outcome/* (_ema, _last100, _last500), combat/{o}_rate, episode_end_potential(_last100), the end-of-game
+  distance / contact / city charts, combat_end_raw/*, combat_reward_component/* and combat_reward_share/* (_ema with
+  alpha 2/101, _last100), charts/episodic_return / episodic_length (+ _last100, from the rollout rows). It logs once
+  per rollout, where ppo.py logs on each env step on which a game finished, so combat/{o}_rate and
+  combat/episode_end_potential are means over the rollout's finished games.
+- League: `LeagueStatsTracker` gains league/loss_rate/<opp>, league/timeout_rate/<opp> and
+  league/tribe_{share,win_rate,loss_rate,timeout_rate}/<tribe>, ported from the winter branch's CHANGELOG 126, which
+  is not on this branch. ppo.py picks these up too. Ragged now logs league/* whenever POLYVISION_COMBAT_LEAGUE is on,
+  not only under a league mix, and uses POLYVISION_COMBAT_LEAGUE_PFSP_POWER as ppo.py does.
+- `losses/agent_grad_norm` (ppo_update.py, so both trainers): the pre-clip gradient norm, mean over minibatches.
+- Ragged: charts/max_legal_action_count / _fraction, perf/rollout_main_cpu_s, and charts/shaping_scale on every
+  rollout (the schedule times the static POLYVISION_COMBAT_REWARD_SHAPING_SCALE).
+- Not ported: research/* and tactical_mistakes/* (only the Java Tribes env produces them; on polybots ppo.py logs
+  constant zeros) and combat_tech_turn/* (polybots never emits it). The 8 lever runs trained before this change
+  cannot be backfilled with these charts: no per-game data was saved.
+
 ## [Phase2-Econ_Roads_Farming_Rewards-167] - (2026-12-15)
 
 Opt-in reward terms for the mid-game economy: buy Roads, then Farming, once the stars allow it; connect cities to

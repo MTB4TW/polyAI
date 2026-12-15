@@ -220,7 +220,7 @@ class LeagueMixLog:
 
         from pol_env.Tribes.py.combat_selfplay import LeagueStatsTracker
 
-        self.tracker = LeagueStatsTracker()
+        self.tracker = LeagueStatsTracker(power=float(os.environ.get("POLYVISION_COMBAT_LEAGUE_PFSP_POWER", "2")))
         self.branches, self.opponents = Counter(), Counter()
 
     def add(self, final_infos):
@@ -803,7 +803,9 @@ def main(ppo_argv, opts):
           f"opts={opts}", flush=True)
     # POLYVISION_COMBAT_LEAGUE_MIX (CHANGELOG 161): before the shards are built; (None, None) without a mix
     league_mix, league_latest_dir = league_mix_setup(args, opts, run_dir)
-    league_log = LeagueMixLog() if league_mix is not None else None
+    # league/* scalars whenever the league runs (as ppo.py), not only under a league mix (CHANGELOG 168)
+    league_on = league_mix is not None or os.environ.get("POLYVISION_COMBAT_LEAGUE", "").strip().lower() in ("1", "true")
+    league_log = LeagueMixLog() if league_on else None
     league_latest_every = int(opts.get("league_latest_every", 0) or 0)
 
     t0 = time.perf_counter()
@@ -1367,9 +1369,10 @@ def main(ppo_argv, opts):
     global_step = start_step
     next_save = int(args.save_frequency)
     ep_ret = np.zeros(G, dtype=np.float64)
-    outcomes = deque(maxlen=100)
-    returns = deque(maxlen=100)
-    games = 0
+    ep_len = np.zeros(G, dtype=np.int64)
+    from py_rl.cleanrl.cleanrl import combat_metrics
+    metrics = combat_metrics.CombatMetrics()  # ppo.py's per-game charts (CHANGELOG 168)
+    static_shaping = float(os.environ.get("POLYVISION_COMBAT_REWARD_SHAPING_SCALE") or 1.0)
     t_start = time.perf_counter()
     cpu_monitor = training_records.CpuSpeedLimitMonitor().start()  # macOS only; cpu_limit= (CHANGELOG 164)
     last_saved = -1
@@ -1409,8 +1412,12 @@ def main(ppo_argv, opts):
                 n_set = sched.set_shaping_scale(shaping_now)
                 print(f"[SHAPING] it={it} step={global_step} scale={shaping_now:.6g} slots={n_set}", flush=True)
                 shaping_sent = shaping_now
+        cpu0 = time.thread_time()
         batch = sched.collect(policy, B_target)
         t_roll = time.perf_counter() - t_it
+        cpu_roll = time.thread_time() - cpu0  # the main thread's own CPU (the games run in the shard processes)
+        n_legal = batch.store.legal_counts()
+        max_legal = int(n_legal.max()) if n_legal.size else 0
         collect_spans.append((t_it, t_it + t_roll))
         if rng0 is not None:
             check_global_rngs_untouched(rng0, f"collect of iteration {it}")
@@ -1513,14 +1520,12 @@ def main(ppo_argv, opts):
         for k, s in enumerate(seg_slots):
             for r, d in zip(rew[off[k]:off[k + 1]], dn[off[k]:off[k + 1]]):
                 ep_ret[s] += float(r)
+                ep_len[s] += 1
                 if d:
-                    returns.append(ep_ret[s])
-                    ep_ret[s] = 0.0
-        for _slot, info in batch.final_infos:
-            o = info.get("combat_outcome")
-            if o in ("win", "loss", "timeout"):
-                outcomes.append(o)
-                games += 1
+                    metrics.add_episode(ep_ret[s], ep_len[s])
+                    ep_ret[s], ep_len[s] = 0.0, 0
+        metrics.add_games(batch.final_infos)
+        games = metrics.games
         if league_log is not None:  # POLYVISION_COMBAT_LEAGUE_MIX: which branch and opponent each game had
             nb, no = league_log.add(batch.final_infos)
             print(f"[LEAGUE] it={it} games={sum(nb.values())} branch={league_log.fmt(nb)} "
@@ -1539,16 +1544,17 @@ def main(ppo_argv, opts):
         writer.add_scalar("perf/update_s" if stats is not None else "perf/main_update_s", t_up, global_step)
         writer.add_scalar("perf/update_inputs_s", t_in, global_step)
         writer.add_scalar("charts/rollout_rows", B, global_step)
-        if shaping_now is not None:
-            writer.add_scalar("charts/shaping_scale", shaping_now, global_step)  # the scale this rollout used
+        # the effective shaping multiplier this rollout used: the schedule's value times the static scale (folded
+        # into the reward weights at env start), or the static scale alone
+        writer.add_scalar("charts/shaping_scale", (1.0 if shaping_now is None else shaping_now) * static_shaping,
+                          global_step)
         writer.add_scalar("charts/rollout_legal_width", width, global_step)
+        writer.add_scalar("charts/max_legal_action_count", max_legal, global_step)
+        writer.add_scalar("charts/max_legal_action_fraction", max_legal / float(args.max_legal_actions), global_step)
+        writer.add_scalar("perf/rollout_main_cpu_s", cpu_roll, global_step)
         writer.add_scalar("perf/legal_csr_device_mb", legal_mb, global_step)
-        if returns:
-            writer.add_scalar("charts/episodic_return_last100", float(np.mean(returns)), global_step)
-        if outcomes:
-            for o in ("win", "loss", "timeout"):
-                writer.add_scalar(f"combat/{o}_rate_last100", outcomes.count(o) / len(outcomes), global_step)
-            writer.add_scalar("combat/games_completed", games, global_step)
+        for name, value in metrics.scalars().items():
+            writer.add_scalar(name, value, global_step)
         info = {"it": it, "global_step": global_step, "B": B, "width": width, "sps": sps, "sps_now": sps_now,
                 "t_roll": t_roll, "t_in": t_in, "policy_s": batch.stats["seconds_policy"],
                 "ticks": batch.stats.get("ticks", 0) - prev_ticks, "games": games, "cpu_limit": cpu_limit}

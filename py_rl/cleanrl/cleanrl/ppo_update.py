@@ -669,6 +669,7 @@ def _run_ppo_update_body(state: UpdateState, batch: UpdateBatch, args) -> Update
         out.append(("losses/adv_filter_threshold", adv_thr))
     clipfracs = []
     pcritic_grad_norms = []
+    agent_grad_norms = []  # on device, stacked once after the epochs (no sync per minibatch); CHANGELOG 168
     epochs_completed = 0
     teacher_ce = None
     first_mb_abs_logratio = None
@@ -807,7 +808,7 @@ def _run_ppo_update_body(state: UpdateState, batch: UpdateBatch, args) -> Update
                 for p in non_critic_params:
                     p.grad = None
             grad_scaler.unscale_(optimizer)
-            nn.utils.clip_grad_norm_(agent.parameters(), args.max_grad_norm)
+            agent_grad_norms.append(nn.utils.clip_grad_norm_(agent.parameters(), args.max_grad_norm).detach())
             if privileged_critic is not None:
                 pcritic_grad_norms.append(float(nn.utils.clip_grad_norm_(privileged_critic.parameters(), args.max_grad_norm)))
             grad_scaler.step(optimizer)
@@ -845,6 +846,8 @@ def _run_ppo_update_body(state: UpdateState, batch: UpdateBatch, args) -> Update
     out.append(("losses/clipfrac", np.mean(clipfracs)))
     out.append(("losses/explained_variance", explained_var))
     out.append(("losses/first_minibatch_abs_logratio", first_mb_abs_logratio))
+    if agent_grad_norms:  # pre-clip global norm of the agent's gradients, mean over the update's minibatches
+        out.append(("losses/agent_grad_norm", float(torch.stack(agent_grad_norms).float().mean().item())))
     # A collapsed critic shows up as value_std ~ 0 (explained_variance then sits at exactly 0).
     out.append(("losses/value_mean", float(np.mean(y_pred))))
     out.append(("losses/value_std", float(np.std(y_pred))))
