@@ -48,3 +48,17 @@ checkpoints keep the init's interface (`+monuments_v1` for B_250k).
   weights as latest version 0).
 - Tests: `tools/tests/test_league_mix_batched.py` (no JVM; winter's league-mix, branch-info, champion and latest-writer
   tests for the ported parts, plus shared tables, SnapshotPool latest reload, `league_mix_setup`, the flag).
+- Smoke (diagnostic, not a benchmark; this Mac under load): B_250k `--init-from`, `LEAGUE_GLOB` = B_250k, monuments,
+  coach env, all-on batched flags, `--shards 2 --slots 64 --rows-per-rollout 512 --async-update` on MPS,
+  `--adv-filter-quantile 0.75 --adv-filter-min 0.01 --learner-uploads`, `--league-latest-every 2`, 15 rollouts:
+  49 league games, by branch pfsp 25 / self 6 / self_fallback_newest 18, by opponent B_250k 25, simple 10,
+  champion 8, self/latest 6; `latest.cleanrl_model` rewritten every 2 rollouts and removed at the end. `--resume`
+  of that run (`--league-latest-every 1`, ancestor given explicitly): the latest file is written again, each shard
+  reloads it (`snapshot pool: latest weights loaded`), and PFSP picks the run's own checkpoints
+  (`self/model_checkpoint_2257`). The verification branch did not fire in the smoke (expected: with equal win rates
+  `remove_monotonic_suffix` empties the history and the branch falls through to self-play).
+- Gates (mix off): the batched L1 slot-machine traces, `test_batched_vecenv_parity` and the combined L3 / T3 league
+  parity give the same results as the base commit 000f1611 (the same 3 L1 trace mismatches in legal-feature columns
+  123-124, and the same "stacked snapshots never ran" assertion in 4 combined league tests, both also on the base:
+  this machine's stacked-snapshot selftest fails, so snapshots run batch 1; the parity comparisons before that
+  assertion pass).
