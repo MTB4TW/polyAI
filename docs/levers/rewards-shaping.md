@@ -33,7 +33,14 @@ To be merged into CHANGELOG.md by whoever merges the lever branches (kept out of
 - Not ported: the polybots training metrics (winter 125, `POLYVISION_POLYBOTS_METRICS`).
 - Tests: `pol_env/Tribes/py/tests/test_winter_rewards.py` (from 90bbe128; fake states and the polybots env on the
   fake engine).
-- Parity (diagnostic sizes, dev seeds 30400+): see "Validation" in the lever report / below.
+- Validation (diagnostic sizes, data seeds 30400+, interface of winter_B_250k, random opponent): L3
+  `vecenv_parity` config `winter_long_b` (long_b weights on, TERMINAL_POTENTIAL 0), legacy AsyncVectorEnv vs the
+  slot machine, obs / reward / whole info dict bitwise: all=vec with 2 shards, 4 envs x 1500 steps (6000 decisions,
+  72 games): 0 mismatches; legacy kernels, 1 shard, 4 x 1000 (48 games): 0 mismatches. Terms that fired (games with
+  a nonzero end component, vec run): monument 14 (14 monument BUILDs chosen), unit_diversity 14, frontline_road 33,
+  star_spend 72, phi_unit_types 72, level_up 56, star_hoard 13, unit_exposed 49, exposed_loss 11. giant_use /
+  giant_kill / explorer_waste never fired under random play (structurally the same code on both paths, but not
+  exercised live). Off: `random_monuments`, all=vec, 2 shards, 4 x 600: 0 mismatches and no winter component.
 
 ## [Batched-Ragged_Shaping_Scale_Schedule-159] - (2026-12-14)
 
@@ -62,6 +69,11 @@ To be merged into CHANGELOG.md by whoever merges the lever branches (kept out of
 - `POLYVISION_COMBAT_REWARD_TERMINAL_POTENTIAL=0` is an ordinary weight read by `_load_combat_reward_weights` (0..1)
   in every slot's `CombatReward` (same loader on both paths); tested (`test_terminal_potential_zero_is_honoured`)
   and used by the `winter_long_b` parity config.
+- Smoke (diagnostic): B_250k init, coach env + monuments + long_b weights, ALL_ON, --shards 2, 64 slots, 512 rows,
+  --async-update on MPS, adv filter 0.75/0.01, --learner-uploads, schedule `0:1.0,0.34:1.0,1.0:0.0` over 1536 steps:
+  scales 1 / 0.954861 / 0.402462 at steps 0 / 568 / 1128 (sent to 64 slots each), `charts/shaping_scale` logged,
+  sidecar key written; `--resume` with --total-timesteps 2560 restarted at step 1701 with scale 0.508404 (= the
+  schedule at 1701/2560), then 0.178149.
 - Tests: `tools/tests/test_shaping_schedule.py` (schedule, reward scaling with outcome terms kept, scale 1 bitwise,
   set_shaping_scale validation, terminal potential 0, the shard helper, flag recorded only when given and refused
   without ragged, resume record).
