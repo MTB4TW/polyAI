@@ -2,6 +2,36 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Econ_Roads_Farming_Rewards-167] - (2026-12-15)
+
+Opt-in reward terms for the mid-game economy: buy Roads, then Farming, once the stars allow it; connect cities to
+the capital; build roads toward the enemy; place farms that grow cities; level the capital toward giants. New module
+`pol_env/Tribes/py/econ_rewards.py`, called at the end of `register_env._combat_event_rewards` (the single-env and
+batched/ragged paths share it). Every weight defaults to 0, and with all of them 0 the module returns nothing and
+reads nothing, so existing runs and the slot-machine oracle pins are unchanged. No contract change: observation,
+action space and network are unchanged.
+
+Weights (`POLYVISION_COMBAT_REWARD_<NAME>`); components are logged under the term in parentheses:
+- `ECON_TECH_FIRST` / `ECON_TECH_SECOND` / `ECON_TECH_FARM_FIRST` (econ_tech): one-time payment for buying Roads or
+  Farming between turns `ECON_WINDOW_START` and `ECON_WINDOW_END` (defaults 4 and 14) while holding at least twice its
+  price. Roads first pays FIRST, then the other pays SECOND. Farming first pays FARM_FIRST, or FIRST in the farm case
+  (at least `ECON_FARM_CASE_CROPS` unfarmed crops in our territory and a capped total road gap to our cities of at
+  least `ECON_FARM_CASE_GAP`; defaults 4 and 6).
+- `ECON_TECH_MISSED` (econ_tech_missed): -w at END_TURN when the due tech was affordable at 2x and was not bought.
+- `ECON_CONNECT` (econ_connect): +w once per city when it becomes connected to the capital. This uses the engine's
+  city_connected plane, falling back to a road BFS.
+- `ECON_CONNECT_PROGRESS` (econ_connect_progress): w x the drop in each city's road gap to the capital network (a 0-1
+  BFS over our and neutral land; each gap capped at `ECON_GAP_CAP`, default 8). Only cities present at both decisions
+  count, so captures and losses are not paid.
+- `ECON_ROAD_ATTACK` (econ_road_attack): +w for a road on a frontline tile (nearer an enemy city than our nearest
+  city), doubled if it also shortens a gap, at most `ECON_ROAD_ATTACK_CAP` (default 4) per game. Meant to replace
+  `FRONTLINE_ROAD`.
+- `ECON_FARM` + `ECON_FARM_LEVEL` x min(city level, 4) + `ECON_FARM_LEVELUP` (econ_farm): for a farm, with the
+  level-up bonus when its +2 population reaches the city's next level.
+- `ECON_CAPITAL_LEVEL` (econ_capital_level): +w at END_TURN for each capital level of 3 or more reached this turn.
+
+All terms are act-time (`batched/kernels/reward_split.ACT_TERMS`). Tests: `tools/tests/test_econ_rewards.py`.
+
 ## [Phase2-Ragged_WandB_Track-166] - (2026-12-15)
 
 W&B logging for the fast trainer, plus tools to backfill runs trained without it. Until now `ppo_batched.py

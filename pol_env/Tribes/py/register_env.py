@@ -11,6 +11,7 @@ from gymnasium.envs.registration import register
 from .gym_env import TribesGymEnv, make_default_env
 from . import combat_shaping
 from . import winter_rewards
+from . import econ_rewards
 from . import search_teacher
 from .environment_contract import (
     MapGeometryError,
@@ -762,9 +763,11 @@ class TribesGymWrapper(gym.Env):
             self._combat_ep_components = {"outcome": 0.0, "early_win": 0.0}
             self._combat_ep_components.update({f"phi_{k}": 0.0 for k in self._combat_prev_terms})
             self._combat_ep_components.update({k: 0.0 for k in self.COMBAT_EVENT_TERMS if w.get(k)
-                                               or any(w.get(n) for n in winter_rewards.TERM_WEIGHTS.get(k, ()))})
+                                               or any(w.get(n) for n in winter_rewards.TERM_WEIGHTS.get(k, ()))
+                                               or any(w.get(n) for n in econ_rewards.TERM_WEIGHTS.get(k, ()))})
             self._combat_ep_research_turn = {}
             self._winter_paid = set()  # winter_rewards: monument kinds / unit types already paid this game
+            self._econ_state = {}  # econ_rewards: what was paid this game, last road gaps (CHANGELOG 167)
             self._combat_last_researched = list((((obs or {}).get("tribes", {}).get("0", {}) or {}).get("technology", {}) or {}).get("researched") or [])
             self._combat_reset_turn_trackers()
             self._combat_first_contact_tick = -1
@@ -5706,6 +5709,9 @@ class TribesGymWrapper(gym.Env):
         "giant_kill": 0.0,              # event: per enemy unit killed by one of our giants' attacks
         "star_spend": 0.0,              # event: per star spent (the action's star cost; income never counts)
         "frontline_road": 0.0,          # event: per road built nearer the nearest enemy city than our nearest city
+        # Mid-game economy terms (pol_env/Tribes/py/econ_rewards.py, CHANGELOG 167): Roads / Farming bought when
+        # rich, capital connections, attack roads, farms, capital levels; polybots only (the learner's view).
+        **econ_rewards.DEFAULTS,
     }
 
     # Outcome terms: what the game result and its timing pay. Everything else is shaping ("who is ahead" potential
@@ -5713,7 +5719,8 @@ class TribesGymWrapper(gym.Env):
     # can fade the shaping out or train on the outcome alone (0).
     COMBAT_OUTCOME_TERMS = ("win", "loss", "timeout", "early_win", "terminal_potential", "turn_penalty")
     # Parameters read from POLYVISION_COMBAT_REWARD_<NAME> that are not reward weights (never scaled).
-    COMBAT_REWARD_PARAMETERS = ("star_hoard_threshold", "train_rider_turns", "explorer_waste_threshold")
+    COMBAT_REWARD_PARAMETERS = ("star_hoard_threshold", "train_rider_turns", "explorer_waste_threshold") + \
+        econ_rewards.PARAMETERS
 
     @classmethod
     def _load_combat_reward_weights(cls, environ=None):
@@ -5735,7 +5742,8 @@ class TribesGymWrapper(gym.Env):
             raise ValueError("POLYVISION_COMBAT_REWARD_TERMINAL_POTENTIAL must be between 0 and 1")
         if weights["star_hoard"] < 0 or weights["star_hoard_threshold"] < 0:
             raise ValueError("POLYVISION_COMBAT_REWARD_STAR_HOARD and _STAR_HOARD_THRESHOLD must be >= 0")
-        for name in ("unit_exposed", "exposed_loss", "organization_first", "train_rider_turns") + winter_rewards.NON_NEGATIVE:
+        for name in ("unit_exposed", "exposed_loss", "organization_first", "train_rider_turns") + \
+                winter_rewards.NON_NEGATIVE + econ_rewards.NON_NEGATIVE:
             if weights[name] < 0:
                 raise ValueError(f"POLYVISION_COMBAT_REWARD_{name.upper()} must be >= 0 (the sign is built in)")
         raw_scale = environ.get("POLYVISION_COMBAT_REWARD_SHAPING_SCALE")
@@ -5826,7 +5834,7 @@ class TribesGymWrapper(gym.Env):
                           "pop_tech", "unused_tech", "tech_cost", "avoid_fishing", "avoid_philosophy_meditation",
                           "avoid_whaling", "riding_tech", "roads_tech", "capital_hold", "capital_region_kill", "train_rider", "train_infantry",
                           "rider_attack", "embassy", "turn_penalty", "star_hoard", "unit_exposed", "exposed_loss",
-                          "organization_first", "level_up") + winter_rewards.EVENT_TERMS
+                          "organization_first", "level_up") + winter_rewards.EVENT_TERMS + econ_rewards.TERMS
 
     def _combat_reset_turn_trackers(self):
         self._combat_turn_research = []      # (tech, tier) researched this turn
@@ -5943,6 +5951,13 @@ class TribesGymWrapper(gym.Env):
             out.update(winter_rewards.event_rewards(
                 w, pre, post, action, action_type, start_obs, getattr(self, "_combat_learner_view", None),
                 getattr(self, "_combat_learner_post_view", None), me, self.__dict__.setdefault("_winter_paid", set())))
+        if econ_rewards.active(w):
+            # the learner's turn number: _turn_count is our turns ended after this action (END_TURN ends the turn)
+            turn = int(self._turn_count) + (0 if action_type == "END_TURN" else 1)
+            out.update(econ_rewards.event_rewards(
+                w, pre, action, action_type, legal_actions, start_obs, getattr(self, "_combat_learner_view", None),
+                turn, self._get_tribe_stars(start_obs or {}, tribe_id=me),
+                getattr(self, "_combat_turn_start_state", None), pre, self.__dict__.setdefault("_econ_state", {}), me))
         return out
 
     def _combat_end_techs(self, obs, me="0"):

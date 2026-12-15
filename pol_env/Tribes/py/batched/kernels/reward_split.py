@@ -46,6 +46,10 @@ ACT_TERMS = (
     "organization_first", "level_up",
     # winter terms (CHANGELOG 158): the action, the decision state / view and the per-game paid set only
     "explorer_waste", "unit_diversity", "star_spend", "frontline_road",
+    # econ terms (CHANGELOG 167): the action, the legal list, the start observation, the decision state and the
+    # learner's decision-time view only (econ_rewards.event_rewards is called with pre as its state)
+    "econ_tech", "econ_tech_missed", "econ_connect", "econ_connect_progress", "econ_road_attack", "econ_farm",
+    "econ_capital_level",
 )
 STEP_ARGS = ("post", "action", "legal", "start_obs", "outcome", "terminated", "truncated", "turns_ended",
              "next_pre", "view")
