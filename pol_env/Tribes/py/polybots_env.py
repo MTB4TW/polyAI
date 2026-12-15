@@ -41,6 +41,8 @@ Settings (environment variables; defaults in brackets):
   POLYVISION_COMBAT_LEAGUE_SCRIPTED []     with the league: champion_polybots or kevinz:BOT takes the snapshot's place
                                            in a share
   POLYVISION_COMBAT_LEAGUE_SCRIPTED_PROB [0.25]  of the games (an exploiter's mix of league and frozen champion)
+                                           (with POLYVISION_COMBAT_LEAGUE_MIX the champion is a PFSP member of the
+                                           league instead, no fixed share; SCRIPTED_PROB 0 leaves it out)
   POLYVISION_POLYBOTS_SWAP_PROB [0]        share of games where the learner is seat 2 (without the league; with
                                            it, POLYVISION_COMBAT_LEAGUE_SWAP_PROB decides)
   POLYVISION_POLYBOTS_ACTION_LIMIT [3000]  engine decisions (both seats) before a game is truncated
@@ -1558,7 +1560,16 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
                 raise ValueError(f"{LEAGUE_SCRIPTED_ENV_VAR}={scripted!r}: the polybots env takes {CHAMPION_SPEC} "
                                  f"or {KEVINZ_PREFIX}BOT")
             self.kevinz_spec = scripted
-            self.league_scripted_prob = float(os.environ.get(LEAGUE_SCRIPTED_PROB_ENV_VAR, "0.25"))
+            scripted_prob = float(os.environ.get(LEAGUE_SCRIPTED_PROB_ENV_VAR, "0.25"))
+            if getattr(self.league, "mix", None) is not None:
+                # POLYVISION_COMBAT_LEAGUE_MIX: the champion is a PFSP member of the league (no fixed share);
+                # SCRIPTED_PROB 0 leaves it out.
+                if scripted_prob > 0.0:
+                    from pol_env.Tribes.py.combat_selfplay import CHAMPION, CHAMPION_KEY
+
+                    self.league.add_fixed_bot(CHAMPION_KEY, CHAMPION)
+            else:
+                self.league_scripted_prob = scripted_prob
         self._kevinz = None
         if is_champion_spec(self.kevinz_spec):  # in-process and cheap: load it now, so missing weights fail here
             self._kevinz = make_kevinz_seat(self.kevinz_spec, self.ef, self.config.size)
@@ -1566,6 +1577,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         self._meta = self.encoder.info_metadata()
         self._rng = np.random.default_rng()
         self._episode = 0
+        self.league_branch = None
 
     # -- episode setup ----------------------------------------------------------------------------------------
 
@@ -1578,10 +1590,15 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         self.snapshot = None
         self.kevinz_game = self.kevinz_spec is not None and self.league is None
         if self.league is not None:
-            self.snapshot = self.league.choose(getattr(self.encoder, "wrapper", None))
-            learner_seat = 1 + int(self.league.choose_seat())
-            if self.league_scripted_prob > 0 and self._rng.random() < self.league_scripted_prob:
+            pick = self.league.choose(getattr(self.encoder, "wrapper", None))
+            if getattr(pick, "is_champion", False) and self.kevinz_spec is not None:  # league mix: the champion
                 self.snapshot, self.kevinz_game = None, True
+            else:
+                self.snapshot = pick
+            learner_seat = 1 + int(self.league.choose_seat())
+            if self.league_scripted_prob > 0 and self._rng.random() < self.league_scripted_prob:  # 0 with a mix
+                self.snapshot, self.kevinz_game = None, True
+            self.league_branch = getattr(self.league, "last_branch", None)  # reported with a mix only
         else:
             learner_seat = 2 if self._rng.random() < cfg.swap_prob else 1
         learner_seat = int(options.get("learner_seat", learner_seat))
@@ -1820,13 +1837,23 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             won = float(outcome == "win")
             seat = self.learner_seat - 1  # 0: moves first, as the Tribes league's learner_seat
             kind = "snapshot" if path else ("kevinz" if self.kevinz_game else "simple")
+            mixing = getattr(self.league, "mix", None) is not None
+            # league mix: AlphaStar's payoff scores a draw 0.5; a game that ends without a winner (a timeout or
+            # truncation) is our draw. Without a mix the league keeps its win/not-win bool (bit-identical).
+            result = (1.0 if outcome == "win" else 0.0 if outcome == "loss" else 0.5) if mixing else outcome == "win"
             if not self.kevinz_game:
-                self.league.record(path, outcome == "win")
+                self.league.record(path, result)
+            elif mixing:  # league mix: PFSP needs the results against the champion
+                from pol_env.Tribes.py.combat_selfplay import CHAMPION_KEY
+
+                self.league.record(CHAMPION_KEY, result)
             info.update({"combat_end_raw_opponent_snapshot": float(path is not None),
                          "combat_end_raw_league_pool_size": float(len(self.league.pool)),
                          "combat_end_raw_learner_seat": float(seat), f"combat_end_raw_win_vs_{kind}": won,
                          f"combat_end_raw_win_seat{seat}": won, "combat_league_opponent": self.kevinz_spec if self.kevinz_game else self.league.label(path),
                          "combat_league_learner_won": won})
+            if mixing:  # POLYVISION_COMBAT_LEAGUE_MIX: which branch picked the opponent
+                info["combat_league_branch"] = str(self.league_branch)
         return info
 
     def close(self):

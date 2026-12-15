@@ -58,7 +58,7 @@ _CLASSES: Dict[str, type] = {}
 # sha256 of inspect.getsource(PolybotsCombatEnv.<method>) for the methods SlotEnv re-expresses as generators.
 # Pinned against the oracle the L1 traces were recorded from; test_batched_slot_machine.py checks it.
 ORACLE_SOURCE_SHA256: Dict[str, str] = {
-    "reset": "0c296935d992e75c32bcc10f3e54e7d0cd10ef0120c0fea8b5451aa0d259ea64",
+    "reset": "aeaa975d40f44d9b53f937419203b1fbca9fc3a9eb938937470e53260b0034cb",  # CHANGELOG 161 (league mix)
     "_start_game": "d010142df6b7c067fc97a807456227cf1f02ece5b6ee0a46714f7c186907d2c5",
     "step": "b9b57b27043b2da9204629bea4dfbaef57b4263c1b9a164fec312d2aaf0a4f62",
     "_play_opponent": "c0276f5b4a8c69618cdaff0247b95b0c4c3488bf7aa33e25ff7bfa7d259020a9",
@@ -232,10 +232,15 @@ def slot_env_class():
                 self.snapshot = None
                 self.kevinz_game = self.kevinz_spec is not None and self.league is None
                 if self.league is not None:
-                    self.snapshot = self.league.choose(getattr(self.encoder, "wrapper", None))
-                    learner_seat = 1 + int(self.league.choose_seat())
-                    if self.league_scripted_prob > 0 and self._rng.random() < self.league_scripted_prob:
+                    pick = self.league.choose(getattr(self.encoder, "wrapper", None))
+                    if getattr(pick, "is_champion", False) and self.kevinz_spec is not None:  # league mix: champion
                         self.snapshot, self.kevinz_game = None, True
+                    else:
+                        self.snapshot = pick
+                    learner_seat = 1 + int(self.league.choose_seat())
+                    if self.league_scripted_prob > 0 and self._rng.random() < self.league_scripted_prob:  # 0: mix
+                        self.snapshot, self.kevinz_game = None, True
+                    self.league_branch = getattr(self.league, "last_branch", None)  # reported with a mix only
                 else:
                     learner_seat = 2 if self._rng.random() < cfg.swap_prob else 1
                 learner_seat = int(options.get("learner_seat", learner_seat))
@@ -679,10 +684,33 @@ def build_shard(G: int, workers: int = 1, encoder=None, leagues=None, privileged
         slots.append(make_slot_env(eb, i, shared if shared is not None else encoder.copy(), config=cfg, league=league, reward_weights=reward_weights,
                                    privileged_obs=privileged_obs, champion=champion, modes=modes,
                                    snapshot_pool=pool))
+    share_league_stats(slots)
     machine = SlotMachine(eb, slots, deciders=deciders)
     machine.snapshot_pool = pool
     attach_kernels(machine, kernels)
     return machine, encoder
+
+
+LEAGUE_SHARED_STATS_ENV_VAR = "POLYVISION_COMBAT_LEAGUE_SHARED_STATS"
+
+
+def share_league_stats(slots, environ=None) -> int:
+    """POLYVISION_COMBAT_LEAGUE_MIX (CHANGELOG 161): every slot league of this shard samples PFSP from one win-rate
+    table and one window of results against 'latest' (CombatLeague.share_stats), as the legacy trainer keeps one per
+    env worker; a single slot plays too few games for its own table to move. POLYVISION_COMBAT_LEAGUE_SHARED_STATS=
+    slot keeps one table per slot. Without a mix nothing changes. Returns the number of leagues sharing a table."""
+    e = os.environ if environ is None else environ
+    leagues = [getattr(env, "league", None) for env in slots]
+    leagues = [lg for lg in leagues if lg is not None and getattr(lg, "mix", None) is not None]
+    how = str(e.get(LEAGUE_SHARED_STATS_ENV_VAR, "shard") or "shard").strip().lower()
+    if how not in ("shard", "slot"):
+        raise ValueError(f"{LEAGUE_SHARED_STATS_ENV_VAR}={how!r}: expected shard or slot")
+    if len(leagues) < 2 or how == "slot":
+        return 0
+    for lg in leagues[1:]:
+        lg.share_stats(leagues[0])
+    print(f"[LEAGUE] league mix: {len(leagues)} slot leagues share one PFSP win-rate table in this shard", flush=True)
+    return len(leagues)
 
 
 def attach_kernels(machine: SlotMachine, kernels: Optional[str] = None):
