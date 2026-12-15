@@ -876,6 +876,15 @@ def main(ppo_argv, opts):
         torch.set_rng_state(rng_cpu)
         print(f"[RAGGED] --teacher checkpoint:{anchor_teacher}: KL anchor coef={float(args.teacher_coef):g} "
               f"decay_frac={float(args.teacher_decay_frac):g} (by step)", flush=True)
+    # --human-bc-data (CHANGELOG 162): human positions loaded once, refused unless they match this run's interface
+    # (None: off, nothing below changes). The update adds the BC term on a separate batch of human positions.
+    from py_rl.cleanrl.cleanrl import human_bc_aux
+    human_bc = human_bc_aux.from_args(args, device, expected_meta=meta)
+    if human_bc is not None:
+        if args.actor_mode != "legal_features":
+            raise SystemExit("--human-bc-data needs --actor-mode legal_features (the shards hold legal-slot features)")
+        meta["training_human_bc"] = human_bc.metadata()  # informational: a training loss, not what a checkpoint sees
+        print(human_bc.describe(), flush=True)
     async_update = bool(args.async_update)
     async_serial = async_update and os.environ.get(ASYNC_SERIAL_ENV) == "1"
     # Decoupled actor-learner (async_schedule.py): up to Q rollouts queued ahead of the learner, acting parameters
@@ -978,7 +987,7 @@ def main(ppo_argv, opts):
                         action_shape=act_space.shape, action_n=act_space.n, legal_trim=legal_trim,
                         grad_scaler=scaler, update_autocast_dtype=autocast, non_critic_params=non_critic,
                         profiler=_Prof(), privileged_critic=privileged_critic, privileged_critic_guard=guard,
-                        learner_stream=learner_stream, device_turn=device_turn)
+                        learner_stream=learner_stream, human_bc=human_bc, device_turn=device_turn)
     state.anchor_agent = anchor_agent  # --teacher checkpoint:PATH (None without it: run_ppo_update unchanged)
 
     if resume_state is not None:
@@ -1249,8 +1258,10 @@ def main(ppo_argv, opts):
               f"ticks={g('ticks')} games={g('games')} "
               f"approx_kl={logs.get('losses/approx_kl', float('nan')):.4f} "
               f"recompute_max={logs.get('losses/old_logprob_recompute_max_abs_diff', float('nan')):.2e}"
-              f"{anchor_extra(logs)}{extra}",
-              flush=True)
+              f"{anchor_extra(logs)}"
+              + (f" human_bc={logs.get('losses/human_bc', float('nan')):.4f} "
+                 f"human_bc_coef={logs['charts/human_bc_coef']:.5f}" if "charts/human_bc_coef" in logs else "")
+              + extra, flush=True)
 
     def anchor_extra(logs) -> str:
         """--teacher checkpoint:PATH: the anchor KL and coefficient for the [RAGGED] line ('' without the anchor)."""

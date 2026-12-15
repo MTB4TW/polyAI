@@ -48,6 +48,7 @@ from py_rl.cleanrl.cleanrl.privileged_critic import privileged_critic_path
 from py_rl.cleanrl.cleanrl import resume as resume_lib
 from py_rl.cleanrl.cleanrl.return_normalization import ReturnNormalizer
 from py_rl.cleanrl.cleanrl.anchor_kl import anchor_path, load_anchor
+from py_rl.cleanrl.cleanrl import human_bc_aux
 from py_rl.cleanrl.cleanrl.teacher_kickstart import (
     TEACHER_ENV_VAR, TEACHER_SLOT_INFO_KEY, extract_teacher_slots, teacher_coef_at,
     validate_teacher_args,
@@ -181,6 +182,20 @@ class Args:
     """linearly decay --teacher-coef to 0 over this fraction of training (0 = constant)"""
     teacher_disable_after_decay: bool = True
     """once the coefficient reaches 0, stop running the teacher search in the env workers (saves env time)"""
+    human_bc_data: Optional[str] = None
+    """training only: folder(s) of human-move shards (tools/human_recover.py), comma-separated; adds a weighted
+    behaviour-cloning cross-entropy on a separate batch of human positions to every PPO minibatch (human_bc_aux.py,
+    ppo_update.py; also with --scheduler ragged). Unset: off"""
+    human_bc_coef: float = 0.05
+    """initial weight of the human BC term (used only with --human-bc-data; 0 = off)"""
+    human_bc_decay_steps: int = 0
+    """decay --human-bc-coef linearly to 0 over this many environment steps (0 = constant)"""
+    human_bc_batch: int = 256
+    """human positions per PPO minibatch for the BC term"""
+    human_bc_weighting: str = "sigmoid"
+    """Elo weighting of human positions: sigmoid | elo_odds | softmax | replay | none (tools/human_bc.elo_weights)"""
+    human_bc_held_out: float = 0.2
+    """fraction of human games never trained on (the split tools/human_bc.py scores on)"""
     num_minibatches: int = 4
     """the number of mini-batches"""
     update_epochs: int = 4
@@ -2352,6 +2367,14 @@ if __name__ == "__main__":
     # Loaded before any update (also --async-update's learner thread): frozen, no gradients, read only. Refused if
     # its action interface differs from this run's (its embeddings would read the wrong slots).
     anchor_agent = load_anchor(anchor_teacher, envs, device, expected_meta=action_interface_meta) if anchor_teacher else None
+    # --human-bc-data: human positions loaded once, refused unless they match this run's interface (None: off).
+    human_bc = human_bc_aux.from_args(args, device, expected_meta=action_interface_meta)
+    if human_bc is not None:
+        if args.actor_mode != "legal_features":
+            raise RuntimeError("--human-bc-data needs --actor-mode legal_features (the shards hold legal-slot features)")
+        # Informational only: a training loss, not what a checkpoint sees or does.
+        action_interface_meta["training_human_bc"] = human_bc.metadata()
+        print(human_bc.describe(), flush=True)
     info_mode_values = _extract_vector_field(reset_infos, "info_mode", args.num_envs, default_value=None)
     detected_info_mode = next((str(v).strip().lower() for v in info_mode_values if v is not None), "fast")
     debug_chart_mode = detected_info_mode == "debug"
@@ -2470,6 +2493,7 @@ if __name__ == "__main__":
         privileged_critic_guard=privileged_critic_guard if privileged_critic is not None else None,
         privileged_critic_reinits=privileged_critic_reinits if privileged_critic is not None else 0,
         anchor_agent=anchor_agent, wandb_run=wandb_run, learner_stream=learner_stream, device_turn=device_turn,
+        human_bc=human_bc,
     )
     update_env_slices = getattr(envs, "slices", None) if args.overlap_rollout else None
 
