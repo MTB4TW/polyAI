@@ -1,0 +1,36 @@
+{
+  "label": "polybots diagnostic (not canonical)",
+  "note": "League ladder roster for the levers branch (tools/league_ladder.py, docs/league-ladder.md). Relative model paths are relative to the repository (runs/ is git-ignored: link runs/init from a worktree that has it); checkpoints in other worktrees use absolute paths and are read only.",
+  "players": [
+    {
+      "name": "B_250k",
+      "spec": "model:runs/init/winter_B_250k/model_checkpoint_250000.cleanrl_model",
+      "held_out": false,
+      "note": "winter run B at 250k (monuments_v1): the init of the levers runs"
+    },
+    {
+      "name": "s11",
+      "spec": "model:/Users/kevinlai/repos/polyAI/.worktrees/winter/runs/init/coach_s11_1500k/model_checkpoint_1500000.cleanrl_model",
+      "held_out": false,
+      "note": "reference: coach s11 at 1.5M steps (no monuments)"
+    },
+    {
+      "name": "champion",
+      "spec": "champion_polybots",
+      "held_out": false,
+      "note": "kevinz917's champion ported onto engine_fast, argmax; the anchor (Elo 1000)"
+    },
+    {
+      "name": "heuristic",
+      "spec": "heuristic",
+      "held_out": true,
+      "note": "the arena adapter's fallback bot; never a training opponent, so the held-out validation agent"
+    },
+    {
+      "name": "rush",
+      "spec": "rush",
+      "held_out": false,
+      "note": "scripted attacker; the simple opponent in training (POLYBOTS_OPPONENT rush), so not held out"
+    }
+  ]
+}
