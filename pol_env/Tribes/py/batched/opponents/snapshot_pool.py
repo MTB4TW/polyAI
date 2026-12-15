@@ -68,6 +68,8 @@ class SnapshotPool:
             from pol_env.Tribes.py import polybots_env as pe
             self.latest[path] = (sig, pe.load_snapshot(path, self.encoder, memo=False))
             self.latest_loads += 1
+            print(f"[LEAGUE] snapshot pool: latest weights loaded (load {self.latest_loads}, pid {os.getpid()}): "
+                  f"{path}", flush=True)
         return self.latest[path][1]
 
     def slot_copy(self, path: str):

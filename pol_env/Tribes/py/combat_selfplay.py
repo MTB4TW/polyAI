@@ -101,6 +101,7 @@ SELFPLAY_THRESHOLD = 0.3    # AlphaStar _selfplay_branch: play the current weigh
 # and a worker cannot get stuck in the curriculum (the window only changes when 'latest' is played).
 MIN_LATEST_GAMES = 20
 VERIFY_THRESHOLD = 0.7      # AlphaStar _verification_branch: own history while its lowest win rate < 0.7
+_ANNOUNCED: set = set()  # league mix settings already announced in this process
 _CHECKPOINT_STEP = re.compile(r"model_checkpoint_(\d+)\.cleanrl_model$")
 
 
@@ -700,6 +701,10 @@ class CombatLeague:
         self._announced = True
         s, p, v = self.mix
         bots = ", ".join(k.strip("<>") for k in self.fixed_bots) or "none"
+        key = (self.mix, bots)
+        if key in _ANNOUNCED:  # once per process (the batched path has one league per slot)
+            return
+        _ANNOUNCED.add(key)
         print(f"[LEAGUE] {LEAGUE_MIX_ENV_VAR}={s:g},{p:g},{v:g}: AlphaStar main-agent matchmaking (PFSP {p:g}, "
               f"verification {v:g}, self-play vs latest {s:g}); fixed bots ({bots}) are PFSP members, so "
               "POLYVISION_COMBAT_LEAGUE_SIMPLE_PROB and _SCRIPTED_PROB shares are not used", flush=True)
