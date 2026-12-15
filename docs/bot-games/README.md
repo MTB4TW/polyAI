@@ -2,7 +2,7 @@
 
 Games the bot `polyAI#7317` played online in *The Battle of Polytopia* (11x11 Drylands, Oumaji), built by `tools/bot_game_pages.py` from the bot's log. Live games, not an evaluation. Opponents are shown as letters, and games appear only after they end.
 
-**72 finished games: 25 wins, 47 losses.**
+**73 finished games: 25 wins, 48 losses.**
 
 ## Record by model
 
@@ -13,6 +13,7 @@ Games the bot `polyAI#7317` played online in *The Battle of Polytopia* (11x11 Dr
 | allfeat_1m + f3 | 21 | 4 | 17 | 19% | +36 |
 | coach_s11_1500k + f3 | 47 | 19 | 28 | 40% | +105 |
 | coach_s11_1500k | 1 | 1 | 0 | 100% | +18 |
+| winter_B_250k + f3 | 1 | 0 | 1 | 0% | -3 |
 
 ![Bot Elo by model](charts/elo.svg)
 
@@ -20,6 +21,7 @@ Games the bot `polyAI#7317` played online in *The Battle of Polytopia* (11x11 Dr
 
 | Ended (Pacific) | Result | Opponent | Their tribe | Their Elo | Model | Bot Elo after | Turns |
 |---|---|---|---|---|---|---|---|
+| 2026-12-14 22:15 | [loss](2026-12-14-8dc2f1d0.md) | Opponent A | Ai-Mo | 1551 | winter_B_250k + f3 | 1163 (-3) | 17 |
 | 2026-12-14 08:27 | [loss](2026-12-14-39dd5f39.md) | Opponent AW | Oumaji | 1346 | coach_s11_1500k + f3 | 1166 (-9) | 11 |
 | 2026-12-14 07:54 | [win](2026-12-14-e16f81d2.md) | Opponent AW | Oumaji | 1356 | coach_s11_1500k + f3 | 1175 (+24) | 7 |
 | 2026-12-12 02:06 | [loss](2026-12-10-b5982639.md) | Opponent AD | Xin-xi | 880 | coach_s11_1500k + f3 | 1151 (-27) | 22 |
