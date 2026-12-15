@@ -134,6 +134,16 @@ class TechTest(unittest.TestCase):
         self.assertEqual(run(end, v=view(cities=TWO_CITIES), turn=2)["econ_tech_missed"], 0.0)
 
 
+    def test_missed_falls_back_to_the_offered_tech(self):
+        only_farming = [{"type": "RESEARCH_TECH", "tech_type": "FARMING", "star_cost": 8}, {"type": "END_TURN"}]
+        a = {"type": "END_TURN"}
+        r = er.event_rewards(W, {"cities": []}, a, "END_TURN", only_farming, obs(), view(cities=TWO_CITIES), 5, 20)
+        self.assertEqual(r["econ_tech_missed"], -0.25)  # Roads is due but not offered: Farming counts
+        r = er.event_rewards(W, {"cities": []}, a, "END_TURN", only_farming, obs(("FARMING",)),
+                             view(cities=TWO_CITIES), 5, 20)
+        self.assertEqual(r["econ_tech_missed"], 0.0)  # Roads due, not offered, Farming owned: nothing
+
+
 class RoadTest(unittest.TestCase):
     def test_gap_and_connection_by_roads(self):
         b = er.Board(view(cities=TWO_CITIES, with_connected=False))

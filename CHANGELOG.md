@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Econ_Missed_Fallback-170] - (2026-12-15)
+
+`econ_tech_missed` (CHANGELOG 167): when the tech due next is not offered yet (Roads needs Riding, Farming needs
+Organization), the penalty now uses the other tech if it is offered and not owned. Before, a learner with
+Organization but no Riding (arm 3 always has Organization) was never penalised, because Roads was due and not on
+offer. This changes econ_tech_missed only when its weight is nonzero; no other change.
+
+The v3 econ run (kevin_lev_econ4_3, from v2's last checkpoint) uses it with a 1.0 penalty at 1x the price, and
+POLYVISION_COMBAT_UNUSED_TECH_EXEMPT=ROADS,FARMING, so arm 3's unused_tech no longer penalises a road or farm tech
+that waits for stars. In 572k steps, v2 bought neither tech once.
+
 ## [Phase2-Econ_Tech_Multiples-169] - (2026-12-15)
 
 Two econ parameters (CHANGELOG 167), defaults unchanged: `ECON_TECH_BONUS_MULTIPLE` (default 2) is the stars needed,

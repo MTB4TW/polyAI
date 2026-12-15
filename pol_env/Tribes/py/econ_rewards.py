@@ -16,7 +16,8 @@ Weights (POLYVISION_COMBAT_REWARD_<NAME>):
 - econ_tech_second:     the second of the two, same conditions. Each tech pays at most once per game.
 - econ_tech_missed:     penalty at each middle-game END_TURN while the tech due next (Roads, or Farming in the farm case
                         or once Roads is owned) is offered and we hold >= econ_tech_missed_multiple (default 2) x its
-                        price.
+                        price; when that tech is not offered yet (Roads needs Riding, Farming needs Organization),
+                        the other one, if it is offered and not owned.
 - econ_connect:         per own city newly connected to the capital, once per city: paid on the BUILD_ROAD that
                         connects it (the board with that road added). A city found connected at a later decision
                         some other way (the engine's city_connected flag, else the road network) is paid then, if it
@@ -280,8 +281,13 @@ def event_rewards(w, pre, action, action_type, legal, start_obs, view, turns_end
                 out["econ_tech"] = w.get("econ_tech_farm_first", 0.0)
 
     if turn_end and "econ_tech_missed" in out and in_window(w, turn):
-        due = due_tech(w, owned_techs(start_obs, view, me), board)
-        price = offered_prices(legal).get(due) if due else None
+        owned = owned_techs(start_obs, view, me)
+        due = due_tech(w, owned, board)
+        offers = offered_prices(legal)
+        price = offers.get(due) if due else None
+        if not price and due is not None:  # the due tech is not offered yet (Roads needs Riding): the other one
+            other = FARMING if due == ROADS else ROADS
+            price = offers.get(other) if other not in owned else None
         if price and float(stars) >= w.get("econ_tech_missed_multiple", 2.0) * price:
             out["econ_tech_missed"] = -w["econ_tech_missed"]
 
