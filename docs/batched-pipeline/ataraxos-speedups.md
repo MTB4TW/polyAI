@@ -558,3 +558,30 @@ Raw results (scratch, not committed): `/private/tmp/claude-501/s/663901826866/sc
 the driver `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/final/run.sh`, the summary
 `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/final/summ.py`, and the failing ppo.py `--async-update`
 probe `/private/tmp/claude-501/s/663901826866/scratchpad/ataraxos/final/probe_ppo.jsonl`.
+
+## 6. Learning A/B for advantage filtering (Dec 14, diagnostic)
+
+The question from section 2: does training with the kept flags learn as well per sample?
+- **Arms:** A is Devin's best (ragged_async 512/4, 4 torch threads). B is A plus `--adv-filter-quantile 0.75 --adv-filter-min 0.01 --learner-uploads --torch-threads 2`.
+- **Shared setup:** same init (coach_s11_1500k), same seed 1, the real recipe (8 epochs, target_kl 0.02), 524k steps per arm, run one after the other on Kevin's Mac (MPS, CPU speed limit mostly 20-35).
+- **Env:** record_traces.COACH_ENV plus `POLYVISION_POLYBOTS_MONUMENTS=1` and `POLYVISION_POLYBOTS_DIPLOMACY_TECH=1` (CHANGELOG 155/157).
+- **Evaluation:** every 132k checkpoint and s11, against champion_polybots (argmax, Bardur) and rush. Oumaji, dev seeds 5001-5040, both seats, argmax: 80 games per opponent, paired by seed and seat. Folders: `outputs/evaluations/kevin_abfull_*_dev5001x40`.
+
+Results:
+
+| checkpoint | vs champion | paired vs s11 | vs rush | monuments per game (vs champion) |
+|---|---|---|---|---|
+| s11 (start) | 23.8% | - | 97.5% | 0.01 |
+| A 132k | 30.0% | +6.2 ± 6.2 | 98.8% | 0.64 |
+| A 264k | 31.2% | +7.5 ± 5.8 | 96.2% | 0.42 |
+| A 396k | 23.8% | +0.0 ± 6.2 | 95.0% | 0.44 |
+| A 528k | 26.2% | +2.5 ± 6.4 | 93.8% | 0.45 |
+| B 133k | 32.5% | +8.8 ± 5.4 | 97.5% | 0.56 |
+| B 265k | 18.8% | -5.0 ± 5.6 | 98.8% | 0.54 |
+| B 393k | 32.5% | +8.8 ± 6.5 | 96.2% | 0.57 |
+| B 526k | 25.0% | +1.2 ± 5.8 | 98.8% | 0.51 |
+
+- **Per sample:** no difference. Averaged over the four checkpoints, A won 27.8% and B 27.2% against the champion. Every checkpoint is within noise of s11 (|paired| < 1.7 SE, and that is before correcting for picking among 8).
+- **Per hour:** B is faster. Wall clock was A 2 h 35 min and B 1 h 28 min (1.76x). In the first run without checkpoints it was 2 h 45 min against 1 h 15 min, and B's KL stayed below 0.06 while A spiked to 0.50.
+- **Monuments:** both arms now build them (0.4-0.6 per game against s11's 0.01). Win rate did not move.
+- **Verdict:** advantage filtering is safe to turn on. It is the same learning per sample in 1.8x less time, from one seed per arm at 80 games per checkpoint. Neither arm beat s11 in 0.5M steps, consistent with every shaped continuation since s11.
