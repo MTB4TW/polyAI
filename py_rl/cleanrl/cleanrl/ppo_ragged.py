@@ -68,8 +68,13 @@ coef * max(0, 1 - (step before the rollout / total) / decay_frac), which is ppo.
 rollout has B rows and continues from the restored step after --resume. Logged as losses/anchor_kl and
 charts/teacher_coef (and anchor_kl= teacher_coef= at the end of the [RAGGED] line). Off: nothing changes.
 
+--track (opt-in, CHANGELOG 166; wandb_track.py): every TensorBoard scalar also goes to one W&B run per run folder
+(x-axis global_step; the id is kept in <run dir>/wandb_run_id.txt so --resume continues the same run). Project
+--wandb-project-name (ppo.py's default "cleanRL" becomes $WANDB_PROJECT or "polyAI"), entity --wandb-entity. Off:
+nothing changes.
+
 Not supported here (refused): --overlap-rollout, --teacher other than checkpoint:PATH (the env-side kickstart
-teacher), --norm-returns, --track, actor mode dense_debug.
+teacher), --norm-returns, actor mode dense_debug.
 --resume works as in ppo.py (resume.py): weights, critic, optimizer, step and iteration, RNG states and the critic
 guard are restored, games in progress are not continued (each slot starts a new game, with the episode counter after
 the saved one, so no sampler key is reused); the batched structural settings (resume.py BATCHED_STRUCTURAL_ARGS)
@@ -127,7 +132,7 @@ def build_args(ppo_argv):
     P._configure_polybots_engine(args)
     from py_rl.cleanrl.cleanrl.anchor_kl import anchor_path
     for flag, what in (("overlap_rollout", "--overlap-rollout"), ("teacher", "--teacher"),
-                       ("norm_returns", "--norm-returns"), ("track", "--track"), ("capture_video", "--capture-video")):
+                       ("norm_returns", "--norm-returns"), ("capture_video", "--capture-video")):
         if flag == "teacher" and anchor_path(getattr(args, flag, None)) is not None:
             continue  # --teacher checkpoint:PATH: the learner-side KL anchor is supported (CHANGELOG 160)
         if getattr(args, flag, None):
@@ -1103,6 +1108,8 @@ def main(ppo_argv, opts):
         resume_lib.save_resume_bundle(path, global_step=snap["step"], iteration=snap["it"],
                                       optimizer=_FrozenOptimizer(snap["optimizer"]), args=args, extras=extras,
                                       reason=reason, rng=snap["rng"], records=wallclock.bundle_fields())
+        if args.track:
+            writer.checkpoint(snap["step"])  # W&B rows up to here may be sent (no W&B call: signal-handler safe)
         print(f"checkpoint_saved={path}", flush=True)
 
     def save(path, completed_it, step, reason="periodic"):
@@ -1114,6 +1121,8 @@ def main(ppo_argv, opts):
             json.dump(dict(meta, **wallclock.sidecar_fields()), f, indent=2, sort_keys=True, default=str)
         resume_lib.save_resume_bundle(path, global_step=step, iteration=completed_it, optimizer=optimizer, args=args,
                                       extras=extras, reason=reason, records=wallclock.bundle_fields())
+        if args.track:
+            writer.checkpoint(step)  # W&B rows up to here may be sent (no W&B call: signal-handler safe)
         print(f"checkpoint_saved={path}", flush=True)
 
     resume_point = {"completed": start_it, "global_step": start_step}
@@ -1348,6 +1357,11 @@ def main(ppo_argv, opts):
             raise RuntimeError(f"acting version {v} != the learner's version {resume_point['completed']}")
         return v, agent.state_dict()
 
+    if args.track:  # CHANGELOG 166: after the argument checks, before the first scalar
+        from py_rl.cleanrl.cleanrl import wandb_track
+        writer = wandb_track.start(writer, args, opts, run_dir, run_name, start_step=start_step)
+        # the run's records (reward weights, run config with the POLYVISION_* vars) in the W&B config
+        writer.update_config({k: v for k, v in meta.items() if k.startswith("training_")})
     stop_requests = resume_lib.StopRequests(run_dir, on_terminate=_save_on_terminate)
     stopped_early = None
     global_step = start_step
@@ -1582,6 +1596,8 @@ def main(ppo_argv, opts):
     stop_requests.restore()
     if args.save_model and last_saved != global_step:
         save(os.path.join(run_dir, f"model_checkpoint_{global_step}.cleanrl_model"), it, global_step, "final")
+    if args.track:
+        writer.update_config({"final_global_step": int(global_step), "stopped_early": stopped_early is not None})
     writer.close()
     try:
         for s_i, (paths, kern) in enumerate(batched_path_report(sched)):

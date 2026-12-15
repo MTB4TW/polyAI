@@ -282,7 +282,13 @@ def main(argv=None):
     if opts.get("scheduler") == "ragged":
         print(f"[BATCHED] ragged scheduler: {opts}", flush=True)
         from py_rl.cleanrl.cleanrl import ppo_ragged
-        return ppo_ragged.main(ppo_argv, opts)
+        try:
+            return ppo_ragged.main(ppo_argv, opts)
+        except BaseException as exc:  # --track (CHANGELOG 166): finish the W&B run with the exit code, then re-raise
+            wandb_track = sys.modules.get("py_rl.cleanrl.cleanrl.wandb_track")  # imported only with --track
+            if wandb_track is not None:
+                wandb_track.abort_active(exc)
+            raise
     print(f"[BATCHED] lockstep slot machine: {opts}", flush=True)
     sys.argv = [PPO_PATH] + ppo_argv
     runpy.run_path(PPO_PATH, run_name="__main__")

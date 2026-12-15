@@ -2,6 +2,47 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Ragged_WandB_Track-166] - (2026-12-15)
+
+W&B logging for the fast trainer, plus tools to backfill runs trained without it. Until now `ppo_batched.py
+--scheduler ragged` (ppo_ragged.py) refused `--track` and wrote TensorBoard only, so none of the batched/ragged runs
+(e.g. the Dec 14-15 lever runs) reached W&B. Opt-in and default off: without `--track` nothing changes (the module is
+not imported). No contract change: what a checkpoint sees and does is unchanged.
+
+- `--track` (ragged): `py_rl/cleanrl/cleanrl/wandb_track.py` wraps the SummaryWriter (`WandbTee`): every scalar still
+  goes to TensorBoard at once and also to one W&B run, x-axis `global_step` (as ppo.py), one W&B row per step, in
+  step order. With `--save-model` a row is sent only once a saved checkpoint covers its step (`save` /
+  `save_snapshot` call `checkpoint(step)`, which only records the step, so it is safe in the SIGTERM handler), and
+  everything at the normal end; so after a crash the W&B run ends at the last checkpoint, where `--resume` restarts,
+  and the resumed run continues it with no overlapping or back-tracking steps. The W&B run id is kept in
+  `<run dir>/wandb_run_id.txt` (`resume="allow"`). The run starts after the argument checks (a refused launch leaves
+  no empty run) and is finished by `close()` at the end, or by `wandb_track.abort_active` (ppo_batched.py, around the
+  ragged `main`) after an exception or SystemExit with its exit code (143 after SIGTERM). Config: ppo.py's args, the
+  batched options (`batched_*`), the run records of CHANGELOG 163 (`training_reward_weights`, `training_run_config`
+  with the `POLYVISION_*` variables), `final_global_step` and `stopped_early`; absolute paths are shortened
+  (`scrub_paths`: relative to the repository, else the file name). Non-finite values stay TensorBoard-only. Project
+  `--wandb-project-name`, except ppo.py's default "cleanRL" becomes `$WANDB_PROJECT` or "polyAI"; entity
+  `--wandb-entity` or W&B's default. Smoke (offline W&B, diagnostic): a 1.7k-step lever-3 run sent steps 556, 1121,
+  1677 and its `--resume` to 2.8k continued the same run id with 2235, 2810 (both exit 0), with the charts, losses,
+  league and combat scalars and the records.
+- `tools/wandb_backfill_tb.py RUN_DIR ...`: uploads a finished run folder's TensorBoard scalars in the same format
+  (one W&B run per folder, tag `backfill`, the same `wandb_run_id.txt`, so a later `--resume --track` continues it).
+  Event files are read oldest first; a later file (a resume) restarts at the newest checkpoint before its first
+  logged step and replaces the earlier points past it (checked on the Dec 15 lever runs: arms 2, 3 and 23 resumed
+  from 64100, 123419 and 64021, the checkpoints this picks). Config from the "hyperparameters" and
+  "meta/action_interface" texts (paths shortened). A folder already backfilled (`wandb_backfilled.json`) or logged
+  live with `--track` (`wandb_run_id.txt` without the mark) is skipped; `--force` backfills it into a new W&B run.
+  Folders that fail are reported and skipped (exit 1 at the end); `--dry-run`.
+- `tools/wandb_log_eval.py`: polybots combat evaluations (`summary.json` schema `polybots_eval_*`, from
+  `evaluate_polybots.py` / `eval_protocol.py`): per-opponent metrics (`<opponent>/win_rate`, ...; snapshot opponents
+  as `snapshot:<run>_<file>`, no local path), the folder's `paired.json` as `vs_baseline/<opponent>/...`, a
+  per-opponent table, tags `polybots` + `diagnostic`, and the folder as a `polyvision-evaluation` artifact. The
+  Phase 1 path is unchanged.
+- Review: an independent review with adversarial verification found 9 real issues in the first version (resume
+  overlap, re-logging a live-tracked folder, unfinished runs on SIGTERM, a run before the argument checks, batch
+  aborts, the merge cut, snapshot labels, local paths); all are fixed above and covered by tests.
+- Tests: `tools/tests/test_wandb_track.py` (no JVM, no network; W&B faked).
+
 ## [Phase2-League_Ladder_Port-165] - (2026-12-14)
 
 Port of Kevin's league ladder (winter CHANGELOG 129, commit `b67cea9d`, `docs/winter/league-ladder.md` on the winter

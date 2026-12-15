@@ -27,7 +27,8 @@ work on it (Kevin and Devin), each with their own agent, sharing the GitHub repo
   tmux launcher that resumes after Spot evictions). Speed flags: `--async-update --trim-legal-padding --shm-privileged-obs`.
 - W&B (team `polyai-stanford`, project `polyAI`) holds checkpoints and copies of results: `WANDB_UPLOAD=1` uploads
   the checkpoint, `WANDB_LOG_EVAL=1` logs the evaluation (`tools/wandb_log_eval.py`). Git remains the source of
-  truth for results; W&B is a read-only copy.
+  truth for results; W&B is a read-only copy. The fast trainer (`ppo_batched.py --scheduler ragged`) logs to W&B
+  with `--track`; `tools/wandb_backfill_tb.py` uploads an untracked run's TensorBoard history (CHANGELOG 166).
 - Tests: `python tools/run_core_ci_checks.py` (what CI runs), or pytest on `pol_env/Tribes/py/tests` and `tools/tests`.
 - Training and full evaluations take minutes to hours: run them in the background or as SLURM jobs, never in the foreground.
 
