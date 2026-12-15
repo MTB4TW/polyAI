@@ -42,17 +42,22 @@ Weights (`POLYVISION_COMBAT_REWARD_<NAME>`); components are logged under the ter
   (at least `ECON_FARM_CASE_CROPS` unfarmed crops in our territory and a capped total road gap to our cities of at
   least `ECON_FARM_CASE_GAP`; defaults 4 and 6).
 - `ECON_TECH_MISSED` (econ_tech_missed): -w at END_TURN when the due tech was affordable at 2x and was not bought.
-- `ECON_CONNECT` (econ_connect): +w once per city when it becomes connected to the capital. This uses the engine's
-  city_connected plane, falling back to a road BFS.
-- `ECON_CONNECT_PROGRESS` (econ_connect_progress): w x the drop in each city's road gap to the capital network (a 0-1
-  BFS over our and neutral land; each gap capped at `ECON_GAP_CAP`, default 8). Only cities present at both decisions
-  count, so captures and losses are not paid.
+- `ECON_CONNECT` (econ_connect): +w once per city when it becomes connected to the capital, paid on the BUILD_ROAD
+  that connects it (the decision board with that road added). A city found connected later some other way (the
+  engine's city_connected plane, else a road BFS) is paid then, only if it was already ours at the previous decision.
+- `ECON_CONNECT_PROGRESS` (econ_connect_progress): on a BUILD_ROAD, w x the drop it makes in our cities' road gaps to
+  the capital network (a 0-1 BFS over our and neutral explored land; each gap capped at `ECON_GAP_CAP`, default 8).
+  Both gaps come from one board at the action, so opponent moves, captures and fog reveals never enter it.
 - `ECON_ROAD_ATTACK` (econ_road_attack): +w for a road on a frontline tile (nearer an enemy city than our nearest
-  city), doubled if it also shortens a gap, at most `ECON_ROAD_ATTACK_CAP` (default 4) per game. Meant to replace
+  city), doubled if it also shortens any city's (uncapped) gap, at most `ECON_ROAD_ATTACK_CAP` (default 4) per game. Meant to replace
   `FRONTLINE_ROAD`.
 - `ECON_FARM` + `ECON_FARM_LEVEL` x min(city level, 4) + `ECON_FARM_LEVELUP` (econ_farm): for a farm, with the
   level-up bonus when its +2 population reaches the city's next level.
 - `ECON_CAPITAL_LEVEL` (econ_capital_level): +w at END_TURN for each capital level of 3 or more reached this turn.
+
+Turns: the learner's turn is its turns ended before the action, plus 1 (the econ state keeps that count per game). A
+turn the env ends after a non-END_TURN action (the decision cap, or no legal move left) runs the END_TURN terms
+(missed tech, capital levels). Unexplored tiles are impassable in the gap BFS.
 
 All terms are act-time (`batched/kernels/reward_split.ACT_TERMS`). Tests: `tools/tests/test_econ_rewards.py`.
 

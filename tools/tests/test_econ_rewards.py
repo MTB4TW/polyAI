@@ -78,10 +78,11 @@ LEGAL = [{"type": "RESEARCH_TECH", "tech_type": "ROADS", "star_cost": 8},
 TWO_CITIES = [(2, 5, ME, 3, 2, True), (7, 5, ME, 2, 1, False)]
 
 
-def run(action, *, v=None, turn=6, stars=20, techs=(), econ=None, pre=None, start=None, state=None, w=W):
+def run(action, *, v=None, turn=6, stars=20, techs=(), econ=None, pre=None, start=None, state=None, w=W,
+        turn_end=None):
     a = dict(action)
-    return er.event_rewards(w, pre or {"cities": []}, a, a["type"], LEGAL, obs(techs), v, turn, stars,
-                            start, state, econ if econ is not None else {}, 0)
+    return er.event_rewards(w, pre or {"cities": []}, a, a["type"], LEGAL, obs(techs), v, turn - 1, stars,
+                            start, state, econ if econ is not None else {}, 0, turn_end=turn_end)
 
 
 class TechTest(unittest.TestCase):
@@ -115,6 +116,9 @@ class TechTest(unittest.TestCase):
 
     def test_missed_penalty_at_end_turn_for_the_due_tech(self):
         end = {"type": "END_TURN"}
+        forced = run({"type": "MOVE"}, v=view(cities=TWO_CITIES), turn_end=True)  # the env ended the turn
+        self.assertEqual(forced["econ_tech_missed"], -0.25)
+        self.assertEqual(run({"type": "MOVE"}, v=view(cities=TWO_CITIES))["econ_tech_missed"], 0.0)
         self.assertEqual(run(end, v=view(cities=TWO_CITIES))["econ_tech_missed"], -0.25)
         self.assertEqual(run(end, v=view(cities=TWO_CITIES), stars=15)["econ_tech_missed"], 0.0)
         self.assertEqual(run(end, v=view(cities=TWO_CITIES), techs=("ROADS", "FARMING"))["econ_tech_missed"], 0.0)
@@ -130,27 +134,49 @@ class RoadTest(unittest.TestCase):
         self.assertEqual(b2.gaps(), {(7, 5): 0})
         self.assertEqual(b2.connected(), {(2, 5), (7, 5)})
 
+    def test_unexplored_tiles_block_the_gap(self):
+        v = view(cities=TWO_CITIES, with_connected=False)
+        idx = TILE_PLANES.index("explored")
+        tiles = v.tiles
+        for y in range(SIZE):  # a fogged column between the cities: no path through it
+            tiles[idx, t(4, y)] = 0
+        self.assertGreaterEqual(er.Board(v).gaps()[(7, 5)], 10 ** 6)
+
     def test_water_and_enemy_territory_block_the_gap(self):
         wall = [(4, y) for y in range(SIZE)]
         b = er.Board(view(cities=TWO_CITIES, water=wall, with_connected=False))
         self.assertGreaterEqual(b.gaps()[(7, 5)], 10 ** 6)  # unreachable over land
 
-    def test_connect_pays_once_per_city_from_the_engine_flag(self):
+    def test_connect_and_progress_paid_on_the_road_itself(self):
         econ = {}
-        v0 = view(cities=TWO_CITIES)
-        self.assertEqual(run({"type": "MOVE"}, v=v0, econ=econ)["econ_connect"], 0.0)
+        road = lambda x: {"type": "BUILD_ROAD", "target_x": x, "target_y": 5}  # noqa: E731
+        r = run(road(3), v=view(cities=TWO_CITIES), econ=econ)
+        self.assertAlmostEqual(r["econ_connect_progress"], 0.15)
+        self.assertEqual(r["econ_connect"], 0.0)
+        last = run(road(6), v=view(cities=TWO_CITIES, roads=[(3, 5), (4, 5), (5, 5)]), econ=econ)
+        self.assertEqual(last["econ_connect"], 2.0)  # the road that closes the gap pays, not the next action
+        self.assertAlmostEqual(last["econ_connect_progress"], 0.15)
+        after = run({"type": "END_TURN"}, v=view(cities=TWO_CITIES, roads=[(3, 5), (4, 5), (5, 5), (6, 5)],
+                                                 connected=[(7, 5)]), econ=econ)
+        self.assertEqual(after["econ_connect"], 0.0)  # once per city
+        self.assertEqual(after["econ_connect_progress"], 0.0)
+
+    def test_connected_another_way_paid_late_once_and_not_for_captures(self):
+        econ = {}
+        self.assertEqual(run({"type": "MOVE"}, v=view(cities=TWO_CITIES), econ=econ)["econ_connect"], 0.0)
         v1 = view(cities=TWO_CITIES, connected=[(7, 5)])
         self.assertEqual(run({"type": "MOVE"}, v=v1, econ=econ)["econ_connect"], 2.0)
         self.assertEqual(run({"type": "MOVE"}, v=v1, econ=econ)["econ_connect"], 0.0)
+        captured = TWO_CITIES + [(9, 9, ME, 1, 0, False)]  # arrives already connected
+        v2 = view(cities=captured, connected=[(7, 5), (9, 9)])
+        self.assertEqual(run({"type": "MOVE"}, v=v2, econ=econ)["econ_connect"], 0.0)
+        self.assertEqual(run({"type": "MOVE"}, v=v2, econ=econ)["econ_connect"], 0.0)  # nor one decision later
 
-    def test_progress_counts_only_cities_present_at_both_decisions(self):
+    def test_progress_ignores_moves_captures_and_reveals(self):
         econ = {}
         run({"type": "MOVE"}, v=view(cities=TWO_CITIES), econ=econ)
         r = run({"type": "MOVE"}, v=view(cities=TWO_CITIES, roads=[(3, 5), (4, 5)]), econ=econ)
-        self.assertAlmostEqual(r["econ_connect_progress"], 0.15 * 2)
-        captured = TWO_CITIES + [(9, 9, ME, 1, 0, False)]  # a new far city: no penalty for its gap
-        r2 = run({"type": "MOVE"}, v=view(cities=captured, roads=[(3, 5), (4, 5)]), econ=econ)
-        self.assertEqual(r2["econ_connect_progress"], 0.0)
+        self.assertEqual(r["econ_connect_progress"], 0.0)
 
     def test_attack_road_doubles_when_it_also_connects_and_is_capped(self):
         enemy = {"cities": [{"x": 2, "y": 5, "tribe": 0}, {"x": 9, "y": 5, "tribe": 1}]}
@@ -166,6 +192,14 @@ class RoadTest(unittest.TestCase):
             run({"type": "BUILD_ROAD", "target_x": 8, "target_y": 9}, v=v, pre=enemy, econ=econ)
         capped = run({"type": "BUILD_ROAD", "target_x": 8, "target_y": 9}, v=v, pre=enemy, econ=econ)
         self.assertEqual(capped["econ_road_attack"], 0.0)  # 4 paid already
+
+
+    def test_attack_road_doubles_on_a_gap_above_the_cap(self):
+        far = [(0, 5, ME, 3, 2, True), (10, 5, ME, 2, 1, False)]  # gap 9, above the cap of 8
+        enemy = {"cities": [{"x": 0, "y": 5, "tribe": 0}, {"x": 10, "y": 5, "tribe": 0}, {"x": 5, "y": 9, "tribe": 1}]}
+        r = run({"type": "BUILD_ROAD", "target_x": 5, "target_y": 5}, v=view(cities=far), pre=enemy)
+        self.assertEqual(r["econ_road_attack"], 0.5)  # 9 -> 8 still shortens a gap
+        self.assertEqual(r["econ_connect_progress"], 0.0)  # capped 8 -> 8: no progress paid
 
 
 class FarmAndCapitalTest(unittest.TestCase):

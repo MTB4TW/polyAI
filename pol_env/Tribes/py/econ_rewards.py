@@ -15,11 +15,13 @@ Weights (POLYVISION_COMBAT_REWARD_<NAME>):
 - econ_tech_second:     the second of the two, same conditions. Each tech pays at most once per game.
 - econ_tech_missed:     penalty at each middle-game END_TURN while the tech due next (Roads, or Farming in the farm case
                         or once Roads is owned) is offered and we hold >= 2 x its price.
-- econ_connect:         per own city newly connected to the capital, once per city (the engine's city_connected flag;
-                        without it, the capital's road network with cities counting as road).
-- econ_connect_progress: per road tile closer: for each own non-capital city present at both of two consecutive
-                        decisions, (road gap before - road gap after), the gap capped at econ_gap_cap. A city we
-                        capture or lose changes nothing (only cities at both decisions count).
+- econ_connect:         per own city newly connected to the capital, once per city: paid on the BUILD_ROAD that
+                        connects it (the board with that road added). A city found connected at a later decision
+                        some other way (the engine's city_connected flag, else the road network) is paid then, if it
+                        was already ours at the previous decision (a captured city that arrives connected is not paid).
+- econ_connect_progress: on a BUILD_ROAD, the drop it makes in our cities' road gaps (each gap capped at
+                        econ_gap_cap): sum over our non-capital cities of (gap before - gap with the road). Read
+                        from one board at the action, so opponent moves, captures and fog reveals never enter it.
 - econ_road_attack:     per road built on a frontline tile (nearer the nearest enemy city than our nearest city,
                         winter_rewards.frontline_road), doubled when the same road also shortens a connection; at
                         most econ_road_attack_cap paid roads per game.
@@ -27,8 +29,12 @@ Weights (POLYVISION_COMBAT_REWARD_<NAME>):
                         econ_farm_levelup when its +2 population makes that city's level-up available.
 - econ_capital_level:   per capital level reached at level 3 or above (the giant comes at level 5), at END_TURN.
 
-The road gap of a city: the fewest non-road land tiles (water excluded, enemy territory excluded; roads and our cities
-cost nothing) on an 8-neighbour path from the capital's road network to the city; 0 when connected.
+The road gap of a city: the fewest non-road land tiles (water, enemy territory and unexplored tiles excluded; roads
+and our cities cost nothing) on an 8-neighbour path from the capital's road network to the city; 0 when connected.
+
+Turns: `turns_ended` is the learner's turns ended before this action (the caller keeps it per game), so the turn of a
+decision is turns_ended + 1. `turn_end` is True when this step ends the learner's turn (END_TURN, or the env ending
+it after the action: the decision cap or no legal move left); the END_TURN terms then run.
 """
 from __future__ import annotations
 
@@ -77,7 +83,10 @@ class Board:
         self.enemy = (owner > 0) & (owner != me)
         self.city = ab.city_grid_mask(p) & self.own
         self.road = p["road"] > 0
-        self.land = ~np.isin(p["terrain"], WATER_TERRAIN)
+        names = list(view.names["tile_planes"]) if isinstance(getattr(view, "names", None), dict) else []
+        # unexplored tiles carry -1 everywhere: treat them as impassable, not as open neutral land
+        explored = p["explored"] > 0 if "explored" in names else np.ones_like(p["terrain"], dtype=bool)
+        self.land = ~np.isin(p["terrain"], WATER_TERRAIN) & explored
         self.level = p["improvement_level"]
         self.population = p["city_population"]
         self.ruling = p["ruling_city"]
@@ -90,7 +99,6 @@ class Board:
         self.capital: Optional[Tuple[int, int]] = (int(caps[0][0]), int(caps[0][1])) if len(caps) else None
         self.cities = [(int(x), int(y)) for x, y in np.argwhere(self.city)]
         # the engine's own connection flag when the view carries it (engine_fast's city_connected plane)
-        names = list(view.names["tile_planes"]) if isinstance(getattr(view, "names", None), dict) else []
         self.engine_connected = p["city_connected"] > 0 if "city_connected" in names else None
         self._gaps = None
 
@@ -211,34 +219,45 @@ def in_window(w, turn: int) -> bool:
     return w.get("econ_window_start", 4.0) <= turn <= w.get("econ_window_end", 14.0)
 
 
-def event_rewards(w, pre, action, action_type, legal, start_obs, view, turn, stars, turn_start_state=None,
-                  state=None, econ=None, me=0) -> dict:
+def event_rewards(w, pre, action, action_type, legal, start_obs, view, turns_ended, stars, turn_start_state=None,
+                  state=None, econ=None, me=0, turn_end=None) -> dict:
     """This module's rewards for one learner step, by term (each on term present, 0.0 when it did not fire).
     `pre`: the combat state at the decision; `view`: the learner's engine view at the decision (None: no term
-    that needs it fires); `turn`: the learner's turn number; `stars`: stars held at the decision;
-    `turn_start_state` / `state`: combat states at our turn's start and at this decision (capital levels);
-    `econ`: the per-game dict (the caller empties it at reset)."""
+    that needs it fires); `turns_ended`: the learner's turns ended before this action (its turn is that + 1);
+    `stars`: stars held at the decision; `turn_start_state` / `state`: combat states at our turn's start and at this
+    decision (capital levels); `econ`: the per-game dict (the caller empties it at reset); `turn_end`: this step
+    ends our turn (default: the action is END_TURN)."""
     out = {t: 0.0 for t in TERMS if any(w.get(k) for k in TERM_WEIGHTS[t])}
     if not out:
         return out
     econ = {} if econ is None else econ
     board = Board(view) if view is not None else None
+    turn = int(turns_ended) + 1
+    turn_end = (action_type == "END_TURN") if turn_end is None else bool(turn_end)
 
-    if board is not None and ("econ_connect" in out or "econ_connect_progress" in out):
-        connected = board.connected()
-        if "econ_connect" in out and board.capital is not None:
-            paid = econ.setdefault("connected_paid", set())
-            new = {c for c in connected if c != board.capital and c not in paid}
-            paid.update(new)
-            out["econ_connect"] = w["econ_connect"] * len(new)
-        if "econ_connect_progress" in out:
-            cap = w.get("econ_gap_cap", 8.0)
-            gaps = {c: min(g, cap) for c, g in board.gaps().items()}
-            prev = econ.get("gaps")
-            if prev is not None:
+    if board is not None and board.capital is not None and ("econ_connect" in out or "econ_connect_progress" in out):
+        paid = econ.setdefault("connected_paid", set())
+        prev_cities = econ.get("cities")
+        connected = {c for c in board.connected() if c != board.capital}
+        # a city connected the first time we see it (the start, or a capture that arrives connected) earns nothing
+        paid.update(c for c in connected if prev_cities is None or c not in prev_cities)
+        if "econ_connect" in out and prev_cities is not None:
+            # connected some other way since the last decision: cities already ours at the previous decision
+            late = {c for c in connected if c not in paid}
+            paid.update(late)
+            out["econ_connect"] += w["econ_connect"] * len(late)
+        econ["cities"] = set(board.cities)
+        x, y = action.get("target_x"), action.get("target_y")
+        if action_type == "BUILD_ROAD" and x is not None and y is not None:
+            before, after = board.gaps(), board.gaps((int(x), int(y)))
+            if "econ_connect" in out:
+                new = {c for c, g in after.items() if g == 0 and before.get(c, 1) > 0 and c not in paid}
+                paid.update(new)
+                out["econ_connect"] += w["econ_connect"] * len(new)
+            if "econ_connect_progress" in out:
+                cap = w.get("econ_gap_cap", 8.0)
                 out["econ_connect_progress"] = w["econ_connect_progress"] * float(
-                    sum(prev[c] - gaps[c] for c in gaps if c in prev))
-            econ["gaps"] = gaps
+                    sum(min(before[c], cap) - min(after[c], cap) for c in before))
 
     if action_type == "RESEARCH_TECH" and "econ_tech" in out:
         tech = str(action.get("tech_type"))
@@ -256,7 +275,7 @@ def event_rewards(w, pre, action, action_type, legal, start_obs, view, turn, sta
             else:
                 out["econ_tech"] = w.get("econ_tech_farm_first", 0.0)
 
-    if action_type == "END_TURN" and "econ_tech_missed" in out and in_window(w, turn):
+    if turn_end and "econ_tech_missed" in out and in_window(w, turn):
         due = due_tech(w, owned_techs(start_obs, view, me), board)
         price = offered_prices(legal).get(due) if due else None
         if price and float(stars) >= 2.0 * price:
@@ -269,9 +288,9 @@ def event_rewards(w, pre, action, action_type, legal, start_obs, view, turn, sta
             from pol_env.Tribes.py.winter_rewards import frontline_road
             if frontline_road(pre, x, y, me):
                 both = False
-                if board is not None:
-                    cap = w.get("econ_gap_cap", 8.0)
-                    both = capped_gap_total(board.gaps((int(x), int(y))), cap) < capped_gap_total(board.gaps(), cap)
+                if board is not None:  # any city's (uncapped) gap shortened by this road
+                    before, after = board.gaps(), board.gaps((int(x), int(y)))
+                    both = any(after[c] < g for c, g in before.items())
                 econ["road_attack_paid"] = count + 1
                 out["econ_road_attack"] = w["econ_road_attack"] * (2.0 if both else 1.0)
 
@@ -287,7 +306,7 @@ def event_rewards(w, pre, action, action_type, legal, start_obs, view, turn, sta
             out["econ_farm"] = (w.get("econ_farm", 0.0) + w.get("econ_farm_level", 0.0) * min(level, 4)
                                 + (w.get("econ_farm_levelup", 0.0) if levelup else 0.0))
 
-    if action_type == "END_TURN" and "econ_capital_level" in out and turn_start_state is not None \
+    if turn_end and "econ_capital_level" in out and turn_start_state is not None \
             and state is not None:
         start = {int(c["id"]): int(c["level"]) for c in turn_start_state.get("cities", [])
                  if int(c["tribe"]) == int(me) and c.get("capital")}

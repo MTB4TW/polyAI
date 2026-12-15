@@ -847,7 +847,10 @@ def _run_ppo_update_body(state: UpdateState, batch: UpdateBatch, args) -> Update
     out.append(("losses/explained_variance", explained_var))
     out.append(("losses/first_minibatch_abs_logratio", first_mb_abs_logratio))
     if agent_grad_norms:  # pre-clip global norm of the agent's gradients, mean over the update's minibatches
-        out.append(("losses/agent_grad_norm", float(torch.stack(agent_grad_norms).float().mean().item())))
+        norms = torch.stack(agent_grad_norms).float()  # GradScaler-skipped (non-finite) minibatches left out
+        finite = torch.isfinite(norms)
+        if bool(finite.any()):
+            out.append(("losses/agent_grad_norm", float(norms[finite].mean().item())))
     # A collapsed critic shows up as value_std ~ 0 (explained_variance then sits at exactly 0).
     out.append(("losses/value_mean", float(np.mean(y_pred))))
     out.append(("losses/value_std", float(np.std(y_pred))))

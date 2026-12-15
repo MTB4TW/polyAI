@@ -5952,12 +5952,17 @@ class TribesGymWrapper(gym.Env):
                 w, pre, post, action, action_type, start_obs, getattr(self, "_combat_learner_view", None),
                 getattr(self, "_combat_learner_post_view", None), me, self.__dict__.setdefault("_winter_paid", set())))
         if econ_rewards.active(w):
-            # the learner's turn number: _turn_count is our turns ended after this action (END_TURN ends the turn)
-            turn = int(self._turn_count) + (0 if action_type == "END_TURN" else 1)
+            # _turn_count is our turns ended *after* this step; the count before it is kept per game in the econ
+            # state, so a turn the env ends after a non-END_TURN action (decision cap, no legal move) is still this
+            # turn, and counts as a turn end
+            econ = self.__dict__.setdefault("_econ_state", {})
+            before, after = int(econ.get("turns_ended", 0)), int(self._turn_count)
             out.update(econ_rewards.event_rewards(
                 w, pre, action, action_type, legal_actions, start_obs, getattr(self, "_combat_learner_view", None),
-                turn, self._get_tribe_stars(start_obs or {}, tribe_id=me),
-                getattr(self, "_combat_turn_start_state", None), pre, self.__dict__.setdefault("_econ_state", {}), me))
+                before, self._get_tribe_stars(start_obs or {}, tribe_id=me),
+                getattr(self, "_combat_turn_start_state", None), pre, econ, me,
+                turn_end=action_type == "END_TURN" or after > before))
+            econ["turns_ended"] = after
         return out
 
     def _combat_end_techs(self, obs, me="0"):
