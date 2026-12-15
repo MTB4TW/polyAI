@@ -105,6 +105,24 @@ polybots evaluation yet. Paired by game (same seed, seat and opponent); ± is on
 | 2026-11-23 | polybots_ft_league4m_400k_mac | 400k | Devin (Claude agent, Mac) | `outputs/evaluations/polybots_diag_ft_league4m_400k_mac_scripted_20261123` | 0.92 (seat 1 0.91, seat 2 0.93) | 1.0 | 1.0 | league_swap_4m (below) | +2.5 ± 2.6 (16 / 11 games only one won) | Fine-tune of `combat_pcritic_t1_league_swap_4m` (policy and privileged critic) on polybots-engine 0.2.0 against the rush bot, seat swap 0.5, 8 envs, `--learning-rate 2.5e-4 --target-kl 0.02 --ent-coef 0.01`, about 104 steps/s. No measurable change. Loss 0.01, timeout 0.07. Commit `8a42e32`. |
 | 2026-11-23 | combat_pcritic_t1_league_swap_4m on polybots | (Tribes 4M) | Devin (Claude agent, Mac) | `outputs/evaluations/polybots_diag_league4m_scripted_20261123` | 0.895 (0.88, 0.91) | 1.0 | 1.0 | | | The best Tribes combat model, transferred without training. Loss 0.025, timeout 0.08, 12.3 learner turns on average against rush. Rerun under adapter v3 (`polybots_diag_league4m_scripted_v3_20261123`): identical game for game. |
 
+### Plateau levers from B_250k (S0 protocol, polybots diagnostics)
+
+S0 = `tools/eval_protocol.py` (docs/polybots-eval-protocol.md): 200 dev seeds (5001-5200) × 2 seats vs champion_polybots
+and rush, Oumaji, argmax, unit safety off; paired by game against B_250k. **Diagnostics, not canonical.** One seed per arm,
+~247k steps each with B_250k's rewards and the fastest batched pipeline; arms 23, 2 and 3 resumed after MPS GPU faults,
+arm 1 rerun. Summary: docs/levers/SUMMARY-2026-12-15.md.
+
+| Date | Name | Steps | Ran by | Evaluation | champion win | rush win | Paired vs | champion Δ (only cand / only base) | rush Δ |
+|---|---|---|---|---|---:|---:|---|---|---|
+| 2026-12-15 | kevin_lev_n2_1234 (all four levers) | 246k from B_250k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_n2_kevin_lev_n2_1234_246692_s0_5001x200` | 29.5% | 98.2% | B_250k (`outputs/evaluations/kevin_lev_B250k_S0`, 22.2% / 97.0%) | **+7.2 ± 2.8** (80 / 51) | +1.2 ± 1.0 |
+| 2026-12-15 | kevin_lev_n2_2 (shaping anneal) | 246k from B_250k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_n2_kevin_lev_n2_2_246843_s0_5001x200` | 31.2% | 95.0% | B_250k (`outputs/evaluations/kevin_lev_B250k_S0`, 22.2% / 97.0%) | **+9.0 ± 2.9** (87 / 51) | -2.0 ± 1.3 |
+| 2026-12-15 | kevin_lev_n2_3 (AlphaStar league mix) | 246k from B_250k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_n2_kevin_lev_n2_3_246897_s0_5001x200` | 30.8% | 95.8% | B_250k (`outputs/evaluations/kevin_lev_B250k_S0`, 22.2% / 97.0%) | **+8.5 ± 2.8** (80 / 46) | -1.2 ± 1.1 |
+| 2026-12-15 | kevin_lev_n2_23 (levers 2+3) | 246k from B_250k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_n2_kevin_lev_n2_23_246993_s0_5001x200` | 26.5% | 94.8% | B_250k (`outputs/evaluations/kevin_lev_B250k_S0`, 22.2% / 97.0%) | **+4.2 ± 2.7** (68 / 51) | -2.2 ± 1.3 |
+| 2026-12-15 | kevin_lev_n2_4 (human BC aux) | 246k from B_250k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_n2_kevin_lev_n2_4_246779_s0_5001x200` | 25.8% | 96.5% | B_250k (`outputs/evaluations/kevin_lev_B250k_S0`, 22.2% / 97.0%) | **+3.5 ± 2.8** (69 / 55) | -0.5 ± 1.2 |
+| 2026-12-15 | kevin_lev_n2_C (no-lever control) | 247k from B_250k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_n2_kevin_lev_n2_C_247092_s0_5001x200` | 24.0% | 96.2% | B_250k (`outputs/evaluations/kevin_lev_B250k_S0`, 22.2% / 97.0%) | **+1.8 ± 2.7** (62 / 55) | -0.8 ± 1.3 |
+| 2026-12-15 | kevin_lev_n2_1 (KL anchor to B_250k) | 247k from B_250k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_n2_kevin_lev_n2_1_247007_s0_5001x200` | 23.8% | 97.2% | B_250k (`outputs/evaluations/kevin_lev_B250k_S0`, 22.2% / 97.0%) | **+1.5 ± 2.7** (61 / 55) | +0.2 ± 1.1 |
+| 2026-12-15 | kevin_lev_n2_234 (levers 2+3+4) | 246k from B_250k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_n2_kevin_lev_n2_234_246818_s0_5001x200` | 19.8% | 98.0% | B_250k (`outputs/evaluations/kevin_lev_B250k_S0`, 22.2% / 97.0%) | **-2.5 ± 2.7** (55 / 65) | +1.0 ± 1.1 |
+
 ### Canonical combat results (eval_validation, 120 maps × 5 replicates, seed 42, vs SimpleAgent)
 
 | Date | Name | Steps | Seeds | Ran by | Evaluation | argmax win (per seed) | Loss | Timeout | sampled win (per seed) | Notes |

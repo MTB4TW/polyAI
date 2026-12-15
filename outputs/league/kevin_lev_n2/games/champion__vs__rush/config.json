@@ -1,0 +1,38 @@
+{
+  "adapter_version": "arena_adapter_v4",
+  "checkpoint_environment_version": null,
+  "checkpoint_origin": "kevinz_champion_polybots",
+  "coach_metrics": true,
+  "encoder_horizon": 30,
+  "engine": "polybots",
+  "engine_rules_version": 124,
+  "environment_version": null,
+  "id_changes_from_rule_data": {},
+  "ids": "rules",
+  "interface": {},
+  "label": "polybots diagnostic (not canonical)",
+  "learner": "champion_polybots",
+  "learner_tribe": "oumaji",
+  "map": 1,
+  "max_rounds": null,
+  "max_turns": 20,
+  "model_path": null,
+  "opponents": [
+    "rush"
+  ],
+  "policy": "argmax",
+  "removed_training_settings": [],
+  "schema_version": "polybots_eval_v1",
+  "seats": [
+    1,
+    2
+  ],
+  "seed": 42,
+  "seeds": [
+    5001,
+    5040
+  ],
+  "size": 11,
+  "started": "2026-12-15T15:26:33.782928+00:00",
+  "unit_safety": "off"
+}

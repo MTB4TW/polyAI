@@ -1,0 +1,36 @@
+{
+  "by_opponent": {
+    "snapshot:/Users/kevinlai/repos/polyAI/.worktrees/winter/runs/init/coach_s11_1500k/model_checkpoint_1500000.cleanrl_model": {
+      "cities_turn10_mean": 2.6,
+      "city_levels_turn15_mean": 7.175,
+      "coach_games": 80,
+      "exposed_move_loss_rate": 0.579520697167756,
+      "exposed_moves_per_game": 5.7375,
+      "exposed_units_per_end_turn": 0.6148491879350348,
+      "games": 80,
+      "giants_max_mean": 0.025,
+      "giants_per_game": 0.025,
+      "loss_rate": 0.1875,
+      "lost_after_exposed_move_per_game": 3.325,
+      "lost_after_threatened_move_per_game": 3.875,
+      "mean_decisions": 161.675,
+      "mean_learner_turns": 10.775,
+      "monuments_per_game": 0.6625,
+      "organization_researched_rate": 1.0,
+      "organization_turn_mean": 0.975,
+      "stopped_rate": 0.0,
+      "threatened_move_loss_rate": 0.34292035398230086,
+      "threatened_moves_per_game": 11.3,
+      "timeout_rate": 0.05,
+      "units_lost_enemy_turn_per_game": 4.975,
+      "units_lost_per_game": 7.675,
+      "win_rate": 0.7625,
+      "win_rate_seat1": 0.8,
+      "win_rate_seat2": 0.725
+    }
+  },
+  "finished": "2026-12-15T15:34:02.213812+00:00",
+  "games": 80,
+  "label": "polybots diagnostic (not canonical)",
+  "schema_version": "polybots_eval_v1"
+}

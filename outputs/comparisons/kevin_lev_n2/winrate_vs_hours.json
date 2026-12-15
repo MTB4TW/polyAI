@@ -1,0 +1,1039 @@
+{
+  "opponent": "champion_polybots",
+  "label": "polybots diagnostic (not canonical)",
+  "runs": {
+    "PolybotsCombat-v0__kevin_lev_n2_1234__1__1797322559": {
+      "rows": [
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_1234__1__1797322559",
+          "checkpoint": "model_checkpoint_63836.cleanrl_model",
+          "step": 63836,
+          "hours": 0.14823583333333334,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.2125,
+          "standard_error": 0.045736165941189254,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_1234_63836_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_1234__1__1797322559",
+          "checkpoint": "model_checkpoint_123239.cleanrl_model",
+          "step": 123239,
+          "hours": 0.3455622222222222,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.2625,
+          "standard_error": 0.049192701440355965,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_1234_123239_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_1234__1__1797322559",
+          "checkpoint": "model_checkpoint_187242.cleanrl_model",
+          "step": 187242,
+          "hours": 0.5674508333333333,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.1875,
+          "standard_error": 0.04363825013677794,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_1234_187242_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_1234__1__1797322559",
+          "checkpoint": "model_checkpoint_246692.cleanrl_model",
+          "step": 246692,
+          "hours": 0.7719611111111111,
+          "hours_source": "sidecar",
+          "games": 400,
+          "win_rate": 0.295,
+          "standard_error": 0.022802138057647137,
+          "seeds": [
+            5001,
+            5200
+          ],
+          "protocol": "S0",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_1234_246692_s0_5001x200"
+        }
+      ],
+      "hours_to": {
+        "25": {
+          "hours": 0.3455622222222222,
+          "step": 123239,
+          "win_rate": 0.2625,
+          "games": 80,
+          "hours_source": "sidecar"
+        },
+        "30": null
+      }
+    },
+    "PolybotsCombat-v0__kevin_lev_n2_1__1__1797328691": {
+      "rows": [],
+      "hours_to": {
+        "25": null,
+        "30": null
+      }
+    },
+    "PolybotsCombat-v0__kevin_lev_n2_1__1__1797336050": {
+      "rows": [
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_1__1__1797336050",
+          "checkpoint": "model_checkpoint_22843.cleanrl_model",
+          "step": 22843,
+          "hours": 0.041877222222222225,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.25,
+          "standard_error": 0.04841229182759271,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_1_22843_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_1__1__1797336050",
+          "checkpoint": "model_checkpoint_41175.cleanrl_model",
+          "step": 41175,
+          "hours": 0.08509583333333334,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.325,
+          "standard_error": 0.05236590016413353,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_1_41175_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_1__1__1797336050",
+          "checkpoint": "model_checkpoint_64038.cleanrl_model",
+          "step": 64038,
+          "hours": 0.14355694444444442,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.2625,
+          "standard_error": 0.049192701440355965,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_1_64038_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_1__1__1797336050",
+          "checkpoint": "model_checkpoint_82299.cleanrl_model",
+          "step": 82299,
+          "hours": 0.19048638888888889,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.2875,
+          "standard_error": 0.050601846557215675,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_1_82299_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_1__1__1797336050",
+          "checkpoint": "model_checkpoint_105179.cleanrl_model",
+          "step": 105179,
+          "hours": 0.25113305555555554,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.2125,
+          "standard_error": 0.045736165941189254,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_1_105179_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_1__1__1797336050",
+          "checkpoint": "model_checkpoint_123486.cleanrl_model",
+          "step": 123486,
+          "hours": 0.30204166666666665,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.2375,
+          "standard_error": 0.047578060857920636,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_1_123486_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_1__1__1797336050",
+          "checkpoint": "model_checkpoint_146351.cleanrl_model",
+          "step": 146351,
+          "hours": 0.3693925,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.25,
+          "standard_error": 0.04841229182759271,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_1_146351_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_1__1__1797336050",
+          "checkpoint": "model_checkpoint_164655.cleanrl_model",
+          "step": 164655,
+          "hours": 0.4195316666666667,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.325,
+          "standard_error": 0.05236590016413353,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_1_164655_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_1__1__1797336050",
+          "checkpoint": "model_checkpoint_187496.cleanrl_model",
+          "step": 187496,
+          "hours": 0.48758916666666663,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.225,
+          "standard_error": 0.046687123492457745,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_1_187496_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_1__1__1797336050",
+          "checkpoint": "model_checkpoint_205820.cleanrl_model",
+          "step": 205820,
+          "hours": 0.5411458333333333,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.225,
+          "standard_error": 0.046687123492457745,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_1_205820_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_1__1__1797336050",
+          "checkpoint": "model_checkpoint_228681.cleanrl_model",
+          "step": 228681,
+          "hours": 0.6077933333333333,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.275,
+          "standard_error": 0.04992181386928964,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_1_228681_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_1__1__1797336050",
+          "checkpoint": "model_checkpoint_247007.cleanrl_model",
+          "step": 247007,
+          "hours": 0.6557647222222223,
+          "hours_source": "sidecar",
+          "games": 400,
+          "win_rate": 0.2375,
+          "standard_error": 0.0212775556631865,
+          "seeds": [
+            5001,
+            5200
+          ],
+          "protocol": "S0",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_1_247007_s0_5001x200"
+        }
+      ],
+      "hours_to": {
+        "25": {
+          "hours": 0.041877222222222225,
+          "step": 22843,
+          "win_rate": 0.25,
+          "games": 80,
+          "hours_source": "sidecar"
+        },
+        "30": {
+          "hours": 0.08509583333333334,
+          "step": 41175,
+          "win_rate": 0.325,
+          "games": 80,
+          "hours_source": "sidecar"
+        }
+      }
+    },
+    "PolybotsCombat-v0__kevin_lev_n2_234__1__1797326049": {
+      "rows": [
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_234__1__1797326049",
+          "checkpoint": "model_checkpoint_64008.cleanrl_model",
+          "step": 64008,
+          "hours": 0.13911805555555556,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.2125,
+          "standard_error": 0.045736165941189254,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_234_64008_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_234__1__1797326049",
+          "checkpoint": "model_checkpoint_123361.cleanrl_model",
+          "step": 123361,
+          "hours": 0.3100622222222222,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.125,
+          "standard_error": 0.0369754986443726,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_234_123361_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_234__1__1797326049",
+          "checkpoint": "model_checkpoint_187328.cleanrl_model",
+          "step": 187328,
+          "hours": 0.5190969444444444,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.2375,
+          "standard_error": 0.047578060857920636,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_234_187328_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_234__1__1797326049",
+          "checkpoint": "model_checkpoint_246818.cleanrl_model",
+          "step": 246818,
+          "hours": 0.7242091666666666,
+          "hours_source": "sidecar",
+          "games": 400,
+          "win_rate": 0.1975,
+          "standard_error": 0.019905636764494625,
+          "seeds": [
+            5001,
+            5200
+          ],
+          "protocol": "S0",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_234_246818_s0_5001x200"
+        }
+      ],
+      "hours_to": {
+        "25": null,
+        "30": null
+      }
+    },
+    "PolybotsCombat-v0__kevin_lev_n2_23__1__1797325374": {
+      "rows": [
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_23__1__1797325374",
+          "checkpoint": "model_checkpoint_64021.cleanrl_model",
+          "step": 64021,
+          "hours": 0.13176666666666667,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.175,
+          "standard_error": 0.04248161366991607,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_23_64021_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_23__1__1797325374",
+          "checkpoint": "model_checkpoint_82201.cleanrl_model",
+          "step": 82201,
+          "hours": 0.16811416666666668,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.275,
+          "standard_error": 0.04992181386928964,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_23_82201_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_23__1__1797325374",
+          "checkpoint": "model_checkpoint_105024.cleanrl_model",
+          "step": 105024,
+          "hours": 0.22013083333333333,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.2,
+          "standard_error": 0.0447213595499958,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_23_105024_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_23__1__1797325374",
+          "checkpoint": "model_checkpoint_123282.cleanrl_model",
+          "step": 123282,
+          "hours": 0.267565,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.275,
+          "standard_error": 0.04992181386928964,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_23_123282_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_23__1__1797325374",
+          "checkpoint": "model_checkpoint_146150.cleanrl_model",
+          "step": 146150,
+          "hours": 0.3240822222222222,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.3125,
+          "standard_error": 0.05182226234930312,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_23_146150_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_23__1__1797325374",
+          "checkpoint": "model_checkpoint_164465.cleanrl_model",
+          "step": 164465,
+          "hours": 0.37253361111111116,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.3125,
+          "standard_error": 0.05182226234930312,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_23_164465_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_23__1__1797325374",
+          "checkpoint": "model_checkpoint_187420.cleanrl_model",
+          "step": 187420,
+          "hours": 0.4390444444444444,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.225,
+          "standard_error": 0.046687123492457745,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_23_187420_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_23__1__1797325374",
+          "checkpoint": "model_checkpoint_205721.cleanrl_model",
+          "step": 205721,
+          "hours": 0.49329833333333334,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.2625,
+          "standard_error": 0.049192701440355965,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_23_205721_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_23__1__1797325374",
+          "checkpoint": "model_checkpoint_228698.cleanrl_model",
+          "step": 228698,
+          "hours": 0.5643227777777777,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.2125,
+          "standard_error": 0.045736165941189254,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_23_228698_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_23__1__1797325374",
+          "checkpoint": "model_checkpoint_246993.cleanrl_model",
+          "step": 246993,
+          "hours": 0.6110558333333334,
+          "hours_source": "sidecar",
+          "games": 400,
+          "win_rate": 0.265,
+          "standard_error": 0.02206666037260736,
+          "seeds": [
+            5001,
+            5200
+          ],
+          "protocol": "S0",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_23_246993_s0_5001x200"
+        }
+      ],
+      "hours_to": {
+        "25": {
+          "hours": 0.16811416666666668,
+          "step": 82201,
+          "win_rate": 0.275,
+          "games": 80,
+          "hours_source": "sidecar"
+        },
+        "30": {
+          "hours": 0.3240822222222222,
+          "step": 146150,
+          "win_rate": 0.3125,
+          "games": 80,
+          "hours_source": "sidecar"
+        }
+      }
+    },
+    "PolybotsCombat-v0__kevin_lev_n2_2__1__1797329033": {
+      "rows": [
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_2__1__1797329033",
+          "checkpoint": "model_checkpoint_64100.cleanrl_model",
+          "step": 64100,
+          "hours": 0.13012527777777777,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.3,
+          "standard_error": 0.05123475382979799,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_2_64100_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_2__1__1797329033",
+          "checkpoint": "model_checkpoint_82327.cleanrl_model",
+          "step": 82327,
+          "hours": 0.16151194444444444,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.2625,
+          "standard_error": 0.049192701440355965,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_2_82327_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_2__1__1797329033",
+          "checkpoint": "model_checkpoint_105239.cleanrl_model",
+          "step": 105239,
+          "hours": 0.20931527777777778,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.2875,
+          "standard_error": 0.050601846557215675,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_2_105239_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_2__1__1797329033",
+          "checkpoint": "model_checkpoint_123545.cleanrl_model",
+          "step": 123545,
+          "hours": 0.25261333333333336,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.2375,
+          "standard_error": 0.047578060857920636,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_2_123545_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_2__1__1797329033",
+          "checkpoint": "model_checkpoint_146406.cleanrl_model",
+          "step": 146406,
+          "hours": 0.3068133333333333,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.2375,
+          "standard_error": 0.047578060857920636,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_2_146406_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_2__1__1797329033",
+          "checkpoint": "model_checkpoint_164687.cleanrl_model",
+          "step": 164687,
+          "hours": 0.35531833333333335,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.3625,
+          "standard_error": 0.053746366156234224,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_2_164687_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_2__1__1797329033",
+          "checkpoint": "model_checkpoint_187511.cleanrl_model",
+          "step": 187511,
+          "hours": 0.4205683333333333,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.35,
+          "standard_error": 0.05332682251925385,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_2_187511_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_2__1__1797329033",
+          "checkpoint": "model_checkpoint_205854.cleanrl_model",
+          "step": 205854,
+          "hours": 0.4745925,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.3125,
+          "standard_error": 0.05182226234930312,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_2_205854_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_2__1__1797329033",
+          "checkpoint": "model_checkpoint_228665.cleanrl_model",
+          "step": 228665,
+          "hours": 0.5381686111111111,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.3375,
+          "standard_error": 0.052867020674518816,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_2_228665_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_2__1__1797329033",
+          "checkpoint": "model_checkpoint_246843.cleanrl_model",
+          "step": 246843,
+          "hours": 0.5870838888888888,
+          "hours_source": "sidecar",
+          "games": 400,
+          "win_rate": 0.3125,
+          "standard_error": 0.023175620272173948,
+          "seeds": [
+            5001,
+            5200
+          ],
+          "protocol": "S0",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_2_246843_s0_5001x200"
+        }
+      ],
+      "hours_to": {
+        "25": {
+          "hours": 0.13012527777777777,
+          "step": 64100,
+          "win_rate": 0.3,
+          "games": 80,
+          "hours_source": "sidecar"
+        },
+        "30": {
+          "hours": 0.13012527777777777,
+          "step": 64100,
+          "win_rate": 0.3,
+          "games": 80,
+          "hours_source": "sidecar"
+        }
+      }
+    },
+    "PolybotsCombat-v0__kevin_lev_n2_3__1__1797329704": {
+      "rows": [
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_3__1__1797329704",
+          "checkpoint": "model_checkpoint_63909.cleanrl_model",
+          "step": 63909,
+          "hours": 0.14897944444444444,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.2125,
+          "standard_error": 0.045736165941189254,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_3_63909_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_3__1__1797329704",
+          "checkpoint": "model_checkpoint_123419.cleanrl_model",
+          "step": 123419,
+          "hours": 0.3195613888888889,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.2625,
+          "standard_error": 0.049192701440355965,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_3_123419_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_3__1__1797329704",
+          "checkpoint": "model_checkpoint_146263.cleanrl_model",
+          "step": 146263,
+          "hours": 0.3740475,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.2625,
+          "standard_error": 0.049192701440355965,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_3_146263_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_3__1__1797329704",
+          "checkpoint": "model_checkpoint_164528.cleanrl_model",
+          "step": 164528,
+          "hours": 0.42085222222222224,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.25,
+          "standard_error": 0.04841229182759271,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_3_164528_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_3__1__1797329704",
+          "checkpoint": "model_checkpoint_187411.cleanrl_model",
+          "step": 187411,
+          "hours": 0.48748444444444444,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.2375,
+          "standard_error": 0.047578060857920636,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_3_187411_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_3__1__1797329704",
+          "checkpoint": "model_checkpoint_205722.cleanrl_model",
+          "step": 205722,
+          "hours": 0.5436288888888889,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.275,
+          "standard_error": 0.04992181386928964,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_3_205722_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_3__1__1797329704",
+          "checkpoint": "model_checkpoint_228606.cleanrl_model",
+          "step": 228606,
+          "hours": 0.6153902777777779,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.25,
+          "standard_error": 0.04841229182759271,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_3_228606_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_3__1__1797329704",
+          "checkpoint": "model_checkpoint_246897.cleanrl_model",
+          "step": 246897,
+          "hours": 0.6646694444444444,
+          "hours_source": "sidecar",
+          "games": 400,
+          "win_rate": 0.3075,
+          "standard_error": 0.02307291431527452,
+          "seeds": [
+            5001,
+            5200
+          ],
+          "protocol": "S0",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_3_246897_s0_5001x200"
+        }
+      ],
+      "hours_to": {
+        "25": {
+          "hours": 0.3195613888888889,
+          "step": 123419,
+          "win_rate": 0.2625,
+          "games": 80,
+          "hours_source": "sidecar"
+        },
+        "30": {
+          "hours": 0.6646694444444444,
+          "step": 246897,
+          "win_rate": 0.3075,
+          "games": 400,
+          "hours_source": "sidecar"
+        }
+      }
+    },
+    "PolybotsCombat-v0__kevin_lev_n2_4__1__1797331371": {
+      "rows": [
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_4__1__1797331371",
+          "checkpoint": "model_checkpoint_63790.cleanrl_model",
+          "step": 63790,
+          "hours": 0.1631322222222222,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.2625,
+          "standard_error": 0.049192701440355965,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_4_63790_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_4__1__1797331371",
+          "checkpoint": "model_checkpoint_123256.cleanrl_model",
+          "step": 123256,
+          "hours": 0.3826252777777778,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.1625,
+          "standard_error": 0.04124526487974105,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_4_123256_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_4__1__1797331371",
+          "checkpoint": "model_checkpoint_187338.cleanrl_model",
+          "step": 187338,
+          "hours": 0.5995849999999999,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.2,
+          "standard_error": 0.0447213595499958,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_4_187338_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_4__1__1797331371",
+          "checkpoint": "model_checkpoint_246779.cleanrl_model",
+          "step": 246779,
+          "hours": 0.7999211111111111,
+          "hours_source": "sidecar",
+          "games": 400,
+          "win_rate": 0.2575,
+          "standard_error": 0.021862853770722612,
+          "seeds": [
+            5001,
+            5200
+          ],
+          "protocol": "S0",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_4_246779_s0_5001x200"
+        }
+      ],
+      "hours_to": {
+        "25": {
+          "hours": 0.1631322222222222,
+          "step": 63790,
+          "win_rate": 0.2625,
+          "games": 80,
+          "hours_source": "sidecar"
+        },
+        "30": null
+      }
+    },
+    "PolybotsCombat-v0__kevin_lev_n2_C__1__1797320267": {
+      "rows": [
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_C__1__1797320267",
+          "checkpoint": "model_checkpoint_64015.cleanrl_model",
+          "step": 64015,
+          "hours": 0.11991444444444445,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.275,
+          "standard_error": 0.04992181386928964,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_C_64015_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_C__1__1797320267",
+          "checkpoint": "model_checkpoint_123500.cleanrl_model",
+          "step": 123500,
+          "hours": 0.27024944444444443,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.2875,
+          "standard_error": 0.050601846557215675,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_C_123500_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_C__1__1797320267",
+          "checkpoint": "model_checkpoint_187603.cleanrl_model",
+          "step": 187603,
+          "hours": 0.446455,
+          "hours_source": "sidecar",
+          "games": 80,
+          "win_rate": 0.2125,
+          "standard_error": 0.045736165941189254,
+          "seeds": [
+            5001,
+            5040
+          ],
+          "protocol": "S0-quick80",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_C_187603_s0quick_5001x40"
+        },
+        {
+          "run": "PolybotsCombat-v0__kevin_lev_n2_C__1__1797320267",
+          "checkpoint": "model_checkpoint_247092.cleanrl_model",
+          "step": 247092,
+          "hours": 0.6272502777777778,
+          "hours_source": "sidecar",
+          "games": 400,
+          "win_rate": 0.24,
+          "standard_error": 0.021354156504062624,
+          "seeds": [
+            5001,
+            5200
+          ],
+          "protocol": "S0",
+          "eval_dir": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/outputs/evaluations/kevin_lev_n2_kevin_lev_n2_C_247092_s0_5001x200"
+        }
+      ],
+      "hours_to": {
+        "25": {
+          "hours": 0.11991444444444445,
+          "step": 64015,
+          "win_rate": 0.275,
+          "games": 80,
+          "hours_source": "sidecar"
+        },
+        "30": null
+      }
+    }
+  }
+}

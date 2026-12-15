@@ -1,0 +1,113 @@
+{
+  "adapter_version": "arena_adapter_v4",
+  "checkpoint_environment_version": "combat_v5_scaled_scalars_horizon_20+unit_status_v1+polybots_extra_v1+extra_actions_build_road-disband-burn_forest-destroy-make_veteran-heal_others-convert+polybots_r124_v1+monuments_v1+wrapper_rules_off_city_wall_mask-unit2_backtrack-village_capture_freeze-village_forced_moves-village_progress_moves+rules_polytopia_2_15_r2",
+  "checkpoint_origin": "polybots",
+  "coach_metrics": true,
+  "encoder_horizon": 20,
+  "engine": "polybots",
+  "engine_rules_version": 124,
+  "environment_version": "combat_v5_scaled_scalars_horizon_20+unit_status_v1+polybots_extra_v1+extra_actions_build_road-disband-burn_forest-destroy-make_veteran-heal_others-convert+polybots_r124_v1+monuments_v1+wrapper_rules_off_city_wall_mask-unit2_backtrack-village_capture_freeze-village_forced_moves-village_progress_moves+rules_polytopia_2_15_r2",
+  "id_changes_from_rule_data": {},
+  "ids": "rules",
+  "interface": {
+    "POLYVISION_COMBAT_EXTRA_ACTIONS": "BUILD_ROAD,DISBAND,BURN_FOREST,DESTROY,MAKE_VETERAN,HEAL_OTHERS,CONVERT",
+    "POLYVISION_COMBAT_RULES_OFF": "city_wall_mask,unit2_backtrack,village_capture_freeze,village_forced_moves,village_progress_moves",
+    "POLYVISION_POLYBOTS_DIPLOMACY_TECH": "0",
+    "POLYVISION_POLYBOTS_EXTRA": "1",
+    "POLYVISION_POLYBOTS_MONUMENTS": "1",
+    "POLYVISION_UNIT_STATUS": "1"
+  },
+  "label": "polybots diagnostic, S0 (not canonical)",
+  "learner": null,
+  "learner_tribe": "oumaji",
+  "map": 1,
+  "max_rounds": null,
+  "max_turns": 20,
+  "model_path": "/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/runs/init/winter_B_250k/model_checkpoint_250000.cleanrl_model",
+  "opponents": [
+    "champion_polybots",
+    "rush"
+  ],
+  "policy": "argmax",
+  "protocol": {
+    "blocks": [
+      [
+        "kevin_lev_B250k_S0__block00_5001-5017",
+        326.6
+      ],
+      [
+        "kevin_lev_B250k_S0__block01_5018-5034",
+        307.0
+      ],
+      [
+        "kevin_lev_B250k_S0__block02_5035-5051",
+        299.9
+      ],
+      [
+        "kevin_lev_B250k_S0__block03_5052-5068",
+        321.5
+      ],
+      [
+        "kevin_lev_B250k_S0__block04_5069-5085",
+        320.0
+      ],
+      [
+        "kevin_lev_B250k_S0__block05_5086-5102",
+        328.1
+      ],
+      [
+        "kevin_lev_B250k_S0__block06_5103-5119",
+        335.7
+      ],
+      [
+        "kevin_lev_B250k_S0__block07_5120-5136",
+        291.3
+      ],
+      [
+        "kevin_lev_B250k_S0__block08_5137-5152",
+        306.9
+      ],
+      [
+        "kevin_lev_B250k_S0__block09_5153-5168",
+        308.4
+      ],
+      [
+        "kevin_lev_B250k_S0__block10_5169-5184",
+        306.4
+      ],
+      [
+        "kevin_lev_B250k_S0__block11_5185-5200",
+        294.8
+      ]
+    ],
+    "games_per_opponent": 400,
+    "git_commit": "ed810237fdd626224af5dfc17e6fbc45e8e998d3",
+    "name": "S0",
+    "nice": 10,
+    "seats": [
+      1,
+      2
+    ],
+    "seed_start": 5001,
+    "seeds": 200,
+    "threads_per_worker": 1,
+    "tool": "tools/eval_protocol.py",
+    "version": "polybots_s0_v1",
+    "wall_seconds": 335.8,
+    "workers": 12
+  },
+  "removed_training_settings": [],
+  "schema_version": "polybots_eval_v1",
+  "seats": [
+    1,
+    2
+  ],
+  "seed": 42,
+  "seeds": [
+    5001,
+    5200
+  ],
+  "size": 11,
+  "started": "2026-12-15T13:30:41.257782+00:00",
+  "unit_safety": "off"
+}

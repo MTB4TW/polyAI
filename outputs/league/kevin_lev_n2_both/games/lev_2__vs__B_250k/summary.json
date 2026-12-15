@@ -1,0 +1,36 @@
+{
+  "by_opponent": {
+    "snapshot:runs/init/winter_B_250k/model_checkpoint_250000.cleanrl_model": {
+      "cities_turn10_mean": 2.525,
+      "city_levels_turn15_mean": 6.275,
+      "coach_games": 80,
+      "exposed_move_loss_rate": 0.6252252252252253,
+      "exposed_moves_per_game": 6.9375,
+      "exposed_units_per_end_turn": 0.664576802507837,
+      "games": 80,
+      "giants_max_mean": 0.05,
+      "giants_per_game": 0.05,
+      "loss_rate": 0.3,
+      "lost_after_exposed_move_per_game": 4.3375,
+      "lost_after_threatened_move_per_game": 4.9125,
+      "mean_decisions": 184.225,
+      "mean_learner_turns": 11.9625,
+      "monuments_per_game": 0.95,
+      "organization_researched_rate": 1.0,
+      "organization_turn_mean": 0.9875,
+      "stopped_rate": 0.0,
+      "threatened_move_loss_rate": 0.404320987654321,
+      "threatened_moves_per_game": 12.15,
+      "timeout_rate": 0.1,
+      "units_lost_enemy_turn_per_game": 6.325,
+      "units_lost_per_game": 9.325,
+      "win_rate": 0.6,
+      "win_rate_seat1": 0.6,
+      "win_rate_seat2": 0.6
+    }
+  },
+  "finished": "2026-12-15T16:15:15.326432+00:00",
+  "games": 80,
+  "label": "polybots diagnostic (not canonical)",
+  "schema_version": "polybots_eval_v1"
+}
