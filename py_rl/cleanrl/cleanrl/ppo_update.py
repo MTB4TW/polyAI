@@ -27,6 +27,11 @@ after GAE or V-trace the epochs train only on the rows with |advantage| >= max(q
 Ataraxos' adv_mask, padded with the next-largest rows to whole minibatches (adv_filter_rows). The old-logprob check, the
 critic values and the advantages still use every row. Not exact (it changes which rows train); q = 0, m = 0 equals off
 bitwise (tools/tests/test_adv_filter.py). Refused with UpdateBatch.minibatch_indices (fixed ragged minibatches).
+
+Human behaviour cloning (UpdateState.human_bc, --human-bc-data; None = off, the unchanged path; CHANGELOG 128 / 162):
+outside the critic warm-up every minibatch adds coef(rollout_step) * the weighted cross-entropy of the policy on a
+separate batch of human positions (human_bc_aux.HumanBCAux), drawn from a generator seeded by (seed, iteration) and
+independent of the PPO rows (so of the advantage filter). Logged as losses/human_bc and charts/human_bc_coef.
 """
 from __future__ import annotations
 
@@ -291,6 +296,8 @@ class UpdateState:
     torch_rng_lock: Any = None
     # MPS + --async-update: the learner and the rollout take turns on the device (DeviceTurn); None elsewhere.
     device_turn: Any = None
+    # --human-bc-data (human_bc_aux.HumanBCAux): the auxiliary human BC loss; None = off.
+    human_bc: Any = None
 
 
 @dataclass
@@ -487,6 +494,10 @@ def _run_ppo_update_body(state: UpdateState, batch: UpdateBatch, args) -> Update
     # Both losses go through teacher_ce: the modes are exclusive (an anchor run has no teacher_mode / labels).
     assert not (use_anchor_loss and use_teacher_loss), "--teacher checkpoint: and a kickstart teacher are exclusive"
     teacher_ce_sum, teacher_ce_n, teacher_argmax_agree, teacher_argmax_n = 0.0, 0, 0, 0
+    human_bc = state.human_bc
+    human_bc_now = human_bc.coef_at(rollout_step) if human_bc is not None and not critic_warmup_now else 0.0
+    human_bc_rng = human_bc.update_rng(it) if human_bc_now > 0.0 else None
+    human_bc_sum, human_bc_n = 0.0, 0
     n_real = int(b_obs.shape[0]) if batch.real_rows is None else int(batch.real_rows)
     if batch.real_rows is not None and batch.minibatch_indices is None:
         raise ValueError("UpdateBatch.real_rows needs minibatch_indices (minibatches of real rows only)")
@@ -780,6 +791,15 @@ def _run_ppo_update_body(state: UpdateState, batch: UpdateBatch, args) -> Update
                 if teacher_ce is not None:
                     # Kickstarting: cross-entropy to the teacher's legal slot, weighted by the decaying coefficient.
                     loss = loss + teacher_coef_now * teacher_ce
+                if human_bc_now > 0.0:
+                    # --human-bc-data: weighted cross-entropy on a separate batch of human moves (human_bc_aux.py),
+                    # under the update's autocast (the loss itself is computed in float32).
+                    with (torch.autocast(device_type=device.type, dtype=update_autocast_dtype) if amp_on
+                          else contextlib.nullcontext()):
+                        human_bc_loss = human_bc.loss(agent, rng=human_bc_rng, device=device)
+                    loss = loss + human_bc_now * human_bc_loss
+                    human_bc_sum += float(human_bc_loss.item())
+                    human_bc_n += 1
 
             optimizer.zero_grad()
             grad_scaler.scale(loss).backward()
@@ -871,5 +891,9 @@ def _run_ppo_update_body(state: UpdateState, batch: UpdateBatch, args) -> Update
     out.append(("perf/update_s", time.perf_counter() - t0_update))
     if use_anchor_loss and teacher_ce_n > 0:  # logged with the update's scalars (also under --async-update)
         out.append(("losses/anchor_kl", teacher_ce_sum / teacher_ce_n))
+    if human_bc is not None:  # (also under --async-update: the main thread logs these with the update's scalars)
+        out.append(("charts/human_bc_coef", human_bc_now))
+        if human_bc_n > 0:
+            out.append(("losses/human_bc", human_bc_sum / human_bc_n))
     teacher_stats = (teacher_ce_sum, teacher_ce_n, teacher_argmax_agree, teacher_argmax_n)
     return UpdateStats(out, teacher_stats)

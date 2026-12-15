@@ -732,6 +732,15 @@ def main(ppo_argv, opts):
         meta["training_batched_scheduler"]["update_rows"] = update_rows
     if adv_filter is not None:  # opt-in (CHANGELOG 151): informational, it changes which rows train
         meta["training_adv_filter"] = {"version": ADV_FILTER_VERSION, "quantile": adv_filter[0], "min": adv_filter[1]}
+    # --human-bc-data (CHANGELOG 162): human positions loaded once, refused unless they match this run's interface
+    # (None: off, nothing below changes). The update adds the BC term on a separate batch of human positions.
+    from py_rl.cleanrl.cleanrl import human_bc_aux
+    human_bc = human_bc_aux.from_args(args, device, expected_meta=meta)
+    if human_bc is not None:
+        if args.actor_mode != "legal_features":
+            raise SystemExit("--human-bc-data needs --actor-mode legal_features (the shards hold legal-slot features)")
+        meta["training_human_bc"] = human_bc.metadata()  # informational: a training loss, not what a checkpoint sees
+        print(human_bc.describe(), flush=True)
     async_update = bool(args.async_update)
     async_serial = async_update and os.environ.get(ASYNC_SERIAL_ENV) == "1"
     # Decoupled actor-learner (async_schedule.py): up to Q rollouts queued ahead of the learner, acting parameters
@@ -823,7 +832,7 @@ def main(ppo_argv, opts):
                         action_shape=act_space.shape, action_n=act_space.n, legal_trim=legal_trim,
                         grad_scaler=scaler, update_autocast_dtype=autocast, non_critic_params=non_critic,
                         profiler=_Prof(), privileged_critic=privileged_critic, privileged_critic_guard=guard,
-                        learner_stream=learner_stream, device_turn=device_turn)
+                        learner_stream=learner_stream, human_bc=human_bc, device_turn=device_turn)
 
     if resume_state is not None:
         agent.load_state_dict(torch.load(resume_checkpoint, map_location=device, weights_only=True))
@@ -1090,8 +1099,10 @@ def main(ppo_argv, opts):
               f"epochs={int(logs.get('losses/epochs_completed', 0))} policy_s={g('policy_s'):.1f} "
               f"ticks={g('ticks')} games={g('games')} "
               f"approx_kl={logs.get('losses/approx_kl', float('nan')):.4f} "
-              f"recompute_max={logs.get('losses/old_logprob_recompute_max_abs_diff', float('nan')):.2e}{extra}",
-              flush=True)
+              f"recompute_max={logs.get('losses/old_logprob_recompute_max_abs_diff', float('nan')):.2e}"
+              + (f" human_bc={logs.get('losses/human_bc', float('nan')):.4f} "
+                 f"human_bc_coef={logs['charts/human_bc_coef']:.5f}" if "charts/human_bc_coef" in logs else "")
+              + extra, flush=True)
 
     def finish_through(limit_it):
         """--async-update: in rollout order, wait for each update in flight up to rollout limit_it, log its scalars
