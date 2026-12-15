@@ -35,3 +35,10 @@ time: the update recomputes them with one no-grad forward of the frozen net, on 
 - Tests: `tools/tests/test_ragged_anchor.py` (no JVM). Covers the schedule against the per-iteration one and
   resume, build_args accepting / refusing, coef 0 bitwise equal to no anchor on the CSR update, KL 0 for
   anchor == policy before any step, and the anchor seeing exactly the adv-filtered rows every epoch.
+- Smoke (diagnostic, not a result): small config on MPS with B_250k as both `--init-from` and anchor
+  (`POLYVISION_POLYBOTS_MONUMENTS=1`, `--shards 2 --slots 64 --rows-per-rollout 512`, vec kernels,
+  `--async-update` threaded with DeviceTurn, adv filter 0.75 / 0.01, `--learner-uploads`, `--teacher-coef 0.5
+  --teacher-decay-frac 0.5`, 1536 steps). The coefficient followed the schedule: 0.5000 at step 0, 0.1348 at 561,
+  0 at 1116. anchor_kl was 0.0116 / 0.0109, a mean over every minibatch of the epochs, so not the KL before the
+  first step, which the unit test pins to 0. `--resume` to 3900 steps with decay_frac 1.0 restarted at step 3383
+  with coef 0.0663 = 0.5 * (1 - 3383 / 3900).
