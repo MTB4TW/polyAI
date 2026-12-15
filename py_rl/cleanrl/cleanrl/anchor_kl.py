@@ -16,7 +16,10 @@ the given global action ids (split evenly over those legal in the row), on rows 
 rows are unchanged. The KL then pulls the policy toward probability ~eps on those actions, which RL alone cannot do
 for an action the policy gives ~1e-9 (it is never sampled, so its reward is never seen). With the --teacher-coef
 schedule decaying to 0, the reward takes over. ppo_ragged sets it from POLYVISION_ANCHOR_BOOST_TECHS (research
-techs, e.g. ROADS,FARMING) and POLYVISION_ANCHOR_BOOST_EPS (default 0.1).
+techs, e.g. ROADS,FARMING) and POLYVISION_ANCHOR_BOOST_EPS (default 0.1). CHANGELOG 172: several groups, each with its
+own eps, applied in turn (a later group takes its eps from the already boosted distribution); ppo_ragged adds whole
+action families from POLYVISION_ANCHOR_BOOST_FAMILIES (e.g. BUILD_ROAD: eps spread over the legal road tiles) with
+POLYVISION_ANCHOR_BOOST_FAMILY_EPS (default 0.1).
 """
 from __future__ import annotations
 
@@ -90,14 +93,15 @@ def load_anchor(path: str, envs, device, expected_meta: Optional[dict] = None):
 
 
 def set_boost(anchor, ids, eps: float) -> None:
-    """Exploration boost on the anchor (see the module docstring): eps of its probability onto `ids` where legal."""
+    """Exploration boost on the anchor (see the module docstring): eps of its probability onto `ids` where legal.
+    Each call adds one group; groups apply in the order added."""
     eps = float(eps)
     if not 0.0 < eps < 1.0:
         raise ValueError(f"anchor boost eps must be in (0, 1), got {eps}")
     ids = sorted({int(i) for i in ids})
     if not ids:
         raise ValueError("anchor boost needs at least one action id")
-    anchor._boost = (ids, eps)
+    anchor._boost = list(getattr(anchor, "_boost", None) or []) + [(ids, eps)]
 
 
 def boosted(a_p: torch.Tensor, legal_ids: torch.Tensor, valid: torch.Tensor, ids, eps: float) -> torch.Tensor:
@@ -121,9 +125,10 @@ def anchor_kl(anchor, dist: torch.distributions.Categorical, obs, legal_ids, leg
                                            legal_action_features=legal_features)
         a_logp = torch.log_softmax(a.logits.float(), dim=-1)
         a_p = a_logp.exp()
-        boost = getattr(anchor, "_boost", None)
-        if boost is not None:
-            a_p = boosted(a_p, legal_ids, valid, *boost)
+        groups = getattr(anchor, "_boost", None)
+        if groups:
+            for ids, eps in groups:
+                a_p = boosted(a_p, legal_ids, valid, ids, eps)
             a_logp = torch.where(valid, torch.log(a_p.clamp_min(1e-30)), a_logp)
     logp = torch.log_softmax(dist.logits.float(), dim=-1)
     kl = torch.where(valid, a_p * (a_logp - logp), torch.zeros_like(logp)).sum(-1)

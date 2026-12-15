@@ -885,7 +885,9 @@ def main(ppo_argv, opts):
         torch.set_rng_state(rng_cpu)
         boost_techs = [t.strip().upper() for t in os.environ.get("POLYVISION_ANCHOR_BOOST_TECHS", "").split(",")
                        if t.strip()]
-        if boost_techs:  # exploration boost on the anchor (CHANGELOG 171, anchor_kl.set_boost)
+        boost_families = [t.strip().upper() for t in os.environ.get("POLYVISION_ANCHOR_BOOST_FAMILIES", "").split(",")
+                          if t.strip()]
+        if boost_techs or boost_families:  # exploration boost on the anchor (CHANGELOG 171/172, anchor_kl.set_boost)
             from pol_env.Tribes.py import environment_contract as ec
             from py_rl.cleanrl.cleanrl.action_types import build_global_action_catalog
             from py_rl.cleanrl.cleanrl.anchor_kl import set_boost
@@ -894,14 +896,32 @@ def main(ppo_argv, opts):
                                               ec.resolve_combat_extra_actions())
             if int(cat.total_size) != int(act_space.n):
                 raise SystemExit(f"POLYVISION_ANCHOR_BOOST_TECHS: catalog size {cat.total_size} != action space {act_space.n}")
-            ids = [cat.id_research(t) for t in boost_techs]
-            if any(i is None for i in ids):
-                raise SystemExit(f"POLYVISION_ANCHOR_BOOST_TECHS: unknown tech in {boost_techs}")
-            eps = float(os.environ.get("POLYVISION_ANCHOR_BOOST_EPS", "0.1"))
-            set_boost(anchor_agent, ids, eps)
-            meta["training_teacher"]["boost"] = {"techs": boost_techs, "ids": ids, "eps": eps}
-            print(f"[RAGGED] anchor exploration boost: eps={eps:g} on RESEARCH {','.join(boost_techs)} (ids {ids})",
-                  flush=True)
+            groups = []
+            if boost_techs:
+                ids = [cat.id_research(t) for t in boost_techs]
+                if any(i is None for i in ids):
+                    raise SystemExit(f"POLYVISION_ANCHOR_BOOST_TECHS: unknown tech in {boost_techs}")
+                eps = float(os.environ.get("POLYVISION_ANCHOR_BOOST_EPS", "0.1"))
+                set_boost(anchor_agent, ids, eps)
+                groups.append({"techs": boost_techs, "ids": ids, "eps": eps})
+                print(f"[RAGGED] anchor exploration boost: eps={eps:g} on RESEARCH {','.join(boost_techs)} (ids {ids})",
+                      flush=True)
+            if boost_families:
+                starts = sorted(int(v) for v in cat.offsets.values())
+                ids = []
+                for fam in boost_families:
+                    if fam not in cat.offsets:
+                        raise SystemExit(f"POLYVISION_ANCHOR_BOOST_FAMILIES: {fam} is not in this run's catalog")
+                    lo = int(cat.offsets[fam])
+                    hi = next((v for v in starts if v > lo), int(cat.total_size))  # the family's block ends at the next
+                    ids += list(range(lo, hi))
+                eps = float(os.environ.get("POLYVISION_ANCHOR_BOOST_FAMILY_EPS", "0.1"))
+                set_boost(anchor_agent, ids, eps)
+                groups.append({"families": boost_families, "id_range": [min(ids), max(ids)], "n_ids": len(ids),
+                               "eps": eps})
+                print(f"[RAGGED] anchor exploration boost: eps={eps:g} on families {','.join(boost_families)} "
+                      f"({len(ids)} ids {min(ids)}..{max(ids)})", flush=True)
+            meta["training_teacher"]["boost"] = groups[0] if len(groups) == 1 and boost_techs else {"groups": groups}
         print(f"[RAGGED] --teacher checkpoint:{anchor_teacher}: KL anchor coef={float(args.teacher_coef):g} "
               f"decay_frac={float(args.teacher_decay_frac):g} (by step)", flush=True)
     # --human-bc-data (CHANGELOG 162): human positions loaded once, refused unless they match this run's interface

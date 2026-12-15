@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Anchor_Boost_Families-172] - (2026-12-15)
+
+The anchor exploration boost (CHANGELOG 171) takes several groups, each with its own eps, applied in turn: a later
+group takes its eps from the already boosted distribution, so a research group is not diluted across many road tiles.
+`POLYVISION_ANCHOR_BOOST_FAMILIES` (comma-separated action families, e.g. `BUILD_ROAD`) adds one group holding every id
+of those families' catalog blocks, and `POLYVISION_ANCHOR_BOOST_FAMILY_EPS` (default 0.1) sets its eps, split over the
+legal ones in each row. Unknown families stop the run. Training only, opt-in; without the variable nothing changes.
+`py_rl/cleanrl/cleanrl/anchor_kl.py`, `py_rl/cleanrl/cleanrl/ppo_ragged.py`; test in `tools/tests/test_anchor_boost.py`.
+
+Why: in v4 (research boost only) Roads started being bought, but road building and city connection rewards stayed
+near zero (~196k steps: econ_connect 0.03/game, econ_connect_progress 0.09, phi_road 0.015).
+
 ## [Phase2-Anchor_Exploration_Boost-171] - (2026-12-15)
 
 Opt-in targeted exploration for the ragged trainer's KL anchor (`--teacher checkpoint:PATH`, CHANGELOG 160).

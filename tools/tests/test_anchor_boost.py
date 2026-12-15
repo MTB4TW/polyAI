@@ -44,6 +44,24 @@ class BoostTest(unittest.TestCase):
         kl.backward()
         self.assertLess(float(pi_logits.grad[0, 2]), 0.0)  # gradient descent raises the boosted logit
 
+    def test_groups_apply_in_turn_each_with_its_eps(self):
+        logits = torch.tensor([[0.0, -30.0, -30.0, -30.0]])
+        ids = torch.tensor([[5, 62939, 900, 901]])  # END-like, a research tech, two road tiles
+        valid = torch.ones(1, 4, dtype=torch.bool)
+        anchor = FakeAnchor(logits)
+        ak.set_boost(anchor, [62939], 0.1)
+        ak.set_boost(anchor, range(900, 902), 0.1)
+        a_p = torch.softmax(logits, -1)
+        for g_ids, eps in anchor._boost:
+            a_p = ak.boosted(a_p, ids, valid, g_ids, eps)
+        self.assertAlmostEqual(float(a_p[0, 1]), 0.09, places=5)  # 0.1, then 10% taken by the road group
+        self.assertAlmostEqual(float(a_p[0, 2]), 0.05, places=5)
+        self.assertAlmostEqual(float(a_p[0, 3]), 0.05, places=5)
+        self.assertAlmostEqual(float(a_p.sum()), 1.0, places=5)
+        pi = logits.clone().requires_grad_(True)
+        ak.anchor_kl(anchor, torch.distributions.Categorical(logits=pi), None, ids, valid, None).backward()
+        self.assertTrue(bool((pi.grad[0, 1:] < 0).all()))  # every boosted logit is pushed up
+
     def test_set_boost_validates(self):
         a = FakeAnchor(torch.zeros(1, 2))
         with self.assertRaises(ValueError):
