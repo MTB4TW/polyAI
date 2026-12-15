@@ -59,7 +59,17 @@ the advantages and value targets, from the stored behaviour logprobs and the lea
 of the update (UpdateBatch.vtrace_fn); --vtrace-ratio target (default) takes PPO's clipped ratio against that policy
 instead of the behaviour policy. Scalars vtrace/rho_mean, rho_clipped_frac, abs_log_rho_mean, abs_log_rho_max.
 
-Not supported here (refused): --overlap-rollout, --teacher, --norm-returns, --track, actor mode dense_debug.
+--teacher checkpoint:PATH (opt-in, CHANGELOG 160; anchor_kl.py, as ppo.py): the PPO loss gains coef * KL(anchor || pi)
+over each minibatch's legal slots, the anchor a frozen copy of the checkpoint (same action interface as the run), run
+in the learner on the minibatch the update already holds (run_ppo_update's anchor term, unchanged), so rows the
+advantage filter drops are dropped from the anchor term too, and under --async-update it runs in the learner thread
+inside its device turn. coef follows --teacher-coef / --teacher-decay-frac (linear to 0) by step, like --anneal-lr:
+coef * max(0, 1 - (step before the rollout / total) / decay_frac), which is ppo.py's per-iteration schedule when every
+rollout has B rows and continues from the restored step after --resume. Logged as losses/anchor_kl and
+charts/teacher_coef (and anchor_kl= teacher_coef= at the end of the [RAGGED] line). Off: nothing changes.
+
+Not supported here (refused): --overlap-rollout, --teacher other than checkpoint:PATH (the env-side kickstart
+teacher), --norm-returns, --track, actor mode dense_debug.
 --resume works as in ppo.py (resume.py): weights, critic, optimizer, step and iteration, RNG states and the critic
 guard are restored, games in progress are not continued (each slot starts a new game, with the episode counter after
 the saved one, so no sampler key is reused); the batched structural settings (resume.py BATCHED_STRUCTURAL_ARGS)
@@ -115,8 +125,11 @@ def build_args(ppo_argv):
         args.legal_action_feature_dim = int(args.legal_action_feature_dim) + len(polybots_extra.legal_names())
     os.environ["POLYVISION_MAX_LEGAL_ACTIONS"] = str(int(args.max_legal_actions))
     P._configure_polybots_engine(args)
+    from py_rl.cleanrl.cleanrl.anchor_kl import anchor_path
     for flag, what in (("overlap_rollout", "--overlap-rollout"), ("teacher", "--teacher"),
                        ("norm_returns", "--norm-returns"), ("track", "--track"), ("capture_video", "--capture-video")):
+        if flag == "teacher" and anchor_path(getattr(args, flag, None)) is not None:
+            continue  # --teacher checkpoint:PATH: the learner-side KL anchor is supported (CHANGELOG 160)
         if getattr(args, flag, None):
             raise SystemExit(f"{what} is not supported with --scheduler ragged (M3)")
     args.update_precision = str(args.update_precision).strip().lower()
@@ -216,6 +229,17 @@ def update_rows_for(B_target: int, slots: int) -> int:
     """The largest rollout the drain can give (B_target - 1 closed rows, then at most one more row per slot), so
     --ragged-update-rows -1 pads every update to this constant."""
     return int(B_target) + int(slots)
+
+
+def teacher_coef_at_step(step: int, total_timesteps: int, coef: float, decay_frac: float) -> float:
+    """--teacher checkpoint:PATH coefficient for the update of the rollout collected after `step` rows: linear from
+    `coef` to 0 at `decay_frac` of --total-timesteps (teacher_kickstart.teacher_coef_at by step, as --anneal-lr is)."""
+    if coef <= 0:
+        return 0.0
+    if decay_frac <= 0:
+        return float(coef)
+    progress = float(step) / max(1, int(total_timesteps))
+    return float(coef) * max(0.0, 1.0 - progress / float(decay_frac))
 
 
 def minibatch_size_for(B: int, num_minibatches: int) -> int:
@@ -535,8 +559,9 @@ class DeferredUpdateBatch:
     UpdateBatch the main thread would have built. build() drops the host arrays, so they are freed once uploaded."""
 
     def __init__(self, host: dict, args, it: int, rollout_step: int, behaviour_net, minibatch_indices=None,
-                 vtrace_host: dict = None, vtrace_cfg: dict = None):
+                 vtrace_host: dict = None, vtrace_cfg: dict = None, teacher_coef_now: float = 0.0):
         self.host, self.args, self.it, self.rollout_step = host, args, it, rollout_step
+        self.teacher_coef_now = float(teacher_coef_now)
         self.behaviour_net = behaviour_net
         self.minibatch_indices = minibatch_indices
         self.vtrace_host, self.vtrace_cfg = vtrace_host, vtrace_cfg
@@ -549,7 +574,8 @@ class DeferredUpdateBatch:
             raise RuntimeError("DeferredUpdateBatch.build() called twice")
         R, boot, gae_fn, legal_csr = ragged_update_device(h, device, args)
         B, n = h["B"], h["n"]
-        ub = UpdateBatch(R=R, boot=boot, it=self.it, rollout_step=self.rollout_step, teacher_coef_now=0.0,
+        ub = UpdateBatch(R=R, boot=boot, it=self.it, rollout_step=self.rollout_step,
+                         teacher_coef_now=self.teacher_coef_now,
                          behaviour_net=self.behaviour_net, gae_fn=gae_fn, forward_groups=(h["groups"], h["widths"]),
                          legal_csr=legal_csr, minibatch_indices=self.minibatch_indices,
                          real_rows=n if B != n else None)
@@ -732,6 +758,20 @@ def main(ppo_argv, opts):
         meta["training_batched_scheduler"]["update_rows"] = update_rows
     if adv_filter is not None:  # opt-in (CHANGELOG 151): informational, it changes which rows train
         meta["training_adv_filter"] = {"version": ADV_FILTER_VERSION, "quantile": adv_filter[0], "min": adv_filter[1]}
+    from py_rl.cleanrl.cleanrl.anchor_kl import anchor_path, load_anchor
+    anchor_teacher = anchor_path(args.teacher)
+    anchor_agent = None
+    if anchor_teacher:
+        # --teacher checkpoint:PATH (CHANGELOG 160): ppo.py's sidecar record, then the frozen anchor (interface checked
+        # against this run's). Its construction draws from torch's CPU generator: restored, so the run's RNG streams
+        # are those of a run without the anchor (and a --resume restores them below anyway).
+        meta["training_teacher"] = {"mode": "checkpoint", "path": anchor_teacher, "coef": float(args.teacher_coef),
+                                    "decay_frac": float(args.teacher_decay_frac), "loss": "anchor_kl_v1"}
+        rng_cpu = torch.get_rng_state()
+        anchor_agent = load_anchor(anchor_teacher, spaces, device, expected_meta=meta)
+        torch.set_rng_state(rng_cpu)
+        print(f"[RAGGED] --teacher checkpoint:{anchor_teacher}: KL anchor coef={float(args.teacher_coef):g} "
+              f"decay_frac={float(args.teacher_decay_frac):g} (by step)", flush=True)
     async_update = bool(args.async_update)
     async_serial = async_update and os.environ.get(ASYNC_SERIAL_ENV) == "1"
     # Decoupled actor-learner (async_schedule.py): up to Q rollouts queued ahead of the learner, acting parameters
@@ -824,6 +864,7 @@ def main(ppo_argv, opts):
                         grad_scaler=scaler, update_autocast_dtype=autocast, non_critic_params=non_critic,
                         profiler=_Prof(), privileged_critic=privileged_critic, privileged_critic_guard=guard,
                         learner_stream=learner_stream, device_turn=device_turn)
+    state.anchor_agent = anchor_agent  # --teacher checkpoint:PATH (None without it: run_ppo_update unchanged)
 
     if resume_state is not None:
         agent.load_state_dict(torch.load(resume_checkpoint, map_location=device, weights_only=True))
@@ -1062,6 +1103,8 @@ def main(ppo_argv, opts):
                     if param_digest:  # the live parameters this update starts from (version it_k - 1)
                         start_digest = params_digest(agent.state_dict())
                 st_ = run_ppo_update(state, ub_, a)  # takes the device itself (state.device_turn)
+                if anchor_agent is not None:
+                    st_.logs.append(("charts/teacher_coef", float(ub_.teacher_coef_now)))
                 if t_build is not None:
                     st_.logs.append(("perf/learner_inputs_s", t_build))
                 sn = None
@@ -1090,8 +1133,16 @@ def main(ppo_argv, opts):
               f"epochs={int(logs.get('losses/epochs_completed', 0))} policy_s={g('policy_s'):.1f} "
               f"ticks={g('ticks')} games={g('games')} "
               f"approx_kl={logs.get('losses/approx_kl', float('nan')):.4f} "
-              f"recompute_max={logs.get('losses/old_logprob_recompute_max_abs_diff', float('nan')):.2e}{extra}",
+              f"recompute_max={logs.get('losses/old_logprob_recompute_max_abs_diff', float('nan')):.2e}"
+              f"{anchor_extra(logs)}{extra}",
               flush=True)
+
+    def anchor_extra(logs) -> str:
+        """--teacher checkpoint:PATH: the anchor KL and coefficient for the [RAGGED] line ('' without the anchor)."""
+        if anchor_agent is None:
+            return ""
+        return (f" anchor_kl={logs.get('losses/anchor_kl', float('nan')):.5f} "
+                f"teacher_coef={logs.get('charts/teacher_coef', float('nan')):.4f}")
 
     def finish_through(limit_it):
         """--async-update: in rollout order, wait for each update in flight up to rollout limit_it, log its scalars
@@ -1219,6 +1270,10 @@ def main(ppo_argv, opts):
             mb_fn = fixed_minibatches(B, mb_fixed, args.num_minibatches)
         else:
             a.minibatch_size = minibatch_size_for(B, args.num_minibatches)
+        coef_now = 0.0
+        if anchor_agent is not None:  # by step, from the step before this rollout (continues after --resume)
+            coef_now = teacher_coef_at_step(global_step, int(args.total_timesteps), float(args.teacher_coef),
+                                            float(args.teacher_decay_frac))
         lr_now = None
         if args.anneal_lr:  # by step (ppo.py's schedule when every rollout has B_target rows)
             a.anneal_lr = False
@@ -1227,10 +1282,10 @@ def main(ppo_argv, opts):
                 optimizer.param_groups[0]["lr"] = lr_now
         if learner_uploads:
             ub = DeferredUpdateBatch(host_in, args, it, rollout_step, agent, minibatch_indices=mb_fn,
-                                     vtrace_host=vtrace_host, vtrace_cfg=vtrace_cfg)
+                                     vtrace_host=vtrace_host, vtrace_cfg=vtrace_cfg, teacher_coef_now=coef_now)
             host_in = vtrace_host = None  # only the deferred batch holds them (build() frees them once uploaded)
         else:
-            ub = UpdateBatch(R=R, boot=boot, it=it, rollout_step=rollout_step, teacher_coef_now=0.0,
+            ub = UpdateBatch(R=R, boot=boot, it=it, rollout_step=rollout_step, teacher_coef_now=coef_now,
                              behaviour_net=agent, gae_fn=gae_fn, forward_groups=groups, legal_csr=legal_csr,
                              minibatch_indices=mb_fn, real_rows=B if B_buf != B else None)
             if vtrace_cfg is not None:
@@ -1277,6 +1332,8 @@ def main(ppo_argv, opts):
             inflight.append(entry)
         else:
             stats = run_ppo_update(state, ub, a)
+            if anchor_agent is not None:
+                stats.logs.append(("charts/teacher_coef", float(coef_now)))
         t_up = time.perf_counter() - t_up  # async: the wait for the previous update plus the hand-off
         global_step = rollout_step
         if stats is not None:
