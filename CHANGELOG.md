@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Econ_Tech_Multiples-169] - (2026-12-15)
+
+Two econ parameters (CHANGELOG 167), defaults unchanged: `ECON_TECH_BONUS_MULTIPLE` (default 2) is the stars needed,
+as a multiple of the price, for the Roads / Farming purchase bonus (0 or 1: any purchase in the window pays), and
+`ECON_TECH_MISSED_MULTIPLE` (default 2) is the multiple that triggers the missed-tech penalty. In the first econ
+run (kevin_lev_econ2_3, 200k steps) the bonus never paid: buying at 2x price needs about 12 stars for a tier-2 tech,
+but arm 3's `star_hoard` penalises holding more than 8, so the state came up about once in 6 games and the agent
+never bought either tech. The v2 run pays the bonus on any purchase in the window and keeps 2x as the penalty
+trigger.
+
 ## [Phase2-Ragged_Combat_Charts-168] - (2026-12-15)
 
 The fast trainer (ppo_ragged.py) now logs the per-game combat charts ppo.py logs. The lever runs had 91 W&B keys

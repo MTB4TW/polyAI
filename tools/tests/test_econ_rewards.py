@@ -103,6 +103,15 @@ class TechTest(unittest.TestCase):
         self.assertEqual(run(roads, v=view(cities=TWO_CITIES), turn=15)["econ_tech"], 0.0)
         self.assertEqual(run(roads, v=view(cities=TWO_CITIES), turn=14)["econ_tech"], 3.0)
 
+    def test_bonus_multiple_lets_any_purchase_in_the_window_pay(self):
+        roads = {**RESEARCH, "tech_type": "ROADS", "star_cost": 8}
+        w1 = {**W, "econ_tech_bonus_multiple": 1.0}
+        self.assertEqual(run(roads, v=view(cities=TWO_CITIES), stars=8, w=w1)["econ_tech"], 3.0)
+        self.assertEqual(run(roads, v=view(cities=TWO_CITIES), stars=8)["econ_tech"], 0.0)  # default 2x
+        w3 = {**W, "econ_tech_missed_multiple": 1.5}
+        self.assertEqual(run({"type": "END_TURN"}, v=view(cities=TWO_CITIES), stars=12, w=w3)["econ_tech_missed"], -0.25)
+        self.assertEqual(run({"type": "END_TURN"}, v=view(cities=TWO_CITIES), stars=12)["econ_tech_missed"], 0.0)
+
     def test_farming_first_pays_full_only_in_the_farm_case(self):
         farming = {**RESEARCH, "tech_type": "FARMING", "star_cost": 8}
         self.assertEqual(run(farming, v=view(cities=TWO_CITIES))["econ_tech"], 1.0)  # no crops: not the farm case

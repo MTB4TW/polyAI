@@ -8,13 +8,15 @@ learner's turn number (1 = its first turn); the middle game is econ_window_start
 
 Weights (POLYVISION_COMBAT_REWARD_<NAME>):
 - econ_tech_first:      researching ROADS or FARMING, the first of the two, in the middle game while holding at least
-                        2 x its price (stars before the purchase). Roads first always qualifies; Farming first only in
+                        econ_tech_bonus_multiple (default 2) x its price (stars before the purchase; 0 or 1: any
+                        purchase in the window). Roads first always qualifies; Farming first only in
                         the farm case (>= econ_farm_case_crops unfarmed crops in our territory AND a road gap >=
                         econ_farm_case_gap tiles to connect our cities), else it pays econ_tech_farm_first instead.
 - econ_tech_farm_first: Farming bought first outside the farm case (same conditions otherwise).
 - econ_tech_second:     the second of the two, same conditions. Each tech pays at most once per game.
 - econ_tech_missed:     penalty at each middle-game END_TURN while the tech due next (Roads, or Farming in the farm case
-                        or once Roads is owned) is offered and we hold >= 2 x its price.
+                        or once Roads is owned) is offered and we hold >= econ_tech_missed_multiple (default 2) x its
+                        price.
 - econ_connect:         per own city newly connected to the capital, once per city: paid on the BUILD_ROAD that
                         connects it (the board with that road added). A city found connected at a later decision
                         some other way (the engine's city_connected flag, else the road network) is paid then, if it
@@ -54,9 +56,11 @@ DEFAULTS = {"econ_tech_first": 0.0, "econ_tech_second": 0.0, "econ_tech_farm_fir
             "econ_farm_level": 0.0, "econ_farm_levelup": 0.0, "econ_capital_level": 0.0,
             # parameters (not weights)
             "econ_window_start": 4.0, "econ_window_end": 14.0, "econ_farm_case_crops": 4.0,
-            "econ_farm_case_gap": 6.0, "econ_gap_cap": 8.0, "econ_road_attack_cap": 4.0}
+            "econ_farm_case_gap": 6.0, "econ_gap_cap": 8.0, "econ_road_attack_cap": 4.0,
+            # stars needed, as a multiple of the price: for the purchase bonus, and for the missed-tech penalty
+            "econ_tech_bonus_multiple": 2.0, "econ_tech_missed_multiple": 2.0}
 PARAMETERS = ("econ_window_start", "econ_window_end", "econ_farm_case_crops", "econ_farm_case_gap", "econ_gap_cap",
-              "econ_road_attack_cap")
+              "econ_road_attack_cap", "econ_tech_bonus_multiple", "econ_tech_missed_multiple")
 NON_NEGATIVE = tuple(DEFAULTS)
 WATER_TERRAIN = (1, 2)  # arena terrain: 1 water, 2 ocean (tools/arena_bot TERRAIN_TO_OURS)
 ROADS, FARMING = "ROADS", "FARMING"
@@ -264,7 +268,7 @@ def event_rewards(w, pre, action, action_type, legal, start_obs, view, turns_end
         price = float(action.get("star_cost", 0) or 0)
         paid = econ.setdefault("tech_paid", set())
         if tech in (ROADS, FARMING) and tech not in paid and in_window(w, turn) and price > 0 \
-                and float(stars) >= 2.0 * price:
+                and float(stars) >= w.get("econ_tech_bonus_multiple", 2.0) * price:
             paid.add(tech)
             owned = owned_techs(start_obs, view, me)
             other = FARMING if tech == ROADS else ROADS
@@ -278,7 +282,7 @@ def event_rewards(w, pre, action, action_type, legal, start_obs, view, turns_end
     if turn_end and "econ_tech_missed" in out and in_window(w, turn):
         due = due_tech(w, owned_techs(start_obs, view, me), board)
         price = offered_prices(legal).get(due) if due else None
-        if price and float(stars) >= 2.0 * price:
+        if price and float(stars) >= w.get("econ_tech_missed_multiple", 2.0) * price:
             out["econ_tech_missed"] = -w["econ_tech_missed"]
 
     if action_type == "BUILD_ROAD" and "econ_road_attack" in out:
