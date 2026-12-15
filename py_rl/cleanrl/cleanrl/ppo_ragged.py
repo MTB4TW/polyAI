@@ -573,6 +573,7 @@ def main(ppo_argv, opts):
     from py_rl.cleanrl.cleanrl.obs_normalization import OBS_NORMALIZATION_VERSION
     from py_rl.cleanrl.cleanrl.privileged_critic import privileged_critic_path
     from py_rl.cleanrl.cleanrl.ppo_update import RECOMPUTE_MODES, UpdateBatch, UpdateState, run_ppo_update
+    from py_rl.cleanrl.cleanrl import training_records
 
     args = build_args(ppo_argv)
     from pol_env.Tribes.py.batched.vector_env import check_args
@@ -641,6 +642,7 @@ def main(ppo_argv, opts):
         run_name = os.path.basename(run_dir)
         print(f"[RESUME] {resume_checkpoint}: iteration {resume_state['iteration']}, global step "
               f"{resume_state['global_step']:,} ({resume_state['reason']}, saved {resume_state['saved_utc']})")
+    wallclock = training_records.WallClock(resume_state)  # sidecar training_wallclock_seconds (CHANGELOG 163)
     os.makedirs(run_dir, exist_ok=True)
     writer = SummaryWriter(run_dir)
     writer.add_text("hyperparameters", "|param|value|\n|-|-|\n%s" % "\n".join(
@@ -769,6 +771,9 @@ def main(ppo_argv, opts):
                                    "c_bar": vtrace_cfg["c_bar"], "ppo_ratio": vtrace_cfg["ratio"]}
     if resume_state is not None:
         meta["resumed_from"] = {"checkpoint": os.path.basename(resume_checkpoint), "global_step": start_step}
+    # metadata records (CHANGELOG 163): reward weights + hash, run config + hash; loaders ignore them
+    meta.update(training_records.static_sidecar_fields(args, extra=opts))
+    print(training_records.describe(meta), flush=True)
     writer.add_text("meta/action_interface", json.dumps(meta, sort_keys=True, default=str))
 
     class _NoGradScaler:
@@ -929,10 +934,10 @@ def main(ppo_argv, opts):
         if privileged_critic is not None:
             torch.save(snap["critic"], privileged_critic_path(path))
         with open(path + ".action_interface.json", "w", encoding="utf-8") as f:
-            json.dump(meta, f, indent=2, sort_keys=True, default=str)
+            json.dump(dict(meta, **wallclock.sidecar_fields()), f, indent=2, sort_keys=True, default=str)
         resume_lib.save_resume_bundle(path, global_step=snap["step"], iteration=snap["it"],
                                       optimizer=_FrozenOptimizer(snap["optimizer"]), args=args, extras=extras,
-                                      reason=reason, rng=snap["rng"])
+                                      reason=reason, rng=snap["rng"], records=wallclock.bundle_fields())
         print(f"checkpoint_saved={path}", flush=True)
 
     def save(path, completed_it, step, reason="periodic"):
@@ -941,9 +946,9 @@ def main(ppo_argv, opts):
         if privileged_critic is not None:
             torch.save(privileged_critic.state_dict(), privileged_critic_path(path))
         with open(path + ".action_interface.json", "w", encoding="utf-8") as f:
-            json.dump(meta, f, indent=2, sort_keys=True, default=str)
+            json.dump(dict(meta, **wallclock.sidecar_fields()), f, indent=2, sort_keys=True, default=str)
         resume_lib.save_resume_bundle(path, global_step=step, iteration=completed_it, optimizer=optimizer, args=args,
-                                      extras=extras, reason=reason)
+                                      extras=extras, reason=reason, records=wallclock.bundle_fields())
         print(f"checkpoint_saved={path}", flush=True)
 
     resume_point = {"completed": start_it, "global_step": start_step}
@@ -1090,8 +1095,8 @@ def main(ppo_argv, opts):
               f"epochs={int(logs.get('losses/epochs_completed', 0))} policy_s={g('policy_s'):.1f} "
               f"ticks={g('ticks')} games={g('games')} "
               f"approx_kl={logs.get('losses/approx_kl', float('nan')):.4f} "
-              f"recompute_max={logs.get('losses/old_logprob_recompute_max_abs_diff', float('nan')):.2e}{extra}",
-              flush=True)
+              f"recompute_max={logs.get('losses/old_logprob_recompute_max_abs_diff', float('nan')):.2e}{extra}"
+              f"{'' if info.get('cpu_limit') is None else ' cpu_limit=%d' % info['cpu_limit']}", flush=True)
 
     def finish_through(limit_it):
         """--async-update: in rollout order, wait for each update in flight up to rollout limit_it, log its scalars
@@ -1174,6 +1179,7 @@ def main(ppo_argv, opts):
     returns = deque(maxlen=100)
     games = 0
     t_start = time.perf_counter()
+    cpu_monitor = training_records.CpuSpeedLimitMonitor().start()  # macOS only; cpu_limit= (CHANGELOG 164)
     last_saved = -1
     prev_ticks = 0
     it = start_it
@@ -1301,6 +1307,9 @@ def main(ppo_argv, opts):
         sps = int(global_step / max(elapsed, 1e-9))
         sps_now = int(B / max(time.perf_counter() - t_it, 1e-9))
         writer.add_scalar("charts/SPS", sps, global_step)
+        cpu_limit = cpu_monitor.latest
+        if cpu_limit is not None:
+            writer.add_scalar("charts/cpu_speed_limit", cpu_limit, global_step)
         writer.add_scalar("perf/rollout_s", t_roll, global_step)
         writer.add_scalar("perf/update_s" if stats is not None else "perf/main_update_s", t_up, global_step)
         writer.add_scalar("perf/update_inputs_s", t_in, global_step)
@@ -1315,7 +1324,7 @@ def main(ppo_argv, opts):
             writer.add_scalar("combat/games_completed", games, global_step)
         info = {"it": it, "global_step": global_step, "B": B, "width": width, "sps": sps, "sps_now": sps_now,
                 "t_roll": t_roll, "t_in": t_in, "policy_s": batch.stats["seconds_policy"],
-                "ticks": batch.stats.get("ticks", 0) - prev_ticks, "games": games}
+                "ticks": batch.stats.get("ticks", 0) - prev_ticks, "games": games, "cpu_limit": cpu_limit}
         if acting_digest is not None:
             info["acting_digest"] = acting_digest
         if stats is not None:
@@ -1375,6 +1384,7 @@ def main(ppo_argv, opts):
                   f"snapshot_selftest_fail={int(paths.get('snapshot_exact', {}).get('selftest_fail', 0))}", flush=True)
     except Exception as exc:  # informational only: never let the report break the shutdown
         print(f"[RAGGED] batched paths unavailable: {exc!r}", flush=True)
+    cpu_monitor.stop()
     try:
         sched.close()
     except Exception:

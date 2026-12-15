@@ -39,8 +39,13 @@ REFERENCE_REL = os.path.join("py_rl", "cleanrl", "cleanrl", "_ppo_equivalence_re
 DEFAULT_REFERENCE_REF = "c200dd6c"
 
 # Wall-clock measurements differ between any two runs; everything else must match exactly.
-TIMING_TAG = re.compile(r"(^perf/|^charts/SPS|^trainer/|^profile|_seconds$|_s$|sps)", re.IGNORECASE)
-RESUME_SKIP = {"saved_utc", "args", "checkpoint", "reason"}
+TIMING_TAG = re.compile(r"(^perf/|^charts/SPS|^charts/cpu_speed_limit|^trainer/|^profile|_seconds$|_s$|sps)",
+                        re.IGNORECASE)
+# training_wallclock_seconds / training_started_at: resume-bundle and sidecar records (CHANGELOG 163) that differ
+# between any two runs; training_run_config(_sha256) records the exp name and env (e.g. the serial-reference switch).
+RESUME_SKIP = {"saved_utc", "args", "checkpoint", "reason", "training_wallclock_seconds", "training_started_at"}
+SIDECAR_SKIP = {"training_wallclock_seconds", "training_started_at", "training_run_config",
+                "training_run_config_sha256"}
 
 
 def _torch():
@@ -128,7 +133,9 @@ def compare_runs(dir_a, dir_b, verbose=True, ignore_tags=None):
         ja, jb = pa + ".action_interface.json", pb + ".action_interface.json"
         if os.path.exists(ja) or os.path.exists(jb):
             with open(ja) as fa, open(jb) as fb:
-                _equal(json.load(fa), json.load(fb), f"{name}:action_interface", diffs)
+                _equal({k: v for k, v in json.load(fa).items() if k not in SIDECAR_SKIP},
+                       {k: v for k, v in json.load(fb).items() if k not in SIDECAR_SKIP}, f"{name}:action_interface",
+                       diffs)
             n += 1
     sa, sb = _scalars(dir_a), _scalars(dir_b)
     ignored = sorted(t for t in set(sa) | set(sb) if ignore is not None and ignore.search(t))

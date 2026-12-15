@@ -46,6 +46,7 @@ from py_rl.cleanrl.cleanrl.init_from import apply_init_from, format_report, load
 from py_rl.cleanrl.cleanrl.obs_normalization import OBS_NORMALIZATION_VERSION, ObsNormalizedAgent
 from py_rl.cleanrl.cleanrl.privileged_critic import privileged_critic_path
 from py_rl.cleanrl.cleanrl import resume as resume_lib
+from py_rl.cleanrl.cleanrl import training_records
 from py_rl.cleanrl.cleanrl.return_normalization import ReturnNormalizer
 from py_rl.cleanrl.cleanrl.anchor_kl import anchor_path, load_anchor
 from py_rl.cleanrl.cleanrl.teacher_kickstart import (
@@ -1815,6 +1816,7 @@ if __name__ == "__main__":
     else:
         run_name = f"{args.env_id}__{args.exp_name}__{args.seed}__{int(time.time())}"
         run_dir = os.path.join("runs", run_name)
+    wallclock = training_records.WallClock(resume_state)  # sidecar training_wallclock_seconds (CHANGELOG 163)
     os.makedirs(run_dir, exist_ok=True)
     if _env_flag_bool("POLYVISION_COMBAT_LEAGUE_SELF", default=False):
         # Self-play league: env workers (started below, inheriting the environment) draw opponents from this run's
@@ -2110,6 +2112,7 @@ if __name__ == "__main__":
     global_step = start_global_step
     profiler.start_perf = time.perf_counter()
     start_time = time.time()
+    cpu_monitor = training_records.CpuSpeedLimitMonitor().start()  # macOS only; cpu_limit= (CHANGELOG 164)
     t0_env_reset = time.perf_counter()
     # A resumed run starts fresh episodes; offsetting the reset seed avoids replaying the run's first games.
     next_obs, reset_infos = envs.reset(seed=args.seed + (start_iteration - 1) * 7919)
@@ -2129,12 +2132,13 @@ if __name__ == "__main__":
             torch.save(privileged_critic.state_dict(), privileged_critic_path(path))
         try:
             with open(path + ".action_interface.json", "w", encoding="utf-8") as f:
-                json.dump(action_interface_meta, f, indent=2, sort_keys=True, default=str)
+                json.dump(dict(action_interface_meta, **wallclock.sidecar_fields()), f, indent=2, sort_keys=True,
+                          default=str)
         except Exception as e:
             print(f"warning: failed to save action interface metadata: {e}")
         resume_lib.save_resume_bundle(path, global_step=step_count, iteration=completed_iteration, optimizer=optimizer,
                                       args=args, return_normalizer=return_normalizer, extras=_resume_extras(),
-                                      reason=reason)
+                                      reason=reason, records=wallclock.bundle_fields())
         return path
 
     # The last state that a resume can continue from exactly: after `completed` iterations.
@@ -2383,6 +2387,9 @@ if __name__ == "__main__":
     if resume_state is not None:
         action_interface_meta["resumed_from"] = {"checkpoint": os.path.basename(resume_checkpoint),
                                                  "global_step": start_global_step}
+    # metadata records (CHANGELOG 163): reward weights + hash, run config + hash; loaders ignore them
+    action_interface_meta.update(training_records.static_sidecar_fields(args))
+    print(training_records.describe(action_interface_meta), flush=True)
     writer.add_text("meta/action_interface", json.dumps(action_interface_meta, sort_keys=True, default=str))
 
     # --async-update: the rollout acts with a copy of the policy (policy_net) that is refreshed after each update;
@@ -3382,11 +3389,14 @@ if __name__ == "__main__":
             f" | rollout={speed['rollout_s']:.2f}s (main cpu {speed['rollout_main_cpu_s']:.2f}s)"
             f" update={speed['update_s']:.2f}s wait={speed['wait_s']:.2f}s"
             f" sps_now={args.batch_size / max(1e-9, time.perf_counter() - speed['last_print']):.0f}"
+            f"{cpu_monitor.suffix()}"
         )
         speed["last_print"] = time.perf_counter()
         for _k in ("rollout_s", "rollout_main_cpu_s", "wait_s"):
             log_scalar(f"perf/{_k}", speed[_k], global_step)
         log_scalar("charts/SPS", int(average_sps), global_step)
+        if cpu_monitor.latest is not None:
+            log_scalar("charts/cpu_speed_limit", cpu_monitor.latest, global_step)
         profiler.add("trainer/update_and_logging_iteration", time.perf_counter() - t0_update_iter)
         profiler.maybe_report(global_step, args.num_envs)
         if not args.async_update:

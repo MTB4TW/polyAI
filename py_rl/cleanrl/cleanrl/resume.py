@@ -137,10 +137,12 @@ def _plain_args(args) -> Dict[str, Any]:
 
 def save_resume_bundle(checkpoint_path: str, *, global_step: int, iteration: int, optimizer, args,
                        return_normalizer=None, extras: Optional[dict] = None, reason: str = "periodic",
-                       rng: Optional[dict] = None) -> str:
+                       rng: Optional[dict] = None, records: Optional[dict] = None) -> str:
     """Write X.resume.pt next to checkpoint X (atomically) and point LATEST_RESUME.json at it. rng (default: the
     global generators' states now) is a dict like the bundle's "rng" captured earlier (ragged --rollout-queue > 1
-    snapshots the learner's state right after an update and writes the files later)."""
+    snapshots the learner's state right after an update and writes the files later). records: top-level bookkeeping
+    keys (training_records.WallClock.bundle_fields: wall-clock seconds so far, start time; CHANGELOG 163), read back
+    by the next leg after --resume; they never affect training."""
     state = {
         "version": RESUME_VERSION,
         "saved_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -154,6 +156,9 @@ def save_resume_bundle(checkpoint_path: str, *, global_step: int, iteration: int
         "extras": extras or {},
         "args": _plain_args(args),
     }
+    for k, v in (records or {}).items():
+        if k not in state:
+            state[k] = v
     path = resume_path(checkpoint_path)
     tmp = path + ".tmp"
     torch.save(state, tmp)

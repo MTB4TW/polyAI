@@ -96,7 +96,8 @@ RAG_RE = re.compile(r"\[RAGGED\] it=\d+ .*rows=(\d+) .*sps_now=(\d+) rollout_s=(
                     r"inputs_s=([0-9.]+) epochs=(\d+) policy_s=([0-9.]+)")
 PATHS_RE = re.compile(r"\[RAGGED\] batched paths: shard=\d+ (.*)$")
 # the end of a --async-update [RAGGED] line (decoupled: lag=; --learner-uploads: learner_inputs_s=)
-RAG_ASYNC_RE = re.compile(r" wait_s=([0-9.]+) overlap_s=([0-9.]+)(?: lag=\d+)?(?: learner_inputs_s=([0-9.]+))?\s*$")
+RAG_ASYNC_RE = re.compile(r" wait_s=([0-9.]+) overlap_s=([0-9.]+)(?: lag=\d+)?(?: learner_inputs_s=([0-9.]+))?"
+                          r"(?: cpu_limit=\d+)?\s*$")
 
 
 def coach_env(fast_encoder: bool) -> dict:
@@ -355,8 +356,8 @@ def cpu_speed_limit():
         out = subprocess.run(["pmset", "-g", "therm"], capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
         return None
-    m = re.search(r"CPU_Speed_Limit\s*=\s*(\d+)", out)
-    return int(m.group(1)) if m else None
+    from py_rl.cleanrl.cleanrl.training_records import parse_cpu_speed_limit  # shared with the trainers' cpu_limit=
+    return parse_cpu_speed_limit(out)
 
 
 def wait_quiet(limit: float, max_wait_s: float = 900.0) -> float:
