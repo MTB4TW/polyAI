@@ -767,6 +767,17 @@ def main(ppo_argv, opts):
     if vtrace_cfg is not None:
         meta["training_vtrace"] = {"version": "vtrace_v1", "rho_bar": vtrace_cfg["rho_bar"],
                                    "c_bar": vtrace_cfg["c_bar"], "ppo_ratio": vtrace_cfg["ratio"]}
+    shaping_points = None
+    if opts.get("shaping_scale_schedule"):  # opt-in (CHANGELOG 159): informational, it changes training targets
+        from py_rl.cleanrl.cleanrl.shaping_schedule import parse_schedule, scale_at, schedule_meta
+        shaping_points = parse_schedule(opts["shaping_scale_schedule"])
+        meta["training_shaping_scale_schedule"] = schedule_meta(shaping_points, int(args.total_timesteps),
+                                                                opts["shaping_scale_schedule"])
+        static = os.environ.get("POLYVISION_COMBAT_REWARD_SHAPING_SCALE")
+        print(f"[SHAPING] --shaping-scale-schedule {opts['shaping_scale_schedule']} over {int(args.total_timesteps):,} "
+              f"steps: scale {scale_at(shaping_points, start_step, int(args.total_timesteps)):g} at step "
+              f"{start_step:,}" + (f" (multiplies the static POLYVISION_COMBAT_REWARD_SHAPING_SCALE={static})"
+                                   if static not in (None, "", "1", "1.0") else ""), flush=True)
     if resume_state is not None:
         meta["resumed_from"] = {"checkpoint": os.path.basename(resume_checkpoint), "global_step": start_step}
     writer.add_text("meta/action_interface", json.dumps(meta, sort_keys=True, default=str))
@@ -1179,6 +1190,7 @@ def main(ppo_argv, opts):
     it = start_it
     lr0 = float(args.learning_rate)
     rng_mark = None  # async_serial: the global RNG states right after the inline update
+    shaping_sent = None  # --shaping-scale-schedule: the scale the slots hold (every slot starts at 1.0, unsent)
     while next_save <= global_step:
         next_save += int(args.save_frequency)
     while global_step < int(args.total_timesteps):
@@ -1191,6 +1203,15 @@ def main(ppo_argv, opts):
         if param_digest:
             with on_device():
                 acting_digest = params_digest(policy_net.state_dict())
+        shaping_now = None
+        if shaping_points is not None:
+            # CHANGELOG 159: from the global step at this rollout boundary (a resumed run continues the schedule);
+            # every slot is at a learner decision with no open row here, so its next reward uses the new scale
+            shaping_now = scale_at(shaping_points, global_step, int(args.total_timesteps))
+            if shaping_now != shaping_sent:
+                n_set = sched.set_shaping_scale(shaping_now)
+                print(f"[SHAPING] it={it} step={global_step} scale={shaping_now:.6g} slots={n_set}", flush=True)
+                shaping_sent = shaping_now
         batch = sched.collect(policy, B_target)
         t_roll = time.perf_counter() - t_it
         collect_spans.append((t_it, t_it + t_roll))
@@ -1305,6 +1326,8 @@ def main(ppo_argv, opts):
         writer.add_scalar("perf/update_s" if stats is not None else "perf/main_update_s", t_up, global_step)
         writer.add_scalar("perf/update_inputs_s", t_in, global_step)
         writer.add_scalar("charts/rollout_rows", B, global_step)
+        if shaping_now is not None:
+            writer.add_scalar("charts/shaping_scale", shaping_now, global_step)  # the scale this rollout used
         writer.add_scalar("charts/rollout_legal_width", width, global_step)
         writer.add_scalar("perf/legal_csr_device_mb", legal_mb, global_step)
         if returns:

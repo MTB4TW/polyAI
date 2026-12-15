@@ -414,6 +414,10 @@ class RaggedScheduler(_RaggedRows):
         next game takes the episode counter after the saved one (no sampler key is reused)."""
         self._episode_base = np.asarray(state["episode"], dtype=np.int64).reshape(self.G) + 1
 
+    def set_shaping_scale(self, scale: float) -> int:
+        """Call between collects (CHANGELOG 159): every slot's reward uses `scale` from its next step."""
+        return set_slots_shaping_scale(self.machine, scale)
+
     def _act(self, ready: List[int], policy) -> None:
         cur = self.core.cur
         legal = [slot_legal(cur[i][1]) for i in ready]
@@ -538,6 +542,14 @@ def _small_info(info: dict) -> dict:
     return out
 
 
+def set_slots_shaping_scale(machine, scale: float) -> int:
+    """Every slot env of `machine` uses `scale` as its reward's shaping scale from its next reward (ppo_batched
+    --shaping-scale-schedule, CHANGELOG 159; PolybotsCombatEnv.set_shaping_scale). Returns the number of slots."""
+    for env in machine.slots:
+        env.set_shaping_scale(float(scale))
+    return len(machine.slots)
+
+
 def _ragged_shard_main(pipe, shard: int, G: int, offset: int, obs_name: str, priv_name: Optional[str],
                        n_total: int, obs_dim: int, spec: dict):
     """Shard process of ShardedRaggedScheduler: G slots (global offset + k), one engine Batch, its own drivers.
@@ -623,6 +635,8 @@ def _ragged_shard_main(pipe, shard: int, G: int, offset: int, obs_name: str, pri
                 pipe.send(("ok", (closed, final, payload(), None)))
             elif cmd == "state":
                 pipe.send(("ok", core.state()))
+            elif cmd == "shaping_scale":  # CHANGELOG 159: only sent between collects (no reply in flight)
+                pipe.send(("ok", set_slots_shaping_scale(machine, data)))
             elif cmd == "stats":
                 from pol_env.Tribes.py.batched.shards import _opponent_path_stats   # read-only counters
                 pipe.send(("ok", {**dict(core.stats), "machine": dict(machine.stats),
@@ -709,6 +723,8 @@ def _pipelined_shard_loop(pipe, core, machine, mine, mine_p, shm_o, shm_p, offse
                     reply(lane, ready, core.cur[0][1] if lane == 0 else None)
             elif cmd == "state":
                 pipe.send(("ok", core.state()))
+            elif cmd == "shaping_scale":  # CHANGELOG 159: only sent between collects (no reply in flight)
+                pipe.send(("ok", set_slots_shaping_scale(machine, data)))
             elif cmd == "stats":
                 from pol_env.Tribes.py.batched.shards import _opponent_path_stats   # read-only counters
                 pipe.send(("ok", {**dict(core.stats), "machine": dict(machine.stats),
@@ -964,6 +980,13 @@ class ShardedRaggedScheduler(_RaggedRows):
         st = [self._recv(s) for s in range(self.S)]
         return {"episode": np.concatenate([x["episode"] for x in st]),
                 "decision": np.concatenate([x["decision"] for x in st])}
+
+    def set_shaping_scale(self, scale: float) -> int:
+        """Every slot of every shard uses `scale` as its reward's shaping scale from its next step (CHANGELOG 159).
+        Only valid when no shard has a reply in flight (between reset/collect calls, as _fetch_state)."""
+        for p in self._pipes:
+            p.send(("shaping_scale", float(scale)))
+        return int(sum(self._recv(s) for s in range(self.S)))
 
     def state(self) -> dict:
         """The counters cached at the end of the last reset() or collect(). Never talks to the shards: a SIGTERM

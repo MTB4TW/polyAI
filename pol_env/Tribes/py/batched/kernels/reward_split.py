@@ -35,12 +35,17 @@ CLOSE_TERMS = (
     "phi_city", "phi_score", "phi_kill", "phi_unit", "phi_unit_value", "phi_giant", "phi_tile", "phi_road",
     "phi_capital_proximity", "phi_capital_proximity_late", "phi_zone_of_control", "phi_rider",
     "damage_trade", "capital_hold", "capital_region_kill", "exposed_loss",
+    # winter terms (CHANGELOG 158), classified by reading winter_rewards.py: monument reads the learner's view
+    # after the step, giant_use reads post, unit_types is a potential
+    "phi_unit_types", "monument", "giant_use",
 )
 ACT_TERMS = (
     "regional_attack", "role_positioning", "hanging_population", "tech_order", "pop_tech", "unused_tech",
     "tech_cost", "avoid_fishing", "avoid_philosophy_meditation", "avoid_whaling", "riding_tech", "roads_tech",
     "train_rider", "train_infantry", "rider_attack", "embassy", "turn_penalty", "star_hoard", "unit_exposed",
     "organization_first", "level_up",
+    # winter terms (CHANGELOG 158): the action, the decision state / view and the per-game paid set only
+    "explorer_waste", "unit_diversity", "star_spend", "frontline_road",
 )
 STEP_ARGS = ("post", "action", "legal", "start_obs", "outcome", "terminated", "truncated", "turns_ended",
              "next_pre", "view")
@@ -51,7 +56,9 @@ def copy_reward(reward):
     deep-copied; the learner view (an engine object, overwritten at every step) is not copied."""
     host = reward.host
     view = getattr(host, "_combat_learner_view", None)
+    post_view = getattr(host, "_combat_learner_post_view", None)  # CHANGELOG 158 (an engine object too)
     host._combat_learner_view = None
+    host._combat_learner_post_view = None
     try:
         out = copy.copy(reward)
         out.host = copy.deepcopy(host)
@@ -61,7 +68,9 @@ def copy_reward(reward):
         out.weights = dict(reward.weights)
     finally:
         host._combat_learner_view = view
+        host._combat_learner_post_view = post_view
     out.host._combat_learner_view = view
+    out.host._combat_learner_post_view = post_view
     return out
 
 

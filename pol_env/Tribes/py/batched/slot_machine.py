@@ -60,7 +60,7 @@ _CLASSES: Dict[str, type] = {}
 ORACLE_SOURCE_SHA256: Dict[str, str] = {
     "reset": "0c296935d992e75c32bcc10f3e54e7d0cd10ef0120c0fea8b5451aa0d259ea64",
     "_start_game": "d010142df6b7c067fc97a807456227cf1f02ece5b6ee0a46714f7c186907d2c5",
-    "step": "b9b57b27043b2da9204629bea4dfbaef57b4263c1b9a164fec312d2aaf0a4f62",
+    "step": "78d4087b147c2484238e922ae6bb2aceeb01265fb88f027b2e9792bb8ac2fb9d",  # CHANGELOG 158: post view
     "_play_opponent": "c0276f5b4a8c69618cdaff0247b95b0c4c3488bf7aa33e25ff7bfa7d259020a9",
     # re-expressed by the kernel wiring (SlotEnv._observe_gen, SlotEnv._info; batched/wiring.py)
     "_observe": "dc8a31eba5bb1e3bee4a36ed28c54aab490ee9d82a96735e0431ae2cc00d6d1b",
@@ -350,6 +350,9 @@ def slot_env_class():
                 if self.game.playing():
                     post, self._state = self._combat_states(self.game.unit_id, None)
                     self.game.snapshot_ids()
+                # the learner's own view after the action, for winter_rewards.py (monument; CHANGELOG 158)
+                self.reward.host._combat_learner_post_view = (
+                    self._turn if self.game.playing() and self.game.mover() == self.learner_seat else None)
                 r = self.reward.step(post, chosen, legal, start_obs, outcome, terminated, truncated,
                                      self.game.turns_ended[self.learner_seat], next_pre=self._state, view=view)
                 info = self._info()

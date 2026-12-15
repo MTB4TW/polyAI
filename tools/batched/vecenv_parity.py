@@ -51,6 +51,17 @@ CONFIGS = {
     "random_full": {"POLYVISION_COMBAT_LEAGUE": "0", "POLYVISION_POLYBOTS_OPPONENT": "random",
                     "POLYVISION_MAX_TURNS": "20", "POLYVISION_POLYBOTS_MONUMENTS": "1",
                     "POLYVISION_POLYBOTS_DIPLOMACY_TECH": "1"},
+    # random_monuments + every winter reward weight of cluster/winter/long_b.sh (CHANGELOG 158, winter_rewards.py) on
+    # top of the coach-v1 weights, and the terminal potential off (0): the reward and its components must match
+    "winter_long_b": {"POLYVISION_COMBAT_LEAGUE": "0", "POLYVISION_POLYBOTS_OPPONENT": "random",
+                      "POLYVISION_MAX_TURNS": "20", "POLYVISION_POLYBOTS_MONUMENTS": "1",
+                      "POLYVISION_COMBAT_REWARD_TERMINAL_POTENTIAL": "0",
+                      **{f"POLYVISION_COMBAT_REWARD_{k}": v for k, v in (
+                          ("LEVEL_UP", "1.0"), ("STAR_HOARD", "0.05"), ("STAR_HOARD_THRESHOLD", "8"),
+                          ("GIANT", "5"), ("MONUMENT", "2.0"), ("MONUMENT_CITY_LEVEL", "0.5"),
+                          ("EXPLORER_WASTE", "1.0"), ("UNIT_DIVERSITY", "0.5"), ("UNIT_TYPES", "0.2"),
+                          ("GIANT_USE", "0.05"), ("GIANT_KILL", "0.5"), ("STAR_SPEND", "0.015"),
+                          ("FRONTLINE_ROAD", "0.1"), ("UNIT_EXPOSED", "1.5"), ("EXPOSED_LOSS", "1.0"))}},
 }
 
 

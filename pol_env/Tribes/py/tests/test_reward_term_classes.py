@@ -51,7 +51,8 @@ class StaticClassesTest(unittest.TestCase):
         self.assertFalse(act & close)
         events = set(W.COMBAT_EVENT_TERMS)
         phi = {"phi_" + k for k in ("city", "score", "kill", "unit", "unit_value", "giant", "tile", "road",
-                                    "capital_proximity", "capital_proximity_late", "zone_of_control", "rider")}
+                                    "capital_proximity", "capital_proximity_late", "zone_of_control", "rider",
+                                    "unit_types")}
         self.assertEqual(act | close, events | phi | {"outcome", "early_win"})
         self.assertIn("capital_hold", close)          # E3
         self.assertIn("hanging_population", act)      # reads (turn start, pre)

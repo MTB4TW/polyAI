@@ -834,6 +834,8 @@ def _reward_host_class():
             self._combat_turn_start_state = None
             self._combat_enemy_capital_tiles = None
             self._combat_learner_view = None  # the learner's own view at the decision (unit_exposed, exposed_loss)
+            self._combat_learner_post_view = None  # and after the action (winter_rewards monument; CHANGELOG 158)
+            self._winter_paid = set()  # winter_rewards: monument kinds / unit types already paid this game
             self._combat_reset_turn_trackers()
 
     return RewardHost
@@ -855,11 +857,18 @@ class CombatReward:
         self.prev_terms: dict = {}
         self.prev_state: Optional[dict] = None
         self.components: Dict[str, float] = {}
+        # Dynamic shaping scale (ppo_batched --shaping-scale-schedule, CHANGELOG 159): multiplies the shaping part
+        # of each step's reward (potential shaping incl. its terminal payout, and every event except turn_penalty),
+        # on top of any static POLYVISION_COMBAT_REWARD_SHAPING_SCALE already folded into the weights. The outcome
+        # terms of register_env.COMBAT_OUTCOME_TERMS (win / loss / timeout, early_win, turn_penalty) are never
+        # scaled. 1.0 (default) returns the reward bit for bit. Logged components and info fields stay unscaled.
+        self.shaping_scale = 1.0
 
     def reset(self, state: dict):
         h = self.host
         h._turn_count = 0
         h._combat_ep_research_turn = {}
+        h._winter_paid = set()
         h._combat_reset_turn_trackers()
         h._combat_turn_start_state = state
         self.prev_terms = h._combat_phi_terms(state)
@@ -899,7 +908,13 @@ class CombatReward:
         parts.update({k: float(v) for k, v in events.items()})
         for k, v in parts.items():
             self.components[k] = self.components.get(k, 0.0) + v
-        return {"reward": float(outcome_reward + early_win + sum(shaping_terms.values()) + sum(events.values())),
+        if self.shaping_scale == 1.0:
+            reward = float(outcome_reward + early_win + sum(shaping_terms.values()) + sum(events.values()))
+        else:
+            kept = float(events.get("turn_penalty", 0.0))
+            scaled = sum(shaping_terms.values()) + sum(v for k, v in events.items() if k != "turn_penalty")
+            reward = float(outcome_reward + early_win + kept + float(self.shaping_scale) * scaled)
+        return {"reward": reward,
                 "outcome_reward": float(outcome_reward), "shaping": float(sum(shaping_terms.values())),
                 "events": float(sum(events.values())), "potential": float(sum(terms.values()))}
 
@@ -1695,6 +1710,9 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             # unit ids followed since the decision, and tile ids (what the next decision's actions refer to)
             post, self._state = self._combat_states(self.game.unit_id, None)
             self.game.snapshot_ids()
+        # the learner's own view after the action, for winter_rewards.py (monument); None when it is not to move
+        self.reward.host._combat_learner_post_view = (
+            self._turn if self.game.playing() and self.game.mover() == self.learner_seat else None)
         r = self.reward.step(post, chosen, legal, start_obs, outcome, terminated, truncated,
                              self.game.turns_ended[self.learner_seat], next_pre=self._state, view=view)
         info = self._info()
@@ -1705,6 +1723,15 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         if terminated or truncated:
             info.update(self._end_info(outcome))
         return self._obs_vec, float(r["reward"]), bool(terminated), bool(truncated), info
+
+    def set_shaping_scale(self, scale: float) -> float:
+        """ppo_batched --shaping-scale-schedule (CHANGELOG 159): the shaping part of every later step's reward is
+        multiplied by `scale` (CombatReward.shaping_scale; outcome terms unscaled). 1.0 = the reward unchanged."""
+        scale = float(scale)
+        if not (np.isfinite(scale) and scale >= 0.0):
+            raise ValueError(f"shaping scale must be finite and >= 0, got {scale!r}")
+        self.reward.shaping_scale = scale
+        return scale
 
     # -- internals -------------------------------------------------------------------------------------------
 

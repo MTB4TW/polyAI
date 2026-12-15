@@ -121,6 +121,7 @@ ppo.py. `precision.no_tf32()` is the thread-safe TF32 guard.
 | `--actor-param-refresh-updates K` | 1 | ragged `--async-update`: refresh the acting parameters every K updates; policy lag <= Q + K - 1 |
 | `--actor-param-refresh-seconds T` | off | ragged `--async-update`: refresh to the newest finished update every T s at rollout boundaries (not reproducible) |
 | `--vtrace` | off | ragged: V-trace advantages and value targets instead of GAE (`--vtrace-rho-bar 1`, `--vtrace-c-bar 1`, `--vtrace-ratio target`) |
+| `--shaping-scale-schedule "F:S,..."` | off | ragged: piecewise-linear shaping scale in the fraction of `--total-timesteps` (e.g. `0:1.0,0.6:1.0,1.0:0.0`), set on every slot of every shard at each rollout boundary; outcome terms unscaled; `charts/shaping_scale`, sidecar `training_shaping_scale_schedule`, continued on `--resume` (CHANGELOG 159, docs/levers/rewards-shaping.md) |
 
 Other switches:
 

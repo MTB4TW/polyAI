@@ -73,11 +73,13 @@ BATCHED_INFORMATIONAL_ARGS = ("shards", "kernels", "champion_batch", "snapshot_b
                               "rollout_queue", "refresh_updates", "refresh_seconds")
 # Ragged --vtrace options: they change the training objective (advantages, value targets, PPO's ratio), not the
 # scheduling. Allowed on a resume (an objective change mid-run is a choice), reported as such.
-BATCHED_OBJECTIVE_ARGS = ("vtrace", "vtrace_rho_bar", "vtrace_c_bar", "vtrace_ratio")
+# --shaping-scale-schedule (CHANGELOG 159) changes the reward from here on; a resume continues it from the restored step.
+BATCHED_OBJECTIVE_ARGS = ("vtrace", "vtrace_rho_bar", "vtrace_c_bar", "vtrace_ratio", "shaping_scale_schedule")
 # Options prepare() records only when they are not the default: a missing key means this value, so turning one on
 # or off across a resume is reported too (the older keys above are reported only when the bundle has them).
 _BATCHED_OPT_DEFAULTS = {"rollout_queue": 1, "refresh_updates": 1, "refresh_seconds": None, "vtrace": False,
-                         "vtrace_rho_bar": None, "vtrace_c_bar": None, "vtrace_ratio": None}
+                         "vtrace_rho_bar": None, "vtrace_c_bar": None, "vtrace_ratio": None,
+                         "shaping_scale_schedule": None}
 
 
 def batched_resume_opts(opts: Optional[dict]) -> Dict[str, Any]:

@@ -61,6 +61,14 @@ Batched flags (all optional):
                             PPO's ratio against the learner's policy at the start of the update, or against the
                             stored behaviour logprobs; behaviour is experimental: the advantages already carry
                             min(rho_bar, pi/mu), so pi/mu weighs each row twice)
+  --shaping-scale-schedule "F0:S0,F1:S1,..."
+                            ragged, combat on polybots: piecewise-linear shaping scale in the fraction of
+                            --total-timesteps (e.g. "0:1.0,0.6:1.0,1.0:0.0"), recomputed from the global step at
+                            every rollout boundary and sent to every slot of every shard; the reward's shaping part
+                            (all but win / loss / timeout, early_win, turn_penalty) is multiplied by it, on top of
+                            any POLYVISION_COMBAT_REWARD_SHAPING_SCALE. Logged as charts/shaping_scale, written to the
+                            sidecar (training_shaping_scale_schedule); --resume continues it from the restored step.
+                            Off (default) = unchanged (CHANGELOG 159)
   --kernels all=legacy      kernels/__init__.py flag syntax (batched/wiring.py): all=legacy runs the oracle's per-slot
                             code; all=vec runs every available vec kernel through the shard's observation pipeline
   --champion-batch exact    exact | batched | pairsafe (opponents/champion_slots.py; exact for evaluation and parity)
@@ -117,6 +125,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--vtrace-rho-bar", type=float, default=None)
     p.add_argument("--vtrace-c-bar", type=float, default=None)
     p.add_argument("--vtrace-ratio", default=None, choices=("target", "behaviour"))
+    p.add_argument("--shaping-scale-schedule", default=None)
     p.add_argument("--kernels", default="all=legacy")
     p.add_argument("--champion-batch", default="exact", choices=("exact", "batched", "pairsafe"))
     p.add_argument("--snapshot-batch", default="batch1", choices=("batch1", "stacked", "grouped"))
@@ -159,6 +168,14 @@ def prepare(argv):
         raise SystemExit("--ragged-pipeline / --rollout-pin-memory / --rollout-autocast need --scheduler ragged")
     if not ragged and ns.learner_uploads:
         raise SystemExit("--learner-uploads needs --scheduler ragged (and --async-update)")
+    if ns.shaping_scale_schedule is not None:
+        if not ragged:
+            raise SystemExit("--shaping-scale-schedule needs --scheduler ragged")
+        from py_rl.cleanrl.cleanrl.shaping_schedule import parse_schedule  # noqa: E402
+        try:
+            parse_schedule(ns.shaping_scale_schedule)
+        except ValueError as e:
+            raise SystemExit(str(e))
     pipeline = 1 if ns.ragged_pipeline is None else int(ns.ragged_pipeline)
     if pipeline < 1:
         raise SystemExit(f"--ragged-pipeline {pipeline}: 1 (off) or more lanes per shard")
@@ -226,6 +243,8 @@ def prepare(argv):
             ropts["learner_uploads"] = True
         if ns.rollout_autocast not in (None, "off"):
             ropts["rollout_autocast"] = ns.rollout_autocast
+        if ns.shaping_scale_schedule is not None:  # CHANGELOG 159 (opt-in: the key exists only when given)
+            ropts["shaping_scale_schedule"] = str(ns.shaping_scale_schedule).strip()
         # the decoupled actor-learner options are recorded only when they differ from --async-update's (Q = K = 1),
         # so a run that spells out the defaults writes exactly what a run without them writes
         if ns.rollout_queue is not None and int(ns.rollout_queue) != 1:
