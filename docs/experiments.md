@@ -128,6 +128,8 @@ command are in `tools/batched/launch_lever_run.py` and `docs/kevin-econ-runs.md`
 
 The 5M long run (kevin_lev_econ11_3, W&B run `6akzf446`) continues Run R with preset 5 even though Run R failed the connection gate: Devin chose it over the brief's fallback (econ9, v7 recipe; started, then stopped at about 100k, not evaluated). Evaluated at 2M, 3.5M and 5M; the run was stopped by SIGTERM at 4.99M and resumed from 4,975,278 to finish. Paired Δ are against v7.
 
+League ladder with econ11 at 5M (`outputs/league/devin_lev_e11_both`; Kevin's `kevin_lev_e7_both` games reused plus 1,920 new ones, seeds 5001-5040, model pairs in both orientations; diagnostic): **lev_e11 1055 (95% 1029 to 1078)**, champion 1000, v7 994, v6 989. lev_e11 beats the champion 64% (80 games), v7 55% (160) and v6 59% (160); its lowest pair is lev_2 at 46%. The pair with lev_e11 as learner against lev_2 crashed (a position with 514 legal actions, over the 512 cap: the evaluator raises instead of trimming; training never exceeded 429), so that pair has the other orientation only (80 games).
+
 Run R (kevin_lev_econ10_3, W&B run `ka08o7r6`, artifact `kevin_lev_econ10_3:v0`) is Kevin's next step, run for Devin on Devin's Mac. Its Δ is **paired against v7**, not arm 3. Gate (all four needed): games with a connected city ≥ 8/40 (got 1, **fail**), roads/game ≥ 2.0 (2.23), champion Δ vs v7 ≥ −3.0 (+1.5), rush ≥ 96% (98.0%). Probe numbers come from `tools/econ_probe.py`, which reproduces Kevin's v7 probe exactly (`outputs/evaluations/roads_probe_econ_v7`: 13/40 at turn 12.3, 0.88 roads, 1.95 farms, 0 connected).
 
 v5 (kevin_lev_econ6_3, BUILD_ROAD boost added) was stopped at 356k and continued as v6 with the critic change; it has

@@ -1,0 +1,36 @@
+{
+  "by_opponent": {
+    "snapshot:/Users/kevinlai/repos/polyAI/.worktrees/ataraxos/runs/PolybotsCombat-v0__kevin_lev_n2_4__1__1797331371/model_checkpoint_246779.cleanrl_model": {
+      "cities_turn10_mean": 2.3125,
+      "city_levels_turn15_mean": 6.5375,
+      "coach_games": 80,
+      "exposed_move_loss_rate": 0.6388888888888888,
+      "exposed_moves_per_game": 7.2,
+      "exposed_units_per_end_turn": 0.6747114375655824,
+      "games": 80,
+      "giants_max_mean": 0.025,
+      "giants_per_game": 0.025,
+      "loss_rate": 0.3,
+      "lost_after_exposed_move_per_game": 4.6,
+      "lost_after_threatened_move_per_game": 5.1625,
+      "mean_decisions": 181.825,
+      "mean_learner_turns": 11.9125,
+      "monuments_per_game": 1.025,
+      "organization_researched_rate": 1.0,
+      "organization_turn_mean": 0.9875,
+      "stopped_rate": 0.0,
+      "threatened_move_loss_rate": 0.397497593840231,
+      "threatened_moves_per_game": 12.9875,
+      "timeout_rate": 0.075,
+      "units_lost_enemy_turn_per_game": 6.3125,
+      "units_lost_per_game": 9.6125,
+      "win_rate": 0.625,
+      "win_rate_seat1": 0.7,
+      "win_rate_seat2": 0.55
+    }
+  },
+  "finished": "2026-12-15T15:48:51.913670+00:00",
+  "games": 80,
+  "label": "polybots diagnostic (not canonical)",
+  "schema_version": "polybots_eval_v1"
+}
