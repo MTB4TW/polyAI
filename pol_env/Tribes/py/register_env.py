@@ -58,6 +58,9 @@ from .environment_contract import (
     UNIT_STATUS_ACTION_FEATURES,
     UNIT_STATUS_DAMAGE_SCALE,
     UNIT_STATUS_FEATURE_VERSION_SUFFIX,
+    POLYBOTS_EXTRA_FEATURE_VERSION_SUFFIX,
+    resolve_polybots_extra,
+    versioned_for_polybots_extra,
     PRIVILEGED_OBS_INFO_KEY,
     resolve_privileged_obs,
 )
@@ -477,6 +480,10 @@ class TribesGymWrapper(gym.Env):
         # engine's attack outcome as extra legal-action features. A version suffix keeps old checkpoints out.
         self.UNIT_STATUS = resolve_unit_status()
         self.PHASE1_ENVIRONMENT_VERSION = versioned_for_unit_status(self.PHASE1_ENVIRONMENT_VERSION, self.UNIT_STATUS)
+        # Extra polybots inputs (POLYVISION_POLYBOTS_EXTRA=1, polybots engine only, CHANGELOG 117): planes, scalars
+        # and legal-action features from pol_env/Tribes/py/polybots_extra, given in the obs dict by polybots_env.
+        self.POLYBOTS_EXTRA = resolve_polybots_extra()
+        self.PHASE1_ENVIRONMENT_VERSION = versioned_for_polybots_extra(self.PHASE1_ENVIRONMENT_VERSION, self.POLYBOTS_EXTRA)
         # Optional wrapper rules (POLYVISION_COMBAT_RULES_OFF, combat only; environment_contract.COMBAT_OPTIONAL_RULES).
         # Optional extra action families (POLYVISION_COMBAT_EXTRA_ACTIONS, combat only): appended catalog blocks.
         self.EXTRA_ACTIONS = resolve_combat_extra_actions()
@@ -489,6 +496,15 @@ class TribesGymWrapper(gym.Env):
             self.LEGAL_ACTION_FEATURE_NAMES = tuple(type(self).LEGAL_ACTION_FEATURE_NAMES) + tuple(UNIT_STATUS_ACTION_FEATURES)
             self.ACTION_FEATURE_DIM = len(self.LEGAL_ACTION_FEATURE_NAMES)
             self.LEGAL_ACTION_FEATURE_VERSION = type(self).LEGAL_ACTION_FEATURE_VERSION + UNIT_STATUS_FEATURE_VERSION_SUFFIX
+        if self.POLYBOTS_EXTRA:
+            from pol_env.Tribes.py import polybots_extra as _pbx
+
+            self.LEGAL_ACTION_FEATURE_NAMES = tuple(self.LEGAL_ACTION_FEATURE_NAMES) + tuple(
+                f"pbx.{n}" for n in _pbx.legal_names())
+            self.ACTION_FEATURE_DIM = len(self.LEGAL_ACTION_FEATURE_NAMES)
+            self.LEGAL_ACTION_FEATURE_VERSION = str(getattr(self, "LEGAL_ACTION_FEATURE_VERSION",
+                                                            type(self).LEGAL_ACTION_FEATURE_VERSION)) \
+                + POLYBOTS_EXTRA_FEATURE_VERSION_SUFFIX
         self.PHASE1_ENVIRONMENT_VERSION = versioned_for_rules(self.PHASE1_ENVIRONMENT_VERSION, self.RULES_VERSION)
         self._has_diplomacy = rules_have_diplomacy(self.RULES_VERSION)
         if self._is_combat_mode and self._has_diplomacy:
@@ -2856,6 +2872,32 @@ class TribesGymWrapper(gym.Env):
         if getattr(self, "UNIT_STATUS", False):
             features = self._append_attack_outcome_features(
                 features, legal_global_ids_padded, legal_action_valid_mask, legal_id_to_raw_index, legal_actions)
+        if getattr(self, "POLYBOTS_EXTRA", False):
+            features = self._append_polybots_extra_features(
+                features, legal_global_ids_padded, legal_action_valid_mask, legal_id_to_raw_index, legal_actions, obs)
+        return features
+
+    def _append_polybots_extra_features(self, features, legal_global_ids_padded, legal_action_valid_mask,
+                                        legal_id_to_raw_index, legal_actions, obs):
+        """Fill the extra polybots legal-action columns (after the unit-status ones) from the rows polybots_env put
+        in the obs dict (polybots_extra.attach, one row per legal action); zeros where it gave none."""
+        from pol_env.Tribes.py.polybots_extra import PBX_OBS_KEY
+
+        n_extra = len(self.LEGAL_ACTION_FEATURE_NAMES) - len(type(self).LEGAL_ACTION_FEATURE_NAMES) \
+            - (len(UNIT_STATUS_ACTION_FEATURES) if getattr(self, "UNIT_STATUS", False) else 0)
+        base = int(features.shape[1]) - n_extra
+        block = obs.get(PBX_OBS_KEY) if isinstance(obs, dict) else None
+        rows = None if block is None else np.asarray(block["legal"], dtype=np.float32)
+        if rows is None or n_extra <= 0 or legal_global_ids_padded is None or legal_action_valid_mask is None:
+            return features
+        if rows.shape[1] != n_extra or rows.shape[0] != len(legal_actions):
+            raise ObservationContractError(f"polybots extra legal rows {rows.shape} != ({len(legal_actions)}, {n_extra})")
+        ids = np.asarray(legal_global_ids_padded, dtype=np.int64).reshape(-1)
+        valid = np.asarray(legal_action_valid_mask, dtype=bool).reshape(-1)
+        for slot in np.flatnonzero(valid[: features.shape[0]]):
+            raw = legal_id_to_raw_index.get(int(ids[slot]))
+            if raw is not None and 0 <= int(raw) < rows.shape[0]:
+                features[slot, base:] = rows[int(raw)]
         return features
 
     def _build_legal_action_features_padded_base(self, legal_global_ids_padded, legal_action_valid_mask, legal_id_to_raw_index, legal_actions, obs):
@@ -5634,6 +5676,19 @@ class TribesGymWrapper(gym.Env):
         "star_hoard": 0.0,              # event: penalty per star above star_hoard_threshold still held at END_TURN
                                         # (stars carried into the next turn buy nothing; see CHANGELOG 081)
         "star_hoard_threshold": 10.0,   # parameter, not a weight: stars that may be saved without penalty
+        # Coaching terms (CHANGELOG 120; cluster/combat_coach_v1.env). All 0 = off.
+        "unit_exposed": 0.0,            # event: at END_TURN, penalty per star of unit cost standing where the
+                                        # visible enemy units could kill it next turn (combat_shaping.exposed_units)
+        "exposed_loss": 0.0,            # event: at END_TURN, penalty per star of unit cost lost in the enemy's
+                                        # reply among units that moved this turn onto such a tile ("bouncing")
+        "organization_first": 0.0,      # event: + for researching ORGANIZATION while we hold <= 2 cities; - for a
+                                        # village capture while we hold >= 2 cities and ORGANIZATION is legal and
+                                        # affordable (research it first: tech costs grow with cities)
+        "wasted_harvest": 0.0,          # event: penalty for a harvest/population build that does not level its city
+                                        # when its cost leaves too few stars for one that would have levelled another
+        "city_level": 0.0,              # phi: per city level of advantage (sum of our city levels minus theirs)
+        "train_rider_max_turn": -1.0,   # parameter, not a weight: train_rider pays only while the turn (0-based)
+                                        # is <= this; -1 = every turn
     }
 
     # Outcome terms: what the game result and its timing pay. Everything else is shaping ("who is ahead" potential
@@ -5641,14 +5696,27 @@ class TribesGymWrapper(gym.Env):
     # can fade the shaping out or train on the outcome alone (0).
     COMBAT_OUTCOME_TERMS = ("win", "loss", "timeout", "early_win", "terminal_potential", "turn_penalty")
     # Parameters read from POLYVISION_COMBAT_REWARD_<NAME> that are not reward weights (never scaled).
-    COMBAT_REWARD_PARAMETERS = ("star_hoard_threshold",)
+    COMBAT_REWARD_PARAMETERS = ("star_hoard_threshold", "train_rider_max_turn")
 
     @classmethod
     def _load_combat_reward_weights(cls, environ=None):
         environ = os.environ if environ is None else environ
         weights = {}
+        # POLYVISION_COMBAT_REWARD_OVERRIDES="name=value,...": read last, so it wins over the per-term variables. A
+        # recipe sourced before the env files that set those (cluster/cloud/train.sh sources RECIPE, then
+        # combat_selfplay_v2.env -> combat_cap_all_v2.env -> combat_cap_all.env) can still change their weights.
+        overrides = {}
+        for item in str(environ.get("POLYVISION_COMBAT_REWARD_OVERRIDES", "") or "").split(","):
+            if not item.strip():
+                continue
+            key, sep, value = item.partition("=")
+            key = key.strip().lower()
+            if not sep or key not in cls.COMBAT_REWARD_DEFAULTS:
+                raise ValueError(f"POLYVISION_COMBAT_REWARD_OVERRIDES: bad entry {item.strip()!r} "
+                                 f"(want name=value with a name from COMBAT_REWARD_DEFAULTS)")
+            overrides[key] = value.strip()
         for name, default in cls.COMBAT_REWARD_DEFAULTS.items():
-            raw = environ.get(f"POLYVISION_COMBAT_REWARD_{name.upper()}")
+            raw = overrides.get(name, environ.get(f"POLYVISION_COMBAT_REWARD_{name.upper()}"))
             try:
                 weights[name] = float(default if raw is None or str(raw).strip() == "" else raw)
             except ValueError:
@@ -5663,6 +5731,9 @@ class TribesGymWrapper(gym.Env):
             raise ValueError("POLYVISION_COMBAT_REWARD_TERMINAL_POTENTIAL must be between 0 and 1")
         if weights["star_hoard"] < 0 or weights["star_hoard_threshold"] < 0:
             raise ValueError("POLYVISION_COMBAT_REWARD_STAR_HOARD and _STAR_HOARD_THRESHOLD must be >= 0")
+        for name in ("unit_exposed", "exposed_loss", "wasted_harvest"):
+            if weights[name] < 0:
+                raise ValueError(f"POLYVISION_COMBAT_REWARD_{name.upper()} is a penalty size and must be >= 0")
         raw_scale = environ.get("POLYVISION_COMBAT_REWARD_SHAPING_SCALE")
         scale = 1.0 if raw_scale is None or str(raw_scale).strip() == "" else float(raw_scale)
         if not (np.isfinite(scale) and scale >= 0.0):
@@ -5743,12 +5814,16 @@ class TribesGymWrapper(gym.Env):
             terms["zone_of_control"] = w["zone_of_control"] * combat_shaping.zone_of_control(state, me)
         if w["rider"]:
             terms["rider"] = w["rider"] * float(mine.get("riders", 0))
+        if w.get("city_level"):
+            theirs = sum(combat_shaping.city_levels(state, k) for k in tribes if str(k) != str(me))
+            terms["city_level"] = w["city_level"] * (combat_shaping.city_levels(state, me) - theirs)
         return terms
 
     COMBAT_EVENT_TERMS = ("regional_attack", "role_positioning", "damage_trade", "hanging_population", "tech_order",
                           "pop_tech", "unused_tech", "tech_cost", "avoid_fishing", "avoid_philosophy_meditation",
                           "avoid_whaling", "riding_tech", "roads_tech", "capital_hold", "capital_region_kill", "train_rider", "train_infantry",
-                          "rider_attack", "embassy", "turn_penalty", "star_hoard")
+                          "rider_attack", "embassy", "turn_penalty", "star_hoard", "unit_exposed", "exposed_loss",
+                          "organization_first", "wasted_harvest")
 
     def _combat_reset_turn_trackers(self):
         self._combat_turn_research = []      # (tech, tier) researched this turn
@@ -5756,6 +5831,7 @@ class TribesGymWrapper(gym.Env):
             self._combat_ep_research_turn = {}
         self._combat_turn_captures = 0       # city/village captures this turn
         self._combat_turn_signatures = set()  # (type, subtype) of actions taken this turn
+        self._combat_turn_moved_tiles = set()  # destination tiles of our MOVEs this turn (unit_exposed/exposed_loss)
 
     def _combat_event_rewards(self, pre, post, action, action_type, legal_actions=None, start_obs=None, me=0):
         """Per-step event rewards (only those with a nonzero weight), judged on the state before the action."""
@@ -5787,13 +5863,23 @@ class TribesGymWrapper(gym.Env):
                 out["tech_order"] = -w["tech_order"] * float(tier * self._combat_turn_captures)
             self._combat_turn_research.append((tech, tier))
             self._combat_ep_research_turn.setdefault(tech, int(self._turn_count) + 1)
+            if w.get("organization_first") and tech == "ORGANIZATION" and self._combat_own_cities(pre, me) <= 2:
+                out["organization_first"] = w["organization_first"]
         elif action_type == "CAPTURE" and str(action.get("capture_type")) in ("CITY", "VILLAGE"):
             if w["tech_order"] and self._combat_turn_research:
                 out["tech_order"] = w["tech_order"] * float(sum(t for _, t in self._combat_turn_research))
+            if (w.get("organization_first") and str(action.get("capture_type")) == "VILLAGE"
+                    and self._combat_own_cities(pre, me) >= 2):
+                stars = float(self._get_tribe_stars(start_obs or {}, tribe_id=me))
+                if any(a.get("type") == "RESEARCH_TECH" and str(a.get("tech_type")) == "ORGANIZATION"
+                       and float(a.get("star_cost", 0) or 0) <= stars for a in (legal_actions or [])):
+                    out["organization_first"] = -w["organization_first"]
             self._combat_turn_captures += 1
         if action_type == "SPAWN":
             unit_type = str(action.get("unit_type"))
-            if w["train_rider"] and unit_type == "RIDER":
+            max_turn = w.get("train_rider_max_turn", -1.0)
+            if (w["train_rider"] and unit_type == "RIDER"
+                    and (max_turn < 0 or float(getattr(self, "_turn_count", 0)) <= max_turn)):
                 out["train_rider"] = w["train_rider"]
             if w["train_infantry"] and unit_type in ("WARRIOR", "SWORDMAN"):
                 out["train_infantry"] = -w["train_infantry"]
@@ -5843,7 +5929,30 @@ class TribesGymWrapper(gym.Env):
         if w["hanging_population"] and action_type == "END_TURN" and self._combat_turn_start_state is not None:
             out["hanging_population"] = -w["hanging_population"] * combat_shaping.hanging_population(
                 self._combat_turn_start_state, pre, me)
+        if w.get("wasted_harvest") and action_type in ("RESOURCE_GATHERING", "BUILD"):
+            stars = float(self._get_tribe_stars(start_obs or {}, tribe_id=me))
+            out["wasted_harvest"] = -w["wasted_harvest"] * combat_shaping.wasted_harvest(
+                pre, action, legal_actions, stars, me)
+        if action_type == "MOVE" and action.get("dst_x") is not None:
+            self._combat_turn_moved_tiles.add((int(action["dst_x"]), int(action["dst_y"])))
+        if (w.get("unit_exposed") or w.get("exposed_loss")) and action_type == "END_TURN":
+            # `pre`: our units where we leave them; `post`: after the enemy's reply (unit ids followed through it).
+            # Only enemy units we can see count as threats (the observation before END_TURN).
+            exposed = combat_shaping.exposed_units(pre, me, combat_shaping.visible_enemy_tiles(start_obs, me))
+            if w.get("unit_exposed"):
+                out["unit_exposed"] = -w["unit_exposed"] * float(sum(int(u.get("cost", 0)) for u in exposed))
+            if w.get("exposed_loss"):
+                moved = [u for u in exposed if (int(u["x"]), int(u["y"])) in self._combat_turn_moved_tiles]
+                out["exposed_loss"] = -w["exposed_loss"] * combat_shaping.lost_cost(moved, post, me)
         return out
+
+    @staticmethod
+    def _combat_own_cities(state, me=0):
+        """Number of cities tribe `me` holds in a combat state dict."""
+        t = ((state or {}).get("tribes") or {}).get(str(me))
+        if isinstance(t, dict) and "cities" in t:
+            return int(t["cities"])
+        return sum(1 for c in (state or {}).get("cities", []) if int(c["tribe"]) == int(me))
 
     def _combat_end_techs(self, obs, me="0"):
         """Per tech: researched by the end of the game (1/0, from the observation's tech tree, so starting techs
@@ -6375,7 +6484,7 @@ class TribesGymWrapper(gym.Env):
         else:
             width, height = 0, 0
         layout = observation_layout(width, height, getattr(self, "RULES_VERSION", None), getattr(self, "FOG_MEMORY", None),
-                                    getattr(self, "UNIT_STATUS", None))
+                                    getattr(self, "UNIT_STATUS", None), bool(getattr(self, "POLYBOTS_EXTRA", False)))
 
         # 1. Terrain Channel (1 channel: width x height)
         terrain_raw = np.asarray(board.get("terrain", []), dtype=np.int16)
@@ -6533,6 +6642,12 @@ class TribesGymWrapper(gym.Env):
         if layout.unit_status_end > layout.unit_status_start:
             features.extend(self._unit_status_channels(unit_map, fog_mask, width, height, controlled_tribe))
 
+        # 6e. Extra polybots inputs only: the planes polybots_env computed (zeros when the obs has none, e.g. the
+        # wrapper's own Tribes reset that sizes the observation space).
+        if layout.polybots_extra_end > layout.polybots_extra_start:
+            features.extend(self._polybots_extra_block(obs_dict, "planes",
+                                                       layout.polybots_extra_end - layout.polybots_extra_start))
+
         # 7. Legacy Scalars (6 values)
         tribes_info = obs_dict.get("tribes", {})
         tribe0 = tribes_info.get(str(controlled_tribe), {}) if isinstance(tribes_info, dict) else {}
@@ -6606,6 +6721,11 @@ class TribesGymWrapper(gym.Env):
         if layout.fog_scalar_end > layout.fog_scalar_start:
             features.extend(self._fog_memory_scalars(obs_dict.get("fogMemory")))
 
+        # 13. Extra polybots inputs only: their scalars.
+        if layout.polybots_extra_scalar_end > layout.polybots_extra_scalar_start:
+            features.extend(self._polybots_extra_block(
+                obs_dict, "scalars", layout.polybots_extra_scalar_end - layout.polybots_extra_scalar_start))
+
         if len(features) != layout.expected_obs_dim:
             raise ObservationContractError(
                 f"Constructed observation vector length {len(features)} != expected {layout.expected_obs_dim}"
@@ -6669,6 +6789,18 @@ class TribesGymWrapper(gym.Env):
             features[slot, base + 2] = 1.0 if a.get("attack_kills") else 0.0
             features[slot, base + 3] = 1.0 if a.get("attack_attacker_dies") else 0.0
         return features
+
+    @staticmethod
+    def _polybots_extra_block(obs_dict, key, n):
+        from pol_env.Tribes.py.polybots_extra import PBX_OBS_KEY
+
+        block = obs_dict.get(PBX_OBS_KEY) if isinstance(obs_dict, dict) else None
+        if block is None:
+            return np.zeros(int(n), dtype=np.float32)
+        arr = np.asarray(block[key], dtype=np.float32).reshape(-1)  # planes: [c][x][y], as the other channels
+        if arr.shape[0] != int(n):
+            raise ObservationContractError(f"polybots extra {key}: {arr.shape[0]} values, layout expects {n}")
+        return arr
 
     # Java FogMemory grid keys, in FOG_MEMORY_CHANNELS order.
     FOG_MEMORY_GRID_KEYS = ("presence", "attack", "lastSeen", "unseen")

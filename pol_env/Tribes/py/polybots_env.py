@@ -48,6 +48,8 @@ Settings (environment variables; defaults in brackets):
   POLYVISION_POLYBOTS_IDS [rules]          rules: derive unit/tech/resource/tribe ids from the rule data's names
                                            (fixes the adapter's assumed ids); adapter: keep the adapter's tables
   POLYVISION_MAX_TURNS [20]                learner turns per game (each side plays at most this many)
+  POLYVISION_POLYBOTS_MONUMENTS [0]        1: monument Build moves are legal BUILD actions and built monuments are
+                                           shown (version +monuments_v1; set from the checkpoint; CHANGELOG 121)
   POLYVISION_POLYBOTS_ENGINE_MODULE [engine_fast]  the engine module (tools.tests.polybots_fakes: a scripted fake
                                            game, to smoke-test the trainer without rule data)
 """
@@ -132,15 +134,21 @@ def version_marker(environ=None) -> str:
     return KEVINZ_VERSION_MARKER if module == KEVINZ_ENGINE_MODULE else VERSION_MARKER
 
 
-def polybots_environment_version(tribes_version: str, marker: Optional[str] = None) -> str:
+def polybots_environment_version(tribes_version: str, marker: Optional[str] = None,
+                                 monuments: Optional[bool] = None) -> str:
     """The polybots environment version for a Tribes combat environment version: the engine's marker
     (`version_marker`) goes before the wrapper-rules-off part if there is one, else before "+rules_".
     environment_contract.with_rules_off (used when a snapshot is loaded) re-inserts the rules-off part just before
-    "+rules_", so only this place keeps the string the same when a polybots checkpoint is loaded back."""
-    from pol_env.Tribes.py.environment_contract import COMBAT_RULES_OFF_PREFIX
+    "+rules_", so only this place keeps the string the same when a polybots checkpoint is loaded back.
+    With monuments (default: POLYVISION_POLYBOTS_MONUMENTS) MONUMENTS_VERSION_SUFFIX follows the marker (CHANGELOG 121)."""
+    from pol_env.Tribes.py.environment_contract import (
+        COMBAT_RULES_OFF_PREFIX, MONUMENTS_VERSION_SUFFIX, resolve_monuments,
+    )
 
     marker = marker or version_marker()
-    v = str(tribes_version)
+    if resolve_monuments() if monuments is None else bool(monuments):
+        marker = marker + MONUMENTS_VERSION_SUFFIX
+    v = str(tribes_version).replace(MONUMENTS_VERSION_SUFFIX, "")
     for m in (VERSION_MARKER, KEVINZ_VERSION_MARKER):
         v = v.replace(m, "")
     cut = [i for i in (v.find(COMBAT_RULES_OFF_PREFIX), v.find("+rules_")) if i >= 0]
@@ -150,6 +158,13 @@ def polybots_environment_version(tribes_version: str, marker: Optional[str] = No
 
 def tribes_base_version(version: str) -> str:
     return str(version).replace(VERSION_MARKER, "").replace(KEVINZ_VERSION_MARKER, "")
+
+
+def without_monuments_version(version: str) -> str:
+    """`version` as a checkpoint trained without monuments expects it (load_snapshot in a monuments run)."""
+    from pol_env.Tribes.py.environment_contract import MONUMENTS_VERSION_SUFFIX
+
+    return str(version).replace(MONUMENTS_VERSION_SUFFIX, "")
 
 
 def checkpoint_origin(meta: dict, env_meta: dict) -> str:
@@ -175,25 +190,44 @@ def checkpoint_interface(meta: Optional[dict]) -> dict:
     (observation planes and attack-outcome features), the optional wrapper rules it trained without, and its extra
     action families (environment_contract). Empty strings / "0" for a checkpoint with the default interface."""
     from pol_env.Tribes.py.environment_contract import (
-        COMBAT_EXTRA_ACTIONS_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR, UNIT_STATUS_ENV_VAR, extra_actions_of_version,
+        COMBAT_EXTRA_ACTIONS_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR, MONUMENTS_ENV_VAR, POLYBOTS_EXTRA_ENV_VAR,
+        UNIT_STATUS_ENV_VAR, extra_actions_of_version, monuments_of_version, polybots_extra_of_version,
         rules_off_of_version, unit_status_of_version,
     )
 
     version = str((meta or {}).get("phase1_environment_version", "") or "")
     return {UNIT_STATUS_ENV_VAR: "1" if unit_status_of_version(version) else "0",
+            POLYBOTS_EXTRA_ENV_VAR: "1" if polybots_extra_of_version(version) else "0",
             COMBAT_RULES_OFF_ENV_VAR: ",".join(sorted(rules_off_of_version(version))),
-            COMBAT_EXTRA_ACTIONS_ENV_VAR: ",".join(extra_actions_of_version(version))}
+            COMBAT_EXTRA_ACTIONS_ENV_VAR: ",".join(extra_actions_of_version(version)),
+            MONUMENTS_ENV_VAR: "1" if monuments_of_version(version) else "0"}
 
 
-def use_checkpoint_interface(meta: Optional[dict], environ=None, source: str = "checkpoint") -> dict:
+
+def use_checkpoint_interface(meta: Optional[dict], environ=None, source: str = "checkpoint", growable=()) -> dict:
     """Set the checkpoint's interface (`checkpoint_interface`) in `environ` (default os.environ), so the wrapper
     every worker starts encodes exactly what the checkpoint saw. A setting given explicitly with another value is
-    refused: the checkpoint's own interface is the only one it can be loaded into."""
+    refused: the checkpoint's own interface is the only one it can be loaded into. `growable` (a warm start only,
+    ppo.py --init-from): settings that may be given as "1" over a checkpoint without them, because init_from gives
+    the new inputs zero weight; evaluators and league snapshots pass none."""
     environ = os.environ if environ is None else environ
     wanted = checkpoint_interface(meta)
     for key, value in wanted.items():
         given = str(environ.get(key, "") or "").strip()
         same = given == value or (given in ("", "0", "none") and value in ("", "0"))
+        if key in growable and given == "1" and value in ("", "0"):
+            # A warm start may add these inputs (init_from gives them zero weight) or monuments (catalog ids that
+            # exist already become legal); it never removes them.
+            wanted[key] = given
+            print(f"[POLYBOTS] {key}=1 added to the {source}'s interface (new inputs start at zero weight; "
+                  "new legal actions start untrained)")
+            continue
+        if key in growable and given not in ("", "0", "none") and value == "" and "," in given + ",":
+            # A list setting (wrapper rules off, extra action families) a warm start may set over a checkpoint
+            # that had none (CHANGELOG 117): rules off only widen what is legal; extra families grow the catalog.
+            wanted[key] = given
+            print(f"[POLYBOTS] {key}={given} added to the {source}'s interface")
+            continue
         if given and not same:
             raise SystemExit(f"{key}={given!r} differs from the {source}'s interface ({value!r}); unset it")
         environ[key] = value
@@ -471,17 +505,51 @@ def deferred_capture_index(turn, turns_ended: int, pending: set) -> Optional[int
     return None
 
 
+def attach_extra(encoder, tr, turn, turns_ended: int, memory: Optional[dict]) -> None:
+    """With POLYVISION_POLYBOTS_EXTRA=1 in the encoder's wrapper: the extra inputs of this turn, computed from the
+    mover's own view, put in tr.obs for the encoder (pol_env/Tribes/py/polybots_extra). `memory`: the seat's memory
+    for this game (None for the privileged critic's merged view). Nothing otherwise."""
+    wrapper = getattr(encoder, "wrapper", None)
+    if wrapper is not None and getattr(wrapper, "POLYBOTS_EXTRA", False):
+        from pol_env.Tribes.py import polybots_extra
+
+        polybots_extra.attach(tr, turn, turns_ended, memory)
+
+
+def encoder_reads_extra(encoder) -> bool:
+    """Whether this encoder's wrapper computes the extra polybots inputs (POLYVISION_POLYBOTS_EXTRA=1)."""
+    return bool(getattr(getattr(encoder, "wrapper", None), "POLYBOTS_EXTRA", False))
+
+
+def snapshot_reads_extra(snapshot) -> bool:
+    """Whether a SnapshotOpponent reads the extra polybots inputs (False for B0 and other older snapshots)."""
+    from pol_env.Tribes.py.environment_contract import polybots_extra_of_version
+
+    meta = getattr(snapshot, "meta", None)
+    version = (meta or {}).get("phase1_environment_version") if isinstance(meta, dict) else None
+    if version is None:
+        from pol_env.Tribes.py.environment_contract import read_checkpoint_metadata
+        version = read_checkpoint_metadata(snapshot.path).get("phase1_environment_version")
+        snapshot.meta = {"phase1_environment_version": version}
+    return polybots_extra_of_version(version)
+
+
 class PolicySeat:
     """A checkpoint playing one seat: translate the turn, encode it with the wrapper's code, ask `act` for a global
     action id, and play the arena move it stands for (with the env's deferred village captures)."""
 
-    def __init__(self, encoder, act: Callable):
+    def __init__(self, encoder, act: Callable, needs_extra: bool = True):
         self.encoder, self.act = encoder, act
+        self.needs_extra = bool(needs_extra)  # False: the snapshot drops the extra inputs, so they are not computed
         self.pending: Optional[set] = None
         self.counts = {"policy": 0, "deferred_capture": 0, "heuristic": 0}
+        self.memory: dict = {}  # the extra polybots inputs' memory of this seat's game (POLYVISION_POLYBOTS_EXTRA)
+        # play-time filter of the chosen move (tools/unit_safety.UnitSafety.filter_gid, CHANGELOG 122): None = off
+        self.guard = None
 
     def reset(self):
         self.pending = None
+        self.memory = {}
 
     def move(self, turn, turns_ended: int) -> int:
         index, source = self._move(turn, turns_ended)
@@ -495,7 +563,12 @@ class PolicySeat:
                 return i, "deferred_capture"
             self.pending = None
             return end_turn_index(turn), "policy"
-        if hasattr(self.encoder, "translate_encode"):
+        if self.needs_extra and encoder_reads_extra(self.encoder):
+            # the extra inputs depend on this seat's memory, so the turn memo (keyed by the turn alone) is bypassed
+            tr = ab.translate(turn, turns_ended)
+            attach_extra(self.encoder, tr, turn, turns_ended, self.memory)  # before the heuristic: memory in order
+            enc = self.encoder.encode(tr.obs, tr.legal, turns_ended) if tr.legal else None
+        elif hasattr(self.encoder, "translate_encode"):
             tr, enc = self.encoder.translate_encode(turn, turns_ended)
         else:
             tr = ab.translate(turn, turns_ended)
@@ -505,6 +578,8 @@ class PolicySeat:
         if not enc.valid.any():
             return ab.heuristic_move(turn), "heuristic"
         gid = int(self.act(enc.vec, enc.ids, enc.valid, enc.feats))
+        if self.guard is not None:  # reads this seat's own view only (the turn and its legal moves)
+            gid = int(self.guard.filter_gid(turn, tr, enc, gid, self.act))
         raw = enc.id_to_raw.get(gid)
         if raw is None:
             raise RuntimeError(f"policy chose global id {gid} with no legal action")
@@ -538,13 +613,23 @@ def _side_records(turn, side: int, stats: dict, unit_id=None) -> dict:
                       "hp": int(health_g[x, y]), "maxHp": hp + (VETERAN_HEALTH if vet else 0),
                       "mov": mov, "range": rng, "cost": cost})
     level_g, capital_g, pop_g = p["improvement_level"], p["capital_of"], p["city_population"]
+    # Reward-only city fields (CHANGELOG 120): progress toward the next level (city_progress; `population` is the
+    # engine's running total, see bug M6) and the wall, for the wasted_harvest and unit_exposed terms.
+    names = set(turn.names["tile_planes"])
+    prog_g = p["city_progress"] if "city_progress" in names else None
+    wall_g = p["city_wall"] if "city_wall" in names else None
     owned = p["owner"] == me
     for x, y in zip(*np.nonzero(ab.city_grid_mask(p) & owned)):
         x, y = int(x), int(y)
         level = max(1, int(level_g[x, y]))
-        cities.append({"id": ab.city_id_at(x, y, size), "tribe": side, "x": x, "y": y,
-                       "capital": int(capital_g[x, y]) == me, "level": level,
-                       "population": max(0, int(pop_g[x, y])), "populationNeed": level + 1})
+        city = {"id": ab.city_id_at(x, y, size), "tribe": side, "x": x, "y": y,
+                "capital": int(capital_g[x, y]) == me, "level": level,
+                "population": max(0, int(pop_g[x, y])), "populationNeed": level + 1}
+        if prog_g is not None:
+            city["progress"] = int(prog_g[x, y])
+        if wall_g is not None:
+            city["wall"] = int(wall_g[x, y]) > 0
+        cities.append(city)
     if cities:
         ruling_g = p["ruling_city"]
         mine = np.zeros(size * size, dtype=bool)
@@ -648,6 +733,7 @@ def _reward_host_class():
         _combat_event_rewards = W._combat_event_rewards
         _combat_reset_turn_trackers = W._combat_reset_turn_trackers
         _get_tribe_stars = W._get_tribe_stars
+        _combat_own_cities = staticmethod(W._combat_own_cities)
 
         def __init__(self, weights, max_turns):
             self._combat_reward_weights = dict(weights)
@@ -665,6 +751,9 @@ def load_combat_reward_weights(environ=None) -> dict:
     from pol_env.Tribes.py.register_env import TribesGymWrapper
 
     return TribesGymWrapper._load_combat_reward_weights(environ)
+
+
+COACH_EVENT_TERMS = ("unit_exposed", "exposed_loss", "organization_first", "wasted_harvest", "train_rider")
 
 
 class CombatReward:
@@ -686,7 +775,11 @@ class CombatReward:
         h._combat_turn_start_state = state
         self.prev_terms = h._combat_phi_terms(state)
         self.prev_state = state
-        self.components = {}
+        # The coaching terms (CHANGELOG 120) start at 0 when active, so games where one never fires count as 0 in
+        # the per-game means (as the Tribes env does for every term); the older terms keep their logging.
+        self.components = {k: 0.0 for k in COACH_EVENT_TERMS if self.weights.get(k)}
+        if self.weights.get("city_level"):
+            self.components["phi_city_level"] = 0.0
 
     def step(self, post: dict, action: dict, legal: List[dict], start_obs: dict, outcome: str, terminated: bool,
              truncated: bool, turns_ended: int, next_pre: Optional[dict] = None) -> dict:
@@ -907,7 +1000,7 @@ def _turn_key(turn, turns_ended: int) -> bytes:
     import hashlib
 
     m = hashlib.blake2b(digest_size=32)
-    m.update(f"{int(turns_ended)};{int(getattr(turn, 'seat', -1))};{int(turn.size)};".encode())
+    m.update(f"{int(turns_ended)};{int(getattr(turn, 'seat', -1))};{int(turn.size)};{int(ab.monuments_enabled())};".encode())
     for name in _TURN_FIELDS:
         v = getattr(turn, name, None)
         if v is None:
@@ -1110,23 +1203,70 @@ def start_tribes_wrapper(rules: Optional[str] = None, max_turns: Optional[int] =
 
 
 def load_snapshot(path: str, encoder: WrapperEncoder, memo: bool = True):
-    """A SnapshotOpponent for a checkpoint trained here or on Tribes (same interface; see checkpoint_origin).
+    """A SnapshotOpponent for a checkpoint trained here or on Tribes (same interface; see checkpoint_origin). In a
+    unit-status run a snapshot without unit status (B0 as a league opponent, CHANGELOG 115) is checked against the
+    interface it expects and plays with those inputs dropped (combat_selfplay.without_unit_status), as on Tribes.
 
     memo=True (evaluation and search) adds the bit-exact exact-input memo of polybots_fast_policy to its policy
     forward (POLYVISION_FAST_POLICY, default on, checked on every call); the training league passes memo=False."""
-    from pol_env.Tribes.py.combat_selfplay import SnapshotOpponent
-    from pol_env.Tribes.py.environment_contract import read_checkpoint_metadata
+    from pol_env.Tribes.py.combat_selfplay import SnapshotOpponent, fewer_extra_actions, without_unit_status
+    from pol_env.Tribes.py.environment_contract import (
+        monuments_of_version, read_checkpoint_metadata, rules_off_of_version, with_rules_off,
+    )
 
     meta = read_checkpoint_metadata(path)
-    checkpoint_origin(meta, encoder.metadata(actor_mode=meta["actor_mode"],
-                                             max_legal_actions=meta["max_legal_actions"]))
+    env_meta = encoder.metadata(actor_mode=meta["actor_mode"], max_legal_actions=meta["max_legal_actions"])
+    # A snapshot trained without monuments in a monuments run (CHANGELOG 121): checked against the version it
+    # expects, and never offered a monument BUILD (`hide_monument_builds`). It still sees built monuments in the
+    # building channels, which it never saw set in training (an opponent only; evaluate it without the flag).
+    hide_monuments = (monuments_of_version(env_meta["phase1_environment_version"])
+                      and not monuments_of_version(meta.get("phase1_environment_version")))
+    if hide_monuments:
+        env_meta = dict(env_meta, phase1_environment_version=without_monuments_version(
+            env_meta["phase1_environment_version"]))
+    older = without_unit_status(encoder.wrapper, meta, env_meta)
+    base = older[0] if older is not None else env_meta
+    fewer = fewer_extra_actions(encoder.wrapper, meta, base)  # a snapshot with fewer extra families (CHANGELOG 117)
+    base = dict(fewer[0] if fewer is not None else base)
+    # wrapper rules switched off change what is legal, not what the snapshot reads (as SnapshotOpponent)
+    base["phase1_environment_version"] = with_rules_off(base["phase1_environment_version"],
+                                                        rules_off_of_version(meta.get("phase1_environment_version")))
+    checkpoint_origin(meta, base)
     view = copy.copy(encoder.wrapper)  # metadata only: SnapshotOpponent validates against the checkpoint's version
     view.PHASE1_ENVIRONMENT_VERSION = str(meta["phase1_environment_version"])
     snapshot = SnapshotOpponent(path, view)
+    if hide_monuments:
+        hide_monument_builds(snapshot, encoder.wrapper)
     if memo:
         from pol_env.Tribes.py import polybots_fast_policy
 
         polybots_fast_policy.install(snapshot)
+    return snapshot
+
+
+def monument_build_mask(wrapper) -> np.ndarray:
+    """Per global action id of the wrapper's catalog: True for a BUILD of a monument (arena_bot.MONUMENT_TO_BUILDING)."""
+    cat = wrapper._catalog
+    mask = np.zeros(int(cat.total_size), dtype=bool)
+    start, n = int(cat.offsets["BUILD"]), int(cat.n_tiles)
+    for name in ab.MONUMENT_TO_BUILDING.values():
+        b = cat.building_to_idx.get(name)
+        if b is not None:
+            mask[start + b * n:start + (b + 1) * n] = True
+    return mask
+
+
+def hide_monument_builds(snapshot, wrapper):
+    """Take monument BUILD ids out of what `snapshot` (a SnapshotOpponent) may choose, on top of its own id map."""
+    mask = monument_build_mask(wrapper)
+    inner = snapshot.id_map
+
+    def id_map(run_ids):
+        run_ids = np.asarray(run_ids, dtype=np.int64)
+        ids, keep = inner(run_ids) if inner is not None else (run_ids, np.ones(run_ids.shape, dtype=bool))
+        return ids, np.asarray(keep, dtype=bool) & ~mask[np.clip(run_ids, 0, len(mask) - 1)]
+
+    snapshot.id_map = id_map
     return snapshot
 
 
@@ -1362,7 +1502,8 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         self.game.reset(map_seed, tribes, map_preset, cfg.mode, cfg.action_limit)
         if self.snapshot is not None:
             self.snapshot.reseed(map_seed * 31 + 7)
-            self.opponent_seat_policy = PolicySeat(self.opponent_encoder, self.snapshot.act)
+            self.opponent_seat_policy = PolicySeat(self.opponent_encoder, self.snapshot.act,
+                                                   needs_extra=snapshot_reads_extra(self.snapshot))
         elif self.kevinz_game:
             if self._kevinz is None:
                 self._kevinz = make_kevinz_seat(self.kevinz_spec, self.ef, cfg.size,
@@ -1380,6 +1521,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         self.unmapped: Dict[str, int] = {}
         self.stop_reason = ""
         self._first_contact = -1
+        self._pbx_memory = {}  # the learner's memory of this game for the extra polybots inputs
         self._play_opponent()
         if not self.game.playing():  # refused at the start (a rule or setting outside the engine), or failed
             self.stop_reason = self.game.reason() or f"status {self.game.status}"
@@ -1484,6 +1626,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         turns = self.game.turns_ended[self.learner_seat]
         self._turn = self.game.turn()
         self._tr = ab.translate(self._turn, turns)
+        attach_extra(self.encoder, self._tr, self._turn, turns, self._pbx_memory)
         for k, v in self._tr.unmapped.items():
             self.unmapped[k] = self.unmapped.get(k, 0) + v
         self._enc = self.encoder.encode(self._tr.obs, self._tr.legal, turns)
@@ -1517,7 +1660,9 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
 
             if self.game.playing() and self.game.mover() == self.learner_seat:
                 merged = merge_views(self._turn, self.game.other_turn())
-                full = ab.translate(merged, self.game.turns_ended[self.learner_seat], with_moves=False).obs
+                full_tr = ab.translate(merged, self.game.turns_ended[self.learner_seat], with_moves=False)
+                # The privileged critic's extra inputs stay zero (it sees the whole board; saves ~1/3 of a step).
+                full = full_tr.obs
                 self._priv_vec = self.encoder.array(full, self.game.turns_ended[self.learner_seat])
             info[PRIVILEGED_OBS_INFO_KEY] = getattr(self, "_priv_vec", self._obs_vec)
         if reset:

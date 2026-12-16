@@ -120,6 +120,34 @@ polybots evaluation yet. Paired by game (same seed, seat and opponent); ± is on
 | 2026-11-15 | combat_v2b_s1_pcritic_warm_2m | 2M | 1, 2 (3 pending) | Devin (Claude agent) | `outputs/evaluations/20261115_combat_v2b_s1_pcritic_warm_2m_seed{1,2}_combat_eval_validation_canonical` | 84.3% (80.0 [74.7, 85.0], 88.5 [84.0, 92.5]) | 3.5% | 12.3% | 84.3% (81.0, 87.7) | Warm start from v2b seed 1 with `--privileged-critic --critic-warmup-steps 150000 --learning-rate 1e-4 --target-kl 0.015 --ent-coef 0.005`. Paired vs v2b seed 1: win −4.5 [−10.5, +1.3] and +4.0 [−1.3, +9.3] points, so no measurable change; the warm start keeps the policy near its source. Seed 3 trained (job 1986036) but its evaluation (job 1987832) had not run when this was recorded. Commit `11bcd1c`, W&B `ewyc9la3`, `ywdiu3qi` (seed 3 `4cll3jee`). |
 | 2026-11-14 | combat_cap_all_v2b_2m | 2M | 1, 2, 3 | Devin | `outputs/evaluations/20261114_combat_cap_all_v2b_2m_seed{1,2,3}_combat_eval_validation_canonical` | **76.1%** (84.5 [79.5, 89.3], 73.5 [67.7, 79.2], 70.2 [64.3, 75.7]) | 5.3% | 18.7% | 48.7% (65.3, 40.0, 40.8) | 2.15 rules, `spatial_resnet_composed`, `cluster/combat_cap_all_v2.env` (win 60, loss −15, timeout −10, early win 60, rider potential). First canonical combat result; no earlier checkpoint exists to pair against (Kevin's cap_all checkpoints are not shared; the 2.15 cap_all runs saved none). Paired vs `random_legal` (0.3%): +84.2, +73.2, +69.8 points, no map worse. Training-game diagnostic (last 500 games, final 250k steps): 60.2 / 37.0 / 37.2% win. W&B `eeocxup2`, `97zognmo`, `5m7758zh`. |
 
+### 2026-12-04: B0 fine-tuned with all the extra polybots inputs, alone and under f3 (Kevin, diagnostics)
+
+**Run:** `kevin_b0_allfeat_e24` on Kevin's Mac. It fine-tunes B0 (`--init-from`, CHANGELOG 117) with all the extra polybots inputs: `POLYVISION_POLYBOTS_EXTRA=1`, unit status, the wrapper's village rules and city-wall mask off, and 7 extra action families. 24 envs, about 1.5M steps, paused. The checkpoints are not on W&B yet; model_checkpoint_1000000 is sha256 04d9a09714d3.
+
+**Without search.** Each cell is 400 games: DEV 1-100 plus DEV-2 5001-5100, both seats, argmax. Δ is the paired difference against the B0 rerun on the same games.
+
+| Checkpoint | vs champion | vs champion:sample | vs rush | Folder (`outputs/evaluations/`) |
+|---|---|---|---|---|
+| B0 (rerun) | 8.0% | 17.2% | 98.0% | `polybots_diag_b0_rerun_dev_dev2_20261204` |
+| step 0 (B0 grown to the new interface) | 5.2% (Δ −2.8 ± 1.5) | 11.3% (Δ −6.0 ± 2.2) | 92.2% (Δ −5.8 ± 1.4) | `polybots_diag_allfeat_step0_dev_dev2_20261204` |
+| 200k | 5.2% (Δ −2.8 ± 1.6) | 9.5% (Δ −7.7 ± 2.2) | 90.7% (Δ −7.2 ± 1.6) | `polybots_diag_allfeat_200k_dev_dev2_20261204` |
+| **1M** | **18.8% (Δ +10.7 ± 2.3)** | **27.0% (Δ +9.8 ± 2.8)** | 97.0% (Δ −1.0 ± 1.1) | `polybots_diag_allfeat_1m_dev_dev2_20261204` |
+| 1.2M | 17.7% (Δ +9.8 ± 2.2) | 25.0% (Δ +7.7 ± 2.6) | 96.8% (Δ −1.3 ± 1.1) | `polybots_diag_allfeat_1200k_dev_dev2_20261204` |
+
+- The step-0 drop comes from the interface change itself: with the rules off, B0 loses the wrapper's forced village moves.
+- PPO recovers and then passes B0.
+- 1M was picked as best on these dev seeds, so it is a selection, not a held-out result.
+
+**Under f3.** This is Devin's f3 search with the flags of `polybots_diag_worlds4_f2_twoply_vs_champion_dev2s1_20261203`, run through `tools/search_extras.py` (CHANGELOG 118). AWS m7i-flex.large, DEV-2 5001-5100. The baselines are paired on the same games.
+
+| Opponent | 1M + f3 | B0 + f3 (Devin) | Δ | 1M alone | B0 alone | Folder |
+|---|---|---|---|---|---|---|
+| champion (200 games, both seats) | **42.5%** | 23.5% | +19.0 ± 4.1 (55 / 17) | 16.6% | 8.5% | `polybots_diag_worlds4_f3_allfeat1m_twoply_vs_champion_dev2_20261204` |
+| champion:sample (90 games, seat 1; time ran out) | 41.1% | 37.8% | +3.3 ± 7.3 (23 / 20) | 28.9% | 16.7% | `polybots_diag_worlds4_f3_allfeat1m_twoply_vs_sample_dev2s1_20261204` |
+
+- Under f3 the 1M checkpoint takes about 27 s per turn on the VMs, against about 12 s for B0. The difference is the extra inputs, which have no fast encoder path.
+- f3's model of the opponent's reply is the argmax champion. That may explain why the gain is large against the argmax champion and not significant against the sampling one.
+
 ### 2026-12-02: turn search on sampled worlds, with no hidden information (diagnostic)
 
 Run by Devin (Claude agent) on Devin's Mac (CPU, 6 processes), on the `oumaji_s1` final checkpoint

@@ -19,6 +19,31 @@ class ScheduleTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ev.schedule(["rush"], [pe.TRAINING_SEED_BASE])
 
+    def test_held_out_seeds_are_refused(self):
+        for seed in (20000, 25000, 29999):
+            with self.assertRaisesRegex(ValueError, "held out"):
+                ev.schedule(["rush"], [seed])
+        self.assertEqual(len(ev.schedule(["rush"], [19999, 30000])), 4)
+
+    def test_seed_start(self):
+        a = ev.parse_args(["--model-path", "x.cleanrl_model", "--seed-start", "5001", "--seeds", "200"])
+        seeds = ev.seed_range(a)
+        self.assertEqual((seeds[0], seeds[-1], len(seeds)), (5001, 5200, 200))
+        games = ev.schedule(["rush"], seeds)
+        self.assertEqual({g.seed for g in games}, set(range(5001, 5201)))
+        self.assertEqual(games[0].opponent_tribe, ev.OPPONENT_TRIBES[(5001 - 1) % 3])  # the tribe follows the seed
+        self.assertEqual(list(ev.seed_range(ev.parse_args(["--model-path", "x.cleanrl_model"]))), list(range(1, 101)))
+        for bad in (["--seed-start", "19950", "--seeds", "100"], ["--seed-start", "20000", "--seeds", "1"],
+                    ["--seed-start", "0"], ["--seed-start", "999990", "--seeds", "20"]):
+            with self.assertRaises(SystemExit):
+                ev.parse_args(["--model-path", "x.cleanrl_model", *bad])
+
+    def test_pairing_is_by_seed_across_ranges(self):
+        def rows(seeds, wins):
+            return [{"opponent": "rush", "seed": s, "seat": 1, "map": 1, "win": w} for s, w in zip(seeds, wins)]
+        p = ev.paired(rows(range(5001, 5005), [1, 1, 0, 0]), rows(range(5003, 5007), [1, 0, 0, 0]))["rush"]
+        self.assertEqual((p["games"], p["difference"]), (2, -0.5))  # seeds 5003 and 5004 only
+
 
 class PlayGameTest(unittest.TestCase):
     def play(self, batch, seat, max_turns=4):

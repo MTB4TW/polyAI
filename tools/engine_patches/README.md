@@ -14,11 +14,23 @@ Used by `tools/search_polybots.py --worlds N` (`tools/world_sampler.py`), which 
 and imports it. The search never calls `export_state` on the real game. It only exports dummy games, which are fresh
 resets that serve as the checkpoint's frame.
 
+## Second patch: explorer walks in real game states
+
+`polybots-engine-0.2.0-scout-wire.patch` (apply after the export/import patch) teaches the multiplayer state reader
+(`src/wire.rs`) the queued action of wire kind 30, an explorer's walk waiting behind a pending choice. Without it
+`Batch.load` refuses such a state ("queued action of kind 30") and the real-game bot (`tools/real_game_bot.py`) freezes
+on that turn. See CHANGELOG 119. Apply both in the builds below:
+`git apply .../polybots-engine-0.2.0-export-import.patch .../polybots-engine-0.2.0-scout-wire.patch`.
+
 ## Build (Mac), without touching the shared `.venv`
+
+This copies a clone of polybots-engine in `~/repos/polybots-engine-src` (the README's install step makes one).
+`maturin` comes from `.venv/bin/pip install maturin`.
 
 ```bash
 cp -R ~/repos/polybots-engine-src /tmp/pe-patched && cd /tmp/pe-patched && git checkout -q . \
-  && git apply ~/repos/polyAI/tools/engine_patches/polybots-engine-0.2.0-export-import.patch
+  && git apply ~/repos/polyAI/tools/engine_patches/polybots-engine-0.2.0-export-import.patch \
+     ~/repos/polyAI/tools/engine_patches/polybots-engine-0.2.0-scout-wire.patch
 cd /tmp/pe-patched/python && PATH="$HOME/.cargo/bin:$HOME/repos/polyAI/.venv/bin:$PATH" maturin build --release -o /tmp/pe-wheels
 ~/repos/polyAI/.venv/bin/pip install --no-deps --target ~/engine-fast-patched /tmp/pe-wheels/engine_fast-0.2.0-*.whl
 ```
@@ -30,7 +42,8 @@ maturin` covers the rest.
 
 ```bash
 git clone https://github.com/polybots-dev/polybots-engine ~/pe-patched && cd ~/pe-patched && git checkout -q 73c9bc3
-git apply ~/polyAI/tools/engine_patches/polybots-engine-0.2.0-export-import.patch
+git apply ~/polyAI/tools/engine_patches/polybots-engine-0.2.0-export-import.patch \
+  ~/polyAI/tools/engine_patches/polybots-engine-0.2.0-scout-wire.patch
 cd python && ~/polyAI/.venv/bin/pip install -q maturin && PATH="$HOME/.cargo/bin:$HOME/polyAI/.venv/bin:$PATH" \
   maturin build --release -o ~/pe-wheels
 ~/polyAI/.venv/bin/pip install --no-deps --target ~/engine-fast-patched ~/pe-wheels/engine_fast-0.2.0-*.whl
