@@ -839,6 +839,7 @@ def _reward_host_class():
             self._combat_learner_post_view = None  # and after the action (winter_rewards monument; CHANGELOG 158)
             self._winter_paid = set()  # winter_rewards: monument kinds / unit types already paid this game
             self._econ_state = {}  # econ_rewards: per-game record (CHANGELOG 167)
+            self._focus_paid = set()  # focus_rewards: ruin tiles already paid this game (CHANGELOG 177)
             self._combat_reset_turn_trackers()
 
     return RewardHost
@@ -873,6 +874,7 @@ class CombatReward:
         h._combat_ep_research_turn = {}
         h._winter_paid = set()
         h._econ_state = {}
+        h._focus_paid = set()
         h._combat_reset_turn_trackers()
         h._combat_turn_start_state = state
         self.prev_terms = h._combat_phi_terms(state)

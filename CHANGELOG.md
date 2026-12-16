@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Focus_Rewards-177] - (2026-12-16)
+
+Opt-in combat reward terms from Devin's review of econ11's games (`pol_env/Tribes/py/focus_rewards.py`; every weight
+defaults to 0, so existing runs are unchanged). `POLYVISION_COMBAT_REWARD_<NAME>`:
+- `ruin_step`: per learner unit MOVE onto a ruin tile, each ruin tile at most once per game.
+- `ruin_examine`: per EXAMINE (examine ruins) action.
+- `city_level_focus`: at our END_TURN, per level an own city reached this turn (cities held at the turn's start),
+  weight x (level - 2)^2: level 3 pays 1, 4 pays 4, 5 (a giant) 9. Convex, so growth concentrated in one city beats
+  the same population spread over several (on top of `level_up`'s linear pay).
+- `focus_build`: on a BUILD or RESOURCE_GATHERING (farms, monuments, every building) with at least 2 own cities,
+  weight x clip(that city's level - mean own city level, -2, 2).
+- `village_bounce`: penalty when a learner unit standing on a village that is not ours moves off it while no enemy
+  unit is visible, last seen or possibly hidden (polybots_extra memory planes `memory.last_seen_enemy`,
+  `memory.enemy_ghost`) within `village_bounce_radius` (parameter, default 3; 0 = whole map) tiles of it.
+The view-based terms are polybots only; `city_level_focus` reads the combat state. All five are act-time
+(`batched/kernels/reward_split.py`). `tools/batched/launch_lever_run.py --focus 1` sets ruin_step 0.5, ruin_examine
+1.0, city_level_focus 0.5, focus_build 0.3, village_bounce 1.0 (radius 3). Rewards only: no observation or action
+change, so no contract bump. Test `tools/tests/test_focus_rewards.py`.
+
 ## [Phase2-Econ_Probe-176] - (2026-12-15)
 
 `tools/econ_probe.py`: the roads/farms probe of Kevin's econ runs. It runs `tools/evaluate_polybots.py` with the same

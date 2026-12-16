@@ -60,6 +60,14 @@ ECON = {
 ECON[5] = dict(ECON[4], ECON_CONNECT="15.0", ECON_CONNECT_PROGRESS="2.5", ECON_TECH_MISSED="3.0",
                ECON_WINDOW_END="10")
 
+# focus presets (CHANGELOG 177, pol_env/Tribes/py/focus_rewards.py): Devin's Dec 16 review of econ11's games. Small
+# rewards for stepping on and examining ruins, convex pay for high city levels and for building in our biggest
+# cities (giants), and a small penalty for moving off a foreign village with no enemy within 3 tiles.
+FOCUS = {
+    1: dict(RUIN_STEP="0.5", RUIN_EXAMINE="1.0", CITY_LEVEL_FOCUS="0.5", FOCUS_BUILD="0.3", VILLAGE_BOUNCE="1.0",
+            VILLAGE_BOUNCE_RADIUS="3"),
+}
+
 
 def build(a) -> tuple:
     import tools.batched.bench_combined as bc
@@ -81,6 +89,8 @@ def build(a) -> tuple:
         env[R + "FRONTLINE_ROAD"] = "0"
         if a.econ >= 3:
             env["POLYVISION_COMBAT_UNUSED_TECH_EXEMPT"] = "ROADS,FARMING"
+    if a.focus:
+        env.update({R + k: v for k, v in FOCUS[a.focus].items()})
     rec = list(bc.RECIPE)
     rec[rec.index("--init-from") + 1] = str(init)
     rec[rec.index("--torch-threads") + 1] = str(a.torch_threads)
@@ -137,6 +147,8 @@ def main(argv=None):
     p.add_argument("--base", default=str(B_250K), help="B_250k: the league's first snapshot and lever 1's teacher")
     p.add_argument("--init", help="start from this checkpoint (default --base); joins the league glob as ancestor")
     p.add_argument("--econ", type=int, choices=sorted(ECON), help="econ reward preset (4 = v7, 5 = Run R: stronger roads)")
+    p.add_argument("--focus", type=int, choices=sorted(FOCUS), help="focus reward preset (177): ruins, city levels, "
+                   "village bounces")
     p.add_argument("--critic-actor-pbx", action="store_true", help="critic reads the actor's extra inputs (173)")
     p.add_argument("--boost-techs", help="research boost techs, e.g. ROADS or ROADS,FARMING (171)")
     p.add_argument("--boost-eps", type=float, default=0.1)

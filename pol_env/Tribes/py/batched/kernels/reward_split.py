@@ -50,6 +50,9 @@ ACT_TERMS = (
     # learner's decision-time view only (econ_rewards.event_rewards is called with pre as its state)
     "econ_tech", "econ_tech_missed", "econ_connect", "econ_connect_progress", "econ_road_attack", "econ_farm",
     "econ_capital_level",
+    # focus terms (CHANGELOG 177): the action, the decision state / turn-start state, the learner's decision-time view
+    # and the start observation's memory planes only
+    "ruin_step", "ruin_examine", "city_level_focus", "focus_build", "village_bounce",
 )
 STEP_ARGS = ("post", "action", "legal", "start_obs", "outcome", "terminated", "truncated", "turns_ended",
              "next_pre", "view")
