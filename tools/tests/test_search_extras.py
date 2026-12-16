@@ -62,6 +62,48 @@ class B0ViewTest(unittest.TestCase):
 
         self.assertEqual(se.keep_index(8, [(1, 3), (5, 6)]).tolist(), [0, 3, 4, 6, 7])
 
+    def test_unit_status_only_drops_the_unit_status_planes(self):
+        from tools import search_extras as se
+
+        with patch.dict(os.environ, {"POLYVISION_UNIT_STATUS": "1", "POLYVISION_POLYBOTS_EXTRA": "0",
+                                     "POLYVISION_FOG_MEMORY": "0", **COMBAT}):
+            full, ranges = se.b0_observation_ranges(11, 11, "polytopia_2_15")
+        b0 = observation_layout(11, 11, "polytopia_2_15", False, False, False).expected_obs_dim
+        self.assertEqual(len(ranges), 1)
+        self.assertEqual(len(se.keep_index(full, ranges)), b0)
+
+
+class B0ViewInstallTest(unittest.TestCase):
+    def test_missing_privileged_critic_is_optional_only_with_a_fog_critic(self):
+        import tempfile
+
+        from tools import search_extras as se
+        from tools import search_polybots as sp
+
+        saved = (sp.load_fog_critic, sp.load_critic, sp.search_label)
+        calls = []
+        try:
+            sp.load_critic = lambda path, dim: calls.append(path) or "loaded"
+            with tempfile.TemporaryDirectory() as d:
+                model = Path(d) / "m.cleanrl_model"
+                se.install_b0_view(fog_critic_given=True)
+                self.assertIs(sp.load_fog_critic, se.load_fog_critic_b0_view)
+                stub = sp.load_critic(model, 10)
+                self.assertIsInstance(stub, se._NoPrivilegedCritic)
+                with self.assertRaises(RuntimeError):
+                    stub(None)
+                self.assertEqual(calls, [])
+                Path(f"{model}.privileged_critic.pt").write_bytes(b"")
+                self.assertEqual(sp.load_critic(model, 10), "loaded")  # present: the original loader
+        finally:
+            sp.load_fog_critic, sp.load_critic, sp.search_label = saved
+        try:
+            sp.load_critic = lambda path, dim: "original"
+            se.install_b0_view(fog_critic_given=False)
+            self.assertEqual(sp.load_critic(Path("/nonexistent/m.cleanrl_model"), 10), "original")
+        finally:
+            sp.load_fog_critic, sp.load_critic, sp.search_label = saved
+
 
 if __name__ == "__main__":
     unittest.main()

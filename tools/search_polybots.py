@@ -179,10 +179,14 @@ class TurnSearchSeat:
             self.counts.update({"plans": 0, "replans_view": 0, "replans_missing": 0, "unplanned_moves": 0,
                                 "world_view_mismatch": 0, "world_move_mismatch": 0, "world_refused": 0,
                                 "world_replay_skipped": 0, "world_hidden_units": 0, "duplicate_candidates": 0,
-                                "kept_argmax": 0, "kept_plan_at_cap": 0})
+                                "kept_argmax": 0, "kept_plan_at_cap": 0, "replans_vetoed": 0})
         self.timing = {"replay": 0.0, "rollout": 0.0, "score": 0.0, "reply": 0.0}
         self.just_planned = False
         self.last_worlds = []
+        # play-time unit safety filter (tools/unit_safety.SearchSafety, CHANGELOG 122; set by unit_safety.guard_search):
+        # None = off. Reads our own view only: the candidates' PolicySeats get its guard, and a planned move it vetoes
+        # drops the rest of the plan (as a planned move that is not legal does)
+        self.unit_safety = None
 
     def reset(self, seed=0):
         self.queue, self.queue_kinds, self.queue_records = [], [], []
@@ -261,8 +265,13 @@ class TurnSearchSeat:
         """The policy that plays candidate k: argmax for k == 0, sampled otherwise (the structured candidates
         open with a research or with training, then sample)."""
         if 1 <= k <= self.deviation_candidates:
-            return pe.PolicySeat(self.encoder.copy(), self._deviate_act(k - 1))
+            seat = pe.PolicySeat(self.encoder.copy(), self._deviate_act(k - 1))
+            if self.unit_safety is not None:
+                seat.guard = self.unit_safety.candidate_guard()
+            return seat
         seat = pe.PolicySeat(self.encoder.copy(), self._act(k == 0))
+        if self.unit_safety is not None:
+            seat.guard = self.unit_safety.candidate_guard()
         r0 = self.k - self.research_candidates
         s0 = r0 - self.spend_candidates
         if k >= r0:
@@ -568,6 +577,18 @@ class TurnSearchSeat:
             if index is None:
                 self.counts["replans_missing"] += 1
                 self.queue, self.queue_views = [], []
+                continue
+            if self.unit_safety is not None and self.unit_safety.veto_planned(turn, index):
+                self.counts["replans_vetoed"] += 1
+                self.queue, self.queue_views = [], []
+                if getattr(self.unit_safety, "real_only", False):
+                    # real_only: the planner cannot see the filter, so planning again from this position would
+                    # propose the same move again (up to max_replans times). Play the filtered argmax instead
+                    # (the real guard's fallback) and plan afresh at the next decision.
+                    self.counts["vetoed_argmax"] = self.counts.get("vetoed_argmax", 0) + 1
+                    index = self._candidate_seat(0).move(turn, view.turns_ended[me])
+                    break
+                index = None
                 continue
             self.check_view = expect
         self.memory.played(turn, index)
@@ -1428,6 +1449,7 @@ def main(argv=None):
                                                "max_replans": args.max_replans if args.worlds else None,
                                                "oracle": (not args.worlds) or bool(args.world_oracle)},
               "learner_tribe": args.learner_tribe, "model_path": str(model),
+              "unit_safety": getattr(learner, "unit_safety", None) is not None,  # tools/search_extras.py --unit-safety
               "checkpoint_environment_version": meta.get("phase1_environment_version"),
               "opponents": args.opponents, "seeds": [args.first_seed, args.first_seed + args.seeds - 1], "record": str(args.record) if args.record else None, "seats": args.seats, "map": args.map,
               "policy": "argmax", "seed": args.seed, "max_turns": max_turns, "encoder_horizon": horizon,
@@ -1466,6 +1488,9 @@ def main(argv=None):
         writer.flush()
     summary = {"schema_version": ev.SCHEMA_VERSION, "label": config["label"], "by_opponent": ev.summarize(rows),
                "games": len(rows), "timing_seconds": {k: round(v, 1) for k, v in learner.timing.items()},
+               "unit_safety": config["unit_safety"],
+               "unit_safety_vetoes": int(sum(r.get("unit_safety_vetoes") or 0 for r in rows)),
+               "lost_after_lethal_move": int(sum(r.get("lost_after_lethal_move") or 0 for r in rows)),
                "finished": datetime.now(timezone.utc).isoformat()}
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     if args.baseline is not None:

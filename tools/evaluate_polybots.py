@@ -93,8 +93,15 @@ def schedule(opponents, seeds, seats=(1, 2), map_preset=1, learner_tribe=pe.TRIB
 def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, mode: int = pe.MODE_MIGHT,
               action_limit: int = 3000, max_decisions_per_turn: int = 200) -> dict:
     """Play one scheduled game. `learner` is a PolicySeat; `opponent` a PolicySeat or a function (turn) -> index.
-    Each side plays at most `max_turns` turns (as in training); the game stops when the mover has played them."""
+    Each side plays at most `max_turns` turns (as in training); the game stops when the mover has played them.
+    The row also counts, from the learner's own views (tools/unit_safety.py), its MOVEs onto tiles the unit-safety
+    model calls lethal and the units lost in the enemy's next turn after them, and the filter's vetoes when the
+    learner carries it (--unit-safety)."""
+    from tools import unit_safety
+
     started = time.perf_counter()
+    guard = unit_safety.guard_of(learner)
+    tracker = unit_safety.LethalMoveTracker(g.seat)
     tribes = [g.learner_tribe, g.opponent_tribe] if g.seat == 1 else [g.opponent_tribe, g.learner_tribe]
     game.reset(g.seed, tribes, g.map, mode, action_limit)
     for seat_policy in (learner, opponent):
@@ -111,6 +118,7 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
         turn = game.turn()
         if mover == g.seat:
             last_state = pe.combat_state_from_views(turn, game.other_turn(), game.kills)
+            tracker.own_decision(turn)
         if this_turn >= max_decisions_per_turn:
             index = pe.end_turn_index(turn)
         elif hasattr(learner if mover == g.seat else opponent, "move_game"):  # their bot (tools/kevinz_bot)
@@ -121,8 +129,11 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
             index = opponent.move(turn, game.turns_ended[mover])
         else:
             index = opponent(turn)
+        if mover == g.seat:
+            tracker.played(turn, index, pe.move_kind(turn, index))
         kind = game.play(index)
         this_turn = 0 if kind == "EndTurn" else this_turn + 1
+    tracker.finish(game)
     status = game.status
     if status == pe.STATUS_ENDED:
         outcome = "win" if game.winner() == g.seat else "loss"
@@ -139,7 +150,10 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
            "own_cities": int(last_state["tribes"]["0"]["cities"]) if last_state else None,
            "enemy_cities": int(last_state["tribes"]["1"]["cities"]) if last_state else None,
            "stop_reason": game.reason()[:200] if outcome == "stopped" else "",
-           "duration_seconds": round(time.perf_counter() - started, 3)}
+           "duration_seconds": round(time.perf_counter() - started, 3),
+           "unit_safety": int(guard is not None), **tracker.row()}
+    if guard is not None:
+        row.update({f"unit_safety_{k}": int(v) for k, v in guard.take_counts().items()})
     b = game.batch
     if hasattr(b, "capitals_held"):  # their engine: the true end state (not just the learner's view)
         held = b.capitals_held()
@@ -169,6 +183,13 @@ def summarize(rows) -> dict:
         s = {"games": n, **{f"{o}_rate": sum(r[o] for r in sub) / n for o in OUTCOMES},
              "mean_decisions": float(np.mean([r["decisions"] for r in sub])),
              "mean_learner_turns": float(np.mean([r["learner_turns"] for r in sub]))}
+        for key in ("lethal_moves", "lethal_veto", "lethal_at_end_turn", "lost_after_lethal_move", "lost_veto",
+                    "unit_safety_vetoes", "unit_safety_fallback_escape", "unit_safety_fallback_lethal"):
+            vals = [r.get(key) for r in sub]
+            if all(v is not None for v in vals):  # rows from before CHANGELOG 122 (or a failed tracker) have none
+                s[f"mean_{key}"] = float(np.mean(vals))
+        if all("unit_safety" in r for r in sub):
+            s["unit_safety"] = float(np.mean([r["unit_safety"] for r in sub]))
         for seat in (1, 2):
             ss = [r for r in sub if r["seat"] == seat]
             if ss:
@@ -248,6 +269,10 @@ def parse_args(argv=None):
     p.add_argument("--output-root", type=Path, default=REPO_ROOT / "outputs/evaluations")
     p.add_argument("--baseline", type=Path, default=None, help="an earlier polybots evaluation folder to pair with")
     p.add_argument("--device", default="cpu")
+    p.add_argument("--unit-safety", action="store_true",
+                   help="play the checkpoint with the play-time unit safety filter (tools/unit_safety.py, CHANGELOG "
+                        "122): its MOVEs onto tiles where visible enemy units could kill the unit next turn are "
+                        "vetoed unless they gain something (off by default: results unchanged)")
     args = p.parse_args(argv)
     if (args.model_path is None) == (args.learner is None):
         p.error("give exactly one of --model-path and --learner")
@@ -261,6 +286,8 @@ def parse_args(argv=None):
     if any(pe.is_champion_spec(o) for o in args.opponents) and args.engine != "polybots":
         p.error("champion_polybots (the champion ported onto engine_fast) needs --engine polybots; "
                 "on their engine use kevinz:champion")
+    if args.unit_safety and args.model_path is None:
+        p.error("--unit-safety filters our checkpoint's moves (--model-path)")
     if args.model_path is not None and args.size != 11:
         p.error("our checkpoints are 11x11")
     if args.seeds < 1 or args.seed_start < 1:
@@ -313,6 +340,9 @@ def main(argv=None):
         learner_snap = pe.load_snapshot(str(model), encoder)
         learner_snap.deterministic = args.policy == "argmax"
         learner = pe.PolicySeat(encoder.copy(), learner_snap.act)
+        if args.unit_safety:
+            from tools import unit_safety
+            unit_safety.guard_seat(learner)
         origin = pe.checkpoint_origin(meta, encoder.metadata(actor_mode=meta["actor_mode"],
                                                             max_legal_actions=meta["max_legal_actions"]))
     elif pe.is_champion_spec(args.learner):  # the ported champion plays our seat, as --learner-tribe
@@ -338,7 +368,7 @@ def main(argv=None):
               "engine_rules_version": ef.RULES if kevinz else pe.ENGINE_RULES_VERSION,
               "adapter_version": pe.ab.ADAPTER_VERSION,
               "opponents": args.opponents, "seeds": [seeds[0], seeds[-1]], "seats": args.seats, "map": args.map,
-              "policy": args.policy, "seed": args.seed, "max_turns": max_turns, "encoder_horizon": horizon, "ids": args.ids,
+              "policy": args.policy, "unit_safety": bool(args.unit_safety), "seed": args.seed, "max_turns": max_turns, "encoder_horizon": horizon, "ids": args.ids,
               "id_changes_from_rule_data": id_changes, "interface": pe.checkpoint_interface(meta) if meta else {}, "removed_training_settings": removed,
               "started": datetime.now(timezone.utc).isoformat()}
     (out_dir / "config.json").write_text(json.dumps(config, indent=2, sort_keys=True, default=str) + "\n")
@@ -367,7 +397,10 @@ def main(argv=None):
             if len(rows) % 20 == 0:
                 print(f"[{len(rows)}/{len(games)}] {json.dumps(summarize(rows))}", flush=True)
     summary = {"schema_version": SCHEMA_VERSION, "label": config["label"], "by_opponent": summarize(rows),
-               "games": len(rows), "finished": datetime.now(timezone.utc).isoformat()}
+               "games": len(rows), "unit_safety": bool(args.unit_safety),
+               "unit_safety_vetoes": int(sum(r.get("unit_safety_vetoes") or 0 for r in rows)),
+               "lost_after_lethal_move": int(sum(r.get("lost_after_lethal_move") or 0 for r in rows)),
+               "finished": datetime.now(timezone.utc).isoformat()}
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     if args.baseline is not None:
         base_rows = [json.loads(line) for line in open(args.baseline / "episodes.jsonl")]
