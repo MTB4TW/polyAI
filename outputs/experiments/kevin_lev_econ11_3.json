@@ -1,0 +1,34 @@
+{
+  "name": "kevin_lev_econ11_3",
+  "description": "5M long run continuing Run R (kevin_lev_econ10_3) with econ preset 5, chosen by Devin although Run R failed the connection gate. Kevin's brief, run for Devin.",
+  "engine": "polybots-engine (engine_fast in the repo venv), Oumaji learner, map 1, max 20 turns, rules polytopia_2_15",
+  "network_arch": "spatial_resnet_composed",
+  "total_timesteps": 5000000,
+  "trained_timesteps": 5002649,
+  "seed": 1,
+  "launcher": "tools/batched/launch_lever_run.py --arm 3 --steps 5000000 --tag econ11 --init <Run R model_checkpoint_1000895> --econ 5 --critic-actor-pbx --boost-techs ROADS --boost-eps 0.2 --boost-families BUILD_ROAD --boost-family-eps 0.2 --teacher-from-init --teacher-decay-frac 1.0 --save 25000",
+  "shape": "4 shards x 512 slots, 4096 rows (default)",
+  "init_from": "kevin_lev_econ10_3 (Run R) step 1000895, W&B kevin_lev_econ10_3:v0",
+  "interruptions": "SIGTERM at 4,988,979 (session teardown); resumed with --resume from 4,975,278",
+  "submitted_by": "devinlai (Claude agent, Mac M5 24 GB, MPS)",
+  "sps": "about 450 average over the run",
+  "wandb_run": "polyai-stanford/polyAI/6akzf446",
+  "wandb_artifacts": {
+    "2002177": "kevin_lev_econ11_3:v0",
+    "3500657": "kevin_lev_econ11_3:v1",
+    "5002649": "kevin_lev_econ11_3:v2"
+  },
+  "best_checkpoint": "5002649 (kevin_lev_econ11_3:v2)",
+  "evaluation_ids": [
+    "kevin_lev_econ11_kevin_lev_econ11_3_2002177_s0_5001x200",
+    "kevin_lev_econ11_kevin_lev_econ11_3_3500657_s0_5001x200",
+    "kevin_lev_econ11_kevin_lev_econ11_3_5002649_s0_5001x200"
+  ],
+  "roads_probes": [
+    "roads_probe_econ11_2002177",
+    "roads_probe_econ11_3500657",
+    "roads_probe_econ11_5002649"
+  ],
+  "evaluation_baseline": "kevin_lev_econ8_kevin_lev_econ8_3_1001116_s0_5001x200",
+  "evaluated_on": "Mac (tools/eval_protocol.py S0 and tools/econ_probe.py; diagnostic, not canonical)"
+}
