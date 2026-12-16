@@ -147,6 +147,8 @@ class GameSeat:
     f3_seconds: list = field(default_factory=list)  # how long this game's recent f3 decisions took
     turn_lengths: list = field(default_factory=list)  # decisions per finished turn in this game
     turn_fast_said: bool = False  # the console was told this turn that the clock forces moves without search
+    fast_end: Optional[float] = None  # wall time our last move without search was chosen (this turn), else None
+    turn_budgets: list = field(default_factory=list)  # seconds left at our first decision of recent known-clock turns
     guard: object = None  # --unit-safety: the filter of this game's real moves (unit_safety.UnitSafety), else None
     vetoes: int = 0  # moves the filter vetoed in this game (real moves: planned or chosen by the policy)
     turn_vetoes: int = 0  # the same this turn
@@ -833,6 +835,12 @@ class RealGameBot:
         g = self.games.get(game_id)
         if g is None:
             g = self.games[game_id] = self.new_seat(game_id)
+        now = time.time()
+        if g.fast_end is not None and g.turn_no == game_turn:
+            # the time from our last move without search to this call: one real round trip (send, the server, the
+            # client's next look, a worker's pipe), measured instead of assumed
+            self.trip_samples = (getattr(self, "trip_samples", []) + [min(now - g.fast_end, TRIP_SAMPLE_CAP)])[-16:]
+        g.fast_end = None
         if g.turn_no != game_turn:  # a new turn of ours
             g.turn_no, g.turn_moves, g.turn_seconds, g.turn_fast_said = game_turn, [], 0.0, False
             g.turn_vetoes = 0
@@ -841,14 +849,18 @@ class RealGameBot:
         left = self.seconds_left(game_id)
         guessed = left is None and self.is_live(game_id)
         if guessed:
-            # our turn, but the game list fetched this pass still shows the opponent's: the turn has just begun
-            left = LIVE_TURN_GUESS_SECONDS
+            # our turn, but the game list fetched this pass still shows the opponent's: the turn has just begun.
+            # Guess this game's shortest recent turn (a time bank shrinks), LIVE_TURN_GUESS_SECONDS before any
+            left = min([LIVE_TURN_GUESS_SECONDS] + g.turn_budgets[-3:])
+        elif left is not None and n == 0:
+            g.turn_budgets = (g.turn_budgets + [left])[-6:]
         if g.game is None:
             fast, why = False, ""
         elif g.turn_fast_said:  # once a turn runs short it stays without search (the clock only runs down)
             fast, why = True, ""
         else:
             fast, why = self._clock_says_fast(g, n, left)
+        searched = False
         if n >= MAX_DECISIONS_PER_TURN:
             index = pe.end_turn_index(turn)
         elif fast and getattr(g.seat, "worlds", 0):
@@ -870,8 +882,10 @@ class RealGameBot:
             index = int(g.seat.move_game(g.game))
             g.game.note_move(index)
             g.f3_seconds = (g.f3_seconds + [time.perf_counter() - t0])[-12:]
+            searched = True
         else:
             index = int(g.seat.move(turn, min(game_turn, self.horizon - 1)))
+        g.fast_end = None if searched else time.time()  # a search's own time is not a round trip
         g.decisions[game_turn] = n + 1
         g.last_vetoes = (g.guard.counts["vetoes"] - vetoes0) if g.guard is not None else 0
         g.vetoes += g.last_vetoes
@@ -889,6 +903,9 @@ class RealGameBot:
         usual = sum(g.turn_lengths[-6:]) / len(g.turn_lengths[-6:]) if g.turn_lengths else 10.0
         moves_after = max(usual - n - 1, 1.0)
         trip = WORKER_MOVE_ROUND_TRIP_SECONDS if self.worker else MOVE_ROUND_TRIP_SECONDS
+        samples = sorted(getattr(self, "trip_samples", [])[-9:])
+        if len(samples) >= 3:  # the measured round trip (median of the recent ones) when it is longer
+            trip = max(trip, samples[len(samples) // 2])
         reserve = moves_after * trip + CLOCK_MARGIN_SECONDS
         need = 1.2 * max(g.f3_seconds[-6:]) if g.f3_seconds else F3_FIRST_GUESS_SECONDS
         if left - need < reserve:
@@ -963,6 +980,7 @@ class RealGameBot:
 
 
 CLOCK_MARGIN_SECONDS = 3  # kept in hand at the end of a turn on the clock
+TRIP_SAMPLE_CAP = 15.0  # a measured round trip longer than this is clipped (a pass spent on other games)
 MOVE_ROUND_TRIP_SECONDS = 1.5  # a move without search through the client: think (~0.1 s), read, read again, send
 WORKER_MOVE_ROUND_TRIP_SECONDS = 2.0  # the same through a worker (the pipe both ways, the client's next look)
 LIVE_TURN_GUESS_SECONDS = 60.0  # a live turn's time left when the game list does not show our deadline yet (81 s seen)
