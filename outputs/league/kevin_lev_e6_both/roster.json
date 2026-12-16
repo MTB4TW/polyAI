@@ -1,0 +1,83 @@
+{
+  "label": "polybots diagnostic (not canonical)",
+  "players": [
+    {
+      "name": "B_250k",
+      "spec": "model:runs/init/winter_B_250k/model_checkpoint_250000.cleanrl_model",
+      "held_out": false,
+      "note": "init of every arm"
+    },
+    {
+      "name": "s11",
+      "spec": "model:/Users/kevinlai/repos/polyAI/.worktrees/winter/runs/init/coach_s11_1500k/model_checkpoint_1500000.cleanrl_model",
+      "held_out": false,
+      "note": ""
+    },
+    {
+      "name": "champion",
+      "spec": "champion_polybots",
+      "held_out": false,
+      "note": ""
+    },
+    {
+      "name": "rush",
+      "spec": "rush",
+      "held_out": false,
+      "note": ""
+    },
+    {
+      "name": "lev_1234",
+      "spec": "model:runs/PolybotsCombat-v0__kevin_lev_n2_1234__1__1797322559/model_checkpoint_246692.cleanrl_model",
+      "held_out": false,
+      "note": ""
+    },
+    {
+      "name": "lev_23",
+      "spec": "model:runs/PolybotsCombat-v0__kevin_lev_n2_23__1__1797325374/model_checkpoint_246993.cleanrl_model",
+      "held_out": false,
+      "note": ""
+    },
+    {
+      "name": "lev_234",
+      "spec": "model:runs/PolybotsCombat-v0__kevin_lev_n2_234__1__1797326049/model_checkpoint_246818.cleanrl_model",
+      "held_out": false,
+      "note": ""
+    },
+    {
+      "name": "lev_1",
+      "spec": "model:runs/PolybotsCombat-v0__kevin_lev_n2_1__1__1797336050/model_checkpoint_247007.cleanrl_model",
+      "held_out": false,
+      "note": ""
+    },
+    {
+      "name": "lev_2",
+      "spec": "model:runs/PolybotsCombat-v0__kevin_lev_n2_2__1__1797329033/model_checkpoint_246843.cleanrl_model",
+      "held_out": false,
+      "note": ""
+    },
+    {
+      "name": "lev_3",
+      "spec": "model:runs/PolybotsCombat-v0__kevin_lev_n2_3__1__1797329704/model_checkpoint_246897.cleanrl_model",
+      "held_out": false,
+      "note": ""
+    },
+    {
+      "name": "lev_4",
+      "spec": "model:runs/PolybotsCombat-v0__kevin_lev_n2_4__1__1797331371/model_checkpoint_246779.cleanrl_model",
+      "held_out": false,
+      "note": ""
+    },
+    {
+      "name": "lev_C",
+      "spec": "model:runs/PolybotsCombat-v0__kevin_lev_n2_C__1__1797320267/model_checkpoint_247092.cleanrl_model",
+      "held_out": false,
+      "note": ""
+    },
+    {
+      "name": "lev_e6",
+      "spec": "model:runs/PolybotsCombat-v0__kevin_lev_econ7_3__1__1797375738/model_checkpoint_1001332.cleanrl_model",
+      "held_out": false,
+      "note": "econ v6: critic extra inputs + road boost, 1001332"
+    }
+  ]
+}

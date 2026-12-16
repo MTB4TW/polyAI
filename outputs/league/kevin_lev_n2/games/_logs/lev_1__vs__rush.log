@@ -1,0 +1,44 @@
+nice -n 10 /Users/kevinlai/repos/polyAI/.worktrees/ataraxos/.venv/bin/python /Users/kevinlai/repos/polyAI/.worktrees/ataraxos/tools/evaluate_polybots.py --model-path /Users/kevinlai/repos/polyAI/.worktrees/ataraxos/runs/PolybotsCombat-v0__kevin_lev_n2_1__1__1797336050/model_checkpoint_247007.cleanrl_model --opponents rush --seats 1 2 --learner-tribe oumaji --policy argmax --device cpu --seeds 40 --seed-start 5001 --max-turns 20 --unit-safety off --output-root outputs/league/kevin_lev_n2/games --eval-id lev_1__vs__rush
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] interface from the checkpoint: POLYVISION_UNIT_STATUS=1, POLYVISION_POLYBOTS_EXTRA=1, POLYVISION_COMBAT_RULES_OFF=city_wall_mask,unit2_backtrack,village_capture_freeze,village_forced_moves,village_progress_moves, POLYVISION_COMBAT_EXTRA_ACTIONS=BUILD_ROAD,DISBAND,BURN_FOREST,DESTROY,MAKE_VETERAN,HEAL_OTHERS,CONVERT, POLYVISION_POLYBOTS_MONUMENTS=1, POLYVISION_POLYBOTS_DIPLOMACY_TECH=0
+[20/80] {"rush": {"games": 20, "win_rate": 1.0, "loss_rate": 0.0, "timeout_rate": 0.0, "stopped_rate": 0.0, "mean_decisions": 112.05, "mean_learner_turns": 8.7, "win_rate_seat1": 1.0, "win_rate_seat2": 1.0, "coach_games": 20, "units_lost_per_game": 3.8, "units_lost_enemy_turn_per_game": 2.4, "lost_after_threatened_move_per_game": 2.2, "lost_after_exposed_move_per_game": 1.6, "threatened_moves_per_game": 6.85, "exposed_moves_per_game": 2.8, "threatened_move_loss_rate": 0.32116788321167883, "exposed_move_loss_rate": 0.5714285714285714, "exposed_units_per_end_turn": 0.3333333333333333, "organization_researched_rate": 1.0, "organization_turn_mean": 1.0, "cities_turn10_mean": 3.8, "city_levels_turn15_mean": 7.85, "giants_per_game": 0.0, "giants_max_mean": 0.0, "monuments_per_game": 0.5}}
+[40/80] {"rush": {"games": 40, "win_rate": 0.975, "loss_rate": 0.025, "timeout_rate": 0.0, "stopped_rate": 0.0, "mean_decisions": 104.75, "mean_learner_turns": 8.45, "win_rate_seat1": 1.0, "win_rate_seat2": 0.95, "coach_games": 40, "units_lost_per_game": 3.7, "units_lost_enemy_turn_per_game": 2.35, "lost_after_threatened_move_per_game": 2.0, "lost_after_exposed_move_per_game": 1.55, "threatened_moves_per_game": 6.05, "exposed_moves_per_game": 2.525, "threatened_move_loss_rate": 0.3305785123966942, "exposed_move_loss_rate": 0.6138613861386139, "exposed_units_per_end_turn": 0.31952662721893493, "organization_researched_rate": 1.0, "organization_turn_mean": 1.0, "cities_turn10_mean": 3.375, "city_levels_turn15_mean": 7.225, "giants_per_game": 0.025, "giants_max_mean": 0.025, "monuments_per_game": 0.475}}
+[60/80] {"rush": {"games": 60, "win_rate": 0.9833333333333333, "loss_rate": 0.016666666666666666, "timeout_rate": 0.0, "stopped_rate": 0.0, "mean_decisions": 102.63333333333334, "mean_learner_turns": 8.683333333333334, "win_rate_seat1": 1.0, "win_rate_seat2": 0.9666666666666667, "coach_games": 60, "units_lost_per_game": 3.8333333333333335, "units_lost_enemy_turn_per_game": 2.3666666666666667, "lost_after_threatened_move_per_game": 2.0, "lost_after_exposed_move_per_game": 1.6166666666666667, "threatened_moves_per_game": 6.233333333333333, "exposed_moves_per_game": 2.533333333333333, "threatened_move_loss_rate": 0.32085561497326204, "exposed_move_loss_rate": 0.6381578947368421, "exposed_units_per_end_turn": 0.31285988483685223, "organization_researched_rate": 1.0, "organization_turn_mean": 0.9833333333333333, "cities_turn10_mean": 3.216666666666667, "city_levels_turn15_mean": 6.733333333333333, "giants_per_game": 0.016666666666666666, "giants_max_mean": 0.016666666666666666, "monuments_per_game": 0.35}}
+[80/80] {"rush": {"games": 80, "win_rate": 0.9875, "loss_rate": 0.0125, "timeout_rate": 0.0, "stopped_rate": 0.0, "mean_decisions": 102.725, "mean_learner_turns": 8.725, "win_rate_seat1": 1.0, "win_rate_seat2": 0.975, "coach_games": 80, "units_lost_per_game": 4.0, "units_lost_enemy_turn_per_game": 2.4625, "lost_after_threatened_move_per_game": 2.15, "lost_after_exposed_move_per_game": 1.7625, "threatened_moves_per_game": 6.5, "exposed_moves_per_game": 2.6625, "threatened_move_loss_rate": 0.33076923076923076, "exposed_move_loss_rate": 0.6619718309859155, "exposed_units_per_end_turn": 0.32808022922636104, "organization_researched_rate": 1.0, "organization_turn_mean": 0.975, "cities_turn10_mean": 3.1625, "city_levels_turn15_mean": 6.675, "giants_per_game": 0.0125, "giants_max_mean": 0.0125, "monuments_per_game": 0.325}}
+{
+  "schema_version": "polybots_eval_v1",
+  "label": "polybots diagnostic (not canonical)",
+  "by_opponent": {
+    "rush": {
+      "games": 80,
+      "win_rate": 0.9875,
+      "loss_rate": 0.0125,
+      "timeout_rate": 0.0,
+      "stopped_rate": 0.0,
+      "mean_decisions": 102.725,
+      "mean_learner_turns": 8.725,
+      "win_rate_seat1": 1.0,
+      "win_rate_seat2": 0.975,
+      "coach_games": 80,
+      "units_lost_per_game": 4.0,
+      "units_lost_enemy_turn_per_game": 2.4625,
+      "lost_after_threatened_move_per_game": 2.15,
+      "lost_after_exposed_move_per_game": 1.7625,
+      "threatened_moves_per_game": 6.5,
+      "exposed_moves_per_game": 2.6625,
+      "threatened_move_loss_rate": 0.33076923076923076,
+      "exposed_move_loss_rate": 0.6619718309859155,
+      "exposed_units_per_end_turn": 0.32808022922636104,
+      "organization_researched_rate": 1.0,
+      "organization_turn_mean": 0.975,
+      "cities_turn10_mean": 3.1625,
+      "city_levels_turn15_mean": 6.675,
+      "giants_per_game": 0.0125,
+      "giants_max_mean": 0.0125,
+      "monuments_per_game": 0.325
+    }
+  },
+  "games": 80,
+  "finished": "2026-12-15T15:38:35.812209+00:00"
+}
+wrote outputs/league/kevin_lev_n2/games/lev_1__vs__rush

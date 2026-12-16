@@ -41,6 +41,8 @@ Settings (environment variables; defaults in brackets):
   POLYVISION_COMBAT_LEAGUE_SCRIPTED []     with the league: champion_polybots or kevinz:BOT takes the snapshot's place
                                            in a share
   POLYVISION_COMBAT_LEAGUE_SCRIPTED_PROB [0.25]  of the games (an exploiter's mix of league and frozen champion)
+                                           (with POLYVISION_COMBAT_LEAGUE_MIX the champion is a PFSP member of the
+                                           league instead, no fixed share; SCRIPTED_PROB 0 leaves it out)
   POLYVISION_POLYBOTS_SWAP_PROB [0]        share of games where the learner is seat 2 (without the league; with
                                            it, POLYVISION_COMBAT_LEAGUE_SWAP_PROB decides)
   POLYVISION_POLYBOTS_ACTION_LIMIT [3000]  engine decisions (both seats) before a game is truncated
@@ -48,6 +50,8 @@ Settings (environment variables; defaults in brackets):
   POLYVISION_POLYBOTS_IDS [rules]          rules: derive unit/tech/resource/tribe ids from the rule data's names
                                            (fixes the adapter's assumed ids); adapter: keep the adapter's tables
   POLYVISION_MAX_TURNS [20]                learner turns per game (each side plays at most this many)
+  POLYVISION_POLYBOTS_MONUMENTS [0]        1: monument Build moves are legal BUILD actions and built monuments are
+                                           shown (version +monuments_v1; set from the checkpoint; CHANGELOG 123)
   POLYVISION_POLYBOTS_ENGINE_MODULE [engine_fast]  the engine module (tools.tests.polybots_fakes: a scripted fake
                                            game, to smoke-test the trainer without rule data)
 """
@@ -116,6 +120,67 @@ def polybots_enabled(environ=None) -> bool:
     raise ValueError(f"{ENGINE_ENV_VAR}={raw!r}: expected tribes or polybots")
 
 
+UNIT_SAFETY_ENV_VAR = "POLYVISION_POLYBOTS_UNIT_SAFETY"  # the PolicySeat play-time unit-safety filter (default 0)
+UNIT_SAFETY_LEVELS = {"0": 0, "off": 0, "": 0, "1": 1, "basic": 1, "on": 1, "true": 1, "2": 2, "strict": 2}
+UNIT_SAFETY_NAMES = {0: "off", 1: "basic", 2: "strict"}
+
+
+def unit_safety_level(raw) -> int:
+    """0 off, 1 basic (tools/unit_safety.unsafe_moves), 2 strict (see `unsafe_moves_strict`), from a flag or env
+    value (0/off, 1/basic/on, 2/strict; an int or bool passes through)."""
+    if isinstance(raw, bool) or isinstance(raw, int):
+        level = int(raw)
+    else:
+        key = str(raw if raw is not None else "").strip().lower()
+        if key not in UNIT_SAFETY_LEVELS:
+            raise ValueError(f"{UNIT_SAFETY_ENV_VAR}={raw!r}: expected 0/off, 1/basic or 2/strict")
+        level = UNIT_SAFETY_LEVELS[key]
+    if level not in UNIT_SAFETY_NAMES:
+        raise ValueError(f"unit safety level {raw!r}: expected 0, 1 or 2")
+    return level
+
+
+def unit_safety_enabled(environ=None) -> int:
+    """POLYVISION_POLYBOTS_UNIT_SAFETY (default 0: off): the filter level of every PolicySeat built without an
+    explicit unit_safety= (tools/unit_safety.py; 1 basic, 2 strict). Truthy when on."""
+    environ = os.environ if environ is None else environ
+    return unit_safety_level(environ.get(UNIT_SAFETY_ENV_VAR, "0"))
+
+
+def unsafe_moves_strict(turn, legal, threat=None) -> np.ndarray:
+    """tools/unit_safety.unsafe_moves, and also a MOVE from a tile that is lethal already onto another lethal tile
+    (not exempt) when the same unit has a MOVE to a tile that is not lethal, or exempt: the basic rule lets a unit
+    the enemy can already reach walk anywhere in reach ("moving is no worse than staying"), which is how a rider
+    bounces along the front; strict sends it to the safe tile instead. A unit with no safe destination is not
+    restricted."""
+    from tools import unit_safety
+
+    threat = unit_safety.threat_map(turn) if threat is None else threat
+    out = unit_safety.unsafe_moves(turn, legal, threat)
+    if not threat.attackers:
+        return out
+    units = {(u.x, u.y): u for u in unit_safety.own_units(turn, threat.me)}
+    rows: Dict[tuple, List[tuple]] = {}  # unit tile -> [(row, destination lethal and not exempt)]
+    for i, a in enumerate(legal):
+        if a.get("type") != "MOVE":
+            continue
+        u = units.get((int(a.get("src_x", -1)), int(a.get("src_y", -1))))
+        if u is None:
+            continue
+        dx, dy = int(a["dst_x"]), int(a["dst_y"])
+        bad = (threat.threatened(dx, dy) and not threat.exempt(dx, dy) and unit_safety.lethal_for(u, threat, dx, dy))
+        rows.setdefault((u.x, u.y), []).append((i, bad))
+    for key, moves in rows.items():
+        if not any(bad for _, bad in moves) or all(bad for _, bad in moves):
+            continue
+        if not unit_safety.lethal_for(units[key], threat):
+            continue  # the basic rule already flags these
+        for i, bad in moves:
+            if bad:
+                out[i] = True
+    return out
+
+
 def combat_mode_enabled(environ=None) -> bool:
     environ = os.environ if environ is None else environ
     return (str(environ.get("POLYVISION_PHASE", "1")).strip() == "2"
@@ -132,15 +197,25 @@ def version_marker(environ=None) -> str:
     return KEVINZ_VERSION_MARKER if module == KEVINZ_ENGINE_MODULE else VERSION_MARKER
 
 
-def polybots_environment_version(tribes_version: str, marker: Optional[str] = None) -> str:
+def polybots_environment_version(tribes_version: str, marker: Optional[str] = None,
+                                 monuments: Optional[bool] = None, diplomacy_tech: Optional[bool] = None) -> str:
     """The polybots environment version for a Tribes combat environment version: the engine's marker
     (`version_marker`) goes before the wrapper-rules-off part if there is one, else before "+rules_".
     environment_contract.with_rules_off (used when a snapshot is loaded) re-inserts the rules-off part just before
-    "+rules_", so only this place keeps the string the same when a polybots checkpoint is loaded back."""
-    from pol_env.Tribes.py.environment_contract import COMBAT_RULES_OFF_PREFIX
+    "+rules_", so only this place keeps the string the same when a polybots checkpoint is loaded back.
+    With monuments (default: POLYVISION_POLYBOTS_MONUMENTS) MONUMENTS_VERSION_SUFFIX follows the marker (CHANGELOG 123),
+    then with DIPLOMACY research (POLYVISION_POLYBOTS_DIPLOMACY_TECH) DIPLOMACY_TECH_VERSION_SUFFIX (CHANGELOG 157)."""
+    from pol_env.Tribes.py.environment_contract import (
+        COMBAT_RULES_OFF_PREFIX, DIPLOMACY_TECH_VERSION_SUFFIX, MONUMENTS_VERSION_SUFFIX, resolve_diplomacy_tech,
+        resolve_monuments,
+    )
 
     marker = marker or version_marker()
-    v = str(tribes_version)
+    if resolve_monuments() if monuments is None else bool(monuments):
+        marker = marker + MONUMENTS_VERSION_SUFFIX
+    if resolve_diplomacy_tech() if diplomacy_tech is None else bool(diplomacy_tech):
+        marker = marker + DIPLOMACY_TECH_VERSION_SUFFIX
+    v = str(tribes_version).replace(MONUMENTS_VERSION_SUFFIX, "").replace(DIPLOMACY_TECH_VERSION_SUFFIX, "")
     for m in (VERSION_MARKER, KEVINZ_VERSION_MARKER):
         v = v.replace(m, "")
     cut = [i for i in (v.find(COMBAT_RULES_OFF_PREFIX), v.find("+rules_")) if i >= 0]
@@ -150,6 +225,20 @@ def polybots_environment_version(tribes_version: str, marker: Optional[str] = No
 
 def tribes_base_version(version: str) -> str:
     return str(version).replace(VERSION_MARKER, "").replace(KEVINZ_VERSION_MARKER, "")
+
+
+def without_monuments_version(version: str) -> str:
+    """`version` as a checkpoint trained without monuments expects it (load_snapshot in a monuments run)."""
+    from pol_env.Tribes.py.environment_contract import MONUMENTS_VERSION_SUFFIX
+
+    return str(version).replace(MONUMENTS_VERSION_SUFFIX, "")
+
+
+def without_diplomacy_tech_version(version: str) -> str:
+    """`version` as a checkpoint trained without DIPLOMACY research expects it (load_snapshot; CHANGELOG 157)."""
+    from pol_env.Tribes.py.environment_contract import DIPLOMACY_TECH_VERSION_SUFFIX
+
+    return str(version).replace(DIPLOMACY_TECH_VERSION_SUFFIX, "")
 
 
 def checkpoint_origin(meta: dict, env_meta: dict) -> str:
@@ -175,15 +264,18 @@ def checkpoint_interface(meta: Optional[dict]) -> dict:
     (observation planes and attack-outcome features), the optional wrapper rules it trained without, and its extra
     action families (environment_contract). Empty strings / "0" for a checkpoint with the default interface."""
     from pol_env.Tribes.py.environment_contract import (
-        COMBAT_EXTRA_ACTIONS_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR, POLYBOTS_EXTRA_ENV_VAR, UNIT_STATUS_ENV_VAR,
-        extra_actions_of_version, polybots_extra_of_version, rules_off_of_version, unit_status_of_version,
+        COMBAT_EXTRA_ACTIONS_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR, DIPLOMACY_TECH_ENV_VAR, MONUMENTS_ENV_VAR,
+        POLYBOTS_EXTRA_ENV_VAR, UNIT_STATUS_ENV_VAR, diplomacy_tech_of_version, extra_actions_of_version,
+        monuments_of_version, polybots_extra_of_version, rules_off_of_version, unit_status_of_version,
     )
 
     version = str((meta or {}).get("phase1_environment_version", "") or "")
     return {UNIT_STATUS_ENV_VAR: "1" if unit_status_of_version(version) else "0",
             POLYBOTS_EXTRA_ENV_VAR: "1" if polybots_extra_of_version(version) else "0",
             COMBAT_RULES_OFF_ENV_VAR: ",".join(sorted(rules_off_of_version(version))),
-            COMBAT_EXTRA_ACTIONS_ENV_VAR: ",".join(extra_actions_of_version(version))}
+            COMBAT_EXTRA_ACTIONS_ENV_VAR: ",".join(extra_actions_of_version(version)),
+            MONUMENTS_ENV_VAR: "1" if monuments_of_version(version) else "0",
+            DIPLOMACY_TECH_ENV_VAR: "1" if diplomacy_tech_of_version(version) else "0"}
 
 
 def use_checkpoint_interface(meta: Optional[dict], environ=None, source: str = "checkpoint", growable=()) -> dict:
@@ -198,9 +290,11 @@ def use_checkpoint_interface(meta: Optional[dict], environ=None, source: str = "
         given = str(environ.get(key, "") or "").strip()
         same = given == value or (given in ("", "0", "none") and value in ("", "0"))
         if key in growable and given == "1" and value in ("", "0"):
-            # A warm start may add these inputs (init_from gives them zero weight); it never removes them.
+            # A warm start may add these inputs (init_from gives them zero weight) or monuments (catalog ids that
+            # exist already become legal); it never removes them.
             wanted[key] = given
-            print(f"[POLYBOTS] {key}=1 added to the {source}'s interface (its new inputs start at zero weight)")
+            print(f"[POLYBOTS] {key}=1 added to the {source}'s interface (new inputs start at zero weight; "
+                  "new legal actions start untrained)")
             continue
         if key in growable and given not in ("", "0", "none") and value == "" and "," in given + ",":
             # A list setting (wrapper rules off, extra action families) a warm start may set over a checkpoint
@@ -516,14 +610,24 @@ def snapshot_reads_extra(snapshot) -> bool:
 
 class PolicySeat:
     """A checkpoint playing one seat: translate the turn, encode it with the wrapper's code, ask `act` for a global
-    action id, and play the arena move it stands for (with the env's deferred village captures)."""
+    action id, and play the arena move it stands for (with the env's deferred village captures).
 
-    def __init__(self, encoder, act: Callable, needs_extra: bool = True):
+    unit_safety (default: POLYVISION_POLYBOTS_UNIT_SAFETY, off; 1/"basic" or 2/"strict"): the play-time filter of
+    plan 4.1. When the policy picks a MOVE that tools/unit_safety.unsafe_moves flags (it ends the unit where the
+    visible enemy can kill it next turn, for no gain; strict: `unsafe_moves_strict`), the flagged moves are masked
+    out of the legal slots and `act` chooses again: its best safe move (argmax), or a sample from the safe moves
+    renormalised (sampled; the same distribution as masking before the first draw). A choice that is not flagged
+    is played as before, so the filter changes nothing until it vetoes. END_TURN and non-MOVE rows are never
+    flagged, so a safe choice always remains."""
+
+    def __init__(self, encoder, act: Callable, needs_extra: bool = True, unit_safety=None):
         self.encoder, self.act = encoder, act
         self.needs_extra = bool(needs_extra)  # False: the snapshot drops the extra inputs, so they are not computed
         self.pending: Optional[set] = None
         self.counts = {"policy": 0, "deferred_capture": 0, "heuristic": 0}
         self.memory: dict = {}  # the extra polybots inputs' memory of this seat's game (POLYVISION_POLYBOTS_EXTRA)
+        self.unit_safety = unit_safety_enabled() if unit_safety is None else unit_safety_level(unit_safety)
+        self.safety_counts = {"unit_safety_vetoes": 0}  # policy choices the filter replaced
 
     def reset(self):
         self.pending = None
@@ -559,6 +663,8 @@ class PolicySeat:
         raw = enc.id_to_raw.get(gid)
         if raw is None:
             raise RuntimeError(f"policy chose global id {gid} with no legal action")
+        if self.unit_safety and tr.legal[int(raw)].get("type") == "MOVE":
+            gid, raw = self._safe_choice(turn, tr, enc, gid, int(raw))
         index = int(tr.arena_index[int(raw)])
         if move_kind(turn, index) == "EndTurn" and enc.queued:
             self.pending = set(enc.queued)
@@ -567,6 +673,28 @@ class PolicySeat:
                 return i, "deferred_capture"
             self.pending = None
         return index, "policy"
+
+    def _safe_choice(self, turn, tr, enc, gid: int, raw: int):
+        """(gid, raw) of the policy's choice, or of its choice among the safe moves when unit_safety flags it."""
+        from tools import unit_safety
+
+        unsafe = (unsafe_moves_strict(turn, tr.legal) if self.unit_safety >= 2
+                  else unit_safety.unsafe_moves(turn, tr.legal))
+        if not unsafe[raw]:
+            return gid, raw
+        valid = np.array(enc.valid, dtype=bool, copy=True)  # the Encoded may be shared through the turn memo
+        for slot in np.flatnonzero(valid):
+            r = enc.id_to_raw.get(int(enc.ids[slot]))
+            if r is not None and unsafe[int(r)]:
+                valid[slot] = False
+        if not valid.any():  # cannot happen (END_TURN is never flagged); keep the policy's move
+            return gid, raw
+        gid = int(self.act(enc.vec, enc.ids, valid, enc.feats))
+        raw = enc.id_to_raw.get(gid)
+        if raw is None:
+            raise RuntimeError(f"policy chose global id {gid} with no legal action")
+        self.safety_counts["unit_safety_vetoes"] = self.safety_counts.get("unit_safety_vetoes", 0) + 1
+        return gid, int(raw)
 
 
 # --- the true per-side state, from the two views ------------------------------------------------------------
@@ -707,6 +835,10 @@ def _reward_host_class():
             self._combat_ep_research_turn = {}
             self._combat_turn_start_state = None
             self._combat_enemy_capital_tiles = None
+            self._combat_learner_view = None  # the learner's own view at the decision (unit_exposed, exposed_loss)
+            self._combat_learner_post_view = None  # and after the action (winter_rewards monument; CHANGELOG 158)
+            self._winter_paid = set()  # winter_rewards: monument kinds / unit types already paid this game
+            self._econ_state = {}  # econ_rewards: per-game record (CHANGELOG 167)
             self._combat_reset_turn_trackers()
 
     return RewardHost
@@ -728,22 +860,35 @@ class CombatReward:
         self.prev_terms: dict = {}
         self.prev_state: Optional[dict] = None
         self.components: Dict[str, float] = {}
+        # Dynamic shaping scale (ppo_batched --shaping-scale-schedule, CHANGELOG 159): multiplies the shaping part
+        # of each step's reward (potential shaping incl. its terminal payout, and every event except turn_penalty),
+        # on top of any static POLYVISION_COMBAT_REWARD_SHAPING_SCALE already folded into the weights. The outcome
+        # terms of register_env.COMBAT_OUTCOME_TERMS (win / loss / timeout, early_win, turn_penalty) are never
+        # scaled. 1.0 (default) returns the reward bit for bit. Logged components and info fields stay unscaled.
+        self.shaping_scale = 1.0
 
     def reset(self, state: dict):
         h = self.host
         h._turn_count = 0
         h._combat_ep_research_turn = {}
+        h._winter_paid = set()
+        h._econ_state = {}
         h._combat_reset_turn_trackers()
         h._combat_turn_start_state = state
         self.prev_terms = h._combat_phi_terms(state)
         self.prev_state = state
-        self.components = {}
+        # the coaching terms (CHANGELOG 120) are logged every game they are on, even when they never fire
+        self.components = {k: 0.0 for k in self.LOGGED_TERMS if self.weights.get(k)}
+
+    LOGGED_TERMS = ("unit_exposed", "exposed_loss", "organization_first")
 
     def step(self, post: dict, action: dict, legal: List[dict], start_obs: dict, outcome: str, terminated: bool,
-             truncated: bool, turns_ended: int, next_pre: Optional[dict] = None) -> dict:
+             truncated: bool, turns_ended: int, next_pre: Optional[dict] = None, view=None) -> dict:
         """`post`: the state after the action (and the opponent's reply), unit ids followed from the decision state;
-        `next_pre`: the same state with the ids the next decision's actions use (default `post`)."""
+        `next_pre`: the same state with the ids the next decision's actions use (default `post`); `view`: the
+        learner's own engine view at the decision (the threat of unit_exposed / exposed_loss reads only it)."""
         w, h = self.weights, self.host
+        h._combat_learner_view = view
         if outcome == "win":
             outcome_reward = w["win"]
         elif outcome == "loss":
@@ -767,7 +912,13 @@ class CombatReward:
         parts.update({k: float(v) for k, v in events.items()})
         for k, v in parts.items():
             self.components[k] = self.components.get(k, 0.0) + v
-        return {"reward": float(outcome_reward + early_win + sum(shaping_terms.values()) + sum(events.values())),
+        if self.shaping_scale == 1.0:
+            reward = float(outcome_reward + early_win + sum(shaping_terms.values()) + sum(events.values()))
+        else:
+            kept = float(events.get("turn_penalty", 0.0))
+            scaled = sum(shaping_terms.values()) + sum(v for k, v in events.items() if k != "turn_penalty")
+            reward = float(outcome_reward + early_win + kept + float(self.shaping_scale) * scaled)
+        return {"reward": reward,
                 "outcome_reward": float(outcome_reward), "shaping": float(sum(shaping_terms.values())),
                 "events": float(sum(events.values())), "potential": float(sum(terms.values()))}
 
@@ -959,6 +1110,10 @@ def _turn_key(turn, turns_ended: int) -> bytes:
 
     m = hashlib.blake2b(digest_size=32)
     m.update(f"{int(turns_ended)};{int(getattr(turn, 'seat', -1))};{int(turn.size)};".encode())
+    if ab.monuments_enabled():  # the translation differs with monuments (CHANGELOG 123); key unchanged without
+        m.update(b"monuments;")
+    if ab.diplomacy_tech_enabled():  # and with DIPLOMACY research (CHANGELOG 157)
+        m.update(b"diplomacy_tech;")
     for name in _TURN_FIELDS:
         v = getattr(turn, name, None)
         if v is None:
@@ -1168,10 +1323,26 @@ def load_snapshot(path: str, encoder: WrapperEncoder, memo: bool = True):
     memo=True (evaluation and search) adds the bit-exact exact-input memo of polybots_fast_policy to its policy
     forward (POLYVISION_FAST_POLICY, default on, checked on every call); the training league passes memo=False."""
     from pol_env.Tribes.py.combat_selfplay import SnapshotOpponent, fewer_extra_actions, without_unit_status
-    from pol_env.Tribes.py.environment_contract import read_checkpoint_metadata, rules_off_of_version, with_rules_off
+    from pol_env.Tribes.py.environment_contract import (
+        diplomacy_tech_of_version, monuments_of_version, read_checkpoint_metadata, rules_off_of_version, with_rules_off,
+    )
 
     meta = read_checkpoint_metadata(path)
     env_meta = encoder.metadata(actor_mode=meta["actor_mode"], max_legal_actions=meta["max_legal_actions"])
+    # A snapshot trained without monuments in a monuments run (CHANGELOG 123): checked against the version it
+    # expects, and never offered a monument BUILD (`hide_monument_builds`). It still sees built monuments in the
+    # building channels, which it never saw set in training (an opponent only; evaluate it without the flag).
+    hide_monuments = (monuments_of_version(env_meta["phase1_environment_version"])
+                      and not monuments_of_version(meta.get("phase1_environment_version")))
+    if hide_monuments:
+        env_meta = dict(env_meta, phase1_environment_version=without_monuments_version(
+            env_meta["phase1_environment_version"]))
+    # likewise a snapshot trained without DIPLOMACY research in a run with it (CHANGELOG 157)
+    hide_diplomacy = (diplomacy_tech_of_version(env_meta["phase1_environment_version"])
+                      and not diplomacy_tech_of_version(meta.get("phase1_environment_version")))
+    if hide_diplomacy:
+        env_meta = dict(env_meta, phase1_environment_version=without_diplomacy_tech_version(
+            env_meta["phase1_environment_version"]))
     older = without_unit_status(encoder.wrapper, meta, env_meta)
     base = older[0] if older is not None else env_meta
     fewer = fewer_extra_actions(encoder.wrapper, meta, base)  # a snapshot with fewer extra families (CHANGELOG 117)
@@ -1183,10 +1354,54 @@ def load_snapshot(path: str, encoder: WrapperEncoder, memo: bool = True):
     view = copy.copy(encoder.wrapper)  # metadata only: SnapshotOpponent validates against the checkpoint's version
     view.PHASE1_ENVIRONMENT_VERSION = str(meta["phase1_environment_version"])
     snapshot = SnapshotOpponent(path, view)
+    if hide_monuments:
+        hide_monument_builds(snapshot, encoder.wrapper)
+    if hide_diplomacy:
+        hide_ids(snapshot, diplomacy_research_mask(encoder.wrapper))
     if memo:
         from pol_env.Tribes.py import polybots_fast_policy
 
         polybots_fast_policy.install(snapshot)
+    return snapshot
+
+
+def monument_build_mask(wrapper) -> np.ndarray:
+    """Per global action id of the wrapper's catalog: True for a BUILD of a monument (arena_bot.MONUMENT_TO_BUILDING)."""
+    cat = wrapper._catalog
+    mask = np.zeros(int(cat.total_size), dtype=bool)
+    start, n = int(cat.offsets["BUILD"]), int(cat.n_tiles)
+    for name in ab.MONUMENT_TO_BUILDING.values():
+        b = cat.building_to_idx.get(name)
+        if b is not None:
+            mask[start + b * n:start + (b + 1) * n] = True
+    return mask
+
+
+def diplomacy_research_mask(wrapper) -> np.ndarray:
+    """Per global action id of the wrapper's catalog: True for RESEARCH_TECH DIPLOMACY (CHANGELOG 157)."""
+    cat = wrapper._catalog
+    mask = np.zeros(int(cat.total_size), dtype=bool)
+    gid = cat.id_research("DIPLOMACY")
+    if gid is not None:
+        mask[int(gid)] = True
+    return mask
+
+
+def hide_monument_builds(snapshot, wrapper):
+    """Take monument BUILD ids out of what `snapshot` (a SnapshotOpponent) may choose, on top of its own id map."""
+    return hide_ids(snapshot, monument_build_mask(wrapper))
+
+
+def hide_ids(snapshot, mask: np.ndarray):
+    """Take the ids where `mask` is True out of what `snapshot` may choose, on top of its own id map."""
+    inner = snapshot.id_map
+
+    def id_map(run_ids):
+        run_ids = np.asarray(run_ids, dtype=np.int64)
+        ids, keep = inner(run_ids) if inner is not None else (run_ids, np.ones(run_ids.shape, dtype=bool))
+        return ids, np.asarray(keep, dtype=bool) & ~mask[np.clip(run_ids, 0, len(mask) - 1)]
+
+    snapshot.id_map = id_map
     return snapshot
 
 
@@ -1362,7 +1577,16 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
                 raise ValueError(f"{LEAGUE_SCRIPTED_ENV_VAR}={scripted!r}: the polybots env takes {CHAMPION_SPEC} "
                                  f"or {KEVINZ_PREFIX}BOT")
             self.kevinz_spec = scripted
-            self.league_scripted_prob = float(os.environ.get(LEAGUE_SCRIPTED_PROB_ENV_VAR, "0.25"))
+            scripted_prob = float(os.environ.get(LEAGUE_SCRIPTED_PROB_ENV_VAR, "0.25"))
+            if getattr(self.league, "mix", None) is not None:
+                # POLYVISION_COMBAT_LEAGUE_MIX: the champion is a PFSP member of the league (no fixed share);
+                # SCRIPTED_PROB 0 leaves it out.
+                if scripted_prob > 0.0:
+                    from pol_env.Tribes.py.combat_selfplay import CHAMPION, CHAMPION_KEY
+
+                    self.league.add_fixed_bot(CHAMPION_KEY, CHAMPION)
+            else:
+                self.league_scripted_prob = scripted_prob
         self._kevinz = None
         if is_champion_spec(self.kevinz_spec):  # in-process and cheap: load it now, so missing weights fail here
             self._kevinz = make_kevinz_seat(self.kevinz_spec, self.ef, self.config.size)
@@ -1370,6 +1594,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         self._meta = self.encoder.info_metadata()
         self._rng = np.random.default_rng()
         self._episode = 0
+        self.league_branch = None
 
     # -- episode setup ----------------------------------------------------------------------------------------
 
@@ -1382,10 +1607,15 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         self.snapshot = None
         self.kevinz_game = self.kevinz_spec is not None and self.league is None
         if self.league is not None:
-            self.snapshot = self.league.choose(getattr(self.encoder, "wrapper", None))
-            learner_seat = 1 + int(self.league.choose_seat())
-            if self.league_scripted_prob > 0 and self._rng.random() < self.league_scripted_prob:
+            pick = self.league.choose(getattr(self.encoder, "wrapper", None))
+            if getattr(pick, "is_champion", False) and self.kevinz_spec is not None:  # league mix: the champion
                 self.snapshot, self.kevinz_game = None, True
+            else:
+                self.snapshot = pick
+            learner_seat = 1 + int(self.league.choose_seat())
+            if self.league_scripted_prob > 0 and self._rng.random() < self.league_scripted_prob:  # 0 with a mix
+                self.snapshot, self.kevinz_game = None, True
+            self.league_branch = getattr(self.league, "last_branch", None)  # reported with a mix only
         else:
             learner_seat = 2 if self._rng.random() < cfg.swap_prob else 1
         learner_seat = int(options.get("learner_seat", learner_seat))
@@ -1458,6 +1688,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         chosen = dict(self._tr.legal[raw])
         index = int(self._tr.arena_index[raw])
         start_obs, legal = self._tr.obs, self._tr.legal
+        view = self._turn  # the learner's own view at this decision (the reward's threat map reads only this)
         learner_turns = self.game.turns_ended[self.learner_seat]
         if chosen["type"] == "END_TURN" and self._enc.queued:
             pending = set(self._enc.queued)
@@ -1498,8 +1729,11 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             # unit ids followed since the decision, and tile ids (what the next decision's actions refer to)
             post, self._state = self._combat_states(self.game.unit_id, None)
             self.game.snapshot_ids()
+        # the learner's own view after the action, for winter_rewards.py (monument); None when it is not to move
+        self.reward.host._combat_learner_post_view = (
+            self._turn if self.game.playing() and self.game.mover() == self.learner_seat else None)
         r = self.reward.step(post, chosen, legal, start_obs, outcome, terminated, truncated,
-                             self.game.turns_ended[self.learner_seat], next_pre=self._state)
+                             self.game.turns_ended[self.learner_seat], next_pre=self._state, view=view)
         info = self._info()
         info.update({"combat_event_reward": r["events"], "combat_outcome_reward": r["outcome_reward"],
                      "combat_shaping_reward": r["shaping"], "combat_potential": r["potential"],
@@ -1508,6 +1742,15 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         if terminated or truncated:
             info.update(self._end_info(outcome))
         return self._obs_vec, float(r["reward"]), bool(terminated), bool(truncated), info
+
+    def set_shaping_scale(self, scale: float) -> float:
+        """ppo_batched --shaping-scale-schedule (CHANGELOG 159): the shaping part of every later step's reward is
+        multiplied by `scale` (CombatReward.shaping_scale; outcome terms unscaled). 1.0 = the reward unchanged."""
+        scale = float(scale)
+        if not (np.isfinite(scale) and scale >= 0.0):
+            raise ValueError(f"shaping scale must be finite and >= 0, got {scale!r}")
+        self.reward.shaping_scale = scale
+        return scale
 
     # -- internals -------------------------------------------------------------------------------------------
 
@@ -1623,13 +1866,23 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             won = float(outcome == "win")
             seat = self.learner_seat - 1  # 0: moves first, as the Tribes league's learner_seat
             kind = "snapshot" if path else ("kevinz" if self.kevinz_game else "simple")
+            mixing = getattr(self.league, "mix", None) is not None
+            # league mix: AlphaStar's payoff scores a draw 0.5; a game that ends without a winner (a timeout or
+            # truncation) is our draw. Without a mix the league keeps its win/not-win bool (bit-identical).
+            result = (1.0 if outcome == "win" else 0.0 if outcome == "loss" else 0.5) if mixing else outcome == "win"
             if not self.kevinz_game:
-                self.league.record(path, outcome == "win")
+                self.league.record(path, result)
+            elif mixing:  # league mix: PFSP needs the results against the champion
+                from pol_env.Tribes.py.combat_selfplay import CHAMPION_KEY
+
+                self.league.record(CHAMPION_KEY, result)
             info.update({"combat_end_raw_opponent_snapshot": float(path is not None),
                          "combat_end_raw_league_pool_size": float(len(self.league.pool)),
                          "combat_end_raw_learner_seat": float(seat), f"combat_end_raw_win_vs_{kind}": won,
                          f"combat_end_raw_win_seat{seat}": won, "combat_league_opponent": self.kevinz_spec if self.kevinz_game else self.league.label(path),
                          "combat_league_learner_won": won})
+            if mixing:  # POLYVISION_COMBAT_LEAGUE_MIX: which branch picked the opponent
+                info["combat_league_branch"] = str(self.league_branch)
         return info
 
     def close(self):

@@ -54,6 +54,72 @@ STRUCTURAL_ARGS = ("env_id", "network_arch", "actor_mode", "num_envs", "num_step
 # Settings that only change the schedule: allowed, with a warning.
 SCHEDULE_ARGS = ("learning_rate", "total_timesteps", "anneal_lr", "teacher", "teacher_coef", "teacher_decay_frac",
                  "num_minibatches", "update_epochs", "ent_coef", "vf_coef", "clip_coef", "target_kl")
+# Settings that only change how the rollout is scheduled, not what it contains (batched pipeline M1): allowed,
+# reported as information. num_envs stays structural (the rollout's shape).
+INFORMATIONAL_ARGS = ("env_backend", "games_per_worker")
+# A bundle saved before these flags existed ran the default async backend.
+_INFO_DEFAULTS = {"env_backend": "async", "games_per_worker": 0}
+
+# Batched trainer (ppo_batched.py --scheduler ragged, plan M3): options that change what a rollout is or how its
+# rows are keyed: resuming with different values is refused. `slots` and `rng` key the counter sampler
+# (slot, episode, decision); `rows_per_rollout` is the rollout's size; `scheduler` the training loop. The bundle
+# keeps them in extras["batched"] (batched_resume_opts).
+BATCHED_STRUCTURAL_ARGS = ("scheduler", "slots", "rows_per_rollout", "rng")
+# Batched options that only change how the rows are produced or scheduled (shards, kernels certified bitwise,
+# opponent batching modes, update padding, minibatch mode): allowed, reported.
+BATCHED_INFORMATIONAL_ARGS = ("shards", "kernels", "champion_batch", "snapshot_batch", "snapshot_pool",
+                              "engine_workers", "minibatch", "update_rows", "observe_min", "per_row",
+                              "pipeline", "pipeline_min_lanes", "rollout_pin_memory", "rollout_autocast",
+                              "rollout_queue", "refresh_updates", "refresh_seconds")
+# Ragged --vtrace options: they change the training objective (advantages, value targets, PPO's ratio), not the
+# scheduling. Allowed on a resume (an objective change mid-run is a choice), reported as such.
+# --shaping-scale-schedule (CHANGELOG 159) changes the reward from here on; a resume continues it from the restored step.
+BATCHED_OBJECTIVE_ARGS = ("vtrace", "vtrace_rho_bar", "vtrace_c_bar", "vtrace_ratio", "shaping_scale_schedule")
+# Options prepare() records only when they are not the default: a missing key means this value, so turning one on
+# or off across a resume is reported too (the older keys above are reported only when the bundle has them).
+_BATCHED_OPT_DEFAULTS = {"rollout_queue": 1, "refresh_updates": 1, "refresh_seconds": None, "vtrace": False,
+                         "vtrace_rho_bar": None, "vtrace_c_bar": None, "vtrace_ratio": None,
+                         "shaping_scale_schedule": None}
+
+
+def batched_resume_opts(opts: Optional[dict]) -> Dict[str, Any]:
+    """The batched options a resume bundle records (JSON-able)."""
+    opts = dict(opts or {})
+    out = {}
+    for k in BATCHED_STRUCTURAL_ARGS + BATCHED_INFORMATIONAL_ARGS + BATCHED_OBJECTIVE_ARGS:
+        if k in opts:
+            v = opts[k]
+            out[k] = v if isinstance(v, (str, int, float, bool)) or v is None else str(v)
+    return out
+
+
+def check_batched_resume_args(saved: Optional[Dict[str, Any]], opts: Optional[dict]) -> list:
+    """Raise on a batched structural difference; return notes for informational ones. A bundle without batched
+    options (ppo.py or the lockstep trainer) cannot be resumed by the ragged scheduler."""
+    now = batched_resume_opts(opts)
+    if saved is None:
+        if now.get("scheduler") == "ragged":
+            raise SystemExit("--resume: this bundle was not written by the ragged scheduler (no batched options); "
+                             "use --init-from for a warm start")
+        return []
+    bad = [f"{k}: run {saved.get(k)!r} -> now {now.get(k)!r}" for k in BATCHED_STRUCTURAL_ARGS
+           if saved.get(k) != now.get(k)]
+    if bad:
+        raise SystemExit("--resume: these batched settings differ from the run being resumed:\n  " + "\n  ".join(bad))
+    def differs(k):
+        if k in _BATCHED_OPT_DEFAULTS:
+            d = _BATCHED_OPT_DEFAULTS[k]
+            return saved.get(k, d) != now.get(k, d), saved.get(k, d), now.get(k, d)
+        return k in saved and saved.get(k) != now.get(k), saved.get(k), now.get(k)
+
+    notes = []
+    for keys, what in ((BATCHED_INFORMATIONAL_ARGS, "informational: scheduling only"),
+                       (BATCHED_OBJECTIVE_ARGS, "changes the training objective from here on")):
+        for k in keys:
+            diff, a, b = differs(k)
+            if diff:
+                notes.append(f"{k}: {a!r} -> {b!r} ({what})")
+    return notes
 
 
 def resume_path(checkpoint_path: str) -> str:
@@ -72,8 +138,13 @@ def _plain_args(args) -> Dict[str, Any]:
 
 
 def save_resume_bundle(checkpoint_path: str, *, global_step: int, iteration: int, optimizer, args,
-                       return_normalizer=None, extras: Optional[dict] = None, reason: str = "periodic") -> str:
-    """Write X.resume.pt next to checkpoint X (atomically) and point LATEST_RESUME.json at it."""
+                       return_normalizer=None, extras: Optional[dict] = None, reason: str = "periodic",
+                       rng: Optional[dict] = None, records: Optional[dict] = None) -> str:
+    """Write X.resume.pt next to checkpoint X (atomically) and point LATEST_RESUME.json at it. rng (default: the
+    global generators' states now) is a dict like the bundle's "rng" captured earlier (ragged --rollout-queue > 1
+    snapshots the learner's state right after an update and writes the files later). records: top-level bookkeeping
+    keys (training_records.WallClock.bundle_fields: wall-clock seconds so far, start time; CHANGELOG 163), read back
+    by the next leg after --resume; they never affect training."""
     state = {
         "version": RESUME_VERSION,
         "saved_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -83,11 +154,13 @@ def save_resume_bundle(checkpoint_path: str, *, global_step: int, iteration: int
         "iteration": int(iteration),
         "optimizer": optimizer.state_dict(),
         "return_normalizer": copy.deepcopy(vars(return_normalizer)) if return_normalizer is not None else None,
-        "rng": {"python": random.getstate(), "numpy": np.random.get_state(), "torch": torch.get_rng_state(),
-                "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None},
+        "rng": rng if rng is not None else capture_rng(),
         "extras": extras or {},
         "args": _plain_args(args),
     }
+    for k, v in (records or {}).items():
+        if k not in state:
+            state[k] = v
     path = resume_path(checkpoint_path)
     tmp = path + ".tmp"
     torch.save(state, tmp)
@@ -100,6 +173,12 @@ def save_resume_bundle(checkpoint_path: str, *, global_step: int, iteration: int
         json.dump(latest, f, indent=1)
     os.replace(tmp, os.path.join(run_dir, LATEST_FILE))
     return path
+
+
+def capture_rng() -> dict:
+    """The global generators' states, as a resume bundle stores them."""
+    return {"python": random.getstate(), "numpy": np.random.get_state(), "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
 
 
 def find_resume_checkpoint(path: str) -> str:
@@ -143,7 +222,10 @@ def check_resume_args(saved: Dict[str, Any], args) -> list:
     if bad:
         raise SystemExit("--resume: these settings differ from the run being resumed:\n  " + "\n  ".join(bad))
     return [f"{k}: {saved.get(k)!r} -> {now.get(k)!r}" for k in SCHEDULE_ARGS
-            if k in saved and k in now and saved.get(k) != now.get(k)]
+            if k in saved and k in now and saved.get(k) != now.get(k)] + [
+        f"{k}: {saved.get(k, _INFO_DEFAULTS.get(k))!r} -> {now.get(k)!r} (informational: scheduling only)"
+        for k in INFORMATIONAL_ARGS
+        if k in now and saved.get(k, _INFO_DEFAULTS.get(k)) != now.get(k)]
 
 
 def restore_rng(rng: dict):

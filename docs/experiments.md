@@ -105,6 +105,45 @@ polybots evaluation yet. Paired by game (same seed, seat and opponent); ± is on
 | 2026-11-23 | polybots_ft_league4m_400k_mac | 400k | Devin (Claude agent, Mac) | `outputs/evaluations/polybots_diag_ft_league4m_400k_mac_scripted_20261123` | 0.92 (seat 1 0.91, seat 2 0.93) | 1.0 | 1.0 | league_swap_4m (below) | +2.5 ± 2.6 (16 / 11 games only one won) | Fine-tune of `combat_pcritic_t1_league_swap_4m` (policy and privileged critic) on polybots-engine 0.2.0 against the rush bot, seat swap 0.5, 8 envs, `--learning-rate 2.5e-4 --target-kl 0.02 --ent-coef 0.01`, about 104 steps/s. No measurable change. Loss 0.01, timeout 0.07. Commit `8a42e32`. |
 | 2026-11-23 | combat_pcritic_t1_league_swap_4m on polybots | (Tribes 4M) | Devin (Claude agent, Mac) | `outputs/evaluations/polybots_diag_league4m_scripted_20261123` | 0.895 (0.88, 0.91) | 1.0 | 1.0 | | | The best Tribes combat model, transferred without training. Loss 0.025, timeout 0.08, 12.3 learner turns on average against rush. Rerun under adapter v3 (`polybots_diag_league4m_scripted_v3_20261123`): identical game for game. |
 
+### Economy (roads/farming) rewards on top of lever arm 3 (S0 protocol, polybots diagnostics)
+
+Same S0 protocol as the lever table below (200 dev seeds 5001-5200 × 2 seats, Oumaji, argmax), **paired against lever
+arm 3** (`outputs/evaluations/kevin_lev_n2_kevin_lev_n2_3_246897_s0_5001x200`: 30.75% / 95.75%). **Diagnostics, not
+canonical.** Each version continues the previous one with arm 3's league mix; the reward presets, boosts and the exact v7
+command are in `tools/batched/launch_lever_run.py` and `docs/kevin-econ-runs.md`. Checkpoints on W&B: `winter_B_250k`,
+`kevin_lev_econ7_3` (v6), `kevin_lev_econ8_3` (v7). Road/farm counts are from a 40-game probe vs the champion (seeds 5001-5020).
+
+| Date | Name | Steps | Ran by | Evaluation | champion win | rush win | champion Δ vs arm 3 (only cand / only base) | rush Δ | Roads researched / farms per game (probe) |
+|---|---|---|---|---|---:|---:|---|---|---|
+| 2026-12-15 | kevin_lev_econ8_3 (**v7**: econ preset 4, Roads + BUILD_ROAD boost 0.2, critic reads extra inputs; from v6) | 1001k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_econ8_kevin_lev_econ8_3_1001116_s0_5001x200` | **43.8%** | 98.0% | **+13.0 ± 3.1** (108 / 56); +7.8 ± 3.0 vs v6 | +2.2 ± 1.1 | 13/40, 1.95 farms, 0.88 roads, 0 connected |
+| 2026-12-15 | kevin_lev_econ7_3 (v6: preset 3, Roads/Farming + BUILD_ROAD boost, critic reads extra inputs (173); from v5 356k) | 1001k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_econ7_kevin_lev_econ7_3_1001332_s0_5001x200` | 36.0% | 98.0% | **+5.2 ± 3.1** (89 / 68) | +2.2 ± 1.1 | 0/40, 1.77 farms, 0 roads |
+| 2026-12-15 | kevin_lev_econ5_3 (v4: preset 3 + research boost (171); from v3) | 220k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_econ5_kevin_lev_econ5_3_219546_s0_5001x200` | 32.0% | 97.2% | +1.2 ± 3.1 (78 / 73) | +1.5 ± 1.1 | 19/40, 0 farms, 1.10 roads |
+| 2026-12-15 | kevin_lev_econ4_3 (v3: preset 3, Roads/Farming exempt from unused_tech; from v2) | 251k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_econ4_kevin_lev_econ4_3_251325_s0_5001x200` | 32.5% | 96.5% | +1.8 ± 2.8 (64 / 57) | +0.8 ± 1.3 | — |
+| 2026-12-15 | kevin_lev_econ3_3 (v2: preset 2; from arm 3) | 572k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_econ3_kevin_lev_econ3_3_571868_s0_5001x200` | 28.7% | 98.5% | −2.0 ± 2.8 (58 / 66) | +2.8 ± 1.2 | 1/40 |
+| 2026-12-15 | kevin_lev_econ2_3 (v1: preset 1; from arm 3) | 252k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_econ2_kevin_lev_econ2_3_251740_s0_5001x200` | 31.5% | 98.8% | +0.8 ± 2.8 (62 / 59) | +3.0 ± 1.1 | 1/40 |
+
+v5 (kevin_lev_econ6_3, BUILD_ROAD boost added) was stopped at 356k and continued as v6 with the critic change; it has
+no evaluation of its own. Under Devin's f3 search (same flags as the 2026-12-04 allfeat run), a v7 test on seeds
+5001-5100 is in progress; its first 19 games won 47% where plain v7 won 26% of the same games.
+
+### Plateau levers from B_250k (S0 protocol, polybots diagnostics)
+
+S0 = `tools/eval_protocol.py` (docs/polybots-eval-protocol.md): 200 dev seeds (5001-5200) × 2 seats vs champion_polybots
+and rush, Oumaji, argmax, unit safety off; paired by game against B_250k. **Diagnostics, not canonical.** One seed per arm,
+~247k steps each with B_250k's rewards and the fastest batched pipeline; arms 23, 2 and 3 resumed after MPS GPU faults,
+arm 1 rerun. Summary: docs/levers/SUMMARY-2026-12-15.md.
+
+| Date | Name | Steps | Ran by | Evaluation | champion win | rush win | Paired vs | champion Δ (only cand / only base) | rush Δ |
+|---|---|---|---|---|---:|---:|---|---|---|
+| 2026-12-15 | kevin_lev_n2_1234 (all four levers) | 246k from B_250k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_n2_kevin_lev_n2_1234_246692_s0_5001x200` | 29.5% | 98.2% | B_250k (`outputs/evaluations/kevin_lev_B250k_S0`, 22.2% / 97.0%) | **+7.2 ± 2.8** (80 / 51) | +1.2 ± 1.0 |
+| 2026-12-15 | kevin_lev_n2_2 (shaping anneal) | 246k from B_250k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_n2_kevin_lev_n2_2_246843_s0_5001x200` | 31.2% | 95.0% | B_250k (`outputs/evaluations/kevin_lev_B250k_S0`, 22.2% / 97.0%) | **+9.0 ± 2.9** (87 / 51) | -2.0 ± 1.3 |
+| 2026-12-15 | kevin_lev_n2_3 (AlphaStar league mix) | 246k from B_250k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_n2_kevin_lev_n2_3_246897_s0_5001x200` | 30.8% | 95.8% | B_250k (`outputs/evaluations/kevin_lev_B250k_S0`, 22.2% / 97.0%) | **+8.5 ± 2.8** (80 / 46) | -1.2 ± 1.1 |
+| 2026-12-15 | kevin_lev_n2_23 (levers 2+3) | 246k from B_250k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_n2_kevin_lev_n2_23_246993_s0_5001x200` | 26.5% | 94.8% | B_250k (`outputs/evaluations/kevin_lev_B250k_S0`, 22.2% / 97.0%) | **+4.2 ± 2.7** (68 / 51) | -2.2 ± 1.3 |
+| 2026-12-15 | kevin_lev_n2_4 (human BC aux) | 246k from B_250k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_n2_kevin_lev_n2_4_246779_s0_5001x200` | 25.8% | 96.5% | B_250k (`outputs/evaluations/kevin_lev_B250k_S0`, 22.2% / 97.0%) | **+3.5 ± 2.8** (69 / 55) | -0.5 ± 1.2 |
+| 2026-12-15 | kevin_lev_n2_C (no-lever control) | 247k from B_250k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_n2_kevin_lev_n2_C_247092_s0_5001x200` | 24.0% | 96.2% | B_250k (`outputs/evaluations/kevin_lev_B250k_S0`, 22.2% / 97.0%) | **+1.8 ± 2.7** (62 / 55) | -0.8 ± 1.3 |
+| 2026-12-15 | kevin_lev_n2_1 (KL anchor to B_250k) | 247k from B_250k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_n2_kevin_lev_n2_1_247007_s0_5001x200` | 23.8% | 97.2% | B_250k (`outputs/evaluations/kevin_lev_B250k_S0`, 22.2% / 97.0%) | **+1.5 ± 2.7** (61 / 55) | +0.2 ± 1.1 |
+| 2026-12-15 | kevin_lev_n2_234 (levers 2+3+4) | 246k from B_250k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_n2_kevin_lev_n2_234_246818_s0_5001x200` | 19.8% | 98.0% | B_250k (`outputs/evaluations/kevin_lev_B250k_S0`, 22.2% / 97.0%) | **-2.5 ± 2.7** (55 / 65) | +1.0 ± 1.1 |
+
 ### Canonical combat results (eval_validation, 120 maps × 5 replicates, seed 42, vs SimpleAgent)
 
 | Date | Name | Steps | Seeds | Ran by | Evaluation | argmax win (per seed) | Loss | Timeout | sampled win (per seed) | Notes |
@@ -119,6 +158,40 @@ polybots evaluation yet. Paired by game (same seed, seat and opponent); ± is on
 | 2026-11-15 | combat_v2b_pcritic_2m | 2M | 1, 2, 3 | Devin (Claude agent) | `outputs/evaluations/20261115_combat_v2b_pcritic_2m_seed{1,2,3}_combat_eval_validation_canonical` | **95.1%** (93.7 [90.7, 96.2], 96.3 [94.3, 98.0], 95.2 [93.2, 97.0]) | 1.9% | 3.0% | 94.3% (93.8, 95.5, 93.5) | **Current combat reference.** As v2b plus `--privileged-critic` (CHANGELOG 079: advantages from a full-information critic during training; the policy still plays from the fogged observation, and its checkpoint is unchanged). Paired vs v2b, same seed: win +9.2 [+4.2, +14.5], +22.8 [+17.3, +28.7], +25.0 [+19.3, +30.7] points; seeds pooled (per-map mean over 3 seeds each): win +19.0 [+15.4, +22.8] (89 maps better / 23 equal / 8 worse), loss −3.3 [−5.1, −1.7], timeout −15.7 [−18.5, −12.9]. Median win turn 9 (v2b seed 1: 10). Training-game diagnostic (second half of training): 93 / 95 / 91% win. Commit `11bcd1c`, jobs 1986031–1986033 (~16 h each), W&B `trmzxmtv`, `pth1oqsc`, `n41c36ge`. |
 | 2026-11-15 | combat_v2b_s1_pcritic_warm_2m | 2M | 1, 2 (3 pending) | Devin (Claude agent) | `outputs/evaluations/20261115_combat_v2b_s1_pcritic_warm_2m_seed{1,2}_combat_eval_validation_canonical` | 84.3% (80.0 [74.7, 85.0], 88.5 [84.0, 92.5]) | 3.5% | 12.3% | 84.3% (81.0, 87.7) | Warm start from v2b seed 1 with `--privileged-critic --critic-warmup-steps 150000 --learning-rate 1e-4 --target-kl 0.015 --ent-coef 0.005`. Paired vs v2b seed 1: win −4.5 [−10.5, +1.3] and +4.0 [−1.3, +9.3] points, so no measurable change; the warm start keeps the policy near its source. Seed 3 trained (job 1986036) but its evaluation (job 1987832) had not run when this was recorded. Commit `11bcd1c`, W&B `ewyc9la3`, `ywdiu3qi` (seed 3 `4cll3jee`). |
 | 2026-11-14 | combat_cap_all_v2b_2m | 2M | 1, 2, 3 | Devin | `outputs/evaluations/20261114_combat_cap_all_v2b_2m_seed{1,2,3}_combat_eval_validation_canonical` | **76.1%** (84.5 [79.5, 89.3], 73.5 [67.7, 79.2], 70.2 [64.3, 75.7]) | 5.3% | 18.7% | 48.7% (65.3, 40.0, 40.8) | 2.15 rules, `spatial_resnet_composed`, `cluster/combat_cap_all_v2.env` (win 60, loss −15, timeout −10, early win 60, rider potential). First canonical combat result; no earlier checkpoint exists to pair against (Kevin's cap_all checkpoints are not shared; the 2.15 cap_all runs saved none). Paired vs `random_legal` (0.3%): +84.2, +73.2, +69.8 points, no map worse. Training-game diagnostic (last 500 games, final 250k steps): 60.2 / 37.0 / 37.2% win. W&B `eeocxup2`, `97zognmo`, `5m7758zh`. |
+
+### 2026-12-04: coaching fine-tunes of allfeat 1M, unit safety and economy (Devin's Claude agents, diagnostics)
+
+**Plan:** Kevin's `FOR DEVIN'S CLAUDE.md` (stop suicidal unit moves, then the economy, without losing strength vs
+bots). **Code:** branch `claude/coach-v1` (CHANGELOG 120-122): view-only threat map `tools/unit_safety.py`, opt-in
+rewards `UNIT_EXPOSED`, `EXPOSED_LOSS`, `ORGANIZATION_FIRST`, `TRAIN_RIDER_TURNS`, `LEVEL_UP`, recipe
+`cluster/combat_coach_v1.env`, coach metrics in the evaluator, Modal app `cluster/modal/`. **Runs:** 12 fine-tunes of
+`kevin_b0_allfeat_1m:v0` (Modal CPU/L4 and Azure D8als_v7), varying the anchor KL to 1M (1.0 / 0.2 / none) and the
+exposure weights (1.0/0.5, 1.5/0.75, 2.0/1.0). **Evaluation:** plain argmax, DEV 1-100 + DEV-2 5001-5100 both seats,
+400 games per opponent, paired vs the 1M reference `polybots_diag_coach_ref_allfeat_1m_dev_dev2_20261204` (reproduces
+Kevin's 220d3ad1 1200/1200); folders `polybots_diag_coach_<run>_<step>_dev_dev2_20261204`. Polybots diagnostics,
+not canonical.
+
+| Save | Anchor / exposure | vs champion (Δ vs 1M ± SE) | vs :sample | vs rush | Lost after exposed move (cut) | Units lost | Cities t10 / levels t15 |
+|---|---|---|---|---|---|---|---|
+| allfeat 1M (reference) | — | 18.8% | 27.0% | 97.0% | 8.91 | 18.6 | 2.50 / 3.80 |
+| **modal s11 1.5M (shipped)** | none / 1.0, 0.5 | **26.8% (+8.0 ± 2.8)** | 38.8% | 96.5% | 5.79 (35%) | 13.9 | 2.32 / 3.44 |
+| modal s11 2.5M | none / 1.0, 0.5 | 27.5% (+8.8 ± 2.8) | 39.2% | 94.0% | 5.60 (37%) | 13.1 | 2.31 / 3.25 |
+| modal s15 750k (s11 1.5M + 750k, `LEVEL_UP` 1.0) | none / 1.0, 0.5 | 30.8% (+12.0 ± 2.8) | 35.5% | 96.2% | 5.17 (42%) | 13.1 | 2.32 / 3.80 |
+| modal s12 1.25M | none / 1.5, 0.75 | 25.0% (+6.2 ± 2.5) | 29.2% | 95.8% | 5.55 (38%) | 11.9 | 2.24 / 3.06 |
+| az noanchor_s6 2.28M | none / 1.0, 0.5 | 19.0% (+0.2 ± 2.7) | 25.8% | 95.0% | 6.35 (29%) | 13.6 | 2.27 / 2.90 |
+| az strong_noanchor_s4 1M | none / 2.0, 1.0 | 14.8% (−4.0 ± 2.3) | 20.0% | 91.5% | 4.95 (44%) | 11.8 | 1.89 / 2.35 |
+| anchored runs (s2, sample_s5, modal s1) to 1-2M | 1.0 / 1.0, 0.5 | within noise of 1M | | ~97% | 0-10% cut | | |
+
+- **f3** (`search_extras.py`, DEV-2 200 games, paired with Kevin's 1M + f3 42.5%): s11 1.5M + f3 **46.0%**
+  (+3.5 ± 4.7); noanchor_s6 1.25M + f3 36.0% (−6.5 ± 4.3). Folders `polybots_diag_coach_f3_*_vs_champion_dev2_20261204`.
+- **Shipped:** W&B `devin_coach_v1_modal_s11_1500k:v0` (sha256 daa6bfaf). Passes "vs champion ≥ 1M" and rush ≥ 95,
+  **misses the 50% exposure cut** (no save with rush ≥ 95 reached 50%). Follow-up candidate: W&B
+  `devin_coach_v1_modal_s15_750k:v0` (sha256 7825190d; +4.0 ± 2.8 vs s11 1.5M, cut 42%, levels t15 +0.35 ± 0.23, none
+  significant, no f3 yet).
+- **Findings:** the anchor KL (1.0) kept every anchored run equal to 1M; no-anchor runs peak (~1.5M) then lose rush;
+  doubled exposure weights cut 64-71% but lose wins; the play-time filter (`--unit-safety strict`) cuts exposed losses
+  62-69% but wins fall to 6-8% with total losses unchanged; the opening is unchanged (rider turn 1, Organization turn 2).
+- Details: `docs/coach-v1-handback.md`.
 
 ### 2026-12-04: B0 fine-tuned with all the extra polybots inputs, alone and under f3 (Kevin, diagnostics)
 

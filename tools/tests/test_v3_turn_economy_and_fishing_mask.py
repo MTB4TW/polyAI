@@ -8,8 +8,26 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-os.environ["POLYVISION_SOLO_NO_OPPONENT_MODE"] = "1"
-os.environ["POLYVISION_INFO_MODE"] = "debug"
+# These settings used to be written into os.environ at import time and never restored. pytest imports every test
+# module of a directory at collection, before any test runs, so POLYVISION_INFO_MODE=debug then held for the whole
+# session, including tests deselected from this file: the polybots fast encoder refuses a wrapper in debug info
+# mode, and tools/tests/test_fast_encoder.py's fast path never ran (its count check failed). Set them for this
+# module's tests only and restore the process environment afterwards.
+_MODULE_ENV = {"POLYVISION_SOLO_NO_OPPONENT_MODE": "1", "POLYVISION_INFO_MODE": "debug"}
+_SAVED_ENV = None
+
+
+def setUpModule():
+    global _SAVED_ENV
+    _SAVED_ENV = dict(os.environ)
+    os.environ.update(_MODULE_ENV)
+
+
+def tearDownModule():
+    # setUp writes more variables (level pool, selection mode, map type): restore the whole environment
+    if _SAVED_ENV is not None:
+        os.environ.clear()
+        os.environ.update(_SAVED_ENV)
 
 from pol_env.Tribes.py.register_env import TribesGymWrapper, GlobalActionCatalog
 from pol_env.Tribes.py.environment_contract import (

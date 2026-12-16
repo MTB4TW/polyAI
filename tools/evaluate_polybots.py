@@ -16,6 +16,10 @@ function of (opponent, map seed, seat, policy), so two evaluations with the same
 `--baseline DIR` writes the paired difference in win rate against an earlier evaluation.
 
 Writes outputs/evaluations/<id>/: config.json, episodes.jsonl, summary.json (and paired.json with --baseline).
+Each polybots-engine row also carries the coaching metrics of tools/coach_metrics.py (units lost, losses after
+moving onto a threatened tile, exposed units at END_TURN, Organization turn, cities and city levels, Giants,
+monuments), summarised per opponent and paired with --baseline. `--unit-safety [basic|strict]` turns on the
+learner's play-time filter (PolicySeat unit_safety; off by default, and off it changes no game).
 
 These are diagnostics, not canonical results (CLAUDE.md rule 2): the canonical pool is the Tribes validation pool.
 Label them "polybots diagnostic" wherever they are reported. There is no test pool here.
@@ -46,6 +50,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from pol_env.Tribes.py import polybots_env as pe  # noqa: E402
+from tools import coach_metrics  # noqa: E402
 
 SCHEMA_VERSION = "polybots_eval_v1"
 # Map seeds kept out of every development evaluation (never evaluate them): refused by `schedule`.
@@ -91,9 +96,10 @@ def schedule(opponents, seeds, seats=(1, 2), map_preset=1, learner_tribe=pe.TRIB
 
 
 def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, mode: int = pe.MODE_MIGHT,
-              action_limit: int = 3000, max_decisions_per_turn: int = 200) -> dict:
+              action_limit: int = 3000, max_decisions_per_turn: int = 200, metrics: bool = True) -> dict:
     """Play one scheduled game. `learner` is a PolicySeat; `opponent` a PolicySeat or a function (turn) -> index.
-    Each side plays at most `max_turns` turns (as in training); the game stops when the mover has played them."""
+    Each side plays at most `max_turns` turns (as in training); the game stops when the mover has played them.
+    metrics=True adds the coaching metrics of tools/coach_metrics.py (read-only, from the learner's own view)."""
     started = time.perf_counter()
     tribes = [g.learner_tribe, g.opponent_tribe] if g.seat == 1 else [g.opponent_tribe, g.learner_tribe]
     game.reset(g.seed, tribes, g.map, mode, action_limit)
@@ -104,6 +110,7 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
             seat_policy.reset()
     this_turn = 0
     last_state = None
+    coach = coach_metrics.GameMetrics() if metrics else None
     while game.playing():
         mover = game.mover()
         if game.turns_ended[mover] >= max_turns:
@@ -111,6 +118,8 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
         turn = game.turn()
         if mover == g.seat:
             last_state = pe.combat_state_from_views(turn, game.other_turn(), game.kills)
+            if coach is not None:
+                coach.observe(turn, game.turns_ended[mover])
         if this_turn >= max_decisions_per_turn:
             index = pe.end_turn_index(turn)
         elif hasattr(learner if mover == g.seat else opponent, "move_game"):  # their bot (tools/kevinz_bot)
@@ -121,6 +130,8 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
             index = opponent.move(turn, game.turns_ended[mover])
         else:
             index = opponent(turn)
+        if coach is not None and mover == g.seat:
+            coach.on_move(turn, index, pe.move_kind(turn, index))
         kind = game.play(index)
         this_turn = 0 if kind == "EndTurn" else this_turn + 1
     status = game.status
@@ -140,6 +151,8 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
            "enemy_cities": int(last_state["tribes"]["1"]["cities"]) if last_state else None,
            "stop_reason": game.reason()[:200] if outcome == "stopped" else "",
            "duration_seconds": round(time.perf_counter() - started, 3)}
+    if coach is not None:
+        row.update(coach.finish(outcome))
     b = game.batch
     if hasattr(b, "capitals_held"):  # their engine: the true end state (not just the learner's view)
         held = b.capitals_held()
@@ -158,6 +171,10 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
         row.update({f"learner_{k}_moves": int(v) for k, v in learner.counts.items()})
         for k in learner.counts:
             learner.counts[k] = 0
+    if getattr(learner, "unit_safety", False):  # the play-time filter (PolicySeat unit_safety)
+        row.update({f"learner_{k}": int(v) for k, v in learner.safety_counts.items()})
+        for k in learner.safety_counts:
+            learner.safety_counts[k] = 0
     return row
 
 
@@ -173,17 +190,22 @@ def summarize(rows) -> dict:
             ss = [r for r in sub if r["seat"] == seat]
             if ss:
                 s[f"win_rate_seat{seat}"] = sum(r["win"] for r in ss) / len(ss)
+        s.update(coach_metrics.summarize(sub))
+        if any("learner_unit_safety_vetoes" in r for r in sub):
+            s["unit_safety_vetoes_per_game"] = float(np.mean([r.get("learner_unit_safety_vetoes", 0) for r in sub]))
         out[opp] = s
     return out
 
 
 def paired(rows, baseline_rows) -> dict:
-    """Paired difference in win rate (candidate - baseline) over the games both evaluations played, per opponent."""
+    """Paired difference in win rate (candidate - baseline) over the games both evaluations played, per opponent,
+    and of the coaching metrics both carry (`metrics`: tools/coach_metrics.paired)."""
     base = {(r["opponent"], r["seed"], r["seat"], r["map"]): r for r in baseline_rows}
     out = {}
     for opp in sorted({r["opponent"] for r in rows}):
-        pairs = [(r["win"], base[k]["win"]) for r in rows if r["opponent"] == opp
-                 for k in [(r["opponent"], r["seed"], r["seat"], r["map"])] if k in base]
+        both = [(r, base[k]) for r in rows if r["opponent"] == opp
+                for k in [(r["opponent"], r["seed"], r["seat"], r["map"])] if k in base]
+        pairs = [(a["win"], b["win"]) for a, b in both]
         if not pairs:
             continue
         d = np.array([a - b for a, b in pairs], dtype=float)
@@ -191,6 +213,9 @@ def paired(rows, baseline_rows) -> dict:
         out[opp] = {"games": len(d), "candidate_win_rate": float(np.mean([a for a, _ in pairs])),
                     "baseline_win_rate": float(np.mean([b for _, b in pairs])), "difference": float(d.mean()),
                     "standard_error": se, "candidate_only_wins": int((d > 0).sum()), "baseline_only_wins": int((d < 0).sum())}
+        metrics = coach_metrics.paired(both)
+        if metrics:
+            out[opp]["metrics"] = metrics
     return out
 
 
@@ -248,6 +273,15 @@ def parse_args(argv=None):
     p.add_argument("--output-root", type=Path, default=REPO_ROOT / "outputs/evaluations")
     p.add_argument("--baseline", type=Path, default=None, help="an earlier polybots evaluation folder to pair with")
     p.add_argument("--device", default="cpu")
+    p.add_argument("--unit-safety", dest="unit_safety", nargs="?", const="basic", default=None,
+                   choices=["off", "basic", "strict"],
+                   help="the learner (a --model-path checkpoint) never moves a unit onto a tile where the visible "
+                        "enemy can kill it next turn for no gain (tools/unit_safety.py; a vetoed move falls back "
+                        "to its best safe move; strict: not even from a tile in reach already when a safe one is "
+                        "open, polybots_env.unsafe_moves_strict). Bare flag: basic. Default: off, or "
+                        "POLYVISION_POLYBOTS_UNIT_SAFETY. Opponents never filter")
+    p.add_argument("--no-coach-metrics", dest="coach_metrics", action="store_false",
+                   help="leave out the coaching metrics (tools/coach_metrics.py; polybots engine only)")
     args = p.parse_args(argv)
     if (args.model_path is None) == (args.learner is None):
         p.error("give exactly one of --model-path and --learner")
@@ -274,6 +308,14 @@ def parse_args(argv=None):
         p.error(f"seeds from {pe.TRAINING_SEED_BASE} up are training seeds")
     if args.engine == "kevinz" and args.learner_tribe != "bardur":
         p.error("--engine kevinz plays Bardur only (--learner-tribe bardur)")
+    if args.unit_safety is None:  # the env var turns it on where it applies, the flag insists
+        args.unit_safety = (pe.unit_safety_enabled() if args.model_path is not None and args.engine == "polybots"
+                            else 0)
+    args.unit_safety = pe.unit_safety_level(args.unit_safety)
+    if args.unit_safety and (args.model_path is None or args.engine != "polybots"):
+        p.error("--unit-safety filters a --model-path learner on --engine polybots")
+    if args.engine != "polybots":
+        args.coach_metrics = False  # the threat map reads polybots-engine views
     return args
 
 
@@ -312,7 +354,7 @@ def main(argv=None):
     if model is not None:
         learner_snap = pe.load_snapshot(str(model), encoder)
         learner_snap.deterministic = args.policy == "argmax"
-        learner = pe.PolicySeat(encoder.copy(), learner_snap.act)
+        learner = pe.PolicySeat(encoder.copy(), learner_snap.act, unit_safety=args.unit_safety)
         origin = pe.checkpoint_origin(meta, encoder.metadata(actor_mode=meta["actor_mode"],
                                                             max_legal_actions=meta["max_legal_actions"]))
     elif pe.is_champion_spec(args.learner):  # the ported champion plays our seat, as --learner-tribe
@@ -338,7 +380,8 @@ def main(argv=None):
               "engine_rules_version": ef.RULES if kevinz else pe.ENGINE_RULES_VERSION,
               "adapter_version": pe.ab.ADAPTER_VERSION,
               "opponents": args.opponents, "seeds": [seeds[0], seeds[-1]], "seats": args.seats, "map": args.map,
-              "policy": args.policy, "seed": args.seed, "max_turns": max_turns, "encoder_horizon": horizon, "ids": args.ids,
+              "policy": args.policy, "seed": args.seed, "unit_safety": pe.UNIT_SAFETY_NAMES[args.unit_safety],
+              "coach_metrics": bool(args.coach_metrics), "max_turns": max_turns, "encoder_horizon": horizon, "ids": args.ids,
               "id_changes_from_rule_data": id_changes, "interface": pe.checkpoint_interface(meta) if meta else {}, "removed_training_settings": removed,
               "started": datetime.now(timezone.utc).isoformat()}
     (out_dir / "config.json").write_text(json.dumps(config, indent=2, sort_keys=True, default=str) + "\n")
@@ -347,7 +390,7 @@ def main(argv=None):
         for g in games:
             if g.opponent.startswith("snapshot:") and g.opponent not in opponents:
                 snap = make_opponent(g.opponent, encoder, g.seed, args.opponent_sampled)
-                opponents[g.opponent] = (snap, pe.PolicySeat(encoder.copy(), snap.act))
+                opponents[g.opponent] = (snap, pe.PolicySeat(encoder.copy(), snap.act, unit_safety=False))
             if g.opponent.startswith("kevinz:") and g.opponent not in opponents:
                 opponents[g.opponent] = (None, make_kevinz_seat(g.opponent, args.size, args.max_rounds))
             if pe.is_champion_spec(g.opponent) and g.opponent not in opponents:
@@ -360,7 +403,7 @@ def main(argv=None):
                 opp = make_opponent(g.opponent, encoder, g.seed)
             if learner_snap is not None:
                 learner_snap.reseed(args.seed * 1_000_003 + g.index)
-            row = play_game(game, g, learner, opp, max_turns)
+            row = play_game(game, g, learner, opp, max_turns, metrics=args.coach_metrics)
             rows.append(row)
             fh.write(json.dumps(row, sort_keys=True) + "\n")
             fh.flush()

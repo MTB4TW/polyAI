@@ -2,6 +2,1509 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-WandB_Step_Is_Global_Step-174] - (2026-12-15)
+
+`--track` (CHANGELOG 166) and `tools/wandb_backfill_tb.py` log every W&B row with `step=global_step`, so W&B's own Step
+axis is the environment step instead of the number of rows logged (one per iteration, about 4,500 steps). The
+`global_step` metric and `define_metric("*", step_metric="global_step")` stay. Rows go out in step order and a resumed
+run sends only steps after its checkpoint, so the steps W&B receives always increase. A run that already logged rows
+the old way keeps them at its first few Step values. Logging only: training is unchanged.
+`py_rl/cleanrl/cleanrl/wandb_track.py`, `tools/wandb_backfill_tb.py`; test `tools/tests/test_wandb_track.py`.
+
+## [Phase2-Critic_Actor_Extra_Inputs-173] - (2026-12-15)
+
+Opt-in, ragged trainer only (`POLYVISION_PRIVILEGED_CRITIC_ACTOR_PBX=1`, needs `--privileged-critic` and
+`POLYVISION_POLYBOTS_EXTRA=1`). The privileged critic's input is the unfogged merged view, but its extra polybots block
+(123 planes and 240 scalars: unit kills and stats, threat maps, city levels and `own_city_connected`, enemy techs,
+memory, legal-move counts including road tiles) was always zero, to save a third of a step. With this on, that block
+is copied from the actor's own observation of the same row (fogged, but already computed, so no extra cost) when the
+update batch is built (`ragged_update_host`, rollout rows and bootstrap rows). The rest of the input stays unfogged.
+At `--init-from`, a loaded critic saved without it gets its first-layer weights on the block zeroed
+(`zero_actor_pbx_weights`; a critic that never saw the block already has them at zero), so V(s) is unchanged at the
+start (with `--norm-obs`, the block's normaliser statistics restart at mean 0 / var 1). The critic version in the
+checkpoint sidecar gains `+actor_pbx_v1`, and a critic saved with it is refused (`--init-from` or `--resume`, ragged
+trainer and `ppo.py`) unless the run merges the block too, so it never silently reads zeros there. Training only: the
+policy, its checkpoint and evaluation are unchanged. `ppo.py` does not merge the block.
+`py_rl/cleanrl/cleanrl/privileged_critic.py`, `py_rl/cleanrl/cleanrl/ppo_ragged.py`; tests
+`tools/tests/test_critic_actor_pbx.py`.
+
+Why: the critic had no input saying whether a city is connected, so it had to infer connections from the road plane
+and city territory, through 3 small conv blocks. That is a weak value signal for road building, the behaviour the econ
+rewards (CHANGELOG 167-172) are trying to teach.
+
+## [Phase2-Anchor_Boost_Families-172] - (2026-12-15)
+
+The anchor exploration boost (CHANGELOG 171) takes several groups, each with its own eps, applied in turn: a later
+group takes its eps from the already boosted distribution, so a research group is not diluted across many road tiles.
+`POLYVISION_ANCHOR_BOOST_FAMILIES` (comma-separated action families, e.g. `BUILD_ROAD`) adds one group holding every id
+of those families' catalog blocks, and `POLYVISION_ANCHOR_BOOST_FAMILY_EPS` (default 0.1) sets its eps, split over the
+legal ones in each row. Unknown families stop the run. Training only, opt-in; without the variable nothing changes.
+`py_rl/cleanrl/cleanrl/anchor_kl.py`, `py_rl/cleanrl/cleanrl/ppo_ragged.py`; test in `tools/tests/test_anchor_boost.py`.
+
+Why: in v4 (research boost only) Roads started being bought, but road building and city connection rewards stayed
+near zero (~196k steps: econ_connect 0.03/game, econ_connect_progress 0.09, phi_road 0.015).
+
+## [Phase2-Anchor_Exploration_Boost-171] - (2026-12-15)
+
+Opt-in targeted exploration for the ragged trainer's KL anchor (`--teacher checkpoint:PATH`, CHANGELOG 160).
+`POLYVISION_ANCHOR_BOOST_TECHS` (comma-separated research techs) and `POLYVISION_ANCHOR_BOOST_EPS` (default 0.1)
+move eps of the anchor's probability onto those RESEARCH actions, split over the ones legal in the row, on rows where
+any is legal. The KL(anchor || pi) term then pulls the policy's probability on them toward eps, and decays with
+`--teacher-coef` / `--teacher-decay-frac`. Training only: no checkpoint, observation, action or reward change. Without
+the variables, nothing changes. Ids come from the run's catalog, checked against the action space size.
+`py_rl/cleanrl/cleanrl/anchor_kl.py` (`set_boost`, `boosted`); tests `tools/tests/test_anchor_boost.py`.
+
+Why: with the econ rewards (CHANGELOG 167-170), v1-v3 never bought Roads or Farming. A diagnostic on v2's 572k
+checkpoint (sampled policy vs champion, seeds 5001-5010, both seats) found 689 decisions in turns 4-14 with Roads or
+Farming offered. The policy's median probability on them was ~1e-9, and 100% of those decisions were below 0.1%, so
+the action was never sampled and its reward never seen. A larger global entropy coefficient would barely move that.
+
+## [Phase2-Econ_Missed_Fallback-170] - (2026-12-15)
+
+`econ_tech_missed` (CHANGELOG 167): when the tech due next is not offered yet (Roads needs Riding, Farming needs
+Organization), the penalty now uses the other tech if it is offered and not owned. Before, a learner with
+Organization but no Riding (arm 3 always has Organization) was never penalised, because Roads was due and not on
+offer. This changes econ_tech_missed only when its weight is nonzero; no other change.
+
+The v3 econ run (kevin_lev_econ4_3, from v2's last checkpoint) uses it with a 1.0 penalty at 1x the price, and
+POLYVISION_COMBAT_UNUSED_TECH_EXEMPT=ROADS,FARMING, so arm 3's unused_tech no longer penalises a road or farm tech
+that waits for stars. In 572k steps, v2 bought neither tech once.
+
+## [Phase2-Econ_Tech_Multiples-169] - (2026-12-15)
+
+Two econ parameters (CHANGELOG 167), defaults unchanged: `ECON_TECH_BONUS_MULTIPLE` (default 2) is the stars needed,
+as a multiple of the price, for the Roads / Farming purchase bonus (0 or 1: any purchase in the window pays), and
+`ECON_TECH_MISSED_MULTIPLE` (default 2) is the multiple that triggers the missed-tech penalty. In the first econ
+run (kevin_lev_econ2_3, 200k steps) the bonus never paid: buying at 2x price needs about 12 stars for a tier-2 tech,
+but arm 3's `star_hoard` penalises holding more than 8, so the state came up about once in 6 games and the agent
+never bought either tech. The v2 run pays the bonus on any purchase in the window and keeps 2x as the penalty
+trigger.
+
+## [Phase2-Ragged_Combat_Charts-168] - (2026-12-15)
+
+The fast trainer (ppo_ragged.py) now logs the per-game combat charts ppo.py logs. The lever runs had 91 W&B keys
+against 315 for a winter ppo.py run. The finished games' final infos already reached the trainer
+(`RaggedBatch.final_infos`); only combat/*_rate_last100 was read from them. Logging only: no reward, observation,
+action or update change, and no contract change.
+
+- `py_rl/cleanrl/cleanrl/combat_metrics.py` (`CombatMetrics`) is ppo.py's finished-game block, ported:
+  combat_outcome/* (_ema, _last100, _last500), combat/{o}_rate, episode_end_potential(_last100), the end-of-game
+  distance / contact / city charts, combat_end_raw/*, combat_reward_component/* and combat_reward_share/* (_ema with
+  alpha 2/101, _last100), charts/episodic_return / episodic_length (+ _last100, from the rollout rows). It logs once
+  per rollout, where ppo.py logs on each env step on which a game finished, so combat/{o}_rate and
+  combat/episode_end_potential are means over the rollout's finished games.
+- League: `LeagueStatsTracker` gains league/loss_rate/<opp>, league/timeout_rate/<opp> and
+  league/tribe_{share,win_rate,loss_rate,timeout_rate}/<tribe>, ported from the winter branch's CHANGELOG 126, which
+  is not on this branch. ppo.py picks these up too. Ragged now logs league/* whenever POLYVISION_COMBAT_LEAGUE is on,
+  not only under a league mix, and uses POLYVISION_COMBAT_LEAGUE_PFSP_POWER as ppo.py does.
+- `losses/agent_grad_norm` (ppo_update.py, so both trainers): the pre-clip gradient norm, mean over minibatches.
+- Ragged: charts/max_legal_action_count / _fraction, perf/rollout_main_cpu_s, and charts/shaping_scale on every
+  rollout (the schedule times the static POLYVISION_COMBAT_REWARD_SHAPING_SCALE).
+- Not ported: research/* and tactical_mistakes/* (only the Java Tribes env produces them; on polybots ppo.py logs
+  constant zeros) and combat_tech_turn/* (polybots never emits it). The 8 lever runs trained before this change
+  cannot be backfilled with these charts: no per-game data was saved.
+
+## [Phase2-Econ_Roads_Farming_Rewards-167] - (2026-12-15)
+
+Opt-in reward terms for the mid-game economy: buy Roads, then Farming, once the stars allow it; connect cities to
+the capital; build roads toward the enemy; place farms that grow cities; level the capital toward giants. New module
+`pol_env/Tribes/py/econ_rewards.py`, called at the end of `register_env._combat_event_rewards` (the single-env and
+batched/ragged paths share it). Every weight defaults to 0, and with all of them 0 the module returns nothing and
+reads nothing, so existing runs and the slot-machine oracle pins are unchanged. No contract change: observation,
+action space and network are unchanged.
+
+Weights (`POLYVISION_COMBAT_REWARD_<NAME>`); components are logged under the term in parentheses:
+- `ECON_TECH_FIRST` / `ECON_TECH_SECOND` / `ECON_TECH_FARM_FIRST` (econ_tech): one-time payment for buying Roads or
+  Farming between turns `ECON_WINDOW_START` and `ECON_WINDOW_END` (defaults 4 and 14) while holding at least twice its
+  price. Roads first pays FIRST, then the other pays SECOND. Farming first pays FARM_FIRST, or FIRST in the farm case
+  (at least `ECON_FARM_CASE_CROPS` unfarmed crops in our territory and a capped total road gap to our cities of at
+  least `ECON_FARM_CASE_GAP`; defaults 4 and 6).
+- `ECON_TECH_MISSED` (econ_tech_missed): -w at END_TURN when the due tech was affordable at 2x and was not bought.
+- `ECON_CONNECT` (econ_connect): +w once per city when it becomes connected to the capital, paid on the BUILD_ROAD
+  that connects it (the decision board with that road added). A city found connected later some other way (the
+  engine's city_connected plane, else a road BFS) is paid then, only if it was already ours at the previous decision.
+- `ECON_CONNECT_PROGRESS` (econ_connect_progress): on a BUILD_ROAD, w x the drop it makes in our cities' road gaps to
+  the capital network (a 0-1 BFS over our and neutral explored land; each gap capped at `ECON_GAP_CAP`, default 8).
+  Both gaps come from one board at the action, so opponent moves, captures and fog reveals never enter it.
+- `ECON_ROAD_ATTACK` (econ_road_attack): +w for a road on a frontline tile (nearer an enemy city than our nearest
+  city), doubled if it also shortens any city's (uncapped) gap, at most `ECON_ROAD_ATTACK_CAP` (default 4) per game. Meant to replace
+  `FRONTLINE_ROAD`.
+- `ECON_FARM` + `ECON_FARM_LEVEL` x min(city level, 4) + `ECON_FARM_LEVELUP` (econ_farm): for a farm, with the
+  level-up bonus when its +2 population reaches the city's next level.
+- `ECON_CAPITAL_LEVEL` (econ_capital_level): +w at END_TURN for each capital level of 3 or more reached this turn.
+
+Turns: the learner's turn is its turns ended before the action, plus 1 (the econ state keeps that count per game). A
+turn the env ends after a non-END_TURN action (the decision cap, or no legal move left) runs the END_TURN terms
+(missed tech, capital levels). Unexplored tiles are impassable in the gap BFS.
+
+All terms are act-time (`batched/kernels/reward_split.ACT_TERMS`). Tests: `tools/tests/test_econ_rewards.py`.
+
+## [Phase2-Ragged_WandB_Track-166] - (2026-12-15)
+
+W&B logging for the fast trainer, plus tools to backfill runs trained without it. Until now `ppo_batched.py
+--scheduler ragged` (ppo_ragged.py) refused `--track` and wrote TensorBoard only, so none of the batched/ragged runs
+(e.g. the Dec 14-15 lever runs) reached W&B. Opt-in and default off: without `--track` nothing changes (the module is
+not imported). No contract change: what a checkpoint sees and does is unchanged.
+
+- `--track` (ragged): `py_rl/cleanrl/cleanrl/wandb_track.py` wraps the SummaryWriter (`WandbTee`): every scalar still
+  goes to TensorBoard at once and also to one W&B run, x-axis `global_step` (as ppo.py), one W&B row per step, in
+  step order. With `--save-model` a row is sent only once a saved checkpoint covers its step (`save` /
+  `save_snapshot` call `checkpoint(step)`, which only records the step, so it is safe in the SIGTERM handler), and
+  everything at the normal end; so after a crash the W&B run ends at the last checkpoint, where `--resume` restarts,
+  and the resumed run continues it with no overlapping or back-tracking steps. The W&B run id is kept in
+  `<run dir>/wandb_run_id.txt` (`resume="allow"`). The run starts after the argument checks (a refused launch leaves
+  no empty run) and is finished by `close()` at the end, or by `wandb_track.abort_active` (ppo_batched.py, around the
+  ragged `main`) after an exception or SystemExit with its exit code (143 after SIGTERM). Config: ppo.py's args, the
+  batched options (`batched_*`), the run records of CHANGELOG 163 (`training_reward_weights`, `training_run_config`
+  with the `POLYVISION_*` variables), `final_global_step` and `stopped_early`; absolute paths are shortened
+  (`scrub_paths`: relative to the repository, else the file name). Non-finite values stay TensorBoard-only. Project
+  `--wandb-project-name`, except ppo.py's default "cleanRL" becomes `$WANDB_PROJECT` or "polyAI"; entity
+  `--wandb-entity` or W&B's default. Smoke (offline W&B, diagnostic): a 1.7k-step lever-3 run sent steps 556, 1121,
+  1677 and its `--resume` to 2.8k continued the same run id with 2235, 2810 (both exit 0), with the charts, losses,
+  league and combat scalars and the records.
+- `tools/wandb_backfill_tb.py RUN_DIR ...`: uploads a finished run folder's TensorBoard scalars in the same format
+  (one W&B run per folder, tag `backfill`, the same `wandb_run_id.txt`, so a later `--resume --track` continues it).
+  Event files are read oldest first; a later file (a resume) restarts at the newest checkpoint before its first
+  logged step and replaces the earlier points past it (checked on the Dec 15 lever runs: arms 2, 3 and 23 resumed
+  from 64100, 123419 and 64021, the checkpoints this picks). Config from the "hyperparameters" and
+  "meta/action_interface" texts (paths shortened). A folder already backfilled (`wandb_backfilled.json`) or logged
+  live with `--track` (`wandb_run_id.txt` without the mark) is skipped; `--force` backfills it into a new W&B run.
+  Folders that fail are reported and skipped (exit 1 at the end); `--dry-run`.
+- `tools/wandb_log_eval.py`: polybots combat evaluations (`summary.json` schema `polybots_eval_*`, from
+  `evaluate_polybots.py` / `eval_protocol.py`): per-opponent metrics (`<opponent>/win_rate`, ...; snapshot opponents
+  as `snapshot:<run>_<file>`, no local path), the folder's `paired.json` as `vs_baseline/<opponent>/...`, a
+  per-opponent table, tags `polybots` + `diagnostic`, and the folder as a `polyvision-evaluation` artifact. The
+  Phase 1 path is unchanged.
+- Review: an independent review with adversarial verification found 9 real issues in the first version (resume
+  overlap, re-logging a live-tracked folder, unfinished runs on SIGTERM, a run before the argument checks, batch
+  aborts, the merge cut, snapshot labels, local paths); all are fixed above and covered by tests.
+- Tests: `tools/tests/test_wandb_track.py` (no JVM, no network; W&B faked).
+
+## [Phase2-League_Ladder_Port-165] - (2026-12-14)
+
+Port of Kevin's league ladder (winter CHANGELOG 129, commit `b67cea9d`, `docs/winter/league-ladder.md` on the winter
+branch) to the levers branch, so the levers runs (all from B_250k) can be ranked against B_250k, s11, the champion
+and the scripted bots with one Elo table instead of one-opponent win rates.
+
+- `tools/league_ladder.py` (unchanged from winter apart from the doc path in its docstring): `add NAME SPEC` builds
+  a roster (`model:PATH`, `champion_polybots`, `heuristic`, `rush`; `--held-out`), `play` runs every missing pair
+  through `tools/evaluate_polybots.py` (one niced subprocess per pair, `--jobs` at a time, both seats, Oumaji
+  learner, argmax, CPU, `--max-turns 20`, `--unit-safety off`, seeds `--seed-start ..` restricted to 1-100 /
+  5001-5200), `fit` writes `ladder.json` / `ladder.md`: Bradley-Terry Elo anchored at the champion = 1000 (one
+  virtual draw per player vs the anchor), 95% bootstrap intervals, minimum win rate over non-held-out players, win
+  rate vs held-out players, payoff matrix. Timeouts score 0.5; `stopped` games are left out and counted.
+- No evaluator change was needed: this branch's `tools/evaluate_polybots.py` already has every flag the ladder
+  passes (`--model-path` / `--learner champion_polybots`, `--opponents snapshot:PATH | champion_polybots | rush |
+  heuristic`, `--seats 1 2`, `--learner-tribe oumaji`, `--max-turns`, `--unit-safety off`, `--output-root`,
+  `--eval-id`) and the same `summary.json["finished"]` / `episodes.jsonl` `outcome` fields the ladder reads. Winter's
+  evaluator differs only in long-game options (`--action-limit`, `timeout_reason`, encoder-horizon clamp), which the
+  ladder does not use.
+- `tools/tests/test_league_ladder.py` (14 tests, no games played; ported unchanged).
+- `outputs/league/roster.json`: B_250k (repository-relative `runs/init/winter_B_250k/...`), s11 (absolute path in
+  the winter worktree), champion (anchor), heuristic (held out), rush. Needed by `test_committed_roster_parses`.
+- `docs/league-ladder.md` (from `docs/winter/league-ladder.md`): usage, protocol and caveats, adapted to this roster
+  (9 pairs) and to running beside training (`nice -n 19` parent, `--nice 19`).
+
+Smoke (polybots diagnostic, not canonical; 2 games per pair, far too few to rank anything): roster B_250k, s11,
+champion, rush in a scratch `--out`, `play --seeds 1 --seed-start 5001 --jobs 2 --nice 19` then `fit` (about 2.5
+minutes on this Mac under 8 training runs): all 6 pairs exit 0, 12 games, 0 stopped, including B_250k (monuments_v1)
+as learner against the s11 snapshot (no monuments). Outcomes per pair (seat 1, seat 2): B_250k vs s11 win/win, vs
+champion timeout/loss, vs rush win/win; s11 vs champion loss/win, vs rush win/timeout; champion vs rush win/win.
+Elo: B_250k 1047 (890 to 1190), champion 1000, s11 864 (611 to 1062), rush 652 (496 to 765). Smoke only.
+`tools/tests/test_league_ladder.py`: 14 passed.
+
+## [Phase2-CPU_Speed_Limit_Log-164] - (2026-12-14)
+
+The training log line records the macOS thermal throttle, so slow runs on Kevin's Mac can be told apart from slow
+code (`pmset -g therm` read 20-54% during this work; benchmarks earlier saw 20-35%).
+
+- `training_records.CpuSpeedLimitMonitor`: reads CPU_Speed_Limit from `pmset -g therm` (`subprocess`, 2 s timeout)
+  every 30 s on a daemon thread. The training loop only reads the newest value, so a hung pmset never blocks it.
+  It is off on other platforms (no thread, no field). The parser is `training_records.parse_cpu_speed_limit`, which
+  `tools/batched/bench_combined.cpu_speed_limit` now also uses (its 10 s timeout is unchanged).
+- `ppo_ragged.py`: ` cpu_limit=<N>` is appended to each `[RAGGED] it=...` line (after `wait_s/overlap_s/lag/...`
+  under `--async-update`, using the value read at that rollout). The TensorBoard scalar is `charts/cpu_speed_limit`.
+- `ppo.py`: ` cpu_limit=<N>` is appended to the `SPS: ...` line, and `charts/cpu_speed_limit` is logged through
+  `log_scalar` (TensorBoard, and W&B when tracking).
+- Both are left out until the first sample arrives, and always off macOS. `bench_combined.RAG_ASYNC_RE` accepts the
+  optional field. The other `[RAGGED]` / `SPS:` parsers (speed_report, bench_ragged, the ragged tests) do not anchor
+  at the end of the line and are unaffected.
+- `tools/batched/train_equivalence.TIMING_TAG` treats `charts/cpu_speed_limit` as a timing tag (not compared).
+
+## [Phase2-Checkpoint_Training_Records-163] - (2026-12-14)
+
+Each checkpoint sidecar (`X.cleanrl_model.action_interface.json`), from both `ppo.py` and `ppo_ragged.py`, now records
+how the checkpoint was trained. Nothing reads these keys back to configure a run; `read_checkpoint_metadata`,
+`validate_checkpoint_compatibility`, `--init-from`, `use_checkpoint_interface` (snapshots, the bot, the evaluators)
+look only at their own keys.
+
+- `training_reward_weights` + `training_reward_weights_sha256`: the resolved combat reward weights of the run's
+  environment, with `POLYVISION_COMBAT_REWARD_SHAPING_SCALE` applied. They come from
+  `TribesGymWrapper._load_combat_reward_weights`, which `polybots_env.load_combat_reward_weights` also calls. The
+  hash is the sha256 of the canonical JSON (sorted keys, compact). An invalid setting is recorded as `{"error": ...}`
+  rather than raised. The first 16 hex digits are printed once at the start of a run:
+  `[RECORDS] reward_weights_sha256=... run_config_sha256=... polyvision_vars=N`.
+- `training_wallclock_seconds` + `training_started_at`: wall-clock seconds trained, summed across `--resume` legs, and
+  the ISO time the first leg started. The resume bundle gets top-level keys of the same names
+  (`resume.save_resume_bundle(records=...)`), and the next leg reads them back. A bundle written before this change
+  starts the count at 0. Hours to a given win rate are `training_wallclock_seconds / 3600` of the first checkpoint
+  that reaches that rate.
+- `training_run_config` + `training_run_config_sha256`: a typed record, `run_config.RunConfig` (`run_config_v1`). It
+  holds every `POLYVISION_*` variable in effect (sorted), the parsed CLI arguments, and the ragged trainer's batched
+  options (`extra`). It is read-only: the environment variables are still the source of truth. This is the first step
+  toward replacing the ~191 `POLYVISION_*` variables with one typed config. Variables, arguments and options whose
+  name contains KEY, TOKEN, SECRET or PASSWORD are dropped, and only their names are listed under
+  `skipped_secret_names`.
+- `python -m py_rl.cleanrl.cleanrl.run_config show A` prints a checkpoint's run config and records.
+  `python -m py_rl.cleanrl.cleanrl.run_config diff A B` lists the differences in env, args, extra and reward weights.
+  It exits 0 when they are equal and 1 otherwise. A and B can each be a checkpoint, a sidecar or a run directory
+  (the newest checkpoint is used).
+- `tools/batched/train_equivalence.compare_runs` skips the keys that differ between any two runs. In the sidecar
+  these are `training_wallclock_seconds`, `training_started_at`, `training_run_config` and its sha. The run config
+  carries the exp name and, for example, the serial-reference switch. In the bundle they are the two wall-clock keys
+  (`RESUME_SKIP`). The reward-weight keys are still compared.
+- The sidecar's other contents and every tensor, RNG state and scalar are unchanged. The threaded-vs-serial bitwise
+  gate and the ppo.py-vs-ragged sidecar gate pass (below).
+
+Tests and measurements (diagnostic sizes, CPU, Kevin's Mac at CPU speed limit 20):
+- `tools/tests/test_trainer_records.py` (new, 11 tests): RunConfig secret filtering, sha stability and order
+  independence (with a pinned canonical form), diff/show CLI, reward-weights hash = loader and the shaping scale,
+  invalid setting recorded, wall clock across a simulated resume, bundle round trip, the compare skip sets, the
+  pmset parser, `RAG_ASYNC_RE` with the field, a monitor that never blocks on a hung sampler, off-macOS.
+- Existing: `test_resume.py`, `test_ragged_resume.py` (combat env), `test_ragged_async.py`, `test_ragged_decoupled.py`,
+  `test_learner_uploads.py`, `test_train_equivalence_batched.py`, `test_train_equivalence_m5h.py`, `test_adv_filter.py`,
+  `test_batched_sidecar.py`, `test_polybots_env.py -k Checkpoint`: all pass, with the opt-in gates skipped.
+- Opt-in gates, run with `POLYVISION_RUN_BATCHED_EQUIV=1` and winter_B_250k standing in for the allfeat 1M init
+  (`POLYVISION_POLYBOTS_MONUMENTS=1`): `test_ragged_async::test_one_shard_and_lag_semantics` (threaded vs serial,
+  compare_runs bitwise) passed in 153 s. `test_ragged_trainer::test_ragged_end_to_end_and_sidecar` and
+  `::test_ragged_resume` passed in 237 s.
+- Ragged smoke: `--slots 32 --shards 1 --rows-per-rollout 256`, 2 rollouts from winter_B_250k, MONUMENTS=1,
+  MAX_TURNS=4, then a 1-rollout `--resume` leg. The `[RAGGED]` lines end with `cpu_limit=20`, and
+  `charts/cpu_speed_limit` = 20 at steps 272, 556 and 839. Sidecar wall clock was 54.6 s at 272 and 91.0 s at 556.
+  After the resume it was 144.0 s at 839 (bundle 143.97 s), with the same `training_started_at`. The reward weights
+  were 44 terms, sha `0f4ebcf7bc517d63...`, the same in the ppo.py smoke. The run config held 69 `POLYVISION_*`
+  variables and 78 args. `run_config diff` of 556 vs 839 showed exactly init_from, num_iterations, resume and
+  total_timesteps.
+- ppo.py smoke (4 envs x 16 steps, 1 iteration, same init): the `SPS:` line ends with `cpu_limit=20`, and both the
+  periodic and the final sidecar carry the records.
+
+## [Phase2-Human_BC_Shared_Update-162] - (2026-12-14)
+
+Kevin's human behaviour-cloning auxiliary loss (winter CHANGELOG 128, commit 3c459c80 on the winter branch, which only
+wired it into ppo.py's own update loop) ported into the update both trainers share, `ppo_update.run_ppo_update`, so
+`ppo_batched.py --scheduler ragged` (ppo_ragged.py) can use it in its fast configuration: shards > 1, vec kernels,
+`--async-update` (learner thread; DeviceTurn on MPS), `--adv-filter-quantile/--adv-filter-min`, `--learner-uploads`
+and `--resume`. Opt-in and off by default (`--human-bc-data` unset): nothing changes. A training loss only: what a
+checkpoint sees and does is unchanged, so there is no contract bump (the sidecar gains the informational
+`training_human_bc` only when on).
+
+- Ported from 3c459c80 unchanged except where noted: `tools/human_recover.py` (one-command, idempotent recovery of
+  the human moves from the bot's saved states), `tools/human_replay.py`, `tools/human_bc.py` (shard loader, Elo
+  weights, held-out split, `bc_loss_torch`, the supervised fine-tune), `py_rl/cleanrl/cleanrl/human_bc_aux.py`, their
+  tests `tools/tests/test_human_bc.py` and `tools/tests/test_human_recover.py`, and the ppo.py Args
+  `--human-bc-data DIR[,DIR]`, `--human-bc-coef` (0.05), `--human-bc-decay-steps` (0 = constant; linear to 0 over
+  that many env steps), `--human-bc-batch` (256 positions per minibatch), `--human-bc-weighting`
+  (sigmoid | elo_odds | softmax | replay | none), `--human-bc-held-out` (0.2 of the games never trained on). They pass
+  through ppo_batched.py like every ppo.py flag.
+- `ppo_update`: `UpdateState.human_bc` (a `HumanBCAux`, None = off). Outside the critic warm-up every minibatch adds
+  `coef(rollout_step) * weighted CE(pi(.|s_h), a_h)` on its own batch of human positions, under the update's autocast.
+  The batch is separate from the PPO rows, so `--adv-filter-*` filters only the PPO rows. It is drawn from a generator
+  seeded by (`--seed`, iteration) (`HumanBCAux.update_rng`), never from numpy's or torch's global generators: the PPO
+  shuffle and the rollout sampler are untouched, and a resumed run draws the same human batches for the same
+  iterations. The coefficient follows the rollout's global step, so it keeps decaying across `--resume`. It runs in
+  the learner thread under `--async-update`, inside the learner's DeviceTurn on MPS. Logged with the update's scalars:
+  `charts/human_bc_coef` (every update while on) and `losses/human_bc` (mean over the update's minibatches).
+- ppo.py and ppo_ragged.py build it with `human_bc_aux.from_args` after the interface is known and refuse shards of
+  another interface (environment version without the engine marker, observation size, legal-feature size, legal
+  count). Both print `[HUMAN_BC] N positions (M trained on) coef= decay_steps= batch= weighting= (storage: X MiB)`;
+  the ragged `[RAGGED] it=` line gains `human_bc=<loss> human_bc_coef=<coef>` only when on.
+- Memory: `human_bc.load_shards(..., compact=True)` (the auxiliary loss only) holds observations and legal-slot
+  features as CSR rows (`SparseRows`, built per shard), exactly the dense float32 rows when indexed: 137 MiB for
+  the 6,000 B_250k positions instead of about 740 MiB dense (per training process). `padded_batch` now gathers a batch's legal rows in one indexed
+  copy instead of a per-row loop (same arrays; checked against the loop). `batch_tensors` casts obs to float32.
+- Data for B_250k (+monuments_v1): s11's shards (winter runs/human_bc/s11_recovered) are refused against B_250k's
+  interface. Rebuilt with `tools/human_recover.py --model <B_250k>` into
+  `runs/human_bc/b250k_recovered/` of the ataraxos worktree (private: mode 600 files in a mode 700 folder, git-ignored,
+  never uploaded; games named by index and hash only). The encoder reports exactly B_250k's environment version.
+  73 games, 66 with positions, 6,000 of 6,236 human decisions labelled (0.962; s11's set: 5,604 of 5,894; monument
+  builds are now labelled: not_translated:Build 137 -> 79); 3,987 positions in the trained (not held-out) games.
+  Rebuild after new games with the same command (idempotent; only new or changed games are replayed):
+  `POLYVISION_ENGINE=polybots ... tools/human_recover.py --out <ataraxos>/runs/human_bc/b250k_recovered --model <B_250k>`.
+- The sidecar's `training_human_bc` records the folder, counts and settings (`shard_files` is a count: shard names,
+  which are game-id hashes, are no longer listed as 128 did).
+- Gates: `tools/tests/test_human_bc_update.py` (new): off and coefficient 0 (decayed, or critic warm-up) are bitwise
+  the update of a state without the field (parameters, losses, numpy's global RNG state); on, the loss and the decayed
+  coefficient are logged, numpy's global generator ends where it does without the term, the first minibatch sees the
+  same PPO rows, the same iteration gives bitwise the same update (resume) and another iteration another one; it
+  composes with the advantage filter; sparse storage equals dense; the ragged trainer wires it and refuses s11-style
+  shards. With it off, three ragged-input updates (plain, advantage filter, norm_obs) give the same parameter and
+  scalar digests on this branch and on 000f1611.
+- Smoke (diagnostic, Kevin's Mac, MPS): ragged 64 slots / 2 shards / 512 rows, all=vec kernels, `--async-update`
+  (DeviceTurn), `--adv-filter-quantile 0.75 --adv-filter-min 0.01 --learner-uploads --torch-threads 2`, from B_250k
+  with `POLYVISION_POLYBOTS_MONUMENTS=1`, `--human-bc-coef 0.05 --human-bc-decay-steps 2048 --human-bc-batch 64`:
+  losses/human_bc 6.02 / 5.66 / 5.82 at coef 0.0361 / 0.0222 / 0.0083; `--resume` continued the decay (coef 0 past
+  step 2048, the term skipped), and a second resume with `--human-bc-decay-steps 8192` logged 6.69 / 6.31 / 6.55 at
+  0.0292 / 0.0258 / 0.0224 on all 6,000 positions. (For scale: s11 scored 7.29 weighted BC loss on its held-out games.)
+- Not measured: whether the term helps (no learning A/B, no evaluation). Cost: one extra forward and backward of the
+  `--human-bc-batch` positions per minibatch on the learner.
+
+## [Phase2-Batched_AlphaStar_League_Mix-161] - (2026-12-14)
+
+Opt-in port of Kevin's AlphaStar main-agent league (winter CHANGELOG 130, commit `b67cea9d`,
+`docs/winter/a1-alphastar-league.md` on the winter branch) to the batched ragged trainer (`ppo_batched.py --scheduler
+ragged`). Only the matchmaking: not the per-turn lambda, the KL rollback or the shaping scale of 130. Default off:
+with `POLYVISION_COMBAT_LEAGUE_MIX` unset every league, env and trainer path is the one before (same random streams,
+same infos, same options and sidecar keys). Combat only (polybots league); Phase 1 untouched. No contract change: the
+observation, actions and reward a checkpoint sees are unchanged (it only changes who the opponent is), so
+checkpoints keep the init's interface (`+monuments_v1` for B_250k).
+
+- `combat_selfplay.CombatLeague` (ported from 130 unchanged): with `POLYVISION_COMBAT_LEAGUE_MIX=SELF,PFSP,VERIFY`
+  (e.g. `0.35,0.50,0.15`) one draw per game picks AlphaStar's `MainPlayer.get_match` branch: PFSP 'squared'
+  `(1-x)^2` over every historical player (own `model_checkpoint_<step>` files in the run folder, uncapped; the
+  ancestor `POLYVISION_COMBAT_LEAGUE_ANCESTOR`; every `LEAGUE_GLOB` snapshot; the champion and rush as fixed-bot
+  members; `SIMPLE_PROB` / `SCRIPTED_PROB` are no longer shares, 0 still leaves the bot out), verification (own
+  history after `remove_monotonic_suffix`, if its lowest win rate is < 0.7, else falls through), else self-play
+  against `<run dir>/latest.cleanrl_model` (curriculum over own history `x(1-x)` when the learner scores <= 0.3 over
+  its last 50 games against it, with at least 20; fallbacks newest own snapshot, then PFSP). A timeout scores 0.5.
+  LRU cache of loaded snapshots per league (`POLYVISION_COMBAT_LEAGUE_CACHE`, default 8). The startup line is
+  printed once per process (the batched path has one league per slot).
+- `polybots_env.PolybotsCombatEnv`: with a mix the champion joins the league as a PFSP member (`add_fixed_bot`) instead
+  of its fixed share; `reset` plays it when the league picks it; `_end_info` records the champion's results and
+  reports `combat_league_branch`. Without a mix the infos are the ones before.
+- Slot machine (`batched/slot_machine.py`): `SlotEnv.reset_gen` re-expresses the changed `reset` line for line, and
+  `ORACLE_SOURCE_SHA256["reset"]` is updated (the change is a no-op without a mix: the same random draws, so the L1
+  traces are unchanged and were not re-recorded). `combat_selfplay.py` is not pinned (neither by
+  `ORACLE_SOURCE_SHA256` nor by `wiring.POLICY_SEAT_MOVE_SHA256`).
+- PFSP bookkeeping: each slot keeps its own `CombatLeague` (own seeded stream), but with a mix all slot leagues of a
+  shard share one win-rate table and one 'latest' window (`CombatLeague.share_stats`, `slot_machine.
+  share_league_stats`, called by `build_shard`), so there is one table per shard process (as the legacy trainer has
+  one per env worker; a single slot plays too few games). `POLYVISION_COMBAT_LEAGUE_SHARED_STATS=slot` keeps one per
+  slot. Tables are not shared across shard processes and restart empty on `--resume` (as in 130's env workers).
+- Latest weights (`--league-latest-every N`, a `ppo_batched.py` ragged option, recorded in the options only when
+  given): before the first rollout and every N rollouts the trainer writes the weights that rollout acts with
+  (`policy_net`, under the MPS `DeviceTurn`) as `<run dir>/latest.cleanrl_model` + sidecar (sidecar first, both via
+  `os.replace`), and deletes them at the end of the run (a resume writes them again). The shards' leagues reload it
+  when its (mtime, size) changes; `SnapshotPool` (`--snapshot-pool`) keys that file by its signature and reloads the
+  shared model once per shard per change (`[LEAGUE] snapshot pool: latest weights loaded ...`), so the stacked exact
+  snapshot forward (`snapshot_exact`) runs on the new model (its selftest runs once per new model). Refused without a
+  mix and outside the ragged scheduler.
+- `ppo_ragged.league_mix_setup` (before the shards are spawned): with a mix, `POLYVISION_COMBAT_LEAGUE_SELF_DIR`
+  defaults to the run folder (own history and latest; the resumed run's folder on `--resume`) and
+  `POLYVISION_COMBAT_LEAGUE_ANCESTOR` to `--init-from` (unset on `--resume`: set it explicitly). One `[LEAGUE] it=...`
+  line per rollout counts the finished games by branch and opponent (per rollout and cumulative), and the league's
+  `league/*` scalars (`LeagueStatsTracker`, with `league/branch_share/*`) go to TensorBoard.
+- Startup: the slots' first games are chosen at the scheduler's reset, before the first latest file exists, so their
+  self-play draws fall back to the newest own snapshot (the ancestor = the `--init-from` weights, i.e. the same
+  weights as latest version 0).
+- Tests: `tools/tests/test_league_mix_batched.py` (no JVM; winter's league-mix, branch-info, champion and latest-writer
+  tests for the ported parts, plus shared tables, SnapshotPool latest reload, `league_mix_setup`, the flag).
+- Smoke (diagnostic, not a benchmark; this Mac under load): B_250k `--init-from`, `LEAGUE_GLOB` = B_250k, monuments,
+  coach env, all-on batched flags, `--shards 2 --slots 64 --rows-per-rollout 512 --async-update` on MPS,
+  `--adv-filter-quantile 0.75 --adv-filter-min 0.01 --learner-uploads`, `--league-latest-every 2`, 15 rollouts:
+  49 league games, by branch pfsp 25 / self 6 / self_fallback_newest 18, by opponent B_250k 25, simple 10,
+  champion 8, self/latest 6; `latest.cleanrl_model` rewritten every 2 rollouts and removed at the end. `--resume`
+  of that run (`--league-latest-every 1`, ancestor given explicitly): the latest file is written again, each shard
+  reloads it (`snapshot pool: latest weights loaded`), and PFSP picks the run's own checkpoints
+  (`self/model_checkpoint_2257`). The verification branch did not fire in the smoke (expected: with equal win rates
+  `remove_monotonic_suffix` empties the history and the branch falls through to self-play).
+- Gates (mix off): the batched L1 slot-machine traces, `test_batched_vecenv_parity` and the combined L3 / T3 league
+  parity give the same results as the base commit 000f1611 (the same 3 L1 trace mismatches in legal-feature columns
+  123-124, and the same "stacked snapshots never ran" assertion in 4 combined league tests, both also on the base:
+  this machine's stacked-snapshot selftest fails, so snapshots run batch 1; the parity comparisons before that
+  assertion pass).
+
+## [Phase2-Ragged_Teacher_Anchor-160] - (2026-12-14)
+
+Opt-in `--teacher checkpoint:PATH` under `ppo_batched.py --scheduler ragged` (`ppo_ragged.py`): the annealed KL
+anchor to a frozen checkpoint that `ppo.py` already has (`anchor_kl.py`, `run_ppo_update`'s anchor term). Until now
+the ragged trainer refused every `--teacher`. The PPO loss gains
+
+    coef(step) * mean_over_minibatch( KL(anchor(. | s) || pi(. | s)) )   over the legal slots of s
+
+with the anchor a frozen copy of the checkpoint (its own architecture from its sidecar, interface checked against
+the run's by `anchor_kl.check_interface`). As in `ppo.py`, the teacher's log-probs are not stored per row at rollout
+time: the update recomputes them with one no-grad forward of the frozen net, on each minibatch it already holds.
+`run_ppo_update` is unchanged. The ragged loop now sets `UpdateBatch.teacher_coef_now` (also on the
+`--learner-uploads` `DeferredUpdateBatch`) and `UpdateState.anchor_agent`.
+
+- Schedule: `ppo_ragged.teacher_coef_at_step(step, total_timesteps, coef, decay_frac)` =
+  `coef * max(0, 1 - (step / total) / decay_frac)`, where step is the global step before the rollout. It goes by
+  step, as ragged `--anneal-lr` does, and equals `teacher_kickstart.teacher_coef_at` per iteration when every
+  rollout has B rows. After `--resume` the schedule continues from the restored step (`teacher`, `teacher_coef` and
+  `teacher_decay_frac` are already in `resume.SCHEDULE_ARGS`). With coef at 0 (or during critic warm-up) the anchor
+  does not run.
+- Rows: the anchor runs on the same minibatch rows as the policy loss, so the rows that `--adv-filter-quantile` /
+  `--adv-filter-min` drop are dropped from the anchor term too. Padding rows (`--ragged-update-rows`) never enter a
+  minibatch.
+- `--async-update`: the anchor forward runs in the learner thread, inside its MPS `DeviceTurn` (between the
+  minibatch `yield_()` calls). It draws no random numbers. Its construction draws from torch's CPU generator, which is
+  saved and restored around `load_anchor`, so the run's RNG streams are the same as without the anchor.
+- Logged: `losses/anchor_kl` (from `run_ppo_update`, as in ppo.py), `charts/teacher_coef`, and
+  `anchor_kl=... teacher_coef=...` before `wait_s` on the `[RAGGED]` line. Sidecar: `training_teacher`
+  `{"mode": "checkpoint", "path", "coef", "decay_frac", "loss": "anchor_kl_v1"}` (same as ppo.py, informational).
+- Contract: unchanged. The anchor is used in training only: it changes neither what a checkpoint sees nor what it
+  does at inference.
+- Still refused under ragged: the env-side kickstart teacher (`--teacher lookahead_visible` / combat search).
+- Off (no `--teacher`): nothing on the code path changes (`anchor_agent` None, `teacher_coef_now` 0.0 as before; the
+  `[RAGGED]` line is unchanged).
+- Tests: `tools/tests/test_ragged_anchor.py` (no JVM). Covers the schedule against the per-iteration one and
+  resume, build_args accepting / refusing, coef 0 bitwise equal to no anchor on the CSR update, KL 0 for
+  anchor == policy before any step, and the anchor seeing exactly the adv-filtered rows every epoch.
+- Smoke (diagnostic, not a result): small config on MPS with B_250k as both `--init-from` and anchor
+  (`POLYVISION_POLYBOTS_MONUMENTS=1`, `--shards 2 --slots 64 --rows-per-rollout 512`, vec kernels,
+  `--async-update` threaded with DeviceTurn, adv filter 0.75 / 0.01, `--learner-uploads`, `--teacher-coef 0.5
+  --teacher-decay-frac 0.5`, 1536 steps). The coefficient followed the schedule: 0.5000 at step 0, 0.1348 at 561,
+  0 at 1116. anchor_kl was 0.0116 / 0.0109, a mean over every minibatch of the epochs, so not the KL before the
+  first step, which the unit test pins to 0. `--resume` to 3900 steps with decay_frac 1.0 restarted at step 3383
+  with coef 0.0663 = 0.5 * (1 - 3383 / 3900).
+
+## [Batched-Ragged_Shaping_Scale_Schedule-159] - (2026-12-14)
+
+- **`ppo_batched.py --shaping-scale-schedule "F0:S0,F1:S1,..."` (ragged scheduler only; opt-in, off by default =
+  bitwise unchanged).** Piecewise-linear in the fraction of `--total-timesteps`
+  (`py_rl/cleanrl/cleanrl/shaping_schedule.py`; before the first point S0, after the last point the last S; e.g.
+  `0:1.0,0.6:1.0,1.0:0.0`). `ppo_ragged` evaluates it at the global step of every rollout boundary (before the
+  collect; every slot is then at a learner decision with no open row, so each slot's next reward uses it) and sends
+  it to every slot of every shard when it changes: new shard command `("shaping_scale", s)` in both shard loops
+  (plain and `--ragged-pipeline`), `ShardedRaggedScheduler.set_shaping_scale` / `RaggedScheduler.set_shaping_scale`
+  -> `scheduler.set_slots_shaping_scale` -> `PolybotsCombatEnv.set_shaping_scale` -> `CombatReward.shaping_scale`.
+  Logged as `charts/shaping_scale` (the scale the rollout used) and a `[SHAPING] it= step= scale= slots=` line on
+  each change.
+- Semantics match the static `POLYVISION_COMBAT_REWARD_SHAPING_SCALE`: everything except
+  `register_env.COMBAT_OUTCOME_TERMS` is scaled, i.e. reward = win/loss/timeout + early_win + turn_penalty event +
+  s x (potential shaping incl. its terminal payout + every other event). Mathematically equal to scaling the
+  weights (all terms are linear in their weight) but applied to the step's shaping sum, so a scale change mid-game
+  pays no spurious potential jump. It multiplies any static scale (printed at start). Scale 1.0 takes the old
+  expression bit for bit. Logged components and `combat_*_reward` info fields stay unscaled (as winter 129).
+  Differs from winter's `--shaping-anneal-steps` (129), which also scaled early_win.
+- Sidecar / checkpoint: `training_shaping_scale_schedule` = {version `piecewise_linear_fraction_v1`, schedule,
+  points, total_timesteps, scaled}. Resume bundle: `shaping_scale_schedule` is a batched objective option
+  (`resume.BATCHED_OBJECTIVE_ARGS`, default None: a change across a resume is reported, not refused); `--resume`
+  derives the scale from the restored global step (and the resumed run's `--total-timesteps`). Informational for
+  checkpoints: nothing a checkpoint sees or does changes, no contract bump.
+- `POLYVISION_COMBAT_REWARD_TERMINAL_POTENTIAL=0` is an ordinary weight read by `_load_combat_reward_weights` (0..1)
+  in every slot's `CombatReward` (same loader on both paths); tested (`test_terminal_potential_zero_is_honoured`)
+  and used by the `winter_long_b` parity config.
+- Smoke (diagnostic): B_250k init, coach env + monuments + long_b weights, ALL_ON, --shards 2, 64 slots, 512 rows,
+  --async-update on MPS, adv filter 0.75/0.01, --learner-uploads, schedule `0:1.0,0.34:1.0,1.0:0.0` over 1536 steps:
+  scales 1 / 0.954861 / 0.402462 at steps 0 / 568 / 1128 (sent to 64 slots each), `charts/shaping_scale` logged,
+  sidecar key written; `--resume` with --total-timesteps 2560 restarted at step 1701 with scale 0.508404 (= the
+  schedule at 1701/2560), then 0.178149.
+- Tests: `tools/tests/test_shaping_schedule.py` (schedule, reward scaling with outcome terms kept, scale 1 bitwise,
+  set_shaping_scale validation, terminal potential 0, the shard helper, flag recorded only when given and refused
+  without ragged, resume record).
+
+## [Phase2-Winter_Reward_Terms_Batched-158] - (2026-12-14)
+
+- **Kevin's winter reward terms (winter CHANGELOG 124, commit 90bbe128 on `exp/kevin-winter-overnight`) ported to
+  this branch, so every reward weight of `cluster/winter/long_b.sh` works on the batched ragged path, bitwise equal
+  to the legacy env.** Opt-in: every new weight defaults to 0 and a term with weight 0 is never computed. Reward
+  only: no observation, action, network or sidecar change, so no contract version changes.
+  - `pol_env/Tribes/py/winter_rewards.py` (verbatim from 90bbe128): `MONUMENT` + `MONUMENT_CITY_LEVEL` x level of the
+    ruling city per monument built (learner's own view before / after the action; never on END_TURN or CAPTURE;
+    each kind once per game), `EXPLORER_WASTE` (+ parameter `EXPLORER_WASTE_THRESHOLD`, default 0.85),
+    `UNIT_DIVERSITY` (first unit of each non Warrior / Rider / explorer type per game), `UNIT_TYPES` (potential per
+    distinct unit type owned), `GIANT_USE` / `GIANT_KILL` (per enemy HP removed / unit killed by a learner giant's
+    attack), `STAR_SPEND` (per star of the chosen action's price, never END_TURN), `FRONTLINE_ROAD`.
+  - `register_env.py` (as 90bbe128): `COMBAT_REWARD_DEFAULTS` entries, `explorer_waste_threshold` in
+    `COMBAT_REWARD_PARAMETERS` (never scaled by `POLYVISION_COMBAT_REWARD_SHAPING_SCALE`), non-negative checks, the
+    `unit_types` phi term, `COMBAT_EVENT_TERMS + winter_rewards.EVENT_TERMS`, the call at the end of
+    `_combat_event_rewards`, and the per-game `_winter_paid` set (Tribes wrapper reset, `RewardHost`,
+    `CombatReward.reset`).
+  - `polybots_env.PolybotsCombatEnv.step` stores the learner's own view after the action
+    (`reward.host._combat_learner_post_view`, None when the learner is not to move) before `reward.step`, as winter
+    did. The slot machine re-expresses the same line in `SlotEnv.step_gen`, and `ORACLE_SOURCE_SHA256["step"]` is
+    updated to the new source (b9b57b27... -> 78d4087b...). With the terms off the line only sets an attribute
+    nobody reads, so outputs are unchanged (the L1 replays and L3 configs still pass against the recorded traces).
+  - `batched/kernels/reward_split.py`: the new components are classified (close-time: `phi_unit_types`,
+    `monument`, `giant_use`; act-time: `explorer_waste`, `unit_diversity`, `star_spend`, `frontline_road`), and
+    `copy_reward` leaves the post-action view out of its deepcopy like the decision view.
+    `tests/test_reward_term_classes.py` expects `phi_unit_types`.
+  - `tools/batched/vecenv_parity.py` config `winter_long_b`: monuments on, random opponent, 20 turns, the coach-v1
+    weights + every long_b weight + `TERMINAL_POTENTIAL=0`.
+- Not ported: the polybots training metrics (winter 125, `POLYVISION_POLYBOTS_METRICS`).
+- Tests: `pol_env/Tribes/py/tests/test_winter_rewards.py` (from 90bbe128; fake states and the polybots env on the
+  fake engine).
+- Validation (diagnostic sizes, data seeds 30400+, interface of winter_B_250k, random opponent): L3
+  `vecenv_parity` config `winter_long_b` (long_b weights on, TERMINAL_POTENTIAL 0), legacy AsyncVectorEnv vs the
+  slot machine, obs / reward / whole info dict bitwise: all=vec with 2 shards, 4 envs x 1500 steps (6000 decisions,
+  72 games): 0 mismatches; legacy kernels, 1 shard, 4 x 1000 (48 games): 0 mismatches. Terms that fired (games with
+  a nonzero end component, vec run): monument 14 (14 monument BUILDs chosen), unit_diversity 14, frontline_road 33,
+  star_spend 72, phi_unit_types 72, level_up 56, star_hoard 13, unit_exposed 49, exposed_loss 11. giant_use /
+  giant_kill / explorer_waste never fired under random play (structurally the same code on both paths, but not
+  exercised live). Off: `random_monuments`, all=vec, 2 shards, 4 x 600: 0 mismatches and no winter component.
+
+## [Phase2-Polybots_Diplomacy_Research-157] - (2026-12-14)
+
+Opt-in `POLYVISION_POLYBOTS_DIPLOMACY_TECH=1` (combat on `POLYVISION_ENGINE=polybots` only): the game's Research move
+for Diplomacy (tech 38) becomes the legal action RESEARCH_TECH DIPLOMACY. Without it, `tools/arena_bot.translate`
+leaves that move out (as before), so the learner can never research Diplomacy or train cloaks (Train 38 is mapped
+but locked behind the tech). The action-coverage audit for the A/B found it offered 397 times and never takeable in
+22.5k random-play decisions (diagnostic). Catalog, observation and legal-feature layout are unchanged (the catalog
+id exists); only what is legal changes.
+
+- Contract: the version gains `+diplomacy_tech_v1` right after the engine marker and any `+monuments_v1`
+  (`environment_contract.DIPLOMACY_TECH_ENV_VAR` / `resolve_diplomacy_tech` / `diplomacy_tech_of_version`,
+  `polybots_env.polybots_environment_version`). A checkpoint without the suffix is refused under the flag
+  (`use_checkpoint_interface`), except by `--init-from`, which may add it (`ppo._polybots_interface_from_init`
+  growable list; `init_from._reward_version` keeps the critic). As a league snapshot, an older checkpoint is checked
+  against the version it expects and is never offered the DIPLOMACY research (`load_snapshot`,
+  `diplomacy_research_mask`, `hide_ids`). `arena_bot.PolicyEncoder` (bot, evaluators) takes the flag from the
+  checkpoint. The turn memo key (`_turn_key`) depends on the flag; it is unchanged with the flag off.
+- Batched kernels follow the flag: `CatalogSpec.diplomacy_tech` (part of the tables' cache key; the [Research, 38]
+  entry is RESEARCH_TECH only with it), `pbx/actions` `_IN_TECH_DIPLO`, `pbx/units` `_RESEARCH_T_DIPLO`,
+  `pbx/threat` `opt_research_diplo`. With the flag off every table is the one used before.
+- `batched/spec.expected_interface(monuments, diplomacy_tech)`; `assert_interface` reads both from the sidecar.
+- Not mapped (medium effort or a catalog change, left for later): PeaceTreaty (offer peace), PeaceRequestResponse
+  (accept peace: the learner still auto-declines through `heuristic_move`), EstablishEmbassy, Clear / Grow Forest
+  (Build 10 / 14: they need new pbx row types and legal-feature rows in every vec kernel), Ramming.
+- Tests (diagnostic sizes): `pol_env/Tribes/py/tests/test_batched_new_actions.py` (no JVM: vec `pbx.actions` /
+  `pbx.cities` equal the reference bitwise on smoke-trace boards with planted rows, each flag off and on; catalog
+  tables; version / interface / warm start / snapshot mask). `fuzz_catalog --mode synthetic` (600 states),
+  `fuzz_legal_features --mode synthetic` (400), `fuzz_pbx_actions` (3000 real + 376 synthetic states): 0
+  mismatches with both flags off and on. L3 (`vecenv_parity` config `random_full`, monuments and diplomacy on, 4
+  envs x 1500 steps, all components vec): bitwise, 0 fallbacks, DIPLOMACY research offered 117 times and taken 5
+  times; JVM test `test_batched_wiring.test_l3_random_full_comprehension_all_vec`.
+- Review fix: `pbx/opponent` `_RESEARCH_AID_DIPLO`. Opponent legal feature 0 (a research of a tech the enemy is
+  known to have) now credits DIPLOMACY under the flag, as the reference does. Before the fix, `pbx_m5e.fuzz` on the
+  opponent group with the enemy known to have Diplomacy (seeds 33000-33059) showed 57 mismatches; it now shows 0,
+  and 0 with the flag off.
+
+## [Fix-MPS-Ragged_Async_Device_Turn-156] - (2026-12-14)
+
+`ppo_ragged.py --async-update` on Apple MPS gets the same guard `ppo.py` got in CHANGELOG 154: the main thread
+(rollout forwards) and the learner thread no longer queue MPS work at the same time. CPU, CUDA and sync runs are
+unchanged (no turn is created).
+
+- `ppo_ragged.main`: on MPS with threaded `--async-update` it creates `ppo_update.DeviceTurn` and passes it as
+  `UpdateState.device_turn` (the learner holds it for `run_ppo_update`, offering it back between minibatches).
+  Unlike ppo.py, the main thread takes the turn only around its own device sections, never across scheduler waits,
+  env stepping or the wait for the learner: each rollout forward (`TorchRowPolicy.device_turn`), the update-input
+  uploads (`ragged_update_inputs`, `ragged_vtrace_fn`), the acting-copy refresh (`nets.acquire`), the parameter
+  digest and checkpoint writes. The learner job also takes it for its own device work outside the update
+  (`--learner-uploads` build, digest, kept parameter copies, `take_snapshot`).
+- `batched_sampler.release_fair`: a forward that hands the device back waits until a queued learner has taken it,
+  so back-to-back forwards cannot starve the learner for a whole collect; each forward waits at most one learner
+  minibatch.
+- SIGTERM: the handler hands the turn over if the signal landed inside a forward, and waits for the learner while
+  taking and returning the turn in a loop (a learner offering the device to a main thread that was queued for it
+  when the signal arrived would otherwise wait forever).
+- Expected cost: GPU forwards no longer overlap the learner's GPU work; env stepping and encoding still do. Not
+  benchmarked yet (compare sync vs guarded async with `tools/batched/bench_combined.py`).
+- Tests: `tools/tests/test_ragged_device_turn.py` (turn taken and returned per forward, re-entrant bucketed calls,
+  released on error, no overlap with a yielding learner thread, an MPS forward, the wiring in ppo_ragged).
+  No contract change.
+
+## [Phase2-Polybots_Monuments_Batched-155] - (2026-12-14)
+
+Port of exp/kevin-winter-overnight 90bbe128's monuments (its CHANGELOG 123) to this branch, plus the batched
+kernels. Opt-in `POLYVISION_POLYBOTS_MONUMENTS=1` (polybots only): the game's monument Build moves (improvements
+23-29) become BUILD actions on catalog ids that already exist (`arena_bot.MONUMENT_TO_BUILDING`: 23 ALTAR_OF_PEACE,
+24 TOWER_OF_WISDOM, 25 GRAND_BAZAR, 26 EMPERORS_TOMB, 27 GATE_OF_POWER, 28 PARK_OF_FORTUNE, 29 EYE_OF_GOD; 27-29 are
+checked against the engine, 23-26 follow kevinz917's unlock conditions), and built monuments show in the building
+channels. Observation size, catalog (fingerprint 95ed48..., 108821 ids) and legal-feature layout are unchanged.
+The contract suffix is the winter branch's `+monuments_v1` (after the engine marker), so winter checkpoints stay
+compatible. Only the action/observation half is ported: not the winter rewards (124), metrics (125) or the
+`PolybotsCombatEnv.step` hook, so the batched slot machine's pinned oracle methods are untouched.
+
+- Reference path (as 90bbe128): `arena_bot.building_table`, `translate(monuments=)`, `translate_moves(buildings)`,
+  `PolicyEncoder` takes the flag from the checkpoint; `environment_contract.resolve_monuments`,
+  `monuments_of_version`; `polybots_env` version suffix, `without_monuments_version`, `checkpoint_interface`,
+  `_turn_key`, `load_snapshot` + `hide_monument_builds` (an older league snapshot is never offered a monument
+  BUILD; such a snapshot goes to the batched exact, batch-1 opponent path); `ppo._polybots_interface_from_init`
+  lists the flag as growable, so `--init-from` allfeat_1m works with it on (no weight growth; "added" is printed);
+  `init_from._reward_version` keeps the critic.
+- Batched kernels follow the flag: `CatalogSpec.monuments` (tables cache key; BUILD option set from
+  `building_table`), `BaseObsConfig.monuments` (`BUILDING_LUTS`; also the privileged critic's merged view),
+  `pbx/actions` `_IN_BUILDING_BY`, `pbx/cities` `_CITY_BUILD_MON`, `pbx/threat` `opt_building_mon`. `pbx/terrain`
+  and `legal_features` need no change (as the reference). With the flag off every table is the one used before.
+- `batched/spec.expected_interface(monuments)`; `assert_interface` reads the flag from the sidecar.
+  `vecenv_parity` configs `random_monuments` / `random_full` (20-turn random games, which reach monument moves)
+  count monument BUILDs offered and chosen. Fuzzer option pools include 23-29.
+- Without the flag: bitwise unchanged (flag-off batched kernel tests and fuzzers as before; the committed golden
+  traces still match, apart from the known pbx.threat 1-ulp failures).
+- Tests (diagnostic sizes): ported `Monuments` / `MonumentsOnTheEngine` (tools/tests/test_arena_bot.py) and the
+  `test_default_interface` update; `test_batched_new_actions.py` (see 157). L3 `random_monuments` (4 envs x 1500
+  steps, all components vec): bitwise, 0 fallbacks, monument BUILD offered 271 times and chosen 14 times;
+  `fuzz_catalog` / `fuzz_legal_features` / `fuzz_pbx_actions` with the flag: 0 mismatches. JVM test
+  `test_batched_wiring.test_l3_random_full_comprehension_all_vec`. The golden traces were not re-recorded with
+  monuments (their recorded arrays are flag-off); the flag-on parity is against the live reference instead.
+
+## [Fix-MPS-Async_Update_Device_Turn-154] - (2026-12-14)
+
+`ppo.py --async-update` on Apple MPS crashed at its first to third update with `old_logprob invariant failed`.
+Cause: the learner thread and the main thread (rollout forwards) queued MPS work at the same time, and PyTorch's MPS
+backend does not support that: results computed under it are wrong. Offline, the learner's stored old logprobs of
+the failing rollout matched a CPU recompute to 1e-5, while the in-run MPS recompute was off by up to 4.7 on 30 of
+4096 rows. So the data and weights were right; the GPU forward was corrupt, and gradients could be too.
+CUDA was never affected, because it keeps the threads apart with a learner stream and an event.
+
+- `ppo_update.DeviceTurn`: only one thread uses the device at a time, and the holder synchronizes the device
+  before handing it over. With `UpdateState.device_turn` set, `run_ppo_update` holds the turn for the update and
+  offers it to a waiting rollout between minibatches. Without it (the default, and on CPU and CUDA), behaviour is
+  unchanged.
+- `ppo.py`: on MPS with `--async-update` only. The main thread holds the turn while collecting, and gives it up
+  during `envs.step` and while it waits for the learner. So the learner's GPU work overlaps env stepping,
+  not the rollout's forwards.
+- Not applied to `ppo_ragged.py --async-update`, which has the same unguarded pattern on MPS (its recompute checks
+  have passed so far).
+- Test: `tools/tests/test_device_turn.py`. No contract change.
+- Check (diagnostic): the repro that crashed at update 1 (32 envs, 128 steps, 3 epochs, grouped recompute,
+  `--async-update --mps`) now completes 3 updates with exit 0 and no invariant failure. Under heavy load (load 47,
+  CPU speed limit 20) a rollout alone took 63 s, and rollouts overlapping an update took 160-230 s against updates
+  of 95-160 s. That is about what sync would cost (rollout plus update): on MPS, guarded async is correct, but it
+  saves little, because the GPU work no longer overlaps.
+
+## [Batched-Ataraxos-Env_Parallelism_Tuning-153] - (2026-12-14)
+
+Benchmark tooling and a re-tune of env parallelism on Kevin's Intel Mac (docs/batched-pipeline/ataraxos-speedups.md
+section 4, benchmark.md section 6). No trainer, environment, observation, action space, reward or network change;
+defaults unchanged; no contract bump.
+
+- `tools/batched/bench_combined.py`: every record gains `cpu_speed_limit_before` / `cpu_speed_limit_after`
+  (`CPU_Speed_Limit` from `pmset -g therm`, percent, 100 = not throttled; `None` where pmset is missing), next to
+  `load_before` / `load_after`. New config suffix `_t<T>` (before `_wide`): `--torch-threads T` in place of the
+  recipe's 4, e.g. `ragged_async_t2`, `ragged_async_p2m2_t6`.
+- Diagnostic re-tune, rollout-bound (ragged all-on `--async-update` with `--adv-filter-quantile 0.75
+  --adv-filter-min 0.01 --learner-uploads`, MPS learner, 3 fixed epochs, 1 warm-up + 3 measured iterations, 6 rotated
+  rounds, 45 s cool-downs): median time-weighted SPS per run 317 (range 259-357) at 512 slots / 4 shards /
+  4 torch threads; 352 (338-363) with `--torch-threads 2`, 355 (307-366) with 6, 361 (286-378) at 512 / 8,
+  328 (311-354) with `--ragged-pipeline 2 --ragged-pipeline-min-lanes 2`, 305 (299-320) at 768 / 8 (3 runs),
+  349 (336-350) at 512 / 8 with 2 threads (3 runs). Every alternative but 768 / 8 is within about 10% of the others;
+  the Intel Mac recommendation becomes 512 / 4 with `--torch-threads 2` (6 of 6 pairs above 4 threads, paired median
+  1.10x), with the caveat that 6 threads also beat 4. During every run the CPU speed limit fell from 75-100 to 22-31.
+
+## [Batched-Ataraxos-Learner_Uploads-152] - (2026-12-14)
+
+Ragged `--async-update`: the update inputs' host-to-device copies move from the main thread to the learner thread,
+opt-in (docs/batched-pipeline/ataraxos-speedups.md section 3). Plumbing only: the same tensors are built in the same
+order, so a run with the flag is bitwise equal to one without it. Nothing a checkpoint sees or does changes (no
+contract bump).
+
+- `ppo_batched.py --learner-uploads` (ragged only; `ppo_ragged` refuses it without `--async-update`). Recorded in the
+  options and, informationally, as `training_batched_scheduler.learner_uploads` in the sidecar, only when given; not a
+  resume option.
+- `ppo_ragged.ragged_update_inputs` is now `ragged_update_host` (numpy gathers in segment order, padding, the CSR
+  legal arrays via `csr_legal_host`; reads the RolloutStore) followed by `ragged_update_device` (uploads, CSR legal
+  rows via `CSRLegalOnDevice.from_host`, bootstraps, segment slots, the gae_fn closure). `ragged_vtrace_fn` is split
+  the same way (`ragged_vtrace_host` / `ragged_vtrace_device`). The default path calls both halves back to back, so it
+  is unchanged (checked bitwise against the previous commit).
+- With the flag the main thread runs only the host half (with `own=True` and copies of the bootstrap arrays, since
+  the next collect reuses the store) and hands a `DeferredUpdateBatch` to the learner job, whose first step is
+  `build(device)`. One update's inputs sit on the device at a time instead of two, and the host arrays are dropped
+  once uploaded. The `[RAGGED]` line and TensorBoard gain `learner_inputs_s` / `perf/learner_inputs_s` (the learner
+  thread's build time) only when on; `bench_combined.py` parses it.
+- Gate `tools/tests/test_learner_uploads.py`: build() equals the main-thread UpdateBatch tensor by tensor and closure
+  by closure (CPU and MPS; privileged obs, padding rows, V-trace), one update from each is bitwise equal, the host half
+  survives the store being refilled; trainer gates (opt-in): threaded and serial-reference runs with the flag equal
+  the serial reference without it (checkpoints, scalars, acting / learner-start parameter digests), plain and with
+  `--vtrace --ragged-update-rows -1`.
+- Diagnostic A/B on Kevin's Intel Mac (ragged all-on `--async-update` 512 / 4, MPS learner, 3 fixed epochs,
+  alternating pairs): update-bound, 4 pairs, SPS 151.3 to 170.6 (1.14x, spread 1.01-1.22; main-thread inputs_s 1.68 to
+  0.60 s, learner thread 0.48 s); rollout-bound (with `--adv-filter-quantile 0.75 --adv-filter-min 0.01`), 8 pairs,
+  343.7 to 351.3 (1.03x, spread 0.92-1.15, inside the noise). The host gather stays on the main thread (it must finish
+  before the next collect reuses the store).
+
+## [Batched-Ataraxos-Advantage_Filtering-151] - (2026-12-14)
+
+Advantage filtering from the Ataraxos Stratego paper, opt-in (docs/batched-pipeline/ataraxos-speedups.md section 2).
+A training-loop change: it changes which rows train when switched on. With both flags absent nothing changes. It does
+not change what a checkpoint sees or does, so there is no contract bump.
+
+- `ppo.py` Args `--adv-filter-quantile q` / `--adv-filter-min m` (default `None` = off; either one turns it on, the
+  other then defaults to 0; q in [0, 1), m >= 0, checked at start-up by ppo.py and ppo_ragged.py). They pass through
+  `ppo_batched.py` like every ppo.py flag.
+- `ppo_update.run_ppo_update`: after GAE / V-trace and the old-logprob check, `adv_filter_rows` keeps the rows with
+  |adv| >= max(np.quantile(|adv|, q), m) (as Ataraxos' `adv_mask`), padded with the next-largest-|adv| rows to whole
+  minibatches (one shape on MPS). Each epoch shuffles those rows instead of `np.arange(batch_size)`, so the policy,
+  value and privileged-critic losses see only them. The recompute, critic values, GAE and all statistics still use
+  every row. Refused with `UpdateBatch.minibatch_indices` (`--ragged-minibatch fixed`, `--ragged-update-rows`).
+- Logged only when on: `losses/adv_filter_kept_frac`, `losses/adv_filter_rows_frac`, `losses/adv_filter_threshold`.
+  Sidecar `training_adv_filter` {version `abs_adv_quantile_v1`, quantile, min} only when on (ppo.py and ppo_ragged).
+- Gate `tools/tests/test_adv_filter.py`: q = 0, m = 0 bitwise equal to off (parameters, critic, every non-timing
+  scalar; grouped and legacy recompute, with and without the privileged critic); the kept rows match a torch.quantile
+  reference; with q = 0.75 the gradient forwards see exactly the selected rows once per epoch; refusals.
+- Diagnostic A/B on Kevin's Intel Mac (ragged all-on 512 / 4, MPS learner, 3 fixed epochs, 4 alternating pairs, q 0.75,
+  m 0.01): 25% of rows train (6 instead of 24 minibatches per update); update 20.1 to 4.6 s (sync) and 29.5 to 5.9 s
+  (async); end-to-end SPS 2.22x sync (133.8 to 296.8, spread 2.03-2.34) and 2.30x async (153.8 to 351.9, spread
+  2.17-2.49). The learning effect is untested: the last update's approx_kl was 2-4x lower (the policy moves less per update). It needs a learning A/B on the coach
+  recipe (dev-seed win-rate diagnostics) before it is used in a run.
+
+## [Batched-L4-Ideas_Benchmark-149] - (2026-12-13)
+
+L4 benchmark of the five AlphaStar-style ideas (docs/batched-pipeline/benchmark.md section 5) and the tooling it
+needed. Benchmark and logging tooling only: no change to the environment, observation, action space, reward, network
+or training loop; no contract bump.
+
+- `tools/batched/bench_combined.py`: a cell `CONFIG:N:S:E` sets its own fixed epochs (0 = `target_kl`); new suffixes
+  `_k<K>` (`--actor-param-refresh-updates K`), `_pin` (`--rollout-pin-memory`) and `_bf16` (`--rollout-autocast
+  bf16 --old-logprob-recompute-tol 0.15 --recompute-sample-every 1`), full order `_q`, `_k`, `_vt`, `_p`, `_pin`,
+  `_bf16`, `_cpu`. Each record carries `policy_iter_s` (the per-iteration difference of the cumulative `policy_s` of
+  the [RAGGED] line), the shards' batched-path counters summed (`paths`) and the extra flags (`argv_extra`); the
+  summary table gains a "policy s / iteration" column.
+- `py_rl/cleanrl/cleanrl/ppo_ragged.py`: the end-of-run `[RAGGED] batched paths` line appends
+  `champion_gemm_states`, `champion_gemm_selftest` and `snapshot_selftest_fail` (printed after training, read-only;
+  the existing fields and their order are unchanged).
+- `cluster/modal/train_app.py`: `POLYAI_MODAL_BENCH_TIMEOUT_MIN` (at most 55) sets `batched_bench`'s hard timeout, so a
+  call's worst-case cost is bounded at launch (printed); `--minutes` is clamped below it, per-cell timeouts shrink to
+  the time left, and a cell that times out no longer aborts the call. Cells with their own epochs run once.
+- `bench_combined.py` keeps `POLYVISION_JVM_OPTS` when it builds the coach environment (it dropped every
+  `POLYVISION_*` variable, so `batched_bench`'s `-XX:-UsePerfData` never reached the JVMs: the first cell of the first
+  L4 ideas call died on the `/tmp/hsperfdata` lock warning that py4j read as the gateway port).
+- `bench_combined.py`: suffix `_wide` (last, after `_cpu`) runs the cell with
+  `POLYVISION_BATCHED_SNAPSHOT_CONV_MODES=wide`, the stacked snapshot's pre-145 conv batching, as the A/B for 145
+  (env only; the training flags are unchanged).
+- Results (benchmark.md section 5; raw `docs/batched-pipeline/l4/results_ideas_*_20261213.jsonl`; diagnostic, 1 run
+  per cell, 2 warm-up + 6 measured iterations): ragged all-on `--async-update` at 512 / 8 now runs about 990 SPS
+  (section 4: 950); exact stacked snapshots on Linux (145) are worth +8% there in an interleaved A/B (998 vs 924).
+  More shards and slots are the big lever: 512 / 32 about 1.48k and 1024 / 32 about 1.56-1.69k SPS on the 16-core
+  L4 container (6.4-6.9x ppo.py); a 32-core container adds nothing. Pipelined inference, pinned memory and bf16
+  rollouts bought 0-5% and the decoupled learner (Q=4, V-trace) nothing measurable; 8 epochs are free while the
+  update is shorter than the rollout (512 / 8, 504 / 14) and cost 11% at 1024 / 32. README's L4 recommendation now
+  says 32 shards on `cpu=16`. About $1.88 of Modal (Metered Cost $25.72 to $27.60).
+
+## [Batched-AlphaStar-Ideas_Integration-148] - (2026-12-13)
+
+Integration of three opt-in ideas on `feat/batched-alphastar-ideas`: pipelined inference (144), exact stacked
+snapshot opponents on Linux (145), decoupled learner and V-trace (146, 147). Entries renumbered on merge: Linux-exact
+144 -> 145, decoupled 144/145 -> 146/147. The default path is unchanged; no contract bump.
+
+- **Merge fix in `ppo_update.py` (opt-in paths only).** 146 binds the PPO ratio's denominator
+  (`b_ratio_logprobs = b_logprobs`) before the old-logprob check, and 144's `--rollout-autocast bf16` rebinds
+  `b_logprobs` to the fp32 recompute inside that check. Merged as is, the ratio silently kept the stored bf16 logprobs,
+  undoing 144's review fix (`OldLogprobFromRecomputeTest` failed 2 of 3). After the check the ratio now follows
+  `b_logprobs` again, unless V-trace takes it against the learner's policy (`--vtrace-ratio target`). On every other
+  path `b_logprobs` is not rebound, so this assigns the same tensor.
+- **Known limitation:** with `--rollout-autocast bf16 --vtrace`, V-trace's log rho = log pi - log mu still uses the
+  stored bf16 behaviour logprobs (rounding about 0.05 in log rho, inside rho_bar's clip). Not validated.
+- Flag parsing, resume options (`BATCHED_INFORMATIONAL_ARGS`), help text and the README flags table are the union of
+  both branches.
+- New gate `tools/tests/test_ragged_ideas_combined.py` (opt-in, champion weights, run by `run_suite.sh`): 2 shards x
+  2 lanes, all-on, `--async-update --rollout-queue 2 --vtrace` against champion:sample, under the shard barrier, is
+  bitwise equal to its serial reference and to the same flags on 4 plain shards (only shards / pipeline differ); lag
+  reaches 2, V-trace log rho is non-zero, pairsafe and vec kernels run in both shards with no fallback.
+- `tools/batched/bench_combined.py`: cell suffixes `_q<Q>` (`--rollout-queue Q`, ragged_async only) and `_vt`
+  (`--vtrace`), in the order `_q`, `_vt`, `_p`, `_cpu` (e.g. `ragged_async_q2_vt_p2:512:8`, usable from
+  `train_app.py l4bench --cells`); the async line parser accepts the decoupled ` lag=N` ending (before, wait_s and
+  overlap_s were dropped from such lines).
+
+## [Batched-Ragged-Decoupled_Review_Follow_Ups-147] - (2026-12-13)
+
+Review follow-ups to CHANGELOG 146, all inside the opt-in decoupled / V-trace paths of the ragged trainer. The
+default path and `--async-update` without the new flags are unchanged, bitwise (Q = 1 makes the same two copies and
+writes the same files). No contract bump.
+
+- **Fix: `--actor-param-refresh-seconds` with `--rollout-queue` >= 2 could die with a KeyError.** The main thread
+  chose the newest kept copy under the lock, released it, and popped that copy later; an update finishing in between
+  replaced the copy. `async_schedule.KeptVersions.take_newest` now chooses and takes in one critical section. A
+  stand-alone replay of the old pattern raised 27 KeyErrors in 3 s; `test_vtrace` hammers the new one.
+- **Fix: the learner's RNG capture for a deferred checkpoint (Q > 1) takes `TORCH_RNG_LOCK`**, so it cannot store
+  the temporarily advanced torch state of an in-process snapshot load running on the main thread.
+- **Fix: `ActingNets` no longer deep-copies the live agent while the learner updates it.** `ppo_ragged` preallocates
+  max(2, Q + 1) copies (the most ever held); a copy beyond that is made from a frozen copy.
+- **SIGTERM with Q > 1** first writes the periodic checkpoints that finished updates still owed (from their
+  snapshots), then the SIGTERM save as before; the handler comment now says what holds for Q = 1 only.
+- **A learner exception re-raised by the main thread** sets `terminating`, so the updates queued behind it return at
+  once instead of running before the interpreter exits.
+- **Resume bundle:** `vtrace_rho_bar`, `vtrace_c_bar` and `vtrace_ratio` are recorded too. V-trace options are noted
+  as changing the training objective (not "scheduling only"), and the decoupled and V-trace options are noted when
+  they are turned on or off across a resume (a missing key means the default).
+- **`--vtrace-ratio behaviour`** is marked experimental in the help and with a startup warning (pi/mu weighs twice).
+- **Gates.** `POLYVISION_RAGGED_PARAM_DIGEST=1` (test diagnostic, off by default) appends `acting=` (digest of the
+  parameters that collected the rollout) and `learner_start=` (the learner's live parameters when the update started)
+  to the `[RAGGED]` line. `test_ragged_decoupled.py` now checks the acting version on the networks, not only through
+  the bookkeeping that threaded and serial share: Q = K = 1 acts with version it - 2 (threaded and serial), Q = 2 /
+  K = 2 with `acting_version`, every snapshot checkpoint holds its rollout's version, and a new Q = 2 +
+  `--actor-param-refresh-seconds` gate checks the version each lag names. A Q = 3 SIGTERM gate (checkpoint after
+  every rollout) checks that no finished update's checkpoint is dropped and that each equals the serial reference's.
+  Unit tests for `KeptVersions`, the `ActingNets` preallocation (replaying the trainer's acquire / release order) and
+  the resume notes. Mutations checked by hand: a kept acting copy or a checkpoint snapshot taken before the update,
+  and the old SIGTERM handler, each fail the new gates (the old gates passed the first two).
+- Q = K = 1 re-compared with the unmodified branch (3c34298c), threaded, 1 shard and all-on 2 shards against the
+  champion: `compare_runs` 156 items each, 0 differences.
+
+## [Batched-Ragged-Decoupled_Learner_VTrace-146] - (2026-12-12)
+
+Opt-in training-loop change on the ragged trainer (`ppo_batched.py --scheduler ragged`). The default path and
+`--async-update` without the new flags are unchanged, bitwise. No observation, action or network change, and no
+contract bump: the new sidecar keys are informational.
+
+- **Decoupled actor-learner** (`py_rl/cleanrl/cleanrl/async_schedule.py`, `ppo_ragged.py`), with `--async-update`:
+  - `--rollout-queue Q`: after collecting rollout k, the main thread waits only for update k-Q. Up to Q updates
+    queue on the learner thread.
+  - `--actor-param-refresh-updates K`: rollout k acts with the parameters after update k-1-Q, rounded down to a
+    multiple of K, so the policy lag is at most Q + K - 1. The lag is fixed by the schedule, not by timing, and the
+    threaded run equals the serial reference (`POLYVISION_RAGGED_ASYNC_SERIAL=1`) bitwise.
+  - `--actor-param-refresh-seconds T`: refresh to the newest finished update at rollout boundaries every T seconds.
+    Not reproducible; the serial reference refuses it.
+  - Every queued update keeps the parameter copy that collected its rollout (`ActingNets`; its old-logprob check stays
+    exact). With Q > 1:
+    - checkpoints come from a learner snapshot taken right after their update (weights, critic, Adam, RNG states);
+    - `resume.save_resume_bundle` takes optional pre-captured `rng` (`resume.capture_rng`);
+    - the new options are informational resume arguments.
+  - Logs `async/policy_lag` and `async/behaviour_version`, and appends `lag=` to the `[RAGGED]` line.
+  - Sidecar `training_async_update` = `async_update_v2_decoupled` (Q, K or T, maximum lag). Q = K = 1 keeps
+    `async_update_v1`, and spelling those flags out records nothing new.
+- **`--vtrace`** (any ragged run), with `--vtrace-rho-bar 1`, `--vtrace-c-bar 1` and `--vtrace-ratio target|behaviour`:
+  - `gae.compute_vtrace_ragged` implements V-trace over the per-slot segments, with the same bootstraps and
+    gamma-per-turn discounts as `compute_gae_ragged`. It uses rho = min(rho_bar, pi/mu) and
+    c = lambda min(c_bar, pi/mu), and gives policy-gradient advantages rho_s (r_s + gamma v_{s+1} - V(x_s)).
+  - It plugs into `run_ppo_update` through `UpdateBatch.vtrace_fn` (default `None`: nothing changes). Before the
+    epochs, the update runs one no-grad forward of the current agent over the batch for pi and V. Without a
+    privileged critic, V replaces the stored behaviour values.
+  - PPO's clipped surrogate stays. With `target`, its ratio is taken against pi at the start of the update.
+  - Sidecar `training_vtrace`.
+  - Scalars: `vtrace/rho_mean`, `rho_clipped_frac`, `abs_log_rho_mean`, `abs_log_rho_max`.
+- **Gates.**
+  - `tools/tests/test_vtrace.py` (always on):
+    - on-policy V-trace targets are bitwise `compute_gae_ragged`'s returns (TD(lambda));
+    - with lambda = 1 the advantages equal GAE's;
+    - off-policy results match the paper's sum in float64;
+    - schedule properties, `ActingNets`, and the flag checks.
+  - `tools/tests/test_ragged_decoupled.py` (opt-in `POLYVISION_RUN_BATCHED_EQUIV=1`, about 2.5 min):
+    - Q = K = 1 spelled out equals today's serial reference bitwise;
+    - Q = 2, K = 2 (8 rollouts, checkpoints written from snapshots) threaded equals serial bitwise, with each
+      update's lag as scheduled and recompute 0;
+    - Q = 3 + V-trace, all-on with 2 shards against the champion: threaded equals serial bitwise.
+  - Q = K = 1 was also compared with runs of the unmodified branch (threaded, serial, all-on 2 shards): equal.
+  - `run_suite.sh` selects `vtrace`.
+- **Learning sanity (diagnostic, Mac, one seed, 200k steps; README section "Decoupled actor-learner and V-trace").**
+  - Lag 4 without V-trace makes PPO's ratio start far from 1 (clip fraction 0.31-0.34), so `target_kl` stops updates
+    after 1-2 epochs.
+  - With V-trace, lag 4 trains like lag 1 (3.5 -> 7.2 epochs, clip fraction 0.14 -> 0.11).
+  - Win rate: no difference that can be separated from noise.
+  - No throughput gain from the queue on the learner-bound Mac. On the L4 the update is already hidden.
+
+## [Batched-Linux-Exact-Opponents-145] - (2026-12-12)
+
+The stacked snapshot opponent (`--snapshot-batch stacked`) is now exact, and runs, on Linux x86. Nothing changes on
+the default path (no batched flags), and the Mac's arithmetic is unchanged: every conv there keeps M5h's
+formulation, and `grid()` runs the original code. No change to the environment, reward, observation, action space,
+network or training loop; no contract bump. docs/batched-pipeline/linux-exact-opponents.md.
+
+- **Why it failed on Linux.** torch's batch-1 `Conv2d` sends the snapshot's 182-channel stem to oneDNN
+  (`mkldnn_convolution`, C*H*W > 20480) but keeps `_slow_conv2d_forward` (im2col + MKL sgemm) for the 64-channel
+  residual convs. M5h's im2col + one wide `addmm` reproduces the second only, so the stem differed (max 1e-6).
+- **Fix: per-conv batching modes** (`snapshot_exact.CONV_MODES`). Each conv uses the first of `wide` (M5h), `stacked`
+  (the module on the stacked batch), `state_gemm` (one `addmm` per state on its own contiguous, 64-byte-aligned
+  im2col block: the batch-1 GEMM call itself) and `state_module` (the module per [1, C, H, W] state: the reference's
+  own call) whose output equals the module's batch-1 output bit for bit on the selftest's states, for every chunk
+  size k = 1 to 16 that `grid()` can use (on the Mac `stacked` is exact for k <= 15 and not at 16, so backends do
+  switch kernels with k). Then the unchanged whole-forward selftest and the 32 live verifications decide as before.
+  `POLYVISION_BATCHED_SNAPSHOT_CONV_MODES` restricts the candidates (`wide` = before 145). `STATS["conv_modes"]`
+  reports the choice per model whose selftest passed (`<fingerprint>:<modes>`, `;`-separated). On Modal CPU containers
+  (torch 2.5.1+cu121, the L4 image's), both host types tried (OpenBLAS `SkylakeX` and `Haswell`) choose `stacked`
+  for the stem and `wide` for the rest.
+- **Champion trunk GEMM: still falls back on Linux, by design.** The champion's per-board-row GEMMs (11 rows) run
+  in OpenBLAS's small-matrix kernel, whose full-tile and partial-tile rows round differently, and no larger GEMM
+  reproduces them (probed on both host types). Single-threaded, the larger GEMM is not faster on the AVX-512 host
+  anyway (stem 195 vs 191 us per state). `gemm_ok` and its fallback are unchanged; pairsafe batching still runs.
+- **Gates on Linux (Modal, 8 cores, diagnostic):** `test_batched_combined.py` + `test_ragged_async.py` 25/25 (the 8
+  tests asserting that the stacked path ran failed on the L4 before). `test_batched_opponents_m5h.py` 6 passed, 1
+  skipped (`gemm_ok` False), 1 failed: `StackedReplayTest`, which fails identically with the pre-145 behaviour,
+  because its Mac-recorded fixture diverges on Linux's batch-1 bits.
+- **Per decision (Haswell host, 1 thread, diagnostic):** snapshot batch 1 3.3 ms against stacked 1.6 ms.
+- New tests in `SnapshotExactTest`: `test_every_conv_mode_is_exact_when_its_layer_check_passes` (each mode forced
+  alone), `test_layer_check_covers_every_chunk_size` (a mode wrong only at k = 7 or 15 is rejected), and
+  `test_conv_modes_stat_lists_only_passing_models`; on the Mac `test_probabilities_are_batch1_bitwise` asserts
+  every conv picks `wide` (a slower mode would still pass every bitwise gate). `StackedReplayTest` is skipped off
+  macOS (its fixture's batch-1 bits are the Mac's).
+- Tools: `tools/batched/linux_exact_probe.py` (per-conv / per-row exactness of candidate formulations, `--summary
+  [--bench]`), the champion row probes `tools/batched/_champion_rows_probe.py` / `_champion_tiles_probe.py`.
+  `cluster/modal/train_app.py::dev` runs a command on a small CPU container (`POLYAI_MODAL_DEV_CPU`, default 4,
+  at most 16; `POLYAI_MODAL_DEV_MEM_GIB` at most 32; at most 20 min; a failed javac stops it; on timeout the whole
+  process group is killed; a separate app `polyai-coach-dev` whose image mounts the tree and reuses the cached layers;
+  `--java` compiles at start). `POLYAI_MODAL_TORCH_INDEX` picks the image's torch wheel index (default unchanged:
+  cu121 with a GPU, else cpu; `cpu` together with `POLYAI_MODAL_GPU` is refused, it would pay for an unused GPU).
+
+## [Batched-Ragged-Pipelined_Inference-144] - (2026-12-13)
+
+Opt-in. With the new flags off the scheduler and trainer code paths are the old ones, and the options, resume bundle
+and sidecar of a default run gain no key. No change to the environment, reward, observation, action space or network,
+and no contract bump (per-slot rows are unchanged).
+
+- **`ppo_batched.py --scheduler ragged --ragged-pipeline K`** (pipelined inference): `PipelinedShardedRaggedScheduler`
+  runs each shard's slots as K lanes. A lane reports as soon as one of its slots waits at a learner decision, and the
+  shard keeps stepping its other lanes while the trainer runs the forward for it. Running lanes share one observation
+  pipeline call and one engine step per tick. The trainer treats lanes as virtual shards. With `--shards 1`, K > 1
+  runs one shard process.
+  - `--ragged-pipeline-min-lanes M`: a forward waits until M lanes have reported. M larger than the S x K lanes is
+    refused.
+  - With `--ragged-observe-min`, a lane whose slots wait at held observe requests counts as busy and does not
+    report as drained (review fix: it could, and the collect stopped with "rows still open after the drain").
+  - Sidecar `training_batched_scheduler.pipeline`; the resume options `pipeline` / `pipeline_min_lanes` are
+    informational.
+- **Gates** (`tools/tests/test_ragged_pipeline.py`):
+  - T3 with the pipeline (`ragged_invariance.py --pipeline K [--pipeline-min-lanes M]`): per slot, pipelined rows
+    equal the lockstep reference rows (so the unpipelined ragged rows). Covered: all-on league and champion at 1 x 2
+    and 2 x 2, champion with min lanes 3, rush legacy at 2 x 3, rush vec with `--ragged-observe-min 0.9` at 1 x 3.
+    Each run must actually overlap: trainer counter `overlapped_forwards > 0` (forwards started while another lane
+    was stepping) and shard counter `pipeline_partial_ticks > 0` (non-drain ticks only). Min lanes 3 must run fewer
+    forwards per learner row than min lanes 1.
+  - Drain with held observe requests: `_pipelined_shard_loop` with fake games (no JVM).
+  - Trainer: `--shards S --ragged-pipeline K` is bitwise equal to `--shards S*K` under the shard barrier (plain 1 x 2
+    vs 2, all-on champion 2 x 2 vs 4).
+  - A run without the barrier trains to the end.
+- **`--rollout-pin-memory`** (CUDA only, exact): rollout forward inputs go through reused pinned host buffers with
+  `non_blocking` uploads.
+- **`--rollout-autocast bf16`** (not exact): the rollout forward runs under bf16 autocast. Measured `recompute_max` is
+  0.05-0.08 per update, so the flag is refused unless `--old-logprob-recompute-tol >= 0.15`.
+  - Under the flag the PPO ratio uses the learner's fp32 recompute as the old logprobs (`ppo_update.py`,
+    `args.old_logprob_from_recompute`, set only by this flag), so epoch-0 ratios are 1 and `approx_kl` /
+    `--target-kl` carry no bf16 offset. A recompute difference over tol warns and logs
+    `losses/old_logprob_recompute_margin`; the run stops only when it is not finite or over 10 x tol. Grouped
+    recompute needs `--recompute-sample-every 1`. The 0.15 floor is not validated on a long run.
+- **Tools.** `tools/batched/bench_pipeline.py`: a collect-only A/B that alternates layouts per collect; every
+  counter in its JSONL is per collect; `--pin-memory` / `--autocast bf16` select the rollout forward flags.
+  `bench_combined.py` gains the `<config>_p<K>[m<M>]` cells.
+- **Measured on the Mac (diagnostic, overloaded shared machine; README "Pipelined inference"):**
+  - no clear gain in the collect-only A/B. Paired rows/s ratios: 4 x 2 vs 4 x 1 0.97-1.00; with min lanes 2,
+    1.02-1.05; 2 x 2 vs 2 x 1 1.02-1.07.
+  - end to end (one round each) the pipeline was slower: synchronous 1,495 vs 1,938 rows/s (-23%), `--async-update`
+    1,198 vs 1,278 (-6%).
+  - Two lanes double the forwards, and the trainer process is the bound on MPS.
+  - bf16 autocast is slower on MPS and CPU.
+  - `torch.compile` gained under 10% on MPS and was not added.
+  - The L4, where the shards are the bound, is not measured.
+
+## [Batched-L4-Benchmark-143] - (2026-12-12)
+
+Tooling and documentation only. No change to the environment, reward, observation, action space, network or
+training loop, and no contract bump.
+
+- `tools/batched/bench_combined.py --device mps|cuda|cpu`: the learner device of the non-`_cpu` configurations. The
+  JSON rows and the summary table record it.
+- `cluster/modal/train_app.py::l4bench` / `batched_bench`: on a Modal GPU container (`POLYAI_MODAL_GPU=L4`), first
+  the CPU-exact gates of `test_batched_combined.py` and `test_ragged_async.py`, then `bench_combined.py --device
+  cuda` over the given cells. Results go to the Volume under `bench_l4/`; cells that would start after the time
+  budget are skipped. Sets `POLYVISION_JVM_OPTS=-XX:-UsePerfData` (JVM hsperfdata race when many JVMs start at
+  once). `pytest` is added to the image.
+- First L4 measurement (docs/batched-pipeline/benchmark.md section 4, diagnostic, 1 run per cell): ragged all-on with
+  `--async-update`, 512 slots on 8 shards, at about 940 SPS, against 244 for today's ppo.py on the same container
+  (3.8x; 4.2x at 3 fixed epochs). Lockstep 512/1 ran at 142.
+- On Linux the stacked snapshot and champion trunk-GEMM selftests fail, so those paths fall back to the exact
+  per-game code. 16 gates passed and 9 failed: 8 are the assertions that the stacked path ran, and 1 is the JVM
+  launch race.
+
+## [Batched-M3-Ragged_Async_Benchmark-142] - (2026-12-12)
+
+- **Ragged `--async-update` (entry 141), summarised.** `ppo_batched.py --scheduler ragged --async-update` overlaps
+  the update with collection, with `ppo.py`'s semantics (policy lag 1). The update of rollout k runs in a 1-worker
+  learner thread (CUDA: its own stream) while rollout k+1 is collected by `policy_net`, a copy holding the parameters
+  from before update k. The update recomputes its old logprobs with `behaviour_net`, the parameters that collected
+  rollout k. Its `--anneal-lr` rate is the one the synchronous loop would set, and it is set inside the job. Its
+  scalars are logged at rollout k's step. Checkpoints that fall due during an update are deferred until it finishes,
+  and STOP, SIGUSR1 and SIGTERM finish (or wait for) the update in flight before saving. Sidecar
+  `training_async_update` (informational, no contract bump).
+  - **Gate** (`tools/tests/test_ragged_async.py`, opt-in `POLYVISION_RUN_BATCHED_EQUIV=1`, about 1.6 min): the
+    threaded run is bitwise equal to the serial reference `POLYVISION_RAGGED_ASYNC_SERIAL=1` (the same schedule with
+    the update inline) on the CPU, comparing checkpoints, optimizer state, resume bundle, sidecar and every
+    non-timing scalar. It covers 1 shard, 2 shards (under `POLYVISION_RAGGED_SHARD_BARRIER=1`), and all-on (all=vec,
+    pairsafe, stacked + pool, FE=1) against champion:sample and the snapshot league, with 1 and 2 shards each.
+    STOP-file and SIGTERM checkpoints equal the reference's.
+  - Every threaded update but the last must overlap the next collect. The serial reference checks that the main
+    thread draws nothing from the python, numpy or torch global RNG outside the update.
+  - With `--async-update` off nothing changes.
+- **Mac benchmark (diagnostic, not canonical; benchmark.md section 3).** Coach-v1 recipe, 12 measured iterations per
+  run, references measured again in the same window. `tools/batched/bench_combined.py` gains:
+  - the `ragged_async` and `<config>_cpu` configurations;
+  - `--cells`, `--fixed-epochs E` (no `target_kl`) and `--summarize`, which adds time-weighted SPS, epoch-bucketed
+    SPS, `wait_s`, `overlap_s` and env rows/s;
+  - per-iteration alignment of async ragged lines like `ppo.py`'s.
+  - **Fixed 3 epochs, time-weighted SPS:** ragged all-on async 512 slots / 4 shards 823, which is 2.11x `ppo.py`
+    async N=32 (390), 1.43x lockstep all-on 512/1 (575) and 1.14x synchronous ragged 512/4 (723).
+  - **Under `target_kl` 0.02:** 1,021 against 681 (lockstep) and 496 (`ppo.py`) in iterations whose update ran
+    <= 3 epochs. Over the whole window, 529-570 against 514 and 380. At 8 epochs every configuration is
+    learner-bound (ragged async 356-361, lockstep 374).
+  - **The epoch confound of section 2 is explained.** With policy lag 1, ragged runs 4.3-4.9 epochs per update under
+    `target_kl`, against 6.3 synchronous.
+  - **On MPS the learner thread slows the rollout about 2x.** The policy forwards go from 6 to 19 ms per tick because
+    they share the GPU queue and the GIL; env rows/s fall from 2.06k to 0.98k. The update itself is about 1.4x slower.
+  - **Without `--mps` (CPU learner):** 75-80 time-weighted SPS, because the 8-epoch update takes about 85 s
+    against 12.5 s on MPS. Not viable; `--mps` stays in the recipe.
+- **Docs.** README recommended configuration: ragged all-on async 512/4 is the fastest measured Mac configuration.
+  Lockstep 512/1 stays the conservative choice, the only one whose training is bitwise equal to `ppo.py`; M3-AB is
+  still not run.
+- No change to the environment, observation, action space, reward, network or training loop in this entry; no
+  contract bump.
+
+## [Batched-M3-Ragged_Async_Update-141] - (2026-12-12)
+
+- **`--scheduler ragged --async-update`** (opt-in; was refused): the update of rollout k runs in a learner thread
+  (CUDA: its own stream) while rollout k+1 is collected, with ppo.py's semantics (policy lag 1). The rollout acts
+  with a copy of the policy (`policy_net`) refreshed after each update; the update recomputes its old logprobs with
+  `behaviour_net` (the parameters that collected its rollout); its `--anneal-lr` rate is the one the serial loop sets
+  (by the step before its rollout), set inside the job; its scalars are logged at its rollout's step and its
+  `[RAGGED]` line (now with `wait_s`) is printed when it finishes. Checkpoints that fall due while it runs are written
+  once it finishes; a STOP file / SIGUSR1 finishes it first; a SIGTERM save waits for it under a lock the job holds,
+  and the job advances the resume point inside that lock, so a bundle always holds the weights after update k with
+  rollout k's step. The update inputs no longer share memory with the scheduler's reused `RolloutStore` in this mode
+  (`CSRLegalOnDevice(own=True)`). `POLYVISION_RAGGED_ASYNC_SERIAL=1` runs the same schedule with the update inline
+  (the reference; it also checks every collect leaves the python / numpy / torch global RNG streams untouched).
+  Sidecar: `training_async_update` (informational, as ppo.py). A `[RAGGED] batched paths` line at the end of every
+  ragged run reports the opponent-path counters and kernel fallbacks per shard (informational).
+- **Finding: a sharded ragged run is not reproducible run to run** (sync too): `ShardedRaggedScheduler` serves shards
+  in reply-arrival order, so the forward groups and the drain point depend on timing (seen: two sync 2-shard runs with
+  the same seed diverged at iteration 4). Per-slot rows stay what T3 checks. New gate-only knob
+  `POLYVISION_RAGGED_SHARD_BARRIER=1`: each collect step waits for every shard in flight and serves them in shard
+  order, which makes 2-shard runs reproducible (4 runs bitwise equal); off by default (unchanged).
+- Gate (`tools/tests/test_ragged_async.py`, opt-in): threaded bitwise equal to the serial reference (checkpoints,
+  resume bundle, sidecar, every non-timing scalar) on the CPU with 1 shard, 2 shards (fixed minibatches, padded
+  update rows; 2-shard runs under the barrier), all-on (all=vec, pairsafe, stacked + pool, FE=1) against champion:sample and the snapshot league, 1 and
+  2 shards each; STOP-file and 2-shard SIGTERM checkpoints equal the reference's checkpoint at the same step. With
+  `--async-update` off nothing changes (sync ragged runs bitwise equal to the previous code, 1 shard and 2 shards +
+  all=vec + padded rows). Speed not benchmarked yet.
+- Review follow-ups (same entry): the SIGTERM handler no longer logs to TensorBoard or calls into the executor (it
+  could deadlock on `_AsyncWriter`'s or the executor's non-reentrant locks if the signal landed inside
+  `writer.add_scalar` or `learner_pool.submit`): it waits for the update in flight, then saves under the job's lock; a
+  job still queued at a SIGTERM returns without updating. The learner's privileged-critic re-init (its one draw from
+  torch's global generator) takes `slot_machine.TORCH_RNG_LOCK`, which in-process snapshot loads now hold around their
+  save / restore of that generator, so a restore can no longer rewind the re-init's draws (sync: uncontended, no
+  change). `ppo_update.check_old_logprobs` computes the float64 difference on the CPU, so the grouped recompute check
+  no longer crashes on MPS ("Cannot convert a MPS Tensor to float64", sync and async; identical numbers on CPU and
+  CUDA). The async `[RAGGED]` line now ends with `wait_s` and `overlap_s` (how long the update ran while the next
+  rollout was collected; `perf/learner_overlap_s`), so `bench_combined.py`'s line pattern still matches; the gate
+  asserts every threaded update but the last overlapped the next collect (0 in the serial reference), and the SIGTERM
+  test asserts the handler waited for an update in flight. The serial reference's RNG check now covers everything the
+  main thread runs outside the update, not only the collect. Documented: the bitwise guarantee is CPU-only (on CUDA
+  with grouped recompute the rollout's `no_tf32` flips process-wide TF32 flags while the update runs, as in ppo.py),
+  and after `--resume` the first rollout is collected with no lag (as ppo.py).
+- No change to the environment, observation, action space, reward or network; no contract bump (what a checkpoint
+  sees is unchanged).
+
+## [Batched-M3-Ragged_Follow_Ups-140] - (2026-12-12)
+
+- **Ragged scheduler follow-ups (opt-in, `ppo_batched.py --scheduler ragged`).** Observation requests are answered
+  by one vec-kernel `ObservePipeline` call per tick (`--kernels ...=vec`; `--ragged-observe-min F`, default 0,
+  can hold them for wider batches; not gated or benchmarked). `--shards S > 1` runs `ShardedRaggedScheduler`
+  (shard processes, shared-memory observations, no cross-shard barrier). `--ragged-update-rows N` pads every update
+  to N rows with masked rows (`UpdateBatch.real_rows`, default None = unchanged). `--resume` works under ragged
+  (`resume.py` `BATCHED_STRUCTURAL_ARGS` / `BATCHED_INFORMATIONAL_ARGS`; slot episode counters in the bundle,
+  cached at the end of each collect so a SIGTERM save mid-collect works with shards; a resumed run restarts games
+  with fresh episode counters, so no sampler key is reused).
+- Gates: T3 ragged vs lockstep with `all=vec` (1 and 2 shards; rush, champion:sample, league mix) 0 mismatches and
+  0 fallbacks; P8 padded rows bitwise equal to unpadded (parameters, critic, PopArt, observation normalizers);
+  ragged trainer end to end incl. 2 shards + all=vec + padded update, stop / resume and SIGTERM with shards.
+- Speed (diagnostic, shared Mac): at 16 slots ragged is about 0.8x lockstep; at 128 slots 1.05-1.08x in one run per
+  variant, within noise. The 1.3x gate is not met on the Mac; lockstep stays the default and M3-AB (T4) is still
+  not run.
+- No change to the environment, observation, action space, reward or network; no contract bump.
+
+## [Batched-M5h-Opponents_Stacked_Pairsafe-139] - (2026-12-12)
+
+- **`--snapshot-batch stacked`** (new, opt-in): one batched league-snapshot forward per snapshot per round,
+  bitwise equal to the batch-1 forward (im2col by copies + one addmm per conv, small layers per state, scorer on
+  the valid legal rows packed in blocks of the legacy 512 width; `opponents/snapshot_exact.py`). It selftests each
+  model and verifies the first live decisions, and falls back to batch 1 when either fails.
+- **`--champion-batch pairsafe` is faster**: the champion trunk runs as one GEMM per conv over blocks of states,
+  pooled / global / critic and heads as stacked matmuls (each selftested; `opponents/champion_fast.py`), and turns
+  share one engine-names dict so the champion's batched view builder is used. A/B switches
+  `POLYVISION_BATCHED_CHAMPION_STACKED`, `_GEMM`, `_SHARE_NAMES` (default 1).
+- Both modes are bitwise equal to the exact modes: L3 league and champion, T1 league (legacy and vec kernels) and
+  champion, E1 on 14,504 states, replay of 4,212 snapshot decisions.
+- Exactness rests on BLAS selftests that pass on the Mac (Accelerate) and decide at run time elsewhere; they have
+  not been run on Linux / the L4. Not gated: `stacked` / `pairsafe` with `--shards > 1` or the ragged scheduler.
+  Defaults stay `exact` / `batch1`.
+- No change to the environment, observation, action space, reward or network; no contract bump.
+
+## [Batched-Wiring-All_Components_Vec-138] - (2026-12-12)
+
+- **`--kernels all=vec` now covers every encode component** (catalog, base_obs, legal features 47 + 4, pbx units /
+  cities / territory / terrain / threat / memory / opponent / actions, privileged), over every waiting slot of a
+  shard, with per-slot legacy fallback. Each shard's `ObservePipeline` owns one M5g `MemoryBank`; fallback slots
+  of the stateful groups run a bank-aware legacy kernel. `AutoLegacy` (`kernels/legacy.py`) makes the legacy
+  registry independent of import order.
+- `ppo_batched.py --kernels all=vec` works directly (the refusal from entry 137 is gone;
+  `tools/batched/ppo_batched_kernels.py` is now a thin alias). League snapshot seats skip translate when every
+  component is vec (`POLYVISION_BATCHED_LAZY_TRANSLATE=0` turns that off). With village rules ON, the catalog
+  refuses per slot instead of every slot (23-32% catalog fallback on `rush_villages`; coach v1 has these rules off).
+- New tool `tools/batched/forced_fallback.py` (every vec kernel refuses half or all slots; L3 must stay equal).
+- Bitwise equal to legacy: L1, L3 (1 and 2 shards), forced-fallback L3, T0/T1 (incl. 2 shards and champion
+  pairsafe), P7 DEV episodes (allfeat 1M and s11 1.5M, 80/80 rows each), with 0 fallbacks on every coach-v1 gate.
+- The learner still translates per slot (its step and reward read the translated dicts). Speed numbers in
+  `docs/batched-pipeline/wiring.md` are diagnostic (vec ahead of legacy in every pair; 1.82x at N=512 from one run
+  of 6 vector steps, inside the ~2x machine noise, so not established).
+- No change to the environment, observation, action space, reward or network; no contract bump.
+
+## [Batched-Wiring-Vec_Kernels_In_Slot_Machine-137] - (2026-12-12)
+
+- **Opt-in wiring of the vec kernels into the batched slot machine** (`--kernels` / `POLYVISION_BATCHED_KERNELS`,
+  default `all=legacy`, which runs the oracle's per-slot `_observe` exactly as before). With `all=vec`, the vec
+  kernels (catalog, base_obs, privileged, pbx units / cities / territory / terrain / opponent / actions) run over
+  every waiting slot of a shard per tick, with per-slot legacy fallback (`pol_env/Tribes/py/batched/wiring.py`).
+  At this entry, legal features 47 + 4, threat and memory stayed legacy (entry 138 made them vec).
+- Bitwise equal to legacy with every available vec kernel on (L1, L3, T0/T1, P7 DEV episodes), with 0 fallbacks on
+  every gate.
+- Not done at this entry: `ppo_batched.py` refused vec kernels and `tools/batched/ppo_batched_kernels.py` was the
+  launcher for them (entry 138: `ppo_batched.py --kernels all=vec` works directly; the launcher is a thin alias).
+  The `--snapshot-batch grouped` + vec combination was not gated separately. Small observation batches lose much
+  of the gain. Speed numbers in `docs/batched-pipeline/wiring.md` are diagnostic.
+- No change to the environment, observation, action space, reward or network; no contract bump.
+
+## [Batched-M5g-Memory_Bank-136] - (2026-12-12)
+
+- **Opt-in `MemoryBank` and `pbx.memory` vec kernel** (`pol_env/Tribes/py/batched/kernels/pbx/memory_bank.py`,
+  enabled with `--kernels pbx.memory=vec,...` plus a bank in `ctx.extras["pbx_bank"]`; default `all=legacy`).
+  The stateful parts of `pbx.terrain` / `pbx.territory` / `pbx.opponent` now read the bank instead of running the
+  legacy bookkeeping per slot.
+- Bit-exact against `polybots_extra`, outputs and memory digest after every observation point, on the golden
+  traces, a 500k-decision fuzz and synthetic states. The bank's once-per-tick guard is per (group, role, slot),
+  like the legacy `turn_obj`. The stateful groups' legacy kernel is bank-aware whatever the import order. Bank mode
+  requires explicit per-slot roles.
+- Not done at this entry: the slot machine did not own a bank yet (entry 138 wired one bank per shard and ran
+  T0-vec and the P7 DEV episodes check with it). Only the smoke trace set was replayed. The
+  turn-boundary excess fix, unseen kills, ghost trimming at the cap, territory clears and temple destroy / back
+  are covered by synthetic states, not organic play.
+- No change to any default path, observation, action interface or contract version.
+
+## [Batched-M5f-Threat_Kernel-135] - (2026-12-12)
+
+- **Opt-in vec kernel `pbx.threat`** (`pol_env/Tribes/py/batched/kernels/pbx/threat.py`, bitboard flood fill on
+  uint64[..., 2] lanes in `kernels/bitboard.py`) and a vectorized `unit_safety.exposed_units`
+  (`kernels/unit_safety.py`). Bit-exact (signed zeros included) against `polybots_extra/threat.py` and
+  `tools/unit_safety.py` on the golden traces and over 1M fuzzed decisions. Default stays `all=legacy`.
+- Slots with more than 9 own city tiles fall back to legacy. The BLAS residue model is calibrated at run time per
+  legal list length and was verified on Apple Accelerate only.
+- Not done at this entry: T0-vec and the P7 DEV episodes gate (entry 138 wired the kernel and ran both).
+  `exposed_units_batch` is still not called by any reward path.
+- No change to any default path, observation, action interface, reward or contract version.
+
+## [Batched-M5d-Legal_Features_Kernel-134] - (2026-12-12)
+
+- **Opt-in vec kernel for the 47 base + 4 attack-outcome legal-feature columns**
+  (`batched/kernels/legal_features.py`, board tables in `batched/kernels/tables.py`), enabled with
+  `--kernels legal_features=vec` (default `all=legacy`). Bit-exact with translate + the wrapper's
+  `_build_legal_action_features_padded` + `_append_attack_outcome_features` on every golden-trace state, synthetic
+  states and 1,000,348 live decisions of both seats against random / rush / champion. A slot falls back to legacy
+  when the viewer has more than 9 cities.
+- New tools: `tools/batched/fuzz_legal_features.py`, `tools/batched/bench_legal_features.py`.
+- Not done at this entry: T0-vec and the P7-style DEV episodes check (entry 138 wired the kernel and ran both). CONVERT,
+  HEAL_OTHERS and BREAK_PEACE rows are rare in played games and are covered by synthetic fuzz.
+- No change to any observation, legal feature, interface string or contract version; nothing on the default path
+  imports it.
+
+## [Batched-M3-Ragged_Scheduler-133] - (2026-12-12)
+
+- **Opt-in ragged scheduler** `ppo_batched.py --scheduler ragged [--rows-per-rollout B]`
+  (`pol_env/Tribes/py/batched/scheduler.py` `RaggedScheduler`, `py_rl/cleanrl/cleanrl/ppo_ragged.py`). Each slot
+  plays one engine decision per tick. Learner rows are sampled by Gumbel-max from a counter-based Philox stream
+  keyed by (slot, episode, decision). Legal rows are stored as CSR (`rollout_store.py`). Advantages come from
+  `gae.compute_gae_ragged` (per-slot segments, gamma per turn).
+- The update is the unchanged `run_ppo_update`; `UpdateBatch` gained two optional fields, `gae_fn` and
+  `forward_groups`, which default to None (old behaviour). `RowPolicy` gained a `keys` argument. Sidecars equal the
+  lockstep trainer's, plus an informational `training_batched_scheduler`.
+- Lockstep stays the default, and ragged stays opt-in: on the Mac with one in-process shard it measured 0.87x
+  lockstep (about 0.9x on the league mix, 0.8-0.9x on rush), not faster, so the plan's 1.3x gate is not met.
+  Diagnostic.
+- Limits at this entry: one in-process shard only and no vec kernels (entry 140 added `--shards S`, vec-kernel
+  observations and `--resume` under ragged); `--async-update`, `--overlap-rollout`, `--teacher`,
+  `--norm-returns` and `--track` are refused; `--stagger-resets` and `--old-logprob-source` are not implemented;
+  the M3-AB 1M-step A/B (T4) has not been run, so ragged must not become a default before it passes.
+- No change to the environment, observation, action space, reward or network, and no contract version bump.
+
+## [Batched-M5e-Terrain_Territory_Opponent-132] - (2026-12-12)
+
+- **Opt-in vec kernels `pbx.terrain`, `pbx.territory`, `pbx.opponent`**
+  (`pol_env/Tribes/py/batched/kernels/pbx/`), bit-exact against `polybots_extra` on the golden traces and 1M fuzzed
+  decisions. The stateful parts run the legacy bookkeeping per slot until M5g. Default stays `all=legacy`.
+- Not done: T0-vec and the P7 DEV episodes gate (need the batched env). Only the committed smoke trace set was
+  replayed.
+- No change to any default path, observation, action interface or contract version.
+
+## [Batched-M5e-Actions_Kernel-131] - (2026-12-12)
+
+- **Opt-in vec kernel `pbx.actions`** (`pol_env/Tribes/py/batched/kernels/pbx/actions.py`), bitwise equal to
+  `polybots_extra/actions.py` on the golden traces and on 100k fuzzed decisions, with per-slot legacy fallback
+  for movers with more than 9 visible cities.
+- New tools: `tools/batched/fuzz_pbx_actions.py` and `tools/batched/bench_pbx_actions.py`.
+- Default stays `all=legacy`. No change to the environment, observation or checkpoints, and no contract bump.
+
+## [Batched-M5e-Cities_Kernel-130] - (2026-12-12)
+
+- **Opt-in vec kernel for the polybots_extra cities group** (`--kernels pbx.cities=vec`), bitwise equal to legacy
+  on traces, 240k fuzzed decisions and perturbed states. At G=1 it is about 6x slower than legacy, so small
+  ragged ticks lose.
+- Review fixes: tests no longer depend on file order; `engine_names_of` no longer grows its layout cache per
+  call; `CitiesLegacy` raises a clear `ValueError` when a LegalCSR row is not in translate's `arena_index`.
+- Not done: T0-vec, the P7 DEV episodes check, L2 on `full` traces and ragged extremes. `kernels/__init__.py` does
+  not import the kernel, so it registers only when `kernels.pbx.cities` is imported.
+- No environment, observation or contract change.
+
+## [Batched-M5e-Units_Kernel-129] - (2026-12-12)
+
+- **Opt-in `pbx.units` vec kernel** (`--kernels pbx.units=vec`), bit-exact with `polybots_extra.units` on the
+  golden traces and on a fuzz of 120k decisions. Default unchanged (`all=legacy`).
+- Not done: T0-vec and the DEV episodes check. No fuzz game produced an own boat with a passenger (covered by
+  perturbation only). The privileged view is not supported (its pbx block is zero).
+- No observation, action or contract change.
+
+## [Batched-M5c-Base_Observation_Kernels-128] - (2026-12-12)
+
+- **Opt-in vec kernels for the base observation** (`kernels/base_obs.py`) and the privileged critic observation
+  (`kernels/privileged.py`), enabled with `--kernels base_obs=vec,privileged=vec`. Bit-exact with translate +
+  `_dict_to_array` and with merge_views + translate + array: golden traces, random states, and 104k distinct
+  live-fuzzed engine decisions of both seats (plus 42k env re-checks) against random / rush / champion. The slot
+  falls back to legacy when there are more than 9 own cities.
+- Not done: T0-vec and the P7-style DEV episodes check; L2 on `full` traces (104k fuzzed decisions meets the task's
+  100k gate, not the plan's 1M); snapshot opponents were not fuzzed as such.
+- No change to any observation, interface string or contract version; nothing on the default path imports them.
+
+## [Batched-M5b-Legal_List_Catalog_Kernel-127] - (2026-12-12)
+
+- **Opt-in vec kernel for the legal list** (`batched/kernels/catalog.py`): catalog ids, type index and engine row,
+  the drylands fishing filter and the 512 cap, for many slots at once. Bit-exact against legacy on every trace
+  state and on more than 100k fuzzed decisions. The resource-gather filter, village / backtrack rules and more than
+  9 cities fall back to legacy. Default off.
+- New tools: `tools/batched/fuzz_catalog.py` and `tools/batched/bench_catalog.py`.
+- Nothing changes in the env, observation, action space or contract.
+
+## [Batched-M2-Slot_Machine_Batched_Env-126] - (2026-12-12)
+
+- **Opt-in batched training path** `py_rl/cleanrl/cleanrl/ppo_batched.py` (or `ppo.py --env-backend batched`).
+  It plays N legacy-identical envs as slots of one engine Batch per shard, in-process or in `--shards S`
+  processes, with optional batched opponents (`--champion-batch pairsafe|batched`, `--snapshot-batch grouped`).
+  Default off.
+- With the league off, training is bitwise equal to ppo.py's async backend (T0/T1). With the league on, the env
+  outputs equal the legacy envs' (L1, L3), and league snapshot loads no longer touch the trainer's torch RNG.
+  Bitwise training equality is not tested with the league on, because the legacy league rng is unseeded. Only
+  `pairsafe` is network-bitwise; `batched` champion mode is not.
+- `ppo.py --env-backend batched` used directly refuses non-combat processes, other env ids, `--capture-video`,
+  `--overlap-rollout` and env-side teachers.
+- Not done: vec kernels are not wired in (`--kernels` accepts only `all=legacy`); A/B half double buffering;
+  L1 ran on 624 games, not 2000. Per core the slot machine runs at the legacy speed (diagnostic).
+- No change to the environment, observation, action space, reward or network, and no contract version bump.
+
+## [Batched-M1-Multigame_Vector_Env-125] - (2026-12-12)
+
+- **Opt-in `--env-backend multigame`** (`--games-per-worker M`) runs N = W x M combat envs in W worker processes
+  with M unchanged games each (`polybots_multigame.py`, `multigame_vector_env.py`). Byte-identical per column to
+  AsyncVectorEnv (gate P1, including mixed league opponents), and training is bitwise identical to the async
+  backend (T0). `resume.py` treats `env_backend` and `games_per_worker` as informational.
+- Combat only; the default stays `async`.
+- A training-loop option only: no change to the env, observation, action interface or checkpoints, so no contract
+  bump.
+
+## [Batched-M5a-Fast_Encoder_Coach_Interface-124] - (2026-12-12)
+
+- **Opt-in fast encoder for the coach-v1 interface** (`POLYVISION_FAST_ENCODER_EXTRA=1`, default off).
+  `pol_env/Tribes/py/polybots_fast_encoder.py` used to refuse any wrapper with the extra polybots inputs
+  (`POLYVISION_POLYBOTS_EXTRA`) or extra action families (`POLYVISION_COMBAT_EXTRA_ACTIONS`), so coach-v1 always
+  took the slow wrapper encoder. With the new setting it encodes them too:
+  - it copies the extra planes (obs 7139-22022) and scalars (22183-22423) that `polybots_extra.attach` put in the
+    obs dict, as `_dict_to_array` does;
+  - it copies the 110 extra legal columns, after the 47 base and 4 attack-outcome columns, as
+    `_append_polybots_extra_features` does;
+  - the extra families go through the wrapper's own canonicalizer and feature methods.
+  A malformed extra block is handed to the slow path, which raises its own error.
+- Its observation layout now passes the wrapper's `POLYBOTS_EXTRA` to `observation_layout` explicitly, as
+  `_dict_to_array` does. Before, it was read from the environment.
+  One default path changes with the new setting unset: a wrapper without the extra inputs, in a process where
+  `POLYVISION_POLYBOTS_EXTRA=1` is set, used to fail the layout length check and take the slow path. It now stays
+  on the fast path with the wrapper's own layout. `tools/tests/test_fast_encoder.py` checks that this layout is the
+  wrapper's; no end-to-end test covers that mixed case.
+- Behaviour is bitwise unchanged in every case tested. With the setting unset, a coach-v1 wrapper takes the slow
+  path as before. With it set, `tools/tests/test_fast_encoder_coach.py` found no difference from the slow path:
+  - Scripted games (random, rush, champion; both seats; data seeds 30800-30899): about 14k decisions. Obs,
+    legal ids, valid mask, features[512,161] and held-back captures were compared, plus about 29k `array()` calls
+    on the own and merged views.
+  - `PolybotsCombatEnv` stepped in lockstep with the setting on and off (random, rush, champion and an allfeat-1M
+    league snapshot; seeds 30900-30989): about 6.8k fast-path encodes. Every obs, reward, termination flag and info array,
+    privileged obs included, was compared.
+  - All seven extra action families got compared slots. A scripted mind-bender player against rush (seeds
+    30700-30729) reaches HEAL_OTHERS (117 slots) and CONVERT (129), which the plain games never reach. Chosen plain
+    seeds add BURN_FOREST (16) and DESTROY (14); MAKE_VETERAN has 31. These last three are still thin.
+  - The slow-path encoders and envs have their own memo caches, so no memoized feature row crosses the paths.
+  - The fast path never fell back.
+- Still open: the `batched/kernels/fast_encode.py` kernel wrapper (needs M0b) and the `tools/check_fast_paths.py`
+  gate (the tests require zero fallbacks instead).
+- No contract change: what each checkpoint sees is unchanged. Diagnostic timing is in
+  `docs/batched-pipeline/m5a-encoder.md`.
+
+## [Batched-M0a-PPO_Update_Extraction-123] - (2026-12-12)
+
+### Scope (training loop refactor plus two opt-in flags; defaults bitwise unchanged; no environment, observation, action, reward, network or checkpoint change, so no contract version changes)
+
+Milestone M0a of the batched training pipeline (`docs/batched-pipeline/m0a.md`).
+
+### Changes
+- `py_rl/cleanrl/cleanrl/ppo_update.py` (new): the PPO update, moved out of `ppo.py`'s `main()` unchanged
+  (`run_ppo_update(UpdateState, UpdateBatch, args)`), with `legal_batch` (the old `_legal_batch`) and the
+  `legal_widths_per_row` / `round_legal_width` helpers (still importable from `ppo.py`). `ppo.py` calls it from a thin
+  `_run_ppo_update` wrapper (main thread or the `--async-update` learner thread, as before).
+- `--old-logprob-recompute-mode legacy|grouped` (default `legacy`, the old check). `grouped` recomputes the stored
+  log-probabilities in the rollout's own shapes: each forward group (one rollout step, or one `--overlap-rollout`
+  half) with exactly its rows and the legal width the rollout used, under `precision.no_tf32()` (the rollout forwards
+  run with TF32 off too in this mode). It fails when the p99.9 of |diff| exceeds `--old-logprob-recompute-tol` or the
+  maximum exceeds 10 x tol, and logs `losses/old_logprob_recompute_{max,p999}`. `--recompute-sample-every k` checks
+  every k-th group only. `recompute_old_logprobs(behaviour_net, batch, groups, widths)` returns a [B] tensor in row
+  order (plan section 3.8); the optional `group_ids=` leaves other rows NaN (`recomputed_rows` lists the filled
+  rows). The PPO ratio still uses the stored log-probabilities, and an invalid slot or a slot whose id
+  is not the action stays a hard error.
+- `--env-backend async` (default and only backend) through the new `vector_env_factory.py`: the `async` branch is the
+  old `make_training_vector_env` code (AsyncVectorEnv, or OverlappedVectorEnv with `--overlap-rollout`). Later
+  backends call `register_backend` without editing `ppo.py`.
+- `precision.py` (new): `no_tf32()`, thread-safe. Blocks from the rollout thread and the `--async-update` learner
+  thread share a lock-protected reference count (first in turns TF32 off, last out restores), so concurrent blocks
+  never see TF32 on and the flags are never left off after the last block.
+- `tools/batched/train_equivalence.py` (new): runs `ppo.py` at a git commit and the working tree with identical
+  arguments and compares every checkpoint (policy, privileged critic with PopArt buffers, Adam moments and steps, RNG
+  states, return normaliser, sidecar) and every logged scalar except wall-clock timings (and `--ignore-tags`).
+- `tools/run_core_ci_checks.py --skip-java-build` (or `POLYVISION_SKIP_JAVA_BUILD=1`): run the tests against the
+  existing `pol_env/Tribes/out` without recompiling it. The default (CI) still compiles.
+- `tools/batched/bench_update.py` (new): update samples/s for the coach network, and epochs completed under
+  `target_kl` read from real runs' logs. Mac numbers: `docs/batched-pipeline/m0a-benchmark.md` (diagnostic).
+
+### Evidence
+- T0-extract (pre-extraction commit `c200dd6c` vs this change, real polybots env, CPU, 1 thread, N=4, T=32,
+  3 iterations, init from allfeat 1M, privileged critic, gamma per turn): **bitwise identical** (every tensor and
+  scalar) with `--trim-legal-padding`, with `--trim-legal-padding --async-update`, with full width, and with
+  `--overlap-rollout`. A changed `--ent-coef` is detected (negative control).
+- `--old-logprob-recompute-mode grouped` in the same runs: recompute difference exactly 0.0 on the CPU (legacy: 8.8e-6
+  to 3.4e-5, mostly above the 1e-5 default tolerance), and weights, optimizer state and every other scalar identical to the
+  legacy run.
+- `tools/tests/test_ppo_update_extraction.py` (fast tests always; T0 opt-in with `POLYVISION_RUN_BATCHED_EQUIV=1`).
+  The fast tests include the grouped recompute through the real `spatial_resnet_composed` network (bitwise exact;
+  the legacy shape differs by 4.8e-7, so the test can fail) and the two-thread `no_tf32()` interleavings.
+- Not yet verified on CUDA: the L4 run of the recompute test and the L4 update benchmark are still open
+  (`docs/batched-pipeline/m0a.md`, "Still open"). The default stays `legacy`.
+
+## [Phase2-Coach_Level_Up_Reward-122] - (2026-12-04)
+
+- **New opt-in reward `level_up`** (`POLYVISION_COMBAT_REWARD_LEVEL_UP`, default 0 = off): at our END_TURN, the weight
+  times each level our cities reached during the turn, counted by the level reached (2 -> 3 pays 3, 1 -> 3 pays 2 + 3),
+  so higher-level cities pay more (Devin: "economy is very important"). Only cities we held at the turn's start count,
+  so capturing a city pays nothing, and levels never go down, so it cannot be farmed. `combat_shaping.level_ups`,
+  logged per game like the other event terms; test in `tools/tests/test_combat_shaping_terms.py`.
+- Reward-only (no observation, action or contract change). First used by the Modal run `devin_coach_v1_modal_s13`
+  (the s11 recipe: coach v1 weights, no anchor, plus `LEVEL_UP=1.0`).
+
+## [Phase2-Coach_Metrics_And_Unit_Safety_Filter-121] - (2026-12-04)
+
+### Scope (evaluation and play-time only, opt-in: the filter is off unless `--unit-safety` or `POLYVISION_POLYBOTS_UNIT_SAFETY` turns it on; no environment, observation, action, reward, network or training change, so no contract version changes)
+
+Plan sections 4.1 (the play-time filter) and 6 (the extra metrics), "FOR DEVIN'S CLAUDE.md".
+
+### Changes
+- `tools/coach_metrics.py` (new): per-game coaching metrics, read only from the learner's own view.
+  - Units lost: own units gone between our END_TURN and our next turn (killed or converted), plus attackers that
+    die to retaliation (the engine's attack preview). Disbanded units do not count.
+  - Units that made a Move this turn and end it on a threatened tile (any visible enemy in reach, from the
+    `tools/unit_safety.py` threat map), and how many of them are lost by our next turn. The same for lethal tiles
+    that are not exempt, which is the `unit_exposed` test.
+  - Moves are followed through the moves played. The view's `unit_moved` flag is not used because a freshly
+    trained unit carries it too.
+  - Exposed units at each END_TURN, the turn ORGANIZATION was first owned, own cities after 10 turns, the sum of
+    own city levels after 15 turns, Giants gained and owned at most, and monuments on our territory (0 while
+    monuments are not in the action space).
+  - `summarize` gives per-opponent means and rates. `paired` gives paired per-game differences.
+- `tools/evaluate_polybots.py`:
+  - Every polybots-engine game row carries the metrics. `--no-coach-metrics` leaves them out, and the kevinz
+    engine never computes them.
+  - `summary.json` shows the metrics per opponent. `paired.json` (`--baseline`) adds a `metrics` block with the
+    paired differences.
+  - `--unit-safety [basic|strict]` turns on the learner's filter (a bare flag means basic). It applies to a
+    `--model-path` learner only; opponents never filter. Rows record `learner_unit_safety_vetoes`, and
+    `config.json` records `unit_safety`.
+- `pol_env/Tribes/py/polybots_env.py`:
+  - `PolicySeat(unit_safety=...)`. The default comes from `POLYVISION_POLYBOTS_UNIT_SAFETY` (0/off, 1/basic,
+    2/strict) and is off.
+  - When the policy picks a MOVE the filter flags, the flagged rows are masked out of the legal slots and `act`
+    chooses again: the best safe move under argmax, or a draw from the renormalised safe moves when sampling.
+    Sampling this way gives the same distribution as masking first.
+  - An unflagged choice is played unchanged, with no extra forward pass. The shared `Encoded` is never modified.
+  - Basic uses `unit_safety.unsafe_moves`. Strict (`unsafe_moves_strict`) also stops a unit that already stands
+    in lethal reach from walking onto another lethal tile when the same unit has a safe or exempt destination.
+- `tools/tests/test_coach_metrics.py` (new, 11 tests): the metric bookkeeping, summaries and pairing, the veto
+  and its fallback, strict versus basic, and the levels and default.
+
+### Validation (polybots diagnostic, data seeds 30000+, allfeat 1M argmax, with the checkpoint's own interface)
+- Filter off: the 8 games (seeds 30000-30001, both seats, vs champion_polybots and rush) have the same rows as
+  before this change in every field (outcome, decisions, kills, cities, move counts), apart from the new fields.
+- 80 games (seeds 30000-30019, both seats, vs champion_polybots and rush). Paired against filter off:
+
+| filter | vs champion: win | vs champion: lost after exposed move / game | vs champion: exposed at END_TURN / game | vs champion: units lost / game | vs rush: win |
+|---|---|---|---|---|---|
+| off | 0.0% | 8.33 | 20.0 (1.34 per turn) | 18.15 | 90.0% |
+| basic | 0.0% | 6.90 (-1.43 +- 0.59) | 16.9 (-3.15 +- 1.12) | 18.10 (-0.05 +- 0.61) | 87.5% (-2.5 +- 6.7 pts) |
+| strict | 0.0% | 3.85 (-4.47 +- 0.53) | 13.2 (-6.83 +- 1.21) | 16.30 (-1.85 +- 0.82) | 70.0% (-20 +- 7.3 pts) |
+
+  - Strict halves the exposed-move losses against the champion, but costs wins against rush. Basic is safe
+    against rush but leaves most exposures in place. Most of the exposures that remain under basic come from
+    units already in lethal reach, which the basic rule lets move anywhere in reach.
+  - The other metrics on these games: Organization owned at turn 1.4 (champion) and 1.5 (rush), cities after
+    10 turns 1.8 and 2.6, city levels after 15 turns 1.7 and 8.0, Giants 0.03 per game, no monuments.
+  - 1M won none of the 40 champion games on these seeds, against 18.75% on the dev seeds (plan section 3), so
+    this sample cannot show whether the filter changes the win rate against the champion.
+
+## [Phase2-Coach_Unit_Safety_Rewards-120] - (2026-12-04)
+
+### Scope (combat reward only, opt-in: every new term defaults to 0 and `train_rider` keeps its old behaviour unless `TRAIN_RIDER_TURNS` is set; no environment, observation, action, network or training-loop change, so no contract version changes; Phase 1, Tribes and every existing checkpoint are untouched)
+
+Plan sections 4.1-4.3 ("FOR DEVIN'S CLAUDE.md"): punish units left where the visible enemy can kill them, the
+fruit tech before a second village, a rider opening, and Giants (weights only).
+
+### Changes
+- `tools/unit_safety.py` (new): a threat map from one seat's own view, which other code can share.
+  - Movement and attack reach come from `polybots_extra/threat.py` (`Board.reach`: terrain, roads, zone of control,
+    ranged units, dash).
+  - Damage uses the engine's `battle` formula, the arithmetic of `arena_bot.battle`: one attack per enemy unit,
+    strongest first, with the defender's health falling after each hit. A mind bender in reach counts as lethal.
+  - Our unit's defence bonus is the engine's `defence` output when the turn carries it. Otherwise it follows the
+    engine's rule: terrain 1.5 with the tech, and in our own city 1.5 (walls 4) only for units with Fortify.
+  - Only enemy units on explored tiles count.
+  - API: `threat_map`, `ThreatMap.damage/grid/attackers_at`, `own_units`, `lethal_for`, `exempt`,
+    `exposed_units`, and `unsafe_moves`/`safe_mask`, the play-time filter, which is not wired into `PolicySeat` yet.
+    It flags a MOVE that ends on a lethal tile for no gain: not a village or enemy city, not our city or next to
+    one under attack, and the unit's current tile not already lethal.
+- `register_env.py` (`COMBAT_REWARD_DEFAULTS`, `COMBAT_EVENT_TERMS`, `_combat_event_rewards`):
+  - `unit_exposed` (`POLYVISION_COMBAT_REWARD_UNIT_EXPOSED`): at our END_TURN, `-w x cost / 3` for each own unit the
+    visible enemy could kill where it stands. Units in or next to an own city under attack, and units on a village
+    or enemy city (capturing), are exempt.
+  - `exposed_loss` (`..._EXPOSED_LOSS`): `-w x cost` for each such unit that moved this turn and is gone after the
+    opponent's reply.
+  - Both terms read the learner's own engine view at the decision. They are polybots-only and stay 0 on the Tribes
+    engine.
+  - `organization_first` (`..._ORGANIZATION_FIRST`, next to `tech_order`) pays `+w` for researching ORGANIZATION while
+    we own <= 2 cities. It charges `-w` for a village capture while we own >= 2 cities and ORGANIZATION is still
+    offered at no more than our stars.
+  - `train_rider_turns` (`..._TRAIN_RIDER_TURNS`, a parameter, never scaled): when > 0, `train_rider` pays only while
+    fewer turns than this have ended. 0 keeps the old every-turn behaviour.
+  - New weights must be >= 0.
+- `combat_shaping.py`: `organization_first`, `unit_exposure` and `own_city_count` (pure functions).
+- `polybots_env.py`: `CombatReward.step(..., view=)` gets the learner's view at the decision, and the env passes it.
+  Each of the three new terms is logged per game (`combat_end_component_*`) whenever its weight is on, even at 0.
+- `cluster/combat_coach_v1.env` (new): 1M's settings (INIT_FROM allfeat 1M, unit status, extras, rules off, the 7
+  extra action families, horizon 20) over `champion_polybots.env`.
+  - Coaching weights: UNIT_EXPOSED 1.0, EXPOSED_LOSS 0.5, HANGING_POPULATION 1.0, ORGANIZATION_FIRST 1.0,
+    TRAIN_RIDER 0.5 for turns 0-3, GIANT 3.
+  - Opponents: rush in 35% of the non-champion games (was 20%).
+  - Training: an anchor KL to INIT_FROM and a 100k-step critic warm-up.
+  - It wraps `source`, so its weights are exported again after every file `train.sh` sources later. Without that,
+    `combat_cap_all.env` would set HANGING_POPULATION back to 0.1 and GIANT back to 0.5.
+  - RULES_OFF is spelled in sorted order, as the 1M checkpoint's interface stores it. `use_checkpoint_interface`
+    compares the string, so the plan's order made ppo.py refuse the `--init-from`.
+
+### Validation (diagnostics, data seeds 30100+)
+- Against the engine, rush vs rush, 12 games (`pol_env/Tribes/py/tests/test_unit_safety.py`):
+  - Damage formula vs the engine's attack previews: exact in 114 of 114 attacks, with the rule's defence bonus.
+    It also equals `arena_bot.battle` in all 114.
+  - Defence rule vs the engine's defence output: 6,416 of 6,416 own-unit readings equal.
+  - Enemy attacks on our units that hit a tile the map marked threatened: 296 of 326 (91%).
+  - Own units killed on a tile predicted lethal: 185 of 212 (87%). Units predicted lethal that died: 185 of 239.
+- A 20-game probe, with the learner 15% random, gave 538 of 564 (95%) threatened and 330 of 351 (94%) killed units
+  predicted lethal. All 26 missed attacks came from units hidden in fog at the start of the enemy turn (each
+  attacker followed back to its starting tile), so the reach model missed no visible attacker.
+- A smoke test of the real env, a random learner against rush, 6 games with the recipe's weights: every new term
+  is non-zero in the game info (for example unit_exposed -0.7 to -3.7 and exposed_loss up to -4 per game).
+  `hanging_population`, `train_rider` and the Giant potential already worked on the polybots path.
+- Training path, `RECIPE=cluster/combat_coach_v1.env bash cluster/cloud/train.sh` with NUM_ENVS=2, 4,096 steps
+  (CRITIC_WARMUP=1280), twice (synchronous and `--async-update`): no crash. Every coaching term is non-zero in the
+  training logs (per game, last 100: unit_exposed about -10.5, exposed_loss about -7.6, hanging_population about
+  -1.9, organization_first +1.0, train_rider about 1.0); the anchor KL is logged (0.005-0.023). About 75-95 steps/s.
+- Step 0, all coaching terms off, 2,000 decisions vs the champion (data seeds 30000+): the network ppo.py's
+  `--init-from` builds from 1M, and the run's checkpoint saved inside the critic warm-up, both give max |delta
+  logit| 0.0 against 1M, with 0 argmax differences; value and privileged critic also 0.0.
+
 ## [Phase2-Real_Game_Explorer_Fix-119] - (2026-12-04)
 
 ### Scope (the real-game bot and the patched engine's state reader only; no environment, observation, action, reward, network or training change, so no contract version changes)

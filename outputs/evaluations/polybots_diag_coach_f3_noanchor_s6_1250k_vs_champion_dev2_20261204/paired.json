@@ -1,0 +1,32 @@
+[
+  {
+    "vs": "Kevin allfeat 1M + f3 (242a296)",
+    "games": 200,
+    "cand": 0.36,
+    "base": 0.425,
+    "diff": -0.065,
+    "se": 0.04316469569884479,
+    "cand_only": 31,
+    "base_only": 44
+  },
+  {
+    "vs": "allfeat 1M plain argmax (coach ref)",
+    "games": 200,
+    "cand": 0.36,
+    "base": 0.165,
+    "diff": 0.195,
+    "se": 0.042353798189838,
+    "cand_only": 59,
+    "base_only": 20
+  },
+  {
+    "vs": "candidate plain argmax",
+    "games": 200,
+    "cand": 0.36,
+    "base": 0.185,
+    "diff": 0.175,
+    "se": 0.043373740985015105,
+    "cand_only": 58,
+    "base_only": 23
+  }
+]
