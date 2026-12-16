@@ -105,6 +105,27 @@ polybots evaluation yet. Paired by game (same seed, seat and opponent); ± is on
 | 2026-11-23 | polybots_ft_league4m_400k_mac | 400k | Devin (Claude agent, Mac) | `outputs/evaluations/polybots_diag_ft_league4m_400k_mac_scripted_20261123` | 0.92 (seat 1 0.91, seat 2 0.93) | 1.0 | 1.0 | league_swap_4m (below) | +2.5 ± 2.6 (16 / 11 games only one won) | Fine-tune of `combat_pcritic_t1_league_swap_4m` (policy and privileged critic) on polybots-engine 0.2.0 against the rush bot, seat swap 0.5, 8 envs, `--learning-rate 2.5e-4 --target-kl 0.02 --ent-coef 0.01`, about 104 steps/s. No measurable change. Loss 0.01, timeout 0.07. Commit `8a42e32`. |
 | 2026-11-23 | combat_pcritic_t1_league_swap_4m on polybots | (Tribes 4M) | Devin (Claude agent, Mac) | `outputs/evaluations/polybots_diag_league4m_scripted_20261123` | 0.895 (0.88, 0.91) | 1.0 | 1.0 | | | The best Tribes combat model, transferred without training. Loss 0.025, timeout 0.08, 12.3 learner turns on average against rush. Rerun under adapter v3 (`polybots_diag_league4m_scripted_v3_20261123`): identical game for game. |
 
+### Economy (roads/farming) rewards on top of lever arm 3 (S0 protocol, polybots diagnostics)
+
+Same S0 protocol as the lever table below (200 dev seeds 5001-5200 × 2 seats, Oumaji, argmax), **paired against lever
+arm 3** (`outputs/evaluations/kevin_lev_n2_kevin_lev_n2_3_246897_s0_5001x200`: 30.75% / 95.75%). **Diagnostics, not
+canonical.** Each version continues the previous one with arm 3's league mix; the reward presets, boosts and the exact v7
+command are in `tools/batched/launch_lever_run.py` and `docs/kevin-econ-runs.md`. Checkpoints on W&B: `winter_B_250k`,
+`kevin_lev_econ7_3` (v6), `kevin_lev_econ8_3` (v7). Road/farm counts are from a 40-game probe vs the champion (seeds 5001-5020).
+
+| Date | Name | Steps | Ran by | Evaluation | champion win | rush win | champion Δ vs arm 3 (only cand / only base) | rush Δ | Roads researched / farms per game (probe) |
+|---|---|---|---|---|---:|---:|---|---|---|
+| 2026-12-15 | kevin_lev_econ8_3 (**v7**: econ preset 4, Roads + BUILD_ROAD boost 0.2, critic reads extra inputs; from v6) | 1001k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_econ8_kevin_lev_econ8_3_1001116_s0_5001x200` | **43.8%** | 98.0% | **+13.0 ± 3.1** (108 / 56); +7.8 ± 3.0 vs v6 | +2.2 ± 1.1 | 13/40, 1.95 farms, 0.88 roads, 0 connected |
+| 2026-12-15 | kevin_lev_econ7_3 (v6: preset 3, Roads/Farming + BUILD_ROAD boost, critic reads extra inputs (173); from v5 356k) | 1001k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_econ7_kevin_lev_econ7_3_1001332_s0_5001x200` | 36.0% | 98.0% | **+5.2 ± 3.1** (89 / 68) | +2.2 ± 1.1 | 0/40, 1.77 farms, 0 roads |
+| 2026-12-15 | kevin_lev_econ5_3 (v4: preset 3 + research boost (171); from v3) | 220k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_econ5_kevin_lev_econ5_3_219546_s0_5001x200` | 32.0% | 97.2% | +1.2 ± 3.1 (78 / 73) | +1.5 ± 1.1 | 19/40, 0 farms, 1.10 roads |
+| 2026-12-15 | kevin_lev_econ4_3 (v3: preset 3, Roads/Farming exempt from unused_tech; from v2) | 251k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_econ4_kevin_lev_econ4_3_251325_s0_5001x200` | 32.5% | 96.5% | +1.8 ± 2.8 (64 / 57) | +0.8 ± 1.3 | — |
+| 2026-12-15 | kevin_lev_econ3_3 (v2: preset 2; from arm 3) | 572k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_econ3_kevin_lev_econ3_3_571868_s0_5001x200` | 28.7% | 98.5% | −2.0 ± 2.8 (58 / 66) | +2.8 ± 1.2 | 1/40 |
+| 2026-12-15 | kevin_lev_econ2_3 (v1: preset 1; from arm 3) | 252k | Kevin (Claude agent, Mac MPS) | `outputs/evaluations/kevin_lev_econ2_kevin_lev_econ2_3_251740_s0_5001x200` | 31.5% | 98.8% | +0.8 ± 2.8 (62 / 59) | +3.0 ± 1.1 | 1/40 |
+
+v5 (kevin_lev_econ6_3, BUILD_ROAD boost added) was stopped at 356k and continued as v6 with the critic change; it has
+no evaluation of its own. Under Devin's f3 search (same flags as the 2026-12-04 allfeat run), a v7 test on seeds
+5001-5100 is in progress; its first 19 games won 47% where plain v7 won 26% of the same games.
+
 ### Plateau levers from B_250k (S0 protocol, polybots diagnostics)
 
 S0 = `tools/eval_protocol.py` (docs/polybots-eval-protocol.md): 200 dev seeds (5001-5200) × 2 seats vs champion_polybots
