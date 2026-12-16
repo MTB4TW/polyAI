@@ -1718,6 +1718,10 @@ WORKER_RESPAWNS = 3  # a worker that dies is started again this many times; afte
 ERROR_RETRIES = 3  # a decision that failed (not an unreadable state) is asked again this many times for one state
 URGENT_WAIT_SECONDS = 2.0  # a game on a short clock waits this long in the same pass for its worker's move
 WORKER_CRASHES_PER_STATE = 2  # workers that may die on one state before that state is given up
+WORKER_IDLE_SECONDS = 300.0  # --max-workers: a worker whose games all sat this long with nothing to think is stopped
+SCALE_CHECK_SECONDS = 5.0  # --max-workers: how often decide looks for idle workers to stop
+SCALE_MIN_CPU_LIMIT = 50  # --max-workers: no new worker while macOS limits the CPU below this (pmset -g therm)
+SCALE_MAX_LOAD = 0.75  # --max-workers: no new worker while the 1-minute load average is above this share of the CPUs
 WORKER_HUNG_SECONDS = 900.0  # a worker silent this long on one decision is stopped (searches take seconds to ~2 min)
 
 
@@ -1733,7 +1737,8 @@ class ParallelPlayer:
     `ready` is set when a worker answers, to wake the client's wait for server activity."""
 
     def __init__(self, bot: "RealGameBot", workers: int, model_path: Path, dry_run: bool, f3: bool,
-                 unit_safety: bool = False):
+                 unit_safety: bool = False, max_workers: Optional[int] = None,
+                 idle_seconds: float = WORKER_IDLE_SECONDS, scale_guard: bool = True):
         import multiprocessing as mp
         import threading
         self.bot, self.ready = bot, threading.Event()
@@ -1755,6 +1760,14 @@ class ParallelPlayer:
         self.sent_at: Dict[str, float] = {}  # game -> when its pending state went to its worker
         self.announced = False
         self.stopping = False
+        # auto-scaling (--max-workers above --workers): workers 0..n-1 always stay; more start while games wait for
+        # a free worker, and a worker above n stops once its games have had nothing to think about for idle_seconds
+        self.min_workers, self.max_workers = n, max(n, int(max_workers or n))
+        self.idle_seconds, self.scale_guard = float(idle_seconds), bool(scale_guard)
+        self.last_work: Dict[str, float] = {}  # game -> when a state of it last went to, or came back from, a worker
+        self.idle_since: list = [time.monotonic()] * n  # worker -> when it last finished a decision
+        self.retired: list = [False] * n  # worker slot stopped for being idle (reused by the next new worker)
+        self._next_scale, self._guard_cache = 0.0, (0.0, True, "")
         try:
             for k in range(n):
                 self._spawn(k)
@@ -1843,10 +1856,13 @@ class ParallelPlayer:
                 if msg[0] == "ready":
                     with self.lock:
                         self.up[k] = True
-                        everyone = all(self.up)
+                        live = [j for j, c in enumerate(self.conns) if c is not None]
+                        everyone = all(self.up[j] for j in live)
                     if everyone and not self.announced:
                         self.announced = True
-                        self.bot.say(f"{len(self.up)} workers ready: games think in parallel")
+                        self.bot.say(f"{len(live)} workers ready: games think in parallel")
+                    elif self.announced:
+                        self.bot.say(f"worker {k + 1} ready ({len(live)} running)")
                     self.ready.set()
                     continue
                 _, game_id, digest, move, our_turn, records, error, kind = msg
@@ -1871,6 +1887,11 @@ class ParallelPlayer:
                 with self.lock:
                     self.busy[k] = None
                     self.sent_at.pop(game_id, None)
+                    now = time.monotonic()
+                    if hasattr(self, "idle_since") and k < len(self.idle_since):
+                        self.idle_since[k] = now
+                    if hasattr(self, "last_work"):
+                        self.last_work[game_id] = now
                     if our_turn is not None:
                         self.bot.our_turn[game_id] = our_turn
                     if error is not None:
@@ -1893,7 +1914,7 @@ class ParallelPlayer:
         k = self.assigned.get(game_id)
         if k is None or self.conns[k] is None:
             free = [j for j in range(len(self.conns))
-                    if self.up[j] and self.busy[j] is None and j not in avoid]
+                    if self.conns[j] is not None and self.up[j] and self.busy[j] is None and j not in avoid]
             if not free:
                 return None
             load = [sum(1 for v in self.assigned.values() if v == j) for j in range(len(self.conns))]
@@ -1931,6 +1952,7 @@ class ParallelPlayer:
                     raise
                 raise ValueError(f"{type(e).__name__}: {e}"[:300]) from e
         self._check_hung()
+        self._retire_idle()
         urgent = self.bot.urgent()
         with self.lock:
             answer = self._answer(game_id, digest)
@@ -1941,7 +1963,10 @@ class ParallelPlayer:
                 if game_id not in urgent and k is not None and k in hot:
                     return None  # its worker holds a game on a short clock: wait until that turn is done
                 k = self._worker_for(game_id, set() if game_id in urgent else hot)
+                if k is not None and self.busy[k] not in (None, game_id) and self.up[k]:
+                    k = self._move_to_free_worker(game_id, k, hot)  # its worker is busy: an empty worker takes it
                 if k is None or self.busy[k] is not None or not self.up[k]:
+                    self._grow(game_id)  # every worker is busy or starting: maybe start one more
                     return None  # its worker is thinking for another game, or still starting
                 conn = self.conns[k]
                 try:
@@ -1955,6 +1980,8 @@ class ParallelPlayer:
                     self.busy[k] = game_id
                     self.pending[game_id] = (digest, state)
                     self.sent_at[game_id] = time.monotonic()
+                    if hasattr(self, "last_work"):
+                        self.last_work[game_id] = self.sent_at[game_id]
                     self.results.pop(game_id, None)
             else:
                 sent = None
@@ -1985,6 +2012,142 @@ class ParallelPlayer:
                 self.results.pop(game_id, None)  # asked again on the next pass
         raise ValueError(f"{kind}: {error}" + (f" (trying again, {n}/{ERROR_RETRIES})" if n < ERROR_RETRIES else
                                                 " (given up for this state)"))
+
+    # ---- auto-scaling (--max-workers) ----------------------------------------------------------------------
+
+    def _scaling(self) -> bool:
+        return getattr(self, "max_workers", 0) > getattr(self, "min_workers", 0)
+
+    def _live(self) -> list:
+        return [j for j, c in enumerate(self.conns) if c is not None]
+
+    def _guard(self) -> tuple:
+        """(may a new worker start, why not): the Mac is not throttled and the load leaves room. Cached for 60 s."""
+        if not getattr(self, "scale_guard", True):
+            return True, ""
+        t, ok, why = self._guard_cache
+        now = time.monotonic()
+        if now - t < 60.0 and t > 0:
+            return ok, why
+        ok, why = True, ""
+        try:
+            load = os.getloadavg()[0]
+            cpus = os.cpu_count() or 1
+            if load > SCALE_MAX_LOAD * cpus:
+                ok, why = False, f"load {load:.1f} on {cpus} CPUs"
+        except OSError:
+            pass
+        if ok and sys.platform == "darwin":
+            import subprocess
+            try:
+                out = subprocess.run(["pmset", "-g", "therm"], capture_output=True, text=True, timeout=5).stdout
+                for line in out.splitlines():
+                    if "CPU_Speed_Limit" in line:
+                        limit = int(line.split("=")[-1].strip())
+                        if limit < SCALE_MIN_CPU_LIMIT:
+                            ok, why = False, f"the Mac is throttled (CPU_Speed_Limit {limit})"
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+        self._guard_cache = (now, ok, why)
+        return ok, why
+
+    def _grow(self, game_id: str):
+        """A game has a state to think about and no worker is free: start one more worker, up to --max-workers, one
+        at a time (a new worker takes about half a minute), unless the Mac is throttled or busy. Under the lock."""
+        if not self._scaling() or self.stopping:
+            return
+        live = self._live()
+        if len(live) >= self.max_workers or any(not self.up[j] for j in live):
+            return  # at the cap, or a worker is still starting
+        ok, why = self._guard()
+        if not ok:
+            if getattr(self, "_said_guard", "") != why:
+                self._said_guard = why
+                self.bot.say(f"games are waiting for a worker but no new worker starts: {why}")
+            return
+        self._said_guard = ""
+        k = next((j for j, c in enumerate(self.conns) if c is None and self.retired[j]), None)
+        if k is None:
+            k = len(self.conns)
+            for lst, v in ((self.conns, None), (self.procs, None), (self.busy, None), (self.up, False),
+                           (self.respawns, 0), (self.idle_since, time.monotonic()), (self.retired, False)):
+                lst.append(v)
+        self.retired[k], self.respawns[k], self.idle_since[k] = False, 0, time.monotonic()
+        try:
+            self._spawn(k)
+        except Exception as e:  # noqa: BLE001
+            self.retired[k] = True
+            self.bot.say(f"could not start another worker ({type(e).__name__})")
+            return
+        self.bot.say(f"starting worker {k + 1} ({len(live) + 1} of at most {self.max_workers}): "
+                     f"game {str(game_id)[:8]} is waiting for a free worker")
+
+    def _move_to_free_worker(self, game_id: str, k: int, hot: set) -> int:
+        """The game's worker is thinking for another game: if a running worker holds no game at all, give this game
+        to it (it starts without its search memory). Under the lock. Returns the worker the game now has."""
+        if not self._scaling():
+            return k
+        held = set(self.assigned.values())
+        empty = [j for j in self._live() if self.up[j] and self.busy[j] is None and j not in held and j not in hot]
+        if not empty:
+            return k
+        j = empty[0]
+        self.assigned[game_id] = j
+        try:
+            self.conns[k].send(("forget", game_id))  # the old worker drops the game's seat
+        except (OSError, EOFError, ValueError, AttributeError):
+            pass
+        return j
+
+    def _retire_idle(self):
+        """Stop workers above --workers whose games have all had nothing to think about for idle_seconds: waiting
+        on an opponent who is not moving, or a game the bot cannot move. Their games go to another worker when they
+        get a new state (without their search memory). Checked every SCALE_CHECK_SECONDS."""
+        if not self._scaling():
+            return
+        now = time.monotonic()
+        if now < self._next_scale:
+            return
+        self._next_scale = now + SCALE_CHECK_SECONDS
+        stopped = []
+        with self.lock:
+            live = self._live()
+            for k in sorted(live, reverse=True):  # the newest first; workers 0..min-1 always stay
+                if len(live) - len(stopped) <= self.min_workers:
+                    break
+                if k < self.min_workers or not self.up[k] or self.busy[k] is not None:
+                    continue
+                games = [g for g, j in self.assigned.items() if j == k]
+                if any(g in self.pending for g in games):
+                    continue
+                last = max([self.idle_since[k]] + [self.last_work.get(g, 0.0) for g in games])
+                if now - last < self.idle_seconds:
+                    continue
+                for g in games:
+                    del self.assigned[g]
+                conn, proc = self.conns[k], self.procs[k]
+                self.conns[k], self.procs[k], self.up[k], self.busy[k] = None, None, False, None
+                self.retired[k] = True
+                stopped.append((k, conn, proc, len(games)))
+            if stopped:
+                self.changed.notify_all()
+        for k, conn, proc, n_games in stopped:
+            try:
+                conn.send(("stop",))
+            except (OSError, EOFError, ValueError):
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+            if proc is not None:
+                import threading
+                threading.Thread(target=lambda p=proc: (p.join(timeout=5), p.is_alive() and p.terminate()),
+                                 daemon=True).start()
+            left = len(self._live())
+            self.bot.say(f"worker {k + 1} stopped: nothing to think about for {self.idle_seconds / 60:.0f} min"
+                         f"{f' ({n_games} waiting game(s) move to another worker when they need one)' if n_games else ''}"
+                         f"; {left} running")
 
     def _check_hung(self):
         """A worker that has not answered for WORKER_HUNG_SECONDS is stopped (it counts as a death on that state)."""
@@ -2051,6 +2214,15 @@ def main(argv=None):
     p.add_argument("--workers", type=int, default=4, help="games think in parallel in this many worker processes "
                                                           "(about 2 GB each); 0 thinks in the main loop, one game "
                                                           "after another")
+    p.add_argument("--max-workers", type=int, default=None,
+                   help="auto-scale: start more workers (up to this many) while games wait for a free one, and stop "
+                        "the extra ones again once their games have had nothing to think about for "
+                        "--worker-idle-minutes (opponent not moving, or a game the bot cannot move); --workers is "
+                        "the minimum. No new worker while the Mac is throttled or the load is high")
+    p.add_argument("--worker-idle-minutes", type=float, default=WORKER_IDLE_SECONDS / 60,
+                   help="auto-scale: stop an extra worker after this long with nothing to think about")
+    p.add_argument("--no-scale-guard", action="store_true",
+                   help="auto-scale: start workers even while the Mac is throttled or the load is high")
     p.add_argument("--unit-safety", action="store_true",
                    help="veto moves onto tiles where the enemy units the bot can see could kill the unit next turn, "
                         "unless they gain something (tools/unit_safety.py; own view only; off by default)")
@@ -2243,8 +2415,12 @@ def main(argv=None):
                     raise
                 raise ValueError(f"{type(e).__name__}: {e}"[:300]) from e
         if player is None:  # started once the account id is known (the workers find the bot's seat with it)
-            player = ParallelPlayer(bot, args.workers, bot.model_path, args.dry_run, args.f3, args.unit_safety)
-            bot.say(f"starting {args.workers} workers (about half a minute)")
+            scaling = args.max_workers is not None and args.max_workers > args.workers
+            extra = (dict(max_workers=args.max_workers, idle_seconds=args.worker_idle_minutes * 60,
+                          scale_guard=not args.no_scale_guard) if scaling else {})
+            player = ParallelPlayer(bot, args.workers, bot.model_path, args.dry_run, args.f3, args.unit_safety, **extra)
+            scale = f", more as games need them, up to {args.max_workers}" if scaling else ""
+            bot.say(f"starting {args.workers} workers{scale} (about half a minute)")
         return player.decide(game_id, state)
 
     try:
