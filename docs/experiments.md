@@ -120,6 +120,60 @@ polybots evaluation yet. Paired by game (same seed, seat and opponent); ± is on
 | 2026-11-15 | combat_v2b_s1_pcritic_warm_2m | 2M | 1, 2 (3 pending) | Devin (Claude agent) | `outputs/evaluations/20261115_combat_v2b_s1_pcritic_warm_2m_seed{1,2}_combat_eval_validation_canonical` | 84.3% (80.0 [74.7, 85.0], 88.5 [84.0, 92.5]) | 3.5% | 12.3% | 84.3% (81.0, 87.7) | Warm start from v2b seed 1 with `--privileged-critic --critic-warmup-steps 150000 --learning-rate 1e-4 --target-kl 0.015 --ent-coef 0.005`. Paired vs v2b seed 1: win −4.5 [−10.5, +1.3] and +4.0 [−1.3, +9.3] points, so no measurable change; the warm start keeps the policy near its source. Seed 3 trained (job 1986036) but its evaluation (job 1987832) had not run when this was recorded. Commit `11bcd1c`, W&B `ewyc9la3`, `ywdiu3qi` (seed 3 `4cll3jee`). |
 | 2026-11-14 | combat_cap_all_v2b_2m | 2M | 1, 2, 3 | Devin | `outputs/evaluations/20261114_combat_cap_all_v2b_2m_seed{1,2,3}_combat_eval_validation_canonical` | **76.1%** (84.5 [79.5, 89.3], 73.5 [67.7, 79.2], 70.2 [64.3, 75.7]) | 5.3% | 18.7% | 48.7% (65.3, 40.0, 40.8) | 2.15 rules, `spatial_resnet_composed`, `cluster/combat_cap_all_v2.env` (win 60, loss −15, timeout −10, early win 60, rider potential). First canonical combat result; no earlier checkpoint exists to pair against (Kevin's cap_all checkpoints are not shared; the 2.15 cap_all runs saved none). Paired vs `random_legal` (0.3%): +84.2, +73.2, +69.8 points, no map worse. Training-game diagnostic (last 500 games, final 250k steps): 60.2 / 37.0 / 37.2% win. W&B `eeocxup2`, `97zognmo`, `5m7758zh`. |
 
+### 2026-12-14: transformer arm rerun at lr 1e-4, Mac (Devin's Claude agent, diagnostic)
+
+Polybots diagnostic, not canonical. Run by Devin (Claude agent), Mac only. The transformer arm of the A/B below
+repeated with `--learning-rate 1e-4` (was 2.5e-4); everything else identical (start tkq_r1, seed 30801, 750k steps,
+same evaluation protocol). Details: docs/transformer-policy.md "Lower-LR rerun of the transformer arm".
+
+| checkpoint | vs champion | vs :sample | vs rush | paired vs | Δ champion (SE) | Δ :sample (SE) | Δ rush (SE) | evaluation |
+|---|---:|---:|---:|---|---|---|---|---|
+| lr 1e-4 250k | 21.5% | 24.0% | 97.75% | student tkq_r1 | -8.25 (2.79) | -17.00 (2.90) | -0.75 (0.83) | `polybots_diag_tab_tkq_lr1e4_rl_250090_dev_dev2_20261214` |
+| lr 1e-4 500k | 11.25% | 18.5% | 97.75% | student tkq_r1 | -18.50 (2.68) | -22.50 (3.00) | -0.75 (0.83) | `polybots_diag_tab_tkq_lr1e4_rl_500093_dev_dev2_20261214` |
+| lr 1e-4 750k | 11.5% | 17.0% | 97.5% | ResNet arm 754k | **-11.00 (2.54)** | **-19.50 (2.93)** | +3.50 (1.31) | `polybots_diag_tab_tkq_lr1e4_rl_750218_dev_dev2_20261214` |
+
+The lower learning rate did not stop the collapse against the champion (paired vs the 2.5e-4 arm's final: -3.50,
+SE 2.34). Per-opponent training logs show the champion win rate falling from about 0.38 to under 0.11 by 182k steps
+while the snapshot win rate rose to about 0.69. Checkpoints local, not on W&B.
+
+### 2026-12-14: RL A/B, ResNet (s11 1.5M) vs transformer (distilled student), Mac (Devin's Claude agent, diagnostic)
+
+Polybots diagnostic, not canonical. Run by Devin (Claude agent), Mac only. Both arms: `tools/batched/ab_arm.py` (batched
+coach-v1 recipe from `tools/batched/bench_combined.py`, no anchor, league = allfeat 1M only; ragged all-on, 512
+slots, 4 shards, `--async-update`, `--mps`), seed 30801, 750k env steps. ResNet arm from s11 1.5M; transformer arm from
+the distilled student tkq_r1 (`spatial_transformer_kq`). SPS: 482 vs 140. Neither arm diverged: KL max 0.065 vs
+0.085, final entropy 1.39 vs 1.24. Evaluation: argmax, Oumaji, DEV 1-100 + DEV-2 5001-5100, both seats, 400 games
+per opponent (the 12-04 coach-table protocol). Details, curves and the intermediate checkpoints: docs/transformer-policy.md
+"RL A/B on the Mac".
+
+| checkpoint | vs champion | vs :sample | vs rush | paired vs | Δ champion (SE) | Δ :sample (SE) | Δ rush (SE) | evaluation |
+|---|---:|---:|---:|---|---|---|---|---|
+| student tkq_r1 (before RL) | 29.75% | 41.0% | 98.5% | s11 1.5M (12-04) | +3.00 (2.89) | +2.25 (3.13) | +2.00 (0.93) | `polybots_diag_tab_tkq_r1_student_dev_dev2_20261214` |
+| ResNet arm 754k | 22.5% | 36.5% | 94.0% | s11 1.5M (12-04) | -4.25 (2.77) | -2.25 (3.13) | -2.50 (1.41) | `polybots_diag_tab_resnet_rl_753604_dev_dev2_20261214` |
+| transformer arm 754k | 15.0% | 19.25% | 97.75% | ResNet arm 754k | **-7.50 (2.50)** | **-17.25 (2.89)** | +3.75 (1.38) | `polybots_diag_tab_tkq_rl_753596_dev_dev2_20261214` |
+
+The transformer arm got worse against the champion between 251k (28.5%) and 500k (9.75%): it now holds about one city
+at turn 10 and its games end early. With sampled play it is just as bad (7.75%), so this is not an argmax artefact.
+The ResNet arm was within noise of s11 at 251k and 503k (29.75%, 30.0%). Verdict (diagnostic): this A/B does not
+support the transformer for RL fine-tuning with this recipe. The distilled student matches s11. Checkpoints are local
+(`runs/PolybotsCombat-v0__tab_{resnet,tkq}__30801__*` in the feat/transformer-policy worktree), not on W&B.
+
+### 2026-12-14: s11 1.5M distilled into the transformer `spatial_transformer_kq` (Devin's Claude agent, diagnostic)
+
+Polybots diagnostic, not canonical. s11 1.5M (ours) distilled into a fresh 1.02M-parameter `spatial_transformer_kq`:
+597,552 s11-played positions (6,000 games, seeds 3,000,000+) for 4 epochs, then one DAgger round (161,549 positions
+from 1,600 student games, seeds 4,000,000+) for 1.5 epochs. Held-out agreement with s11's argmax 0.659, KL 0.208
+(details: docs/transformer-policy.md). Parity check, argmax, Oumaji, DEV-2 5001-5100, both seats, 200 games per
+opponent, paired against s11 re-run on the same seeds (which reproduced the 12-04 reference rows exactly):
+
+| checkpoint | vs champion | vs rush | paired vs s11 1.5M (champion) | paired (rush) | evaluation |
+|---|---:|---:|---|---|---|
+| s11 1.5M (re-run) | 26.0% | 97.0% | — | — | `polybots_diag_tkq_parity_s11_1500k_dev2_20261214` |
+| tkq_r1 (student) | 30.0% | 98.0% | +4.0 (SE 4.0) | +1.0 | `polybots_diag_tkq_parity_tkq_r1_dev2_20261214` |
+
+The student checkpoint is local (`runs/policy_distill/models/tkq_r1.cleanrl_model` in the feat/transformer-policy
+worktree); it is not on W&B.
+
 ### 2026-12-04: coaching fine-tunes of allfeat 1M, unit safety and economy (Devin's Claude agents, diagnostics)
 
 **Plan:** Kevin's `FOR DEVIN'S CLAUDE.md` (stop suicidal unit moves, then the economy, without losing strength vs

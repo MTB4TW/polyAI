@@ -31,4 +31,9 @@ def _make_policy(envs, *, network_arch="mlp", **kwargs):
     if network_arch == "spatial_resnet_composed_wide":
         from py_rl.cleanrl.cleanrl.spatial_agent import WIDE_WIDTHS, SpatialResNetAgent
         return SpatialResNetAgent(envs, composed_actions=True, widths=WIDE_WIDTHS, **kwargs)
+    if network_arch in ("spatial_transformer_kq", "spatial_transformer_kq_wide"):
+        # CHANGELOG 150: encoder-only transformer with a key-query move head (docs/transformer-policy.md)
+        from py_rl.cleanrl.cleanrl.transformer_agent import KQ_WIDE_WIDTHS, KQ_WIDTHS, SpatialTransformerKQAgent
+        return SpatialTransformerKQAgent(
+            envs, widths=KQ_WIDE_WIDTHS if network_arch.endswith("_wide") else KQ_WIDTHS, **kwargs)
     raise ValueError(f"Unknown network architecture: {network_arch}")

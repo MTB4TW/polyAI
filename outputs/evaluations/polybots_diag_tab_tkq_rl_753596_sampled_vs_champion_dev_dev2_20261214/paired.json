@@ -1,0 +1,58 @@
+[
+  {
+    "baseline": "outputs/evaluations/polybots_diag_tab_resnet_rl_753604_sampled_vs_champion_dev_dev2_20261214",
+    "by_opponent": {
+      "champion_polybots": {
+        "baseline_only_wins": 43,
+        "baseline_win_rate": 0.13,
+        "candidate_only_wins": 22,
+        "candidate_win_rate": 0.0775,
+        "difference": -0.0525,
+        "games": 400,
+        "metrics": {
+          "cities_turn10": {
+            "difference": -0.9175,
+            "games": 400,
+            "standard_error": 0.06717899163647242
+          },
+          "city_levels_turn15": {
+            "difference": -1.275,
+            "games": 400,
+            "standard_error": 0.1552697951089746
+          },
+          "exposed_end_turn": {
+            "difference": -8.985,
+            "games": 400,
+            "standard_error": 0.48423718530186494
+          },
+          "giants_gained": {
+            "difference": -0.005,
+            "games": 400,
+            "standard_error": 0.003531100632833621
+          },
+          "lost_after_exposed_move": {
+            "difference": -3.505,
+            "games": 400,
+            "standard_error": 0.17945877278032285
+          },
+          "lost_after_threatened_move": {
+            "difference": -4.1275,
+            "games": 400,
+            "standard_error": 0.2039168078809122
+          },
+          "monuments": {
+            "difference": 0.0,
+            "games": 400,
+            "standard_error": 0.0
+          },
+          "units_lost": {
+            "difference": -7.4925,
+            "games": 400,
+            "standard_error": 0.3128811209783384
+          }
+        },
+        "standard_error": 0.02000900486504072
+      }
+    }
+  }
+]

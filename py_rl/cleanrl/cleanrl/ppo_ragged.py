@@ -899,7 +899,7 @@ def main(ppo_argv, opts):
         print(f"[RAGGED] it={g('it')} global_step={g('global_step')} rows={g('B')} width={g('width')} sps={g('sps')} "
               f"sps_now={g('sps_now')} rollout_s={g('t_roll'):.2f} update_s={update_s:.2f} inputs_s={g('t_in'):.2f} "
               f"epochs={int(logs.get('losses/epochs_completed', 0))} policy_s={g('policy_s'):.1f} "
-              f"ticks={g('ticks')} games={g('games')} "
+              f"ticks={g('ticks')} games={g('games')} win_by_opp={info.get('win_by_opp', {})} "
               f"approx_kl={logs.get('losses/approx_kl', float('nan')):.4f} "
               f"recompute_max={logs.get('losses/old_logprob_recompute_max_abs_diff', float('nan')):.2e}{extra}",
               flush=True)
@@ -979,6 +979,7 @@ def main(ppo_argv, opts):
     next_save = int(args.save_frequency)
     ep_ret = np.zeros(G, dtype=np.float64)
     outcomes = deque(maxlen=100)
+    opp_outcomes = {}  # opponent kind -> last 200 wins (logging only)
     returns = deque(maxlen=100)
     games = 0
     t_start = time.perf_counter()
@@ -1086,6 +1087,8 @@ def main(ppo_argv, opts):
             if o in ("win", "loss", "timeout"):
                 outcomes.append(o)
                 games += 1
+                kind = str(info.get("polybots_opponent_kind", "unknown")).replace("/", "_").replace(":", "_")
+                opp_outcomes.setdefault(kind, deque(maxlen=200)).append(o == "win")
         elapsed = time.perf_counter() - t_start
         sps = int(global_step / max(elapsed, 1e-9))
         sps_now = int(B / max(time.perf_counter() - t_it, 1e-9))
@@ -1102,9 +1105,12 @@ def main(ppo_argv, opts):
             for o in ("win", "loss", "timeout"):
                 writer.add_scalar(f"combat/{o}_rate_last100", outcomes.count(o) / len(outcomes), global_step)
             writer.add_scalar("combat/games_completed", games, global_step)
+            for kind, wins in opp_outcomes.items():
+                writer.add_scalar(f"combat_by_opponent/{kind}_win_rate_last200", sum(wins) / len(wins), global_step)
         info = {"it": it, "global_step": global_step, "B": B, "width": width, "sps": sps, "sps_now": sps_now,
                 "t_roll": t_roll, "t_in": t_in, "policy_s": batch.stats["seconds_policy"],
-                "ticks": batch.stats.get("ticks", 0) - prev_ticks, "games": games}
+                "ticks": batch.stats.get("ticks", 0) - prev_ticks, "games": games,
+                "win_by_opp": {k: round(sum(w) / len(w), 3) for k, w in opp_outcomes.items()}}
         if acting_digest is not None:
             info["acting_digest"] = acting_digest
         if stats is not None:

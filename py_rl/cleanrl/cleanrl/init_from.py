@@ -353,6 +353,13 @@ def apply_init_from(agent: torch.nn.Module, path: str, *, target_meta: dict, net
     target_version = target_meta.get("phase1_environment_version")
     reset_prefixes = _resolve_reset(reset, source_version, target_version)
     conversion = scalar_conversion(source_version, target_version) if fold_scalars else None
+    if str(network_arch).startswith("spatial_transformer"):
+        # CHANGELOG 150: the transformer's input layers are per-token, not the ResNet's stem/scalar layers that the
+        # remaps above rewrite, and its type_query table has no name-matched growth: refuse instead of mis-copying.
+        if index_map is not None or conversion is not None:
+            raise InitFromError("--init-from: transformer warm start across an observation change is not supported")
+        if grows:
+            raise InitFromError("--init-from: transformer warm start across an action catalog change is not supported")
 
     source = {_strip_wrapper(k): v for k, v in state.items()}
     target_state = agent.state_dict()

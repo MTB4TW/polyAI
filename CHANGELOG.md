@@ -2,6 +2,145 @@
 
 All notable changes to this project are documented in this file.
 
+## [Ragged-Per_Opponent_Win_Logging-154] - (2026-12-14)
+
+- `ppo_ragged.py` logs `combat_by_opponent/<kind>_win_rate_last200` and prints `win_by_opp=` on each `[RAGGED]` line.
+  The batched slot machine adds an info-only `polybots_opponent_kind` (`snapshot`, the kevinz spec, or `builtin`)
+  to the episode info. Logging only: observations, actions, rewards and checkpoints are unchanged, so no contract bump.
+- `tools/batched/ab_arm.py --learning-rate` overrides the recipe's 2.5e-4 (for the lower-LR transformer rerun).
+
+## [Transformer-RL-AB-Mac-153] - (2026-12-14)
+
+RL A/B of `spatial_transformer_kq` (the distilled student tkq_r1) against `spatial_resnet_composed` (s11 1.5M) on the
+Mac. All results are diagnostics: docs/transformer-policy.md "RL A/B on the Mac" and docs/experiments.md. This entry
+is tooling only. The environment, observation, action space, reward, network and training loop are unchanged, and no
+contract is bumped.
+
+- New `tools/batched/ab_arm.py`: one arm of the A/B. It runs `ppo_batched.py` with `bench_combined.recipe()` and
+  `coach_env(True)` unchanged, in the README's fastest Mac configuration (ragged all-on, 512 slots, 4096 rows,
+  `--async-update`, `--mps`). Only `--init-from`, `--network-arch`, the seed, the step budget and the checkpoint
+  frequency change, and it adds `--save-model` (bench_combined saves none).
+- Results, 750k steps per arm, seed 30801, 400 games per opponent: the transformer final is -7.50 points (SE 2.50)
+  against the champion versus the ResNet final, and -17.25 (2.89) against champion:sample. The student before RL
+  is +3.00 (2.89) versus s11 1.5M against the champion. Nine evaluation folders `polybots_diag_tab_*_20261214`.
+- New `tools/tests/test_ab_arm.py` (1 test): the two arms' commands differ only in the two swapped values.
+
+## [Transformer-Distill-Integration-152] - (2026-12-13)
+
+Merge of feat/s11-distill (CHANGELOG 151) into feat/transformer-policy (CHANGELOG 150). Code is unchanged by the merge
+(no conflicts outside this file); 151 and 150 kept their numbers and are ordered newest first. Docs only:
+`docs/transformer-policy.md` "Known limits" no longer says `tools/kevinz_distill/train.py` cannot train
+`spatial_transformer_kq` (151 made it arch-agnostic), and `docs/policy-distill.md` names the arch as available.
+Integration check on the Mac (all numbers diagnostics):
+
+- `train.py --network-arch spatial_transformer_kq` on the s11 smoke shards (25,356 positions; 24,107 train / 1,249
+  held out), 3 epochs = 283 steps, batch 256, lr 5e-4, MPS, EMA 0.999, value normalised by s11's critic, s11's
+  privileged critic copied: held-out KL 1.37 to 0.42, top-1 0.20 to 0.58 (EMA 0.58), value sign 0.27 to 0.82
+  (teacher 0.88); 1,019,010 parameters; sidecar `network_arch` = `spatial_transformer_kq`.
+- `tools/evaluate_polybots.py` (argmax, Oumaji, seat 1, seeds 1-5) vs rush: 5/5 wins (5 games: a load check, not a
+  measurement).
+- `ppo_batched.py --scheduler ragged --async-update`, coach recipe (bench_combined `recipe()` with the arch and
+  `--init-from` swapped), 512 slots, 4 shards, `--mps`, 2 iterations: `[INIT_FROM] copied=106 extended=0 reset=0`,
+  privileged critic loaded, recompute_max 4.8e-07 and 0, approx_kl 0.131 and 0.078 (target_kl 0.02 stopped both
+  updates after 1 epoch), sps 1069 / 641.
+- `tools/batched/run_suite.sh all`: combat 488 passed, 8 skipped; phase1 8 passed. test_transformer_agent +
+  test_policy_distill + test_init_from + test_composed_action_arch: 85 passed, 2 skipped. `arch_golden.py --check
+  --require-checkpoints`: golden OK (2 of 2).
+
+## [Policy-Distill-Our_Teacher_Data_And_Any_Arch_Fit-151] - (2026-12-13)
+
+Distillation of one of OUR checkpoints (e.g. coach-v1 s11 1.5M) into any network (docs/policy-distill.md): the data
+side and the training side of section 5 of the transformer design spec. Tooling only: no change to the environment,
+observation, action space, reward, network or training loop, and no contract bump. Number 150 is left to the
+transformer architecture branch.
+
+- New `tools/policy_distill/generate.py` (+ `run_generate.sh`, N workers as one background job). It plays
+  polybots-engine games with the `evaluate_polybots.py` setup, with the teacher checkpoint's interface. The learner
+  seat (seats alternate, `--learner-tribe`, default Oumaji: coach-v1 trained and was evaluated as Oumaji) faces the
+  coach opponent mix (`--opponent-weights`: champion argmax/sampled, rush, league snapshot allfeat 1M sampled). At
+  every policy decision it records the teacher's full distribution over the valid slots, the teacher's
+  privileged-critic value of the merged view (return units), its actor value, the privileged observation, the slot
+  played, the opponent code and the outcome. Teacher mode is argmax or sampled per game (`--teacher-greedy-prob`).
+  Student (DAgger) mode lets a `--student` checkpoint play, with `--beta` mixing in the teacher's samples. Map
+  seeds are `--seed-base + worker * 100,000 + g`, and anything below 1,000,000 (evaluation 1-100 / 5001-5100,
+  held-out 20000-29999) is refused. The generator asserts the encoder's environment version equals the teacher's.
+- `tools/kevinz_distill/generate.py`: `ShardWriter(extra_fields=None)`, opt-in extra per-position fields. Without
+  them the shard format is unchanged.
+- `tools/kevinz_distill/train.py`, opt-in only, with the kevinz defaults unchanged:
+  - `--network-arch` takes any name `agent_factory.make_agent` builds (refused there, not by a fixed list);
+  - `losses()` uses `get_action_and_value(..., return_distribution=True)` for any architecture, bitwise the old
+    `encode_state` / `_distribution` / `critic(combined)` arithmetic for the spatial ResNets (tested with
+    `torch.equal`);
+  - `--value-norm-from` standardises the value loss by a privileged-critic file's PopArt mean/std;
+  - `--copy-privileged-critic` copies the teacher's critic byte for byte (sidecar `copied:<sha256>`);
+  - `--ema-decay` writes EMA weights when their held-out KL is lower;
+  - `--interface-env` applies the interface checkpoint's wrapper settings, automatically for `tools/policy_distill`
+    data;
+  - top-1 agreement per opponent and per role on the held-out set;
+  - `teacher_credit` is read from the data (kevinz default kept);
+  - for this data only: a hash-stable held-out split by game id (stable across DAgger rounds), and the sidecar
+    drops the teacher's own training records.
+- Review follow-ups (same branch, tooling only; kevinz defaults still unchanged):
+  - train.py refuses the kevinz value defaults on this data: `--value-mix` defaults to 1.0 here (0.5 for kevinz
+    data, as before), anything else is refused, and `--value-norm-from` is required when `--value-coef` > 0 (the
+    unstandardised target had E[t^2] ~ 458 on the smoke data). The privileged critic's loss is standardised too.
+  - Stale or foreign data is refused: the generator will not write into a folder holding its worker's files
+    (`--overwrite` deletes them), `run_generate.sh` refuses a round folder with shards (`OVERWRITE=1`), shards carry a
+    `run_id`, and train.Data checks one teacher sha256, one run per (folder, worker) and one run per game id.
+  - Seeds above int32 are refused before any game is played.
+  - Held-out split: no `games[:1]` fallback (it was not stable across rounds); a warning and `held_out_missing` in
+    X.train.json when a role or opponent has no held-out positions.
+  - EMA: warm-up decay `min(decay, (1+t)/(10+t))`; the sidecar's `distillation.held_out` holds the written weights'
+    metrics (raw ones under `raw`) and notes the selection bias.
+  - `--feats-dtype float32` (opt-in; default float16 as before).
+  - `check_agent_interface`: an architecture without `get_action_and_value(..., return_distribution=True)` and
+    `get_action_distribution` is refused when built.
+- Tests: `tools/tests/test_policy_distill.py`, 32 tests, one of them JVM opt-in (`POLYVISION_RUN_JAVA_TESTS=1`,
+  two real games against s11).
+- Diagnostics (Mac):
+  - s11 played through the recording seat reproduces 12/12 reference rows of the coach evaluation (Oumaji);
+  - 240 coach-mix games gave 25,356 positions in 2 min 43 s on 4 workers;
+  - s11 into a fresh `spatial_resnet_composed`, 374 steps: held-out KL 1.26 to 0.47, top-1 0.14 to 0.53, too little
+    data to judge the method.
+
+## [Transformer-KQ-Architecture-150] - (2026-12-13)
+
+New opt-in network architecture `spatial_transformer_kq` (and `spatial_transformer_kq_wide`): an encoder-only
+transformer over board tokens with a key-query move head, inspired by Ataraxos (docs/transformer-policy.md).
+Existing architectures and checkpoints are bitwise unchanged; the observation and action interface do not change,
+so there is no environment contract bump (older code refuses the new arch name in the sidecar).
+
+- `py_rl/cleanrl/cleanrl/transformer_agent.py`: `SpatialTransformerKQAgent` (not a `SpatialResNetAgent` subclass).
+  Tokens: CLS, 121 tiles (182 grid-plane values each, learned absolute positions), 20 scalar-block tokens under the
+  coach-v1 interface (11 under the default layout); 4 pre-LN blocks d=128, 4 heads, ff 512. Move logit = KQ pair term
+  (query from the source tile plus a per-type query, key from the target tile) plus an MLP over CLS, action type,
+  the 161 legal features and the source/target tile tokens; tile-less actions read no tile. 1,019,010 parameters
+  (`_wide`: d=192, 6 heads, 6 layers, 3,074,530) against the ResNet's 424,866. No dropout or BatchNorm.
+  Source/target tiles come from `features[43:47]`, except for BUILD_ROAD, DISBAND, BURN_FOREST, DESTROY,
+  MAKE_VETERAN, HEAL_OTHERS (one tile) and CONVERT, INFILTRATE (a pair), whose legal features carry coordinates
+  (0, 0, 0, 0) on both feature paths: their tiles are decoded from the global action id (`action_tiles`). The ResNet
+  reads tile (0, 0) for these eight types and is left unchanged.
+- `agent_factory.py`: the two names. `ppo.py`: its structural check accepts the agent's `kq_action_head` in place of
+  `action_scorer` / `action_embedding` (unchanged for every other arch); docstring lists the names.
+- `init_from.py`: a transformer target refuses a warm start across an observation change or an action catalog
+  change (`InitFromError`); a ResNet source was already refused by the arch check. Other archs unchanged.
+- `tools/arch_golden.py` and `tools/tests/data/arch_golden.json` (recorded on 63311b6e before any code change):
+  digests of the seeded fresh weights of mlp, spatial_resnet, spatial_resnet_local, spatial_resnet_composed and
+  spatial_resnet_composed_wide (coach-v1 and default environments) and of the logits, values and log-probs of
+  allfeat 1M and s11 1.5M on synthetic inputs.
+- `tools/arch_golden.py --check` prints each checkpoint entry it skips (file absent on this machine) and
+  `--require-checkpoints` turns a skip into a failure; the unit test passes it whenever both checkpoints exist.
+- Tests: `tools/tests/test_transformer_agent.py` (34: 33 CPU and one MPS bf16 test skipped without MPS) and `tools/tests/test_transformer_integration.py` (5,
+  opt-in, in `run_suite.sh combat`: ragged from scratch / `--async-update` / `--init-from`, evaluator smoke, league
+  snapshot and the stacked-pool fallback).
+- `tools/bench_transformer_arch.py`: parameter count and forward / train-step cost. Diagnostic, this Mac, batch 170,
+  128 legal slots: MPS forward 48.4 ms vs 11.0 ms (ResNet), train step 136.5 vs 20.6 ms; CPU 102.1 vs 30.0 and
+  296.8 vs 139.9 ms. A 3-iteration ragged run (4 shards, MPS, 512/4096, async) ran about 100-140 SPS against the
+  ResNet's about 930 at 8 epochs (learner-bound; docs/transformer-policy.md). Not like-for-like: the transformer
+  started from fresh weights and the ResNet from s11 1.5M (different games), the ResNet's 930 is one iteration, and
+  the league held only allfeat 1M (the run's own transformer snapshots, which play at batch 1, were not in it). Only
+  the update time at 8 epochs (45-46.5 s vs 10.4 s) compares fairly. Diagnostic.
+
 ## [Batched-L4-Ideas_Benchmark-149] - (2026-12-13)
 
 L4 benchmark of the five AlphaStar-style ideas (docs/batched-pipeline/benchmark.md section 5) and the tooling it

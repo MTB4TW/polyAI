@@ -121,15 +121,19 @@ def greedy_row(fam, src, row_logp) -> int:
 # --- shards ------------------------------------------------------------------------------------------------------
 
 class ShardWriter:
-    def __init__(self, out: Path, worker: int, limit: int, meta: dict):
+    """extra_fields: optional per-position fields {name: numpy dtype} stored beside SHARD_FIELDS (train.Data ignores
+    them; tools/policy_distill uses it for the opponent code and the teacher's actor value). None: none."""
+
+    def __init__(self, out: Path, worker: int, limit: int, meta: dict, extra_fields: dict | None = None):
         self.out, self.worker, self.limit, self.meta = out, worker, limit, meta
+        self.extra_fields = dict(extra_fields or {})
         self.index = 0
         self.positions = 0
         self._reset()
 
     def _reset(self):
         self.pos = {k: [] for k in ("obs", "priv", "value", "unexpressed", "outcome", "seat", "role", "turn", "round",
-                                    "game", "chosen")}
+                                    "game", "chosen", *self.extra_fields)}
         self.legal = {"ids": [], "feats": [], "teacher": []}
 
     def add(self, game_rows: list):
@@ -160,6 +164,8 @@ class ShardWriter:
             "teacher": np.concatenate(self.legal["teacher"]).astype(np.float32),
             "meta": np.array(json.dumps(self.meta)),
         }
+        for k, dt in self.extra_fields.items():
+            data[k] = np.asarray(self.pos[k], dt)
         if self.pos["priv"] and self.pos["priv"][0] is not None:
             data["priv"] = np.stack(self.pos["priv"]).astype(np.float32)
         self.out.mkdir(parents=True, exist_ok=True)
