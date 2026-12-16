@@ -1446,6 +1446,7 @@ def main(ppo_argv, opts):
     ep_len = np.zeros(G, dtype=np.int64)
     from py_rl.cleanrl.cleanrl import combat_metrics
     metrics = combat_metrics.CombatMetrics()  # ppo.py's per-game charts (CHANGELOG 168)
+    elo_log = combat_metrics.EloTracker.from_env()  # POLYVISION_ELO_ANCHORS: running Elo (CHANGELOG 179)
     static_shaping = float(os.environ.get("POLYVISION_COMBAT_REWARD_SHAPING_SCALE") or 1.0)
     t_start = time.perf_counter()
     cpu_monitor = training_records.CpuSpeedLimitMonitor().start()  # macOS only; cpu_limit= (CHANGELOG 164)
@@ -1606,6 +1607,9 @@ def main(ppo_argv, opts):
                   f"opponent={league_log.fmt(no)} | total branch={league_log.fmt(league_log.branches)} "
                   f"opponent={league_log.fmt(league_log.opponents)}", flush=True)
             for name, value in league_log.tracker.scalars().items():
+                writer.add_scalar(name, value, rollout_step)
+        if elo_log is not None and elo_log.add(batch.final_infos):
+            for name, value in elo_log.scalars().items():
                 writer.add_scalar(name, value, rollout_step)
         elapsed = time.perf_counter() - t_start
         sps = int(global_step / max(elapsed, 1e-9))

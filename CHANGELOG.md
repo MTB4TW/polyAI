@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Running_Elo-179] - (2026-12-16)
+
+Running Elo on W&B for ragged runs (`combat_metrics.EloTracker`, logged once per rollout from `ppo_ragged.py`).
+`POLYVISION_ELO_ANCHORS` (`launch_lever_run.py --elo-anchors`, default `champion_polybots=1000`) names league
+opponents with fixed ladder ratings. From the last 300 training games against each, the trainer logs
+`elo/estimate` (maximum-likelihood Elo against those ratings, win 1 / timeout 0.5 / loss 0, one virtual draw per
+anchor as in `tools/league_ladder.py`), `elo/score_<opp>` and `elo/games_<opp>`. Training games sample actions,
+so this is a diagnostic that tracks progress, not a ladder rating. Plot it against wall-clock time in W&B to see
+Elo per hour. Logging only: no contract bump. Test: `tools/tests/test_elo_tracker.py`.
+
 ## [Phase2-Econ_End_Stats-178] - (2026-12-16)
 
 Per-game economy stats on W&B for polybots combat runs (`polybots_env.econ_end_stats`, called from `_end_info`).
