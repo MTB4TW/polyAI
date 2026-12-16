@@ -1,0 +1,299 @@
+{
+ "all_identical": true,
+ "by_mode": {
+  "fast": {
+   "fast_champion_gate_failures": 0,
+   "fast_champion_on": [
+    "True"
+   ],
+   "fast_champion_trunk_selftest": [
+    "11x11=True"
+   ],
+   "fast_encoder_handbacks": 0,
+   "fast_encoder_on": [
+    "True"
+   ],
+   "games": 10,
+   "outcomes": {
+    "loss": 7,
+    "timeout": 1,
+    "win": 2
+   },
+   "process_seconds_per_game": {
+    "max": 212.74,
+    "mean": 104.1424,
+    "median": 83.9035,
+    "n": 10,
+    "p90": 211.6816,
+    "p99": 212.6342,
+    "total": 1041.424
+   },
+   "search_seconds_per_turn": {
+    "max": 35.1762,
+    "mean": 7.191,
+    "median": 5.8984,
+    "n": 142,
+    "p90": 15.2446,
+    "p99": 29.3989,
+    "total": 1021.116
+   },
+   "search_seconds_per_turn_excluding_first": {
+    "max": 35.1762,
+    "mean": 7.6166,
+    "median": 6.3501,
+    "n": 132,
+    "p90": 16.3593,
+    "p99": 29.6214,
+    "total": 1005.387
+   },
+   "startup_seconds": {
+    "max": 0.169,
+    "mean": 0.1216,
+    "median": 0.1065,
+    "n": 10,
+    "p90": 0.1672,
+    "p99": 0.1688,
+    "total": 1.216
+   },
+   "wall_seconds_per_turn": {
+    "max": 35.182,
+    "mean": 7.1936,
+    "median": 5.9008,
+    "n": 142,
+    "p90": 15.2493,
+    "p99": 29.4051,
+    "total": 1021.498
+   }
+  },
+  "slow": {
+   "fast_champion_gate_failures": 0,
+   "fast_champion_on": [
+    "False"
+   ],
+   "fast_champion_trunk_selftest": [],
+   "fast_encoder_handbacks": 0,
+   "fast_encoder_on": [
+    "False"
+   ],
+   "games": 10,
+   "outcomes": {
+    "loss": 7,
+    "timeout": 1,
+    "win": 2
+   },
+   "process_seconds_per_game": {
+    "max": 288.992,
+    "mean": 141.5764,
+    "median": 119.196,
+    "n": 10,
+    "p90": 264.341,
+    "p99": 286.5269,
+    "total": 1415.764
+   },
+   "search_seconds_per_turn": {
+    "max": 41.6799,
+    "mean": 9.8319,
+    "median": 8.2403,
+    "n": 142,
+    "p90": 21.3013,
+    "p99": 36.8453,
+    "total": 1396.13
+   },
+   "search_seconds_per_turn_excluding_first": {
+    "max": 41.6799,
+    "mean": 10.4592,
+    "median": 8.5503,
+    "n": 132,
+    "p90": 21.3559,
+    "p99": 37.6143,
+    "total": 1380.618
+   },
+   "startup_seconds": {
+    "max": 0.165,
+    "mean": 0.1212,
+    "median": 0.1025,
+    "n": 10,
+    "p90": 0.1623,
+    "p99": 0.1647,
+    "total": 1.212
+   },
+   "wall_seconds_per_turn": {
+    "max": 41.6854,
+    "mean": 9.8344,
+    "median": 8.2426,
+    "n": 142,
+    "p90": 21.3051,
+    "p99": 36.8499,
+    "total": 1396.491
+   }
+  }
+ },
+ "config": {
+  "cpus": 8,
+  "extra_flags": [],
+  "f3_flags": [
+   "--learner-tribe",
+   "oumaji",
+   "--map",
+   "1",
+   "--k",
+   "32",
+   "--worlds",
+   "4",
+   "--reply",
+   "--reply-model",
+   "champion",
+   "--terminal",
+   "critic",
+   "--replay-missing",
+   "stop",
+   "--replan-on",
+   "decisions",
+   "--champion-value",
+   "mix",
+   "--two-ply",
+   "--opponents",
+   "champion_polybots"
+  ],
+  "fog_critic": "/home/azureuser/polyAI/fog_critic_oumaji_s1.pt",
+  "git_dirty_files": [],
+  "git_head": "19fb57861d906cd1821c5f1f445d81b73371f899",
+  "host": "polyai-x5",
+  "label": "DIAGNOSTIC (not canonical, CLAUDE.md rule 2): f3 search speed, POLYVISION_FAST_CHAMPION / POLYVISION_FAST_ENCODER off vs on, on data seeds; not a win-rate result",
+  "model_path": "/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model",
+  "modes": {
+   "fast": {
+    "POLYVISION_FAST_CHAMPION": "1",
+    "POLYVISION_FAST_ENCODER": "1"
+   },
+   "slow": {
+    "POLYVISION_FAST_CHAMPION": "0",
+    "POLYVISION_FAST_ENCODER": "0"
+   }
+  },
+  "omp_num_threads": "1",
+  "platform": "linux",
+  "processes": 8,
+  "python": "/home/azureuser/polyAI/.venv/bin/python",
+  "search": "tools/search_champion_candidates.py (f3)",
+  "seats": [
+   1,
+   2
+  ],
+  "seeds": [
+   30000,
+   30001,
+   30002,
+   30003,
+   30004
+  ],
+  "smoke_turns": 0,
+  "source_sha256": {
+   "pol_env/Tribes/py/polybots_env.py": "031561c1d8acb692",
+   "pol_env/Tribes/py/polybots_fast_encoder.py": "b0f705dd24f3c971",
+   "tools/kevinz_bot/champion.py": "53bfd0988818cd7a",
+   "tools/search_champion_candidates.py": "8672ff94e8bb331e",
+   "tools/search_polybots.py": "76324784c4964e1a",
+   "tools/world_sampler.py": "b8488bb60979fee2"
+  },
+  "started": "2026-12-03T10:38:41.155340+00:00"
+ },
+ "failed_jobs": [],
+ "games": [
+  {
+   "identical": true,
+   "moves": 180,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30000
+  },
+  {
+   "identical": true,
+   "moves": 268,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30000
+  },
+  {
+   "identical": true,
+   "moves": 425,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30001
+  },
+  {
+   "identical": true,
+   "moves": 346,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30001
+  },
+  {
+   "identical": true,
+   "moves": 115,
+   "outcome": "win",
+   "seat": 1,
+   "seed": 30002
+  },
+  {
+   "identical": true,
+   "moves": 405,
+   "outcome": "timeout",
+   "seat": 2,
+   "seed": 30002
+  },
+  {
+   "identical": true,
+   "moves": 185,
+   "outcome": "win",
+   "seat": 1,
+   "seed": 30003
+  },
+  {
+   "identical": true,
+   "moves": 260,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30003
+  },
+  {
+   "identical": true,
+   "moves": 172,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30004
+  },
+  {
+   "identical": true,
+   "moves": 480,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30004
+  }
+ ],
+ "identical_games": {
+  "compared": 10,
+  "divergent": [],
+  "identical": 10,
+  "missing": [],
+  "with_row_differences": []
+ },
+ "label": "DIAGNOSTIC (not canonical, CLAUDE.md rule 2): f3 search speed, POLYVISION_FAST_CHAMPION / POLYVISION_FAST_ENCODER off vs on, on data seeds; not a win-rate result",
+ "paired_turn_speedup": {
+  "max": 4.1707,
+  "mean": 1.4077,
+  "median": 1.3594,
+  "n": 142,
+  "p90": 1.6215,
+  "p99": 3.0619,
+  "total": 199.899
+ },
+ "speedup_slow_over_fast_search_seconds_per_turn": {
+  "mean": 1.3673,
+  "median": 1.397,
+  "p90": 1.3973,
+  "p99": 1.2533,
+  "total": 1.3673
+ },
+ "written": "2026-12-03T10:45:25.277370+00:00"
+}

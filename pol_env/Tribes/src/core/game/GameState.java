@@ -26,6 +26,11 @@ public class GameState {
     // Random generator for the game state.
     private Random rnd;
 
+    // Optional seed source for copies (PythonEnv search opponents): when set, every copy gets a Random seeded from
+    // it and inherits it, so a search that copies the state is reproducible. Null (the default) keeps the original
+    // unseeded copies; the live game never reads it.
+    private Random copyRandomSource = null;
+
     // Current tick of the game.
     private int tick = 0;
 
@@ -532,8 +537,9 @@ public class GameState {
         for(int unitId : allTribeUnits)
         {
             Unit unit = (Unit) getActor(unitId);
-            if(unit.getStatus() == Types.TURN_STATUS.PUSHED)
-                //Pushed units in the previous turn start as if they moved already.
+            if(unit.getStatus() == Types.TURN_STATUS.PUSHED && !pushedUnitsStartFresh)
+                //Pushed units in the previous turn start as if they moved already (Tribes default; see
+                //pushedUnitsStartFresh for the game's behaviour).
                 unit.setStatus(Types.TURN_STATUS.MOVED);
             else
                 unit.setStatus(Types.TURN_STATUS.FRESH);
@@ -554,6 +560,13 @@ public class GameState {
      * @param startX initial x position
      * @param startY initial y position.
      */
+    /**
+     * In the game a unit pushed off a tile (a Giant spawning on a city, a ruin's unit) moves normally on its owner's
+     * next turn. The Tribes engine instead starts it as if it had moved already. Off by default so training keeps the
+     * environment the checkpoints were trained in (polytopia_2_15 r2); the play tool turns it on (CHANGELOG 093).
+     */
+    public static boolean pushedUnitsStartFresh = false;
+
     public void pushUnit(Unit toPush, int startX, int startY)
     {
         pushUnit(toPush, startX, startY, toPush.getTribeId());
@@ -605,7 +618,9 @@ public class GameState {
     GameState copy(int playerIdx)
     {
 //        GameState copy = new GameState(this.rnd, this.gameMode); //use this for a 100% repetition of the game based on random seed and game seed.
-        GameState copy = new GameState(new Random(), this.gameMode); //copies of the game state can't have the same random generator.
+        Random copyRnd = copyRandomSource != null ? new Random(copyRandomSource.nextLong()) : new Random();
+        GameState copy = new GameState(copyRnd, this.gameMode); //copies of the game state can't have the same random generator.
+        copy.copyRandomSource = copyRandomSource;
         copy.board = board.copy(playerIdx!=-1, playerIdx);
         copy.tick = this.tick;
         copy.turnMustEnd = turnMustEnd;
@@ -824,6 +839,11 @@ public class GameState {
 
     public int getActiveTribeID() {
         return board.getActiveTribeID();
+    }
+
+    /** Seeds every later copy of this state (and copies of those) from source; null restores unseeded copies. */
+    void setCopyRandomSource(Random source) {
+        this.copyRandomSource = source;
     }
 
     public Random getRandomGenerator() {

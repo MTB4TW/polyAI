@@ -1,0 +1,313 @@
+{
+ "cpus": 2,
+ "extra_flags": [],
+ "f3_flags": [
+  "--learner-tribe",
+  "oumaji",
+  "--map",
+  "1",
+  "--k",
+  "32",
+  "--worlds",
+  "4",
+  "--reply",
+  "--reply-model",
+  "champion",
+  "--terminal",
+  "critic",
+  "--replay-missing",
+  "stop",
+  "--replan-on",
+  "decisions",
+  "--champion-value",
+  "mix",
+  "--two-ply",
+  "--opponents",
+  "champion_polybots"
+ ],
+ "fog_critic": "/home/ubuntu/polyAI/runs/init/b0/fog_critic_oumaji_s1.pt",
+ "git_dirty_files": [
+  "?? outputs/evaluations/aws_bench_f3_s30007_seat2/",
+  "?? outputs/evaluations/aws_f3_baseline_slow_s30000_seat1/",
+  "?? outputs/evaluations/aws_f3_baseline_slow_s30000_seat2/"
+ ],
+ "git_head": "26077791aa125cc248dbec20bdf5767da28f693b",
+ "host": "ip-172-31-45-134",
+ "label": "DIAGNOSTIC (not canonical, CLAUDE.md rule 2): f3 search speed, POLYVISION_FAST_CHAMPION / POLYVISION_FAST_ENCODER / POLYVISION_FAST_POLICY / POLYVISION_FAST_TURN_MEMO off vs on, on data seeds; not a win-rate result",
+ "merged_from": [
+  {
+   "folder": "aws_bench_f3t_s30000_seat2",
+   "git_head": "26077791aa125cc248dbec20bdf5767da28f693b",
+   "host": "ip-172-31-34-38",
+   "seats": [
+    2
+   ],
+   "seeds": [
+    30000
+   ],
+   "source_sha256_matches_base": true
+  },
+  {
+   "folder": "aws_bench_f3t_s30001_seat1",
+   "git_head": "26077791aa125cc248dbec20bdf5767da28f693b",
+   "host": "ip-172-31-46-115",
+   "seats": [
+    1
+   ],
+   "seeds": [
+    30001
+   ],
+   "source_sha256_matches_base": true
+  },
+  {
+   "folder": "aws_bench_f3t_s30001_seat2",
+   "git_head": "26077791aa125cc248dbec20bdf5767da28f693b",
+   "host": "ip-172-31-37-140",
+   "seats": [
+    2
+   ],
+   "seeds": [
+    30001
+   ],
+   "source_sha256_matches_base": true
+  },
+  {
+   "folder": "aws_bench_f3t_s30002_seat1",
+   "git_head": "26077791aa125cc248dbec20bdf5767da28f693b",
+   "host": "ip-172-31-45-132",
+   "seats": [
+    1
+   ],
+   "seeds": [
+    30002
+   ],
+   "source_sha256_matches_base": true
+  },
+  {
+   "folder": "aws_bench_f3t_s30002_seat2",
+   "git_head": "26077791aa125cc248dbec20bdf5767da28f693b",
+   "host": "ip-172-31-32-70",
+   "seats": [
+    2
+   ],
+   "seeds": [
+    30002
+   ],
+   "source_sha256_matches_base": true
+  },
+  {
+   "folder": "aws_bench_f3t_s30003_seat1",
+   "git_head": "26077791aa125cc248dbec20bdf5767da28f693b",
+   "host": "ip-172-31-38-88",
+   "seats": [
+    1
+   ],
+   "seeds": [
+    30003
+   ],
+   "source_sha256_matches_base": true
+  },
+  {
+   "folder": "aws_bench_f3t_s30003_seat2",
+   "git_head": "26077791aa125cc248dbec20bdf5767da28f693b",
+   "host": "ip-172-31-47-169",
+   "seats": [
+    2
+   ],
+   "seeds": [
+    30003
+   ],
+   "source_sha256_matches_base": true
+  },
+  {
+   "folder": "aws_bench_f3t_s30004_seat1",
+   "git_head": "26077791aa125cc248dbec20bdf5767da28f693b",
+   "host": "ip-172-31-43-183",
+   "seats": [
+    1
+   ],
+   "seeds": [
+    30004
+   ],
+   "source_sha256_matches_base": true
+  },
+  {
+   "folder": "aws_bench_f3t_s30004_seat2",
+   "git_head": "26077791aa125cc248dbec20bdf5767da28f693b",
+   "host": "ip-172-31-46-237",
+   "seats": [
+    2
+   ],
+   "seeds": [
+    30004
+   ],
+   "source_sha256_matches_base": true
+  },
+  {
+   "folder": "aws_bench_f3t_s30005_seat1",
+   "git_head": "26077791aa125cc248dbec20bdf5767da28f693b",
+   "host": "ip-172-31-37-180",
+   "seats": [
+    1
+   ],
+   "seeds": [
+    30005
+   ],
+   "source_sha256_matches_base": true
+  },
+  {
+   "folder": "aws_bench_f3t_s30005_seat2",
+   "git_head": "26077791aa125cc248dbec20bdf5767da28f693b",
+   "host": "ip-172-31-44-157",
+   "seats": [
+    2
+   ],
+   "seeds": [
+    30005
+   ],
+   "source_sha256_matches_base": true
+  },
+  {
+   "folder": "aws_bench_f3t_s30006_seat1",
+   "git_head": "26077791aa125cc248dbec20bdf5767da28f693b",
+   "host": "ip-172-31-46-76",
+   "seats": [
+    1
+   ],
+   "seeds": [
+    30006
+   ],
+   "source_sha256_matches_base": true
+  },
+  {
+   "folder": "aws_bench_f3t_s30006_seat2",
+   "git_head": "26077791aa125cc248dbec20bdf5767da28f693b",
+   "host": "ip-172-31-35-33",
+   "seats": [
+    2
+   ],
+   "seeds": [
+    30006
+   ],
+   "source_sha256_matches_base": true
+  },
+  {
+   "folder": "aws_bench_f3t_s30007_seat1",
+   "git_head": "26077791aa125cc248dbec20bdf5767da28f693b",
+   "host": "ip-172-31-45-134",
+   "seats": [
+    1
+   ],
+   "seeds": [
+    30007
+   ],
+   "source_sha256_matches_base": true
+  },
+  {
+   "folder": "aws_bench_f3t_s30007_seat2",
+   "git_head": "26077791aa125cc248dbec20bdf5767da28f693b",
+   "host": "ip-172-31-34-38",
+   "seats": [
+    2
+   ],
+   "seeds": [
+    30007
+   ],
+   "source_sha256_matches_base": true
+  },
+  {
+   "folder": "aws_bench_f3t_s30008_seat1",
+   "git_head": "26077791aa125cc248dbec20bdf5767da28f693b",
+   "host": "ip-172-31-46-115",
+   "seats": [
+    1
+   ],
+   "seeds": [
+    30008
+   ],
+   "source_sha256_matches_base": true
+  },
+  {
+   "folder": "aws_bench_f3t_s30008_seat2",
+   "git_head": "26077791aa125cc248dbec20bdf5767da28f693b",
+   "host": "ip-172-31-37-140",
+   "seats": [
+    2
+   ],
+   "seeds": [
+    30008
+   ],
+   "source_sha256_matches_base": true
+  },
+  {
+   "folder": "aws_bench_f3t_s30009_seat1",
+   "git_head": "26077791aa125cc248dbec20bdf5767da28f693b",
+   "host": "ip-172-31-45-132",
+   "seats": [
+    1
+   ],
+   "seeds": [
+    30009
+   ],
+   "source_sha256_matches_base": true
+  },
+  {
+   "folder": "aws_bench_f3t_s30009_seat2",
+   "git_head": "26077791aa125cc248dbec20bdf5767da28f693b",
+   "host": "ip-172-31-32-70",
+   "seats": [
+    2
+   ],
+   "seeds": [
+    30009
+   ],
+   "source_sha256_matches_base": true
+  }
+ ],
+ "model_path": "/home/ubuntu/polyAI/runs/init/b0/model_checkpoint_6832896.cleanrl_model",
+ "modes": {
+  "fast": {
+   "POLYVISION_FAST_CHAMPION": "1",
+   "POLYVISION_FAST_ENCODER": "1",
+   "POLYVISION_FAST_POLICY": "1",
+   "POLYVISION_FAST_TURN_MEMO": "1"
+  },
+  "slow": {
+   "POLYVISION_FAST_CHAMPION": "0",
+   "POLYVISION_FAST_ENCODER": "0",
+   "POLYVISION_FAST_POLICY": "0",
+   "POLYVISION_FAST_TURN_MEMO": "0"
+  }
+ },
+ "omp_num_threads": "1",
+ "platform": "linux",
+ "processes": 2,
+ "python": "/home/ubuntu/polyAI/.venv/bin/python",
+ "search": "tools/search_champion_candidates.py (f3)",
+ "seats": [
+  1,
+  2
+ ],
+ "seeds": [
+  30000,
+  30001,
+  30002,
+  30003,
+  30004,
+  30005,
+  30006,
+  30007,
+  30008,
+  30009
+ ],
+ "smoke_turns": 0,
+ "source_sha256": {
+  "pol_env/Tribes/py/polybots_env.py": "fcc31b4d802ecdd7",
+  "pol_env/Tribes/py/polybots_fast_encoder.py": "b0f705dd24f3c971",
+  "tools/kevinz_bot/champion.py": "53bfd0988818cd7a",
+  "tools/search_champion_candidates.py": "8672ff94e8bb331e",
+  "tools/search_polybots.py": "8676026d03a15018",
+  "tools/world_sampler.py": "b8488bb60979fee2"
+ },
+ "started": "2026-12-03T11:51:46.368670+00:00"
+}

@@ -1,0 +1,34 @@
+{
+ "label": "polybots diagnostic (not canonical)",
+ "positions": 8719,
+ "worlds_per_position": 4,
+ "belief": {
+  "true_hidden": 35524,
+  "recall_within1": 0.498,
+  "guesses": 38185,
+  "precision_within1": 0.491,
+  "guesses_per_true": 1.075
+ },
+ "baseline": {
+  "true_hidden": 35524,
+  "recall_within1": 0.286,
+  "guesses": 34327,
+  "precision_within1": 0.283,
+  "guesses_per_true": 0.966
+ },
+ "capital_belief": {
+  "guesses": 14656,
+  "exact": 0.774,
+  "within1": 0.774
+ },
+ "capital_baseline": {
+  "guesses": 14656,
+  "exact": 0.649,
+  "within1": 0.649
+ },
+ "capital_belief_argmax": {
+  "guesses": 3664,
+  "exact": 0.788,
+  "within1": 0.788
+ }
+}

@@ -1,237 +1,221 @@
-# PolyVision
+# PolyAI
 
-PolyVision is a reinforcement-learning research environment for *The Battle of Polytopia*. It connects a Java implementation of the game to Python through Py4J, exposes a constrained task through Gymnasium, and trains legality-aware PPO policies with a heavily adapted CleanRL implementation.
+PolyAI trains reinforcement-learning agents for *The Battle of Polytopia*. Our bot, **polyAI#7317**, plays real
+1v1 games online as Oumaji on 11×11 Drylands maps. It is a PPO policy network with a turn search on top (f3).
 
-The project does **not** currently solve the full game. Its active curriculum is an economy-first Bardur task ending after Turn 10, with combat attacks excluded from the policy interface. This narrower setting is used to study reliable action representation, exploration, city growth, research, and evaluation before expanding toward full-game play.
+PolyAI is a fork of [PolyVision](https://github.com/NeoLorenzo/PolyVision), developed by Kevin and Devin.
+Attribution is at the [end of this file](#attribution-and-licensing).
 
-PolyVision originated from [ClaireBookworm/polytopia_rl](https://github.com/ClaireBookworm/polytopia_rl) and has since been substantially extended with a new experimental curriculum, action representation, map corpus, training infrastructure, evaluation system, and research documentation. See [Attribution and licensing](#attribution-and-licensing).
+- **The bot's games:** every finished online game, move by move, with its record by model:
+  [docs/bot-games](https://github.com/MTB4TW/polyAI/tree/docs/bot-games/docs/bot-games). Opponents are shown as
+  letters.
+- **Experiment record:** [docs/experiments.md](docs/experiments.md).
 
-## Overview
+## Play against the bot
 
-PolyVision runs on genuine Polytopia initial-map data. Compressed save states are converted into canonical, schema-versioned JSON and then into validated Tribes CSV maps. Phase 1 contains 5,517 genuine 11×11 Bardur Drylands maps in a frozen identity-based split: 5,000 train, 250 validation, 250 test, and 17 human benchmark maps.
+### In the game (online)
 
-The policy interacts through stable global action IDs rather than state-local Java indices. Each state also carries the current legal IDs, a fixed-capacity validity mask, and optional semantic/economic action features. Strict validation checks that every policy-visible legal action has one collision-free global identity and that selected IDs execute the intended Java action.
+1. In *The Battle of Polytopia* (Steam, iOS or Android), send a friend request to **polyAI#7317**. The bot accepts
+   friend requests automatically.
+2. Create a **persistent friends game** (not a Live game) and invite polyAI#7317 with these settings:
+   - 2 players
+   - 11×11 map, Drylands
+   - Might game mode
+   - Oumaji available (the bot always plays Oumaji)
+3. The bot accepts within a few seconds while it is online. Start the game if it does not start by itself. The bot
+   then plays its turns.
 
-## Current capabilities
+Expect a few seconds to a minute per turn: the search thinks before every move.
 
-- Java Tribes engine controlled from Python through Py4J
-- Gymnasium `Tribes-v0` environment with deterministic reset and cleanup behavior
-- 11×11 genuine Bardur corpus with a reproducible, hash-verified experimental split
-- geometry-derived observations and global action catalog
-- legality-aware PPO actor modes: `legal_features` (default), `legal_only` (ablation/baseline), and `dense_debug`
-- 47-dimensional semantic/economic legal-action features
-- shaped Phase 1 rewards for economy, expansion, exploration, and core Terminal-SPT bonus
-- strict pre-training action-interface validation with content-aware caching
-- checkpoint sidecars that enforce environment/interface compatibility
-- asynchronous multi-JVM training, TensorBoard/W&B telemetry, diagnostics, and SPS profiling
-- canonical deterministic/sampled validation evaluation with paired policy-visible baselines and machine-readable reports
-- persistent first-attempt human benchmarking with model-interface and information parity
+- **Game version:** you need the bot's game version (2.18.1). On another version the bot cannot read the game and
+  makes no moves.
+- **Map size:** invitations to other map sizes are left unanswered.
+- **Other settings:** other tribes, modes or more players are accepted, but the bot was not trained on them.
+- **Resigning:** the bot never resigns.
 
-## Architecture
+### In your browser (local)
 
-```mermaid
-flowchart LR
-    A["Genuine Polytopia .state data"] --> B["Canonical JSON and validated CSV"]
-    B --> C["Java Tribes engine"]
-    C <--> D["Py4J bridge"]
-    D <--> E["Gymnasium environment"]
-    E --> F["Stable IDs and legal-action interface"]
-    F <--> G["Adapted CleanRL PPO"]
-    G --> H["Evaluation and diagnostics"]
+`tools/play_polybots.py` runs a local page where you play the policy on the real rules (polybots-engine). It needs
+the [setup](#run-the-code) below, including polybots-engine and a checkpoint.
+
+```bash
+.venv/bin/python tools/wandb_checkpoint.py download \
+    polyai-stanford/polyAI/devin_coach_v1_modal_s11_1500k:v0 --dest runs/play/coach_s11_1500k
+.venv/bin/python tools/play_polybots.py \
+    --model-path runs/play/coach_s11_1500k/model_checkpoint_1500000.cleanrl_model
 ```
 
-The Java engine remains authoritative for game state and raw legal actions. The Python wrapper defines the research curriculum, observation, stable action interface, reward, horizon, and validation contract. See [Architecture](docs/architecture.md) for the full control flow.
+Open http://127.0.0.1:8766.
 
-## Current Phase 1 task
+- **Setup:** pick your seat, both tribes, a map seed and the agent's policy. The policies are `argmax` (as
+  evaluated), `sample`, or `f3` search. f3 is slower and needs the [f3 extras](#f3-search-extras).
+- **Playing:** click a unit or city, then a green tile, or pick from the list of legal moves.
+- **After the game:** tick "Show the full board" to reveal it, or press "Watch replay". Each game is saved to
+  `outputs/human_games_polybots/`.
 
-The policy controls Bardur after the fail-closed `v2_guaranteed_two_unit` opening: two animals, Workshop, two original-warrior moves, a required second-warrior spawn, and handoff at Turn 2. Turn-1 opening selection alone excludes the capital; ordinary policy gameplay is unchanged. The corrected audit passed 5,517/5,517 maps. Historical Seed-1 used `v1_mixed_capital_regression` (55.07% two-unit) and is preserved but shelved before pristine capability test. See the [scripted-opening audit](docs/results/Phase1_Scripted_Opening_Audit.md) and [reflection](docs/results/Phase1_Seed1_Mixed_Opening_Validation_Reflection.md).
+## Run the code
 
-`ATTACK` is deliberately unavailable to the Phase 1 policy. The environment prioritizes early village-expansion lines through active action filters and trains on shaped SPT, city capture, village discovery/progress, and fog-clearing signals. Final T10 SPT and other economy metrics are reported separately from shaped return.
+### Setup (Mac or Linux)
 
-On the active maps, the observation has 6,424 values (under the `v5_human_information_parity` contract) and the global action space has 63,913 IDs. Only a small legal subset is selectable in a state; by default it is represented in 256 slots with 47 legal action features (`v1_4_parity_spatial_and_cost`). See [Actions](docs/actions.md), [Observations](docs/observations.md), and [Rewards](docs/rewards.md) for the exact current contract.
+You need Python 3.11+, JDK 11 (`javac` on `PATH`, or a JDK unpacked in `.runtime/jdk-*`) and, for the real-rules
+engine, Rust (`rustup`).
 
-## Quick start
-
-Requirements are Python 3.10+, a JDK with `java` and `javac`, and PowerShell for the commands below.
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -r requirements-lock.txt
-
-Set-Location pol_env/Tribes
-$sources = Get-ChildItem -Path src -Recurse -Filter *.java | ForEach-Object FullName
-javac -cp "lib/json.jar" -d out -sourcepath src $sources
-Set-Location ../..
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r local/requirements-mac.lock.txt    # Linux: cluster/requirements-linux.txt
+.venv/bin/pip install wandb pytest
+.venv/bin/python local/playground.py build                 # compiles the Java Tribes engine
+.venv/bin/python local/playground.py check
+.venv/bin/python local/playground.py smoke                 # a short training run
 ```
 
-Verify the frozen split and live training-pool contract:
+**polybots-engine (`engine_fast`, the real game rules).** The combat work and the bot use it:
 
-```powershell
-python tools/split_phase1_map_pool.py
-$env:POLYVISION_LEVEL_POOL_GLOB = 'levels/phase1_pool_bardur_real/train/*.csv'
-$env:POLYVISION_SOLO_NO_OPPONENT_MODE = '1'
-python tools/validate_environment_contract.py --expected-width 11 --expected-height 11
+```bash
+git clone https://github.com/polybots-dev/polybots-engine ~/repos/polybots-engine-src
+cd ~/repos/polybots-engine-src && git checkout v0.2.0
+cd python && PATH="$HOME/.cargo/bin:$PATH" /path/to/polyAI/.venv/bin/pip install .
+cd /path/to/polyAI
+.venv/bin/python -c "import engine_fast as e; e.Batch(games=1); print(e.RULES, e.RULES_SHA256[:12])"   # 124 35588a5fe3de
 ```
 
-The wrapper defaults to the training pool only; the explicit setting above makes the experimental role visible in commands and run records. Static split verification checks all 5,517 hashes and assignments, while the live validator resets the selected pool and checks geometry, observation, catalog, and interface consistency. For detailed installation notes and a smaller smoke test, use [Getting started](docs/getting-started.md).
+More detail: [docs/polybots-engine.md](docs/polybots-engine.md).
 
-## Training
+#### f3 search extras
 
-The primary PPO entrypoint is:
+f3 (the play page's `f3` policy and the online bot's `--f3`) needs four more things:
 
-```text
-py_rl/cleanrl/cleanrl/ppo.py
+- **Patched engine:** both patches in [tools/engine_patches/](tools/engine_patches/README.md), installed in
+  `~/engine-fast-patched`. Run with `PYTHONPATH=~/engine-fast-patched`.
+- **Champion weights** for the opponent's replies:
+  `git clone https://github.com/kevinz917/superhuman-polytopia-bot ~/repos/kevinz-bot`, then set
+  `KEVINZ_BOT_SRC=~/repos/kevinz-bot/src`.
+- **Fog critic:**
+  `wandb artifact get polyai-stanford/polyAI/fog_critic_oumaji_s1:v0 --root runs/init/b0/fog_critic_artifact`
+  (or point `F3_FOG_CRITIC` at the file).
+- **Privileged critic:** the checkpoint's `X.cleanrl_model.privileged_critic.pt` beside it. The W&B checkpoints
+  include it.
+
+### Tests
+
+```bash
+.venv/bin/python tools/run_core_ci_checks.py   # what CI runs
+.venv/bin/python -m pytest pol_env/Tribes/py/tests tools/tests
 ```
 
-A representative development training run (using default `legal_features` actor and Terminal-SPT reward):
+### Checkpoints
 
-```powershell
-$env:POLYVISION_LEVEL_POOL_GLOB = 'levels/phase1_pool_bardur_real/train/*.csv'
-$env:POLYVISION_SOLO_NO_OPPONENT_MODE = '1'
-$env:POLYVISION_INFO_MODE = 'fast'
-python py_rl/cleanrl/cleanrl/ppo.py `
-    --total-timesteps 500000 `
-    --num-envs 12 `
-    --num-steps 128 `
-    --save-model `
-    --save-frequency 100000
+Checkpoints are two files that stay together: `X.cleanrl_model` and `X.cleanrl_model.action_interface.json`. They
+are shared through W&B (team `polyai-stanford`, project `polyAI`). Run `wandb login` once, then:
+
+```bash
+.venv/bin/python tools/wandb_checkpoint.py download polyai-stanford/polyAI/NAME:latest --dest runs/NAME
 ```
 
-Standard Phase-1 training automatically uses `legal_features` and Terminal-SPT without requiring explicit flags or reward environment variables. Strict 10,000-state interface validation runs before training by default and is cached by code, configuration, and map-pool identity. TensorBoard output and models are written under `runs/`; W&B is optional with `--track`. Each model is accompanied by an action-interface JSON sidecar required by current evaluators. See [Training](docs/training.md) for ablations, full options, and reproducibility commands.
+### Train
 
-## Evaluation and evidence
-
-Use `evaluate_brain.py` for compatible one-episode policy inspection:
-
-```powershell
-python evaluate_brain.py `
-    --model-path runs/<run>/ppo.cleanrl_model `
-    --level-pool-glob 'levels/phase1_pool_bardur_real/validation/*.csv' `
-    --seed 42
-```
-
-The repository also includes visible-information scripted baselines, privileged diagnostics, action/feature audits, and a pool contract validator. These tools have different visibility and protocol assumptions; [Evaluation](docs/evaluation.md) identifies their intended use.
-
-Run the canonical 3,000-episode Phase 1 validation suite with:
-
-```powershell
-python tools/evaluate_phase1.py `
-    --model-path runs/<run>/ppo.cleanrl_model `
-    --pool validation `
-    --suite full `
-    --repeats-per-map 5 `
-    --seed 42
-```
-
-This compares deterministic PPO, sampled PPO, visible greedy, and random legal on the same 250 validation maps. Final T10 SPT is primary; stochastic uncertainty is computed across per-map replicate means. Results and provenance are retained under `outputs/evaluations/`. Test evaluation is separately guarded and is not part of ordinary development evaluation.
-
-Run a permanent human challenge attempt with:
-
-```powershell
-python tools/human_benchmark.py
-```
-
-The command selects an unplayed human-benchmark map and presents exactly the wrapper-filtered stable global IDs available to PPO. Results remain separate from pristine test evidence; see [Human benchmark](docs/human-benchmark.md).
-
-The current frozen reference result is the **Phase 1 v5 PARITY002 Seed3 16M Terminal-SPT frozen reference benchmark**: on 250 fixed held-out test maps, deterministic PPO achieved **20.17 mean Turn-10 SPT** (95% CI 19.67–20.67, median 20.00), compared with **7.96** for the policy-visible greedy baseline and **20.52** on the 250 validation maps. PPO beat visible greedy on all 250 test maps (250 W / 0 T / 0 L), with a mean paired advantage of **+12.22 SPT**. See [Phase 1 v5 PARITY002 Seed3 16M Terminal-SPT Reference Run](docs/results/Phase1_V5_PARITY002_Seed3_16M_TerminalSPT_Reference_Run.md) for full metrics, validation/test distributions, paired comparisons, and scientific interpretation.
-
-Phase 1 is **not** complete; active optimization remains ongoing and 20.17 test argmax SPT serves as the current frozen reference benchmark to beat. This reference remains a single-seed training result (Seed 3), and the fixed test pool has been used for prior reference benchmarks (and is thus a fixed held-out benchmark rather than newly pristine evidence).
-
-Historical Seed-1, Seed-2, the baseline 16M reference run, the superseded v3 Terminal-SPT reference run, and the superseded v4 PARITY001 reference run remain preserved for their respective historical task, interface, and reward definitions. See [Phase 1 v4 PARITY001 Seed3 16M Terminal-SPT Reference Run (Superseded)](docs/results/Phase1_V4_PARITY001_Seed3_16M_TerminalSPT_Reference_Run.md), [Phase 1 v3 Seed3 16M Terminal-SPT Reference Run (Superseded)](docs/results/Phase1_V3_Seed3_16M_TerminalSPT_Reference_Run.md), [Phase 1 v3 Seed3 16M Reference Run](docs/results/Phase1_V3_Seed3_16M_Reference_Run.md), [Phase 1 Seed-1 mixed-opening reflection](docs/results/Phase1_Seed1_Mixed_Opening_Validation_Reflection.md), and [Phase 1 scripted-opening audit](docs/results/Phase1_Scripted_Opening_Audit.md).
-
-## Non-combat ResNet training result
-
-The Farmshare `spatial_resnet` economy-only run completed on **October 20, 2026**. It used seed 1 and a requested budget of 5 million environment steps; PPO completed **4,999,168 steps** after rounding to full rollout batches. The saved checkpoint is `runs/Tribes-v0__farmshare_resnet_5m__1__1792495859/farmshare_resnet_5m.cleanrl_model`.
-
-An October 23 diagnostic evaluated this checkpoint on **two validation maps**, using episode seed 42 and deterministic PPO argmax. Scores below are final Turn-10 stars per turn (SPT):
-
-| Validation map | ResNet PPO argmax | ResNet + tactical heuristic |
-|---|---:|---:|
-| `map_004262.csv` | 22 | 22 |
-| `map_003722.csv` | 21 | 23 |
-| **Mean (2 maps)** | **21.5** | **22.5** |
-
-The tactical heuristic reranks legal actions using visible economic and exploration features; it does not simulate future states. See the [machine-readable diagnostic report](outputs/evaluations/training_fixes_20261023_diagnostic.json) for checkpoint identity, configuration, and episode results.
-
-**These are noncanonical diagnostic results, not a full validation benchmark.** Two maps do not establish superiority over the frozen 16M reference, a reliable improvement from the heuristic, human-level play, or combat ability. This completed economy-only run is separate from the later failed combat jobs. The final non-combat [ResNet checkpoint](runs/Tribes-v0__farmshare_resnet_5m__1__1792495859/farmshare_resnet_5m.cleanrl_model) (about 17 MB) and its required [action-interface metadata](runs/Tribes-v0__farmshare_resnet_5m__1__1792495859/farmshare_resnet_5m.cleanrl_model.action_interface.json) are included in this repository. Keep both files together when evaluating the model. Other training artifacts under `runs/` remain ignored. Checkpoint SHA-256: `da9894e0d6520f56f009c8d6551d4974bf42fe45419eb46a8a1d7071c5726f40`.
-
-## Repository structure
-
-| Path | Purpose |
+| What | Command |
 |---|---|
-| `pol_env/Tribes/src/` | Java Tribes engine and Py4J-facing environment |
-| `pol_env/Tribes/py/` | Bridge, Gymnasium wrapper, validators, and utilities |
-| `pol_env/Tribes/levels/phase1_pool_bardur_real/` | Frozen train/validation/test/human Phase 1 split and manifest |
-| `py_rl/cleanrl/cleanrl/ppo.py` | Primary PolyVision PPO trainer |
-| `tools/polytopia_state_converter/` | Compressed save to canonical JSON |
-| `tools/polytopia_map_converter/` | Canonical JSON to validated Tribes CSV |
-| `tools/evaluate_phase1.py` | Canonical Phase 1 validation evaluator |
-| `tools/` | Additional evaluation and environment-contract utilities |
-| `docs/` | Current project documentation |
+| Phase 1 (economy) on Mac | `.venv/bin/python local/playground.py train --steps 500000` |
+| Phase 1 on Farmshare (trains, then evaluates) | `cluster/run_experiment.sh NAME ARCH STEPS [SEED]` |
+| Combat on polybots-engine (Farmshare) | `EXP_NAME=NAME [INIT_FROM=X.cleanrl_model] sbatch cluster/train_polybots_combat.sbatch` |
+| Combat on one cloud GPU VM | `bash cluster/cloud/bootstrap.sh`, then `EXP_NAME=NAME TOTAL_TIMESTEPS=N bash cluster/cloud/launch.sh start` ([docs/azure.md](docs/azure.md)) |
 
-## Documentation
+Training and full evaluations take minutes to hours. Run them in the background or as SLURM jobs. Farmshare setup:
+[cluster/FARMSHARE-GUIDE.md](cluster/FARMSHARE-GUIDE.md).
 
-- [Getting started](docs/getting-started.md)
-- [Architecture](docs/architecture.md)
-- [Environment](docs/environment.md)
-- [Actions](docs/actions.md)
-- [Observations](docs/observations.md)
-- [Rewards](docs/rewards.md)
-- [Training](docs/training.md)
-- [Evaluation](docs/evaluation.md)
-- [Phase 1 v3 Seed3 16M Terminal-SPT Reference Run](docs/results/Phase1_V3_Seed3_16M_TerminalSPT_Reference_Run.md)
-- [Phase 1 v3 Seed3 16M Reference Run (Historical)](docs/results/Phase1_V3_Seed3_16M_Reference_Run.md)
-- [Phase 1 v3 Seed3 16M Behavioral Failure Analysis](docs/results/Phase1_V3_Seed3_16M_Behavioral_Failure_Analysis.md)
-- [First Phase 1 validation results (Historical)](docs/results/PolyVision_Phase1_Validation_Results.md)
-- [Phase 1 Seed-1 mixed-opening reflection](docs/results/Phase1_Seed1_Mixed_Opening_Validation_Reflection.md)
-- [Phase 1 scripted-opening audit](docs/results/Phase1_Scripted_Opening_Audit.md)
-- [Human benchmark](docs/human-benchmark.md)
-- [Human–AI Information Parity Audit](docs/Human_Information_Parity_Audit.md)
-- [Maps](docs/maps.md)
-- [Reproducibility](docs/reproducibility.md)
-- [Troubleshooting](docs/troubleshooting.md)
+### Evaluate
 
-Focused manuals remain beside the [state converter](tools/polytopia_state_converter/README.md), [map converter](tools/polytopia_map_converter/README.md), and optional [map harvester](tools/polytopia_harvester/README.md). `CHANGELOG.md` records implementation history; [historical benchmark evidence](docs/history/model-run-benchmark-log.md) is explicitly non-normative.
+```bash
+# Phase 1, canonical: 250 validation maps, all 4 policies
+.venv/bin/python tools/evaluate_phase1.py --model-path X.cleanrl_model --pool validation --suite full \
+    --repeats-per-map 5 --seed 42
+.venv/bin/python tools/compare_evals.py BASELINE_DIR CANDIDATE_DIR
 
-## Current limitations
+# Combat on polybots-engine (a diagnostic, never canonical)
+.venv/bin/python tools/evaluate_polybots.py --model-path X.cleanrl_model --learner-tribe oumaji \
+    --opponents rush heuristic
+```
 
-- The task ends after Turn 10 and does not represent full-game strategy.
-- Combat attacks are excluded from policy control.
-- The active corpus covers one tribe and one 11×11 Drylands distribution.
-- The observation is a compact engineered vector, not the complete game state.
-- Reward and action filtering encode a Phase 1 curriculum and can bias learned behavior.
-- Checkpoints are tightly coupled to geometry and action-interface metadata.
-- The trainer saves weights and interface metadata, not full optimizer/RNG state for exact resume.
-- Current-interface multi-training-seed validation/test benchmark results are not yet established.
+### Run the online bot (operators)
 
-## Roadmap
+The bot needs:
 
-Current-interface multi-seed Phase 1 training and evidence are deferred for the constrained Bardur Turn-10 task. They may begin only after the canonical human-benchmark gate is established under GitHub issue #3 and the applicable model or candidate passes it; see [Human benchmark](docs/human-benchmark.md) for the canonical workflow. Later phases can broaden map distributions and tribes, relax curriculum filters, add combat and opponents, extend observations and action semantics, and evaluate full-game policies. Those items are future work, not current capabilities.
+- **A Steam account of its own** with "bot" in its name or profile. It must own the game and have it installed on
+  this machine (the game need not be running). Steam must be logged in to it.
+- **[polybots-client](https://github.com/polybots-dev/polybots-client),** installed with
+  `.venv/bin/pip install <clone of polybots-client>`.
+- **The [f3 extras](#f3-search-extras)** above.
+
+Then:
+
+```bash
+PYTHONPATH=~/engine-fast-patched KEVINZ_BOT_SRC=~/repos/kevinz-bot/src \
+    .venv/bin/python tools/real_game_bot.py --name 'polyAI#7317' --f3 \
+    --model-path runs/play/coach_s11_1500k/model_checkpoint_1500000.cleanrl_model
+```
+
+- `--name` must match the account's in-game name exactly. Otherwise the client reconnects every 30 s.
+- `--semantic-version` (default `2.18.1.16768`) must match the game's About screen. A game update stops the bot
+  until the engine and this flag are updated.
+- `--workers 4` (the default) thinks for four games at once, about 2 GB of memory each. `--workers 0` thinks in the
+  main process.
+- `--dry-run` prints each move instead of sending it.
+- The bot logs every game to `~/.local/state/polyai-bot/games.jsonl` and writes a live `dashboard.html` next to it.
+- Saved game states in that folder are private.
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `pol_env/Tribes/src/` | Java Tribes engine (Phase 1 and the original combat work) |
+| `pol_env/Tribes/py/` | Gymnasium wrappers: Tribes (`register_env.py`) and polybots-engine (`polybots_env.py`) |
+| `py_rl/cleanrl/cleanrl/` | PPO trainer (`ppo.py`) and networks |
+| `tools/` | Evaluators, the turn search, the online bot, the play page, W&B helpers, tests |
+| `cluster/` | Farmshare SLURM jobs, cloud VM scripts and training settings (`*.env`) |
+| `local/` | Mac playground |
+| `outputs/` | Committed evaluation folders and experiment records |
+| `docs/` | Documentation |
+
+## Contributing
+
+Read [CLAUDE.md](CLAUDE.md) first. The short version:
+
+- Decide on the validation pool only. Never evaluate the test pool unless a person asks.
+- A Phase 1 result counts only if it is canonical (250 validation maps, 4 policies, 5 repeats, seed 42). Label
+  anything smaller as a diagnostic.
+- Record every trained model in [docs/experiments.md](docs/experiments.md).
+- Add a [CHANGELOG.md](CHANGELOG.md) entry for any change to the environment, reward, observation, actions, network
+  or training loop.
+- Never commit `runs/`, weights, `wandb/` or `.venv`.
+- Never commit, upload or share the game's rule data (`rules.json`, which belongs to Midjiwan).
+- Work on a branch and open a pull request for the other person to review.
+
+More documentation: [polybots-engine](docs/polybots-engine.md), [cloud VM](docs/azure.md),
+[evaluation](docs/evaluation.md), [rules parity](docs/rules-parity.md), [architecture](docs/architecture.md),
+[troubleshooting](docs/troubleshooting.md).
 
 ## Attribution and licensing
 
-PolyVision originated as a fork of [ClaireBookworm/polytopia_rl](https://github.com/ClaireBookworm/polytopia_rl) and has since developed into a substantially expanded research project.
+PolyAI is a fork of [NeoLorenzo/PolyVision](https://github.com/NeoLorenzo/PolyVision), which began as a fork of
+[ClaireBookworm/polytopia_rl](https://github.com/ClaireBookworm/polytopia_rl).
 
-The repository retains and modifies upstream code from `polytopia_rl`, including portions of the Tribes game engine, Python/Java bridge, environment code, and related utilities. Credit for that upstream work belongs to its original authors and contributors. Git history is retained to preserve authorship and provenance.
+- **Engines:** the Java engine is the Tribes framework (Perez-Liebana et al., 2020). The real-rules engine is
+  [polybots-engine](https://github.com/polybots-dev/polybots-engine).
+- **Opponent and reply model:** the champion bot used in search comes from
+  [kevinz917/superhuman-polytopia-bot](https://github.com/kevinz917/superhuman-polytopia-bot) (Apache-2.0).
+- **Upstream results:** results marked "PolyVision upstream" in `docs/experiments.md` are PolyVision's, not ours.
 
-### License status
+PolyAI, like PolyVision, does **not currently have a repository-wide open-source license**. The upstream
+`ClaireBookworm/polytopia_rl` repository has no root license, and this repository contains substantial code derived
+from it, so the codebase cannot be relicensed as a whole until that is resolved.
 
-PolyVision does **not currently have a repository-wide open-source license**.
+Some components are licensed separately:
 
-The upstream `ClaireBookworm/polytopia_rl` repository does not provide a root license covering the project as a whole. Because PolyVision contains substantial code derived from that repository, PolyVision cannot simply relicense the entire codebase under a new license without first resolving the licensing status of the inherited work.
+- **RL code:** [`py_rl/cleanrl`](py_rl/cleanrl/) contains code derived from [CleanRL](https://github.com/vwxyzjn/cleanrl)
+  and keeps its notices in [`py_rl/cleanrl/LICENSE`](py_rl/cleanrl/LICENSE).
+- **Vendored components:** vendored and third-party components keep their own licenses.
+- **Game assets:** third-party game assets and trademarks are not relicensed.
 
-Some components within the repository are separately licensed:
-
-- RL code under [`py_rl/cleanrl`](py_rl/cleanrl/) contains code derived from [CleanRL](https://github.com/vwxyzjn/cleanrl) and other projects. The applicable notices and licenses are preserved in [`py_rl/cleanrl/LICENSE`](py_rl/cleanrl/LICENSE).
-- Vendored dependencies and third-party components retain their own license and attribution notices where applicable.
-- Third-party game assets, trademarks, and other intellectual property are not relicensed by PolyVision.
-
-Unless a file or component explicitly states otherwise, the presence of source code in this repository should not be interpreted as granting additional rights beyond those provided by the applicable copyright holders and licenses.
-
-I intend to clarify the licensing of PolyVision's original contributions once the licensing status of the inherited upstream code has been resolved.
-
-### Polytopia
-
-*The Battle of Polytopia* and related names, assets, and intellectual property belong to their respective rights holders. PolyVision is an independent research project and is not affiliated with or endorsed by Midjiwan AB.
+*The Battle of Polytopia* and related names, assets, and intellectual property belong to their respective rights
+holders. PolyAI is an independent research project and is not affiliated with or endorsed by Midjiwan AB.

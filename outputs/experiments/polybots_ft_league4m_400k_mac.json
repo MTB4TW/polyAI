@@ -1,0 +1,21 @@
+{
+  "name": "polybots_ft_league4m_400k_mac",
+  "engine": "polybots-engine 0.2.0 (rules version 124), POLYVISION_ENGINE=polybots",
+  "network_arch": "spatial_resnet_composed",
+  "total_timesteps": 400000,
+  "trained_timesteps": 399360,
+  "num_envs": 8,
+  "seed": 1,
+  "env_file": "cluster/combat_cap_all_v2.env",
+  "rules": "polytopia_2_15 (Tribes encoder); real rules from polybots-engine",
+  "polybots_settings": "POLYVISION_POLYBOTS_OPPONENT=rush POLYVISION_POLYBOTS_SWAP_PROB=0.5 POLYVISION_POLYBOTS_MAP=1 POLYVISION_MAX_TURNS=20",
+  "extra_ppo_args": "--num-steps 128 --update-epochs 8 --privileged-critic --learning-rate 2.5e-4 --target-kl 0.02 --ent-coef 0.01 --critic-warmup-steps 0 --old-logprob-recompute-tol 1e-3",
+  "submitted_by": "devinlai (Claude agent, Mac)",
+  "git_commit": "8a42e32 (feat/polybots-engine-training)",
+  "model_path": "runs/PolybotsCombat-v0__polybots_ft_league4m_400k_mac__1__1795487081/polybots_ft_league4m_400k_mac.cleanrl_model (Devin's Mac, worktree polybots-engine-training)",
+  "evaluation_id": "polybots_diag_ft_league4m_400k_mac_scripted_20261123",
+  "evaluation_baseline": "polybots_diag_league4m_scripted_20261123",
+  "evaluated_on": "Mac (tools/evaluate_polybots.py, diagnostic, not canonical)",
+  "init_from": "runs/Tribes-v0__combat_pcritic_t1_league_swap_4m__1__1794900049/combat_pcritic_t1_league_swap_4m.cleanrl_model (policy and privileged critic)",
+  "wandb_upload": 0
+}

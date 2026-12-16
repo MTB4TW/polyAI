@@ -1,5 +1,7 @@
 """Tests for the combat self-play league (pol_env/Tribes/py/combat_selfplay.py). Pure parts; no Java."""
 
+import contextlib
+import io
 import os
 import tempfile
 import unittest
@@ -67,10 +69,80 @@ class LeagueTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.make_snapshots(tmp, 1)
             league = S.CombatLeague({"POLYVISION_COMBAT_LEAGUE_SELF_DIR": tmp, "POLYVISION_COMBAT_LEAGUE_SIMPLE_PROB": "0"})
-            self.assertIsNone(league.choose(wrapper=None))  # the empty file cannot load
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertIsNone(league.choose(wrapper=None))  # the empty file cannot load
+                league.refresh()
+                league.choose(wrapper=None)
             self.assertEqual(len(league.rejected), 1)
-            league.refresh()
             self.assertEqual(league.pool, [])
+            path = next(iter(league.rejected))
+            self.assertEqual(out.getvalue().count("[LEAGUE] snapshot rejected"), 1)  # logged once, with the path
+            self.assertIn(path, out.getvalue())
+
+
+class DeferredVillageCaptureTests(unittest.TestCase):
+    """A snapshot opponent with one city gets the wrapper's deferred village captures at END_TURN (CHANGELOG 089)."""
+
+    def make(self, queued, cities=1):
+        from types import SimpleNamespace
+        actions = [{"type": "MOVE", "repr": "MOVE unit 7"}, {"type": "CAPTURE", "repr": "CAPTURE unit 7", "village": True},
+                   {"type": "CAPTURE", "repr": "CAPTURE unit 9", "village": True}, {"type": "END_TURN", "repr": "END_TURN"}]
+        stepped = []
+        state = {"cities": cities}
+
+        class Java:
+            def stepByIndex(self, i):
+                stepped.append(actions[i]["repr"])
+                if actions[i]["type"] == "CAPTURE":
+                    state["cities"] += 1
+
+        env = SimpleNamespace(_env=Java(), get_observation=lambda relabel=True: {"tribes": {}},
+                              list_actions=lambda relabel=True: [dict(a) for a in actions])
+        inner = SimpleNamespace(
+            _queued_village_capture_unit_ids=set(queued),
+            _get_city_count=lambda obs: state["cities"],
+            _is_capture_of_village=lambda a, obs: bool(a.get("village")),
+            _parse_unit_id_from_action_repr=lambda r: int(r.split()[-1]) if r.split()[-1].isdigit() else None)
+        return env, SimpleNamespace(view=inner), stepped
+
+    def test_queued_unit_captures_before_the_turn_ends(self):
+        env, view, stepped = self.make({7})
+        self.assertEqual(S.play_deferred_village_captures(env, view, 1), [1])
+        self.assertEqual(stepped, ["CAPTURE unit 7"])
+        self.assertEqual(view.view._queued_village_capture_unit_ids, set())
+
+    def test_stops_once_the_tribe_has_two_cities(self):
+        env, view, stepped = self.make({7, 9})
+        S.play_deferred_village_captures(env, view, 1)
+        self.assertEqual(len(stepped), 1)  # the second capture would be the wrapper's 3rd city: not deferred
+
+    def test_nothing_queued_or_two_cities_means_no_capture(self):
+        env, view, stepped = self.make({7}, cities=2)
+        self.assertEqual(S.play_deferred_village_captures(env, view, 1), [])
+        self.assertEqual(stepped, [])
+
+
+class OwnRulesTests(unittest.TestCase):
+    def league(self, prob):
+        return S.CombatLeague(environ={"POLYVISION_COMBAT_LEAGUE_OWN_RULES_PROB": str(prob)},
+                              rng=np.random.default_rng(0))
+
+    def test_off_by_default_and_never_for_a_snapshot_with_the_runs_rules(self):
+        from types import SimpleNamespace
+        old = SimpleNamespace(trained_rules_off=frozenset())
+        self.assertIsNone(self.league(0).choose_rules(old, frozenset({"fishing_mask"})))
+        same = SimpleNamespace(trained_rules_off=frozenset({"fishing_mask"}))
+        self.assertIsNone(self.league(1).choose_rules(same, frozenset({"fishing_mask"})))
+
+    def test_share_of_games_with_the_snapshots_own_rules(self):
+        from types import SimpleNamespace
+        old = SimpleNamespace(trained_rules_off=frozenset())
+        league = self.league(0.5)
+        picks = [league.choose_rules(old, frozenset({"village_forced_moves"})) for _ in range(2000)]
+        own = [p for p in picks if p is not None]
+        self.assertTrue(all(p == frozenset() for p in own))  # all its rules on
+        self.assertAlmostEqual(len(own) / len(picks), 0.5, delta=0.04)
 
 
 if __name__ == "__main__":

@@ -34,6 +34,118 @@ def privileged_critic_path(model_path: str) -> str:
     return f"{model_path}{PRIVILEGED_CRITIC_SUFFIX}"
 
 
+def _grow_inputs_by_layout(state: dict, own: dict, init_from: str) -> dict:
+    """Input layers of a saved critic whose observation is contained in the run's (unit status, a rules change),
+    remapped block by block with init_from's own code (new inputs at zero weight, new normaliser entries fresh).
+    Needs the checkpoint's sidecar for its layout; {} without it or when nothing differs."""
+    import json
+    import os
+
+    from pol_env.Tribes.py.environment_contract import observation_layout
+    from py_rl.cleanrl.cleanrl.init_from import _remap_input_layer, observation_index_map, observation_layout_for
+
+    keys = ("spatial_backbone.stem.0.weight", "scalar_backbone.0.weight", "obs_normalizer.mean", "obs_normalizer.var")
+    differ = [k for k in keys if k in state and k in own and tuple(state[k].shape) != tuple(own[k].shape)]
+    sidecar = init_from + ".action_interface.json"
+    if not differ or not os.path.isfile(sidecar):
+        return {}
+    with open(sidecar, encoding="utf-8") as fh:
+        src = observation_layout_for(json.load(fh))
+    tgt = observation_layout(BOARD_WIDTH, BOARD_HEIGHT)  # the run's: the critic sized itself from the same settings
+    index_map = observation_index_map(src, tgt) if src.expected_obs_dim != tgt.expected_obs_dim else None
+    if index_map is None:
+        return {}
+    out = {}
+    for key in differ:
+        tval = own[key].detach().clone()
+        if _remap_input_layer(key, state[key].detach().to(dtype=tval.dtype), tval, src, tgt, index_map):
+            out[key] = tval
+    return out
+
+
+def load_privileged_critic_for_init(critic: nn.Module, init_from: str, map_location="cpu") -> bool:
+    """With --init-from X: load the critic saved next to X (X.privileged_critic.pt) into `critic`.
+
+    Returns True if it was loaded, False if X has no critic file (the critic then stays freshly initialised).
+    Loading is strict: missing or unexpected keys (e.g. --norm-obs differing from the source run) and mismatched
+    shapes raise instead of being skipped. Prints one line either way.
+    """
+    import os
+
+    path = privileged_critic_path(init_from)
+    if not os.path.exists(path):
+        print(f"[PRIVILEGED_CRITIC] init: no saved critic at {path}; starting a fresh critic")
+        return False
+    state = torch.load(path, map_location=map_location)
+    if not isinstance(state, dict):
+        raise RuntimeError(f"[PRIVILEGED_CRITIC] {path} is not a state dict")
+    own = critic.state_dict()
+    stat_keys = ("return_mean", "return_sq_mean", "return_stats_initialised")
+    has_stats = all(k in state for k in stat_keys)
+    run_norm = bool(getattr(critic, "value_norm", False))
+    if run_norm and not any(k in state for k in stat_keys):
+        # Saved before value normalisation (CHANGELOG 080): its head emits raw returns. Mean 0 / std 1 (the std
+        # floor) gives V exactly as saved; marking the statistics initialised makes the first PopArt update
+        # preserve those outputs instead of overwriting them.
+        state = dict(state)
+        state["return_mean"] = torch.zeros((), dtype=torch.float32)
+        state["return_sq_mean"] = torch.ones((), dtype=torch.float32)
+        state["return_stats_initialised"] = torch.ones((), dtype=torch.float32)
+        print(f"[PRIVILEGED_CRITIC] init: {path} has no value-normalisation statistics; starting them at mean 0, std 1")
+    elif not run_norm and has_stats:
+        # Saved with value normalisation, loaded without: fold mean/std into the output layer.
+        state = dict(state)
+        mean = state.pop("return_mean").float()
+        var = (state.pop("return_sq_mean").float() - mean ** 2).clamp_min(0.0)
+        std = var.sqrt().clamp_min(float(getattr(critic, "value_norm_min_std", 1.0)))
+        state.pop("return_stats_initialised")
+        state["value_head.4.weight"] = state["value_head.4.weight"] * std
+        state["value_head.4.bias"] = state["value_head.4.bias"] * std + mean
+        print(f"[PRIVILEGED_CRITIC] init: folded saved value-normalisation statistics into the output layer")
+    grown_inputs = _grow_inputs_by_layout(state, own, init_from)
+    if grown_inputs:
+        state = dict(state)
+        state.update(grown_inputs)
+        print(f"[PRIVILEGED_CRITIC] init: observation grown by layout (new inputs start at zero weight): "
+              f"{sorted(grown_inputs)}")
+    stem = "spatial_backbone.stem.0.weight"
+    # Without the checkpoint's sidecar: new spatial channels are taken to come after the saved ones.
+    if stem in state and stem in own and state[stem].dim() == 4 and tuple(state[stem].shape) != tuple(own[stem].shape) \
+            and state[stem].shape[0] == own[stem].shape[0] and state[stem].shape[2:] == own[stem].shape[2:] \
+            and state[stem].shape[1] < own[stem].shape[1]:
+        # The run's observation adds spatial channels after the saved ones (POLYVISION_UNIT_STATUS=1 appends its
+        # planes after every existing plane): they start with zero weight, so V(s) is unchanged at first.
+        grown = torch.zeros_like(own[stem])
+        grown[:, : state[stem].shape[1]] = state[stem]
+        state = dict(state)
+        state[stem] = grown
+        print(f"[PRIVILEGED_CRITIC] init: input channels grown to {own[stem].shape[1]}; the new ones start at zero")
+    scalar = "scalar_backbone.0.weight"
+    if scalar in state and scalar in own and state[scalar].dim() == 2 and own[scalar].dim() == 2 \
+            and state[scalar].shape[0] == own[scalar].shape[0] and state[scalar].shape[1] < own[scalar].shape[1]:
+        # The run's observation appends scalars after the saved ones (POLYVISION_TRIBE_INPUTS=1 adds its one-hots at
+        # the very end): their weights start at zero, so V(s) is unchanged at first.
+        n = state[scalar].shape[1]
+        grown = torch.zeros_like(own[scalar])
+        grown[:, :n] = state[scalar]
+        state = dict(state)
+        state[scalar] = grown
+        for key in ("obs_normalizer.mean", "obs_normalizer.var"):
+            if key in state and key in own and state[key].dim() == 1 and state[key].shape[0] < own[key].shape[0]:
+                stat = own[key].clone()  # the new inputs keep their fresh statistics
+                stat[: state[key].shape[0]] = state[key]
+                state[key] = stat
+        print(f"[PRIVILEGED_CRITIC] init: scalar inputs grown from {n} to {own[scalar].shape[1]}; the new ones start at zero")
+    bad = [f"{k}: saved {tuple(v.shape)} vs run {tuple(own[k].shape)}" for k, v in state.items()
+           if k in own and hasattr(v, "shape") and tuple(v.shape) != tuple(own[k].shape)]
+    if bad:
+        raise RuntimeError(f"[PRIVILEGED_CRITIC] {path}: shape mismatch: " + "; ".join(bad))
+    critic.load_state_dict(state, strict=True)  # raises on missing / unexpected keys
+    n = sum(int(v.numel()) for v in state.values() if hasattr(v, "numel"))
+    print(f"[PRIVILEGED_CRITIC] init: loaded saved critic from {path} ({len(state)} tensors, {n} values)")
+    return True
+
+
 class PrivilegedCritic(nn.Module):
     """V(s) from the unfogged observation: spatial ResNet + scalar MLP + value MLP (the spatial agent's critic
     shape, with its own encoder so the policy's encoder is trained by the policy loss alone)."""
@@ -124,10 +236,12 @@ class PrivilegedCritic(nn.Module):
         V(s) is unchanged (PopArt's "preserving outputs"). Call once per rollout, before the PPO update."""
         if not self.value_norm:
             return
-        r = returns.detach().reshape(-1).double()
+        # float64 on the CPU (MPS has no float64; on the CPU this is the same computation as before).
+        r = returns.detach().reshape(-1).cpu().double()
         if r.numel() == 0:
             return
-        b_mean, b_sq = r.mean().float(), (r ** 2).mean().float()
+        dev = self.return_mean.device
+        b_mean, b_sq = r.mean().float().to(dev), (r ** 2).mean().float().to(dev)
         old_mean, old_std = self.return_mean.clone(), self.return_std().clone()
         if float(self.return_stats_initialised) == 0.0:
             # First rollout: take its statistics as they are, without preserving outputs. The fresh head's outputs
@@ -229,6 +343,18 @@ def extract_privileged_obs(infos, num_envs: int, obs_dim: int, device) -> torch.
     """Stack info["privileged_obs"] from a vector-env info dict into [num_envs, obs_dim]. Every env must send it."""
     from pol_env.Tribes.py.environment_contract import PRIVILEGED_OBS_INFO_KEY
 
+    from py_rl.cleanrl.cleanrl.shared_rows import SHARED_ROW_SUFFIX, read_shared_rows
+
+    shm_key = PRIVILEGED_OBS_INFO_KEY + SHARED_ROW_SUFFIX
+    if isinstance(infos, dict) and shm_key in infos and PRIVILEGED_OBS_INFO_KEY not in infos:
+        # --shm-privileged-obs: every env wrote its row into its shared-memory segment (shared_rows.py).
+        present = infos.get("_" + shm_key, None)
+        if present is not None and not np.asarray(present, dtype=bool).all():
+            raise RuntimeError("--privileged-critic: some envs sent no privileged_obs this step")
+        arr = read_shared_rows(infos[shm_key])
+        if arr.shape != (int(num_envs), int(obs_dim)):
+            raise RuntimeError(f"--privileged-critic: privileged_obs batch shape {arr.shape} != {(num_envs, obs_dim)}")
+        return torch.from_numpy(arr).to(device)
     if not isinstance(infos, dict) or PRIVILEGED_OBS_INFO_KEY not in infos:
         raise RuntimeError(
             "--privileged-critic: the env info has no 'privileged_obs' (POLYVISION_PRIVILEGED_OBS=1 not reaching the env?)"

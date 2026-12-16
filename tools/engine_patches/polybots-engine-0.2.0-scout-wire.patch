@@ -1,0 +1,38 @@
+diff --git a/src/wire.rs b/src/wire.rs
+index e26225e..a3ae97c 100644
+--- a/src/wire.rs
++++ b/src/wire.rs
+@@ -11,7 +11,7 @@
+ //!
+ //! What is refused, by name, and not guessed at:
+ //! - a queued action of a kind not listed in `action` (the kinds found waiting behind a
+-//!   player's pending choice are read);
++//!   player's pending choice are read; an explorer's walk, kind 30, added by the PolyAI patch);
+ //! - a state saved in the middle of a command (queued actions and no pending choice);
+ //! - a player whose colour is left to the rule data (stored as -1);
+ //! - an account id that is not 32 hexadecimal digits, with or without dashes;
+@@ -445,6 +445,24 @@ fn action(r: &mut Reader) -> Result<Value, String> {
+             json!({"City": {"IncreasePopulation": {"player": player, "source": r.xy()?,
+                 "target": r.xy()?, "delay": delay}}})
+         }
++        // an explorer's walk, queued step by step (PolyAI patch): the steps left, the seed, the tile
++        // it stands on, then the tiles visited so far (where it started first); the game keeps no
++        // `behaviour`, which is non-zero only for the tutorial's explorer
++        30 => {
++            let unit = r.u32()?;
++            let remaining = r.i32()?;
++            let seed = r.u32()?;
++            let from = r.xy()?;
++            let count = r.i32()?;
++            // as the engine queues it: 1 to 12 steps left, the path one tile per step taken
++            // (none before the first), so path and steps left never exceed 13 together
++            if !(1..=12).contains(&remaining) || !(0..=12).contains(&count) || count + remaining > 13 {
++                return Err(format!("explorer with {remaining} steps left and {count} visited"));
++            }
++            let path = r.list(count as usize, Reader::xy)?;
++            json!({"Economy": {"Scout": {"player": player, "unit": unit, "remaining": remaining,
++                "seed": seed, "from": from, "path": path, "behaviour": 0}}})
++        }
+         27 => json!({"Payload": {"IncreaseScore": {"player": player, "amount": r.i32()?,
+             "delay": r.i32()?, "source": r.xy()?}}}),
+         28 => json!({"Payload": {"IncreaseCurrency": {"player": player, "delay": r.i32()?,

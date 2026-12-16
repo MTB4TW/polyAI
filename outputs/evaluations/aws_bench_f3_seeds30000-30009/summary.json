@@ -1,0 +1,623 @@
+{
+ "all_identical": true,
+ "by_mode": {
+  "fast": {
+   "fast_champion_gate_failures": 0,
+   "fast_champion_on": [
+    "True"
+   ],
+   "fast_champion_trunk_selftest": [
+    "11x11=True"
+   ],
+   "fast_encoder_handbacks": 0,
+   "fast_encoder_on": [
+    "True"
+   ],
+   "fast_policy_memo_calls": 0,
+   "fast_policy_memo_hits": 0,
+   "fast_policy_on": [
+    "None"
+   ],
+   "fast_turn_memo_calls": 0,
+   "fast_turn_memo_hits": 0,
+   "games": 20,
+   "outcomes": {
+    "loss": 14,
+    "timeout": 3,
+    "win": 3
+   },
+   "policy_trim_on": [
+    "None"
+   ],
+   "process_seconds_per_game": {
+    "max": 584.962,
+    "mean": 184.9169,
+    "median": 156.05,
+    "n": 20,
+    "p90": 312.5306,
+    "p99": 535.0838,
+    "total": 3698.339
+   },
+   "search_seconds_per_turn": {
+    "max": 69.0456,
+    "mean": 12.0441,
+    "median": 9.2118,
+    "n": 302,
+    "p90": 26.0009,
+    "p99": 55.8115,
+    "total": 3637.306
+   },
+   "search_seconds_per_turn_excluding_first": {
+    "max": 69.0456,
+    "mean": 12.7114,
+    "median": 9.534,
+    "n": 282,
+    "p90": 26.3429,
+    "p99": 57.7432,
+    "total": 3584.604
+   },
+   "startup_seconds": {
+    "max": 0.191,
+    "mean": 0.1327,
+    "median": 0.129,
+    "n": 20,
+    "p90": 0.145,
+    "p99": 0.1823,
+    "total": 2.655
+   },
+   "wall_seconds_per_turn": {
+    "max": 69.0574,
+    "mean": 12.0485,
+    "median": 9.2157,
+    "n": 302,
+    "p90": 26.006,
+    "p99": 55.8222,
+    "total": 3638.643
+   }
+  },
+  "slow": {
+   "fast_champion_gate_failures": 0,
+   "fast_champion_on": [
+    "False"
+   ],
+   "fast_champion_trunk_selftest": [],
+   "fast_encoder_handbacks": 0,
+   "fast_encoder_on": [
+    "False"
+   ],
+   "fast_policy_memo_calls": 0,
+   "fast_policy_memo_hits": 0,
+   "fast_policy_on": [
+    "None"
+   ],
+   "fast_turn_memo_calls": 0,
+   "fast_turn_memo_hits": 0,
+   "games": 20,
+   "outcomes": {
+    "loss": 14,
+    "timeout": 3,
+    "win": 3
+   },
+   "policy_trim_on": [
+    "None"
+   ],
+   "process_seconds_per_game": {
+    "max": 721.634,
+    "mean": 233.5625,
+    "median": 198.244,
+    "n": 20,
+    "p90": 404.0831,
+    "p99": 661.3388,
+    "total": 4671.249
+   },
+   "search_seconds_per_turn": {
+    "max": 97.9287,
+    "mean": 15.2849,
+    "median": 11.6807,
+    "n": 302,
+    "p90": 33.8264,
+    "p99": 68.0413,
+    "total": 4616.046
+   },
+   "search_seconds_per_turn_excluding_first": {
+    "max": 97.9287,
+    "mean": 16.1788,
+    "median": 12.2221,
+    "n": 282,
+    "p90": 35.3838,
+    "p99": 69.5145,
+    "total": 4562.415
+   },
+   "startup_seconds": {
+    "max": 0.188,
+    "mean": 0.1329,
+    "median": 0.129,
+    "n": 20,
+    "p90": 0.145,
+    "p99": 0.1798,
+    "total": 2.657
+   },
+   "wall_seconds_per_turn": {
+    "max": 97.9403,
+    "mean": 15.2888,
+    "median": 11.684,
+    "n": 302,
+    "p90": 33.8305,
+    "p99": 68.0498,
+    "total": 4617.204
+   }
+  }
+ },
+ "config": {
+  "cpus": 2,
+  "extra_flags": [],
+  "f3_flags": [
+   "--learner-tribe",
+   "oumaji",
+   "--map",
+   "1",
+   "--k",
+   "32",
+   "--worlds",
+   "4",
+   "--reply",
+   "--reply-model",
+   "champion",
+   "--terminal",
+   "critic",
+   "--replay-missing",
+   "stop",
+   "--replan-on",
+   "decisions",
+   "--champion-value",
+   "mix",
+   "--two-ply",
+   "--opponents",
+   "champion_polybots"
+  ],
+  "fog_critic": "/home/ubuntu/polyAI/runs/init/b0/fog_critic_oumaji_s1.pt",
+  "git_dirty_files": [],
+  "git_head": "097785a8781a7e50aab36169107e8595708e6f26",
+  "host": "ip-172-31-34-38",
+  "label": "DIAGNOSTIC (not canonical, CLAUDE.md rule 2): f3 search speed, POLYVISION_FAST_CHAMPION / POLYVISION_FAST_ENCODER off vs on, on data seeds; not a win-rate result",
+  "merged_from": [
+   {
+    "folder": "aws_bench_f3_s30000_seat2",
+    "git_head": "097785a8781a7e50aab36169107e8595708e6f26",
+    "host": "ip-172-31-46-115",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30000
+    ],
+    "source_sha256_matches_base": true
+   },
+   {
+    "folder": "aws_bench_f3_s30001_seat1",
+    "git_head": "097785a8781a7e50aab36169107e8595708e6f26",
+    "host": "ip-172-31-37-140",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30001
+    ],
+    "source_sha256_matches_base": true
+   },
+   {
+    "folder": "aws_bench_f3_s30001_seat2",
+    "git_head": "097785a8781a7e50aab36169107e8595708e6f26",
+    "host": "ip-172-31-34-38",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30001
+    ],
+    "source_sha256_matches_base": true
+   },
+   {
+    "folder": "aws_bench_f3_s30002_seat1",
+    "git_head": "097785a8781a7e50aab36169107e8595708e6f26",
+    "host": "ip-172-31-45-132",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30002
+    ],
+    "source_sha256_matches_base": true
+   },
+   {
+    "folder": "aws_bench_f3_s30002_seat2",
+    "git_head": "097785a8781a7e50aab36169107e8595708e6f26",
+    "host": "ip-172-31-32-70",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30002
+    ],
+    "source_sha256_matches_base": true
+   },
+   {
+    "folder": "aws_bench_f3_s30003_seat1",
+    "git_head": "097785a8781a7e50aab36169107e8595708e6f26",
+    "host": "ip-172-31-38-88",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30003
+    ],
+    "source_sha256_matches_base": true
+   },
+   {
+    "folder": "aws_bench_f3_s30003_seat2",
+    "git_head": "097785a8781a7e50aab36169107e8595708e6f26",
+    "host": "ip-172-31-47-169",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30003
+    ],
+    "source_sha256_matches_base": true
+   },
+   {
+    "folder": "aws_bench_f3_s30004_seat1",
+    "git_head": "097785a8781a7e50aab36169107e8595708e6f26",
+    "host": "ip-172-31-43-183",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30004
+    ],
+    "source_sha256_matches_base": true
+   },
+   {
+    "folder": "aws_bench_f3_s30004_seat2",
+    "git_head": "097785a8781a7e50aab36169107e8595708e6f26",
+    "host": "ip-172-31-46-237",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30004
+    ],
+    "source_sha256_matches_base": true
+   },
+   {
+    "folder": "aws_bench_f3_s30005_seat1",
+    "git_head": "097785a8781a7e50aab36169107e8595708e6f26",
+    "host": "ip-172-31-37-180",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30005
+    ],
+    "source_sha256_matches_base": true
+   },
+   {
+    "folder": "aws_bench_f3_s30005_seat2",
+    "git_head": "097785a8781a7e50aab36169107e8595708e6f26",
+    "host": "ip-172-31-44-157",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30005
+    ],
+    "source_sha256_matches_base": true
+   },
+   {
+    "folder": "aws_bench_f3_s30006_seat1",
+    "git_head": "097785a8781a7e50aab36169107e8595708e6f26",
+    "host": "ip-172-31-46-76",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30006
+    ],
+    "source_sha256_matches_base": true
+   },
+   {
+    "folder": "aws_bench_f3_s30006_seat2",
+    "git_head": "097785a8781a7e50aab36169107e8595708e6f26",
+    "host": "ip-172-31-37-140",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30006
+    ],
+    "source_sha256_matches_base": true
+   },
+   {
+    "folder": "aws_bench_f3_s30007_seat1",
+    "git_head": "097785a8781a7e50aab36169107e8595708e6f26",
+    "host": "ip-172-31-35-33",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30007
+    ],
+    "source_sha256_matches_base": true
+   },
+   {
+    "folder": "aws_bench_f3_s30007_seat2",
+    "git_head": "097785a8781a7e50aab36169107e8595708e6f26",
+    "host": "ip-172-31-45-134",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30007
+    ],
+    "source_sha256_matches_base": true
+   },
+   {
+    "folder": "aws_bench_f3_s30008_seat1",
+    "git_head": "097785a8781a7e50aab36169107e8595708e6f26",
+    "host": "ip-172-31-34-38",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30008
+    ],
+    "source_sha256_matches_base": true
+   },
+   {
+    "folder": "aws_bench_f3_s30008_seat2",
+    "git_head": "097785a8781a7e50aab36169107e8595708e6f26",
+    "host": "ip-172-31-46-115",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30008
+    ],
+    "source_sha256_matches_base": true
+   },
+   {
+    "folder": "aws_bench_f3_s30009_seat1",
+    "git_head": "097785a8781a7e50aab36169107e8595708e6f26",
+    "host": "ip-172-31-37-140",
+    "seats": [
+     1
+    ],
+    "seeds": [
+     30009
+    ],
+    "source_sha256_matches_base": true
+   },
+   {
+    "folder": "aws_bench_f3_s30009_seat2",
+    "git_head": "097785a8781a7e50aab36169107e8595708e6f26",
+    "host": "ip-172-31-46-115",
+    "seats": [
+     2
+    ],
+    "seeds": [
+     30009
+    ],
+    "source_sha256_matches_base": true
+   }
+  ],
+  "model_path": "/home/ubuntu/polyAI/runs/init/b0/model_checkpoint_6832896.cleanrl_model",
+  "modes": {
+   "fast": {
+    "POLYVISION_FAST_CHAMPION": "1",
+    "POLYVISION_FAST_ENCODER": "1"
+   },
+   "slow": {
+    "POLYVISION_FAST_CHAMPION": "0",
+    "POLYVISION_FAST_ENCODER": "0"
+   }
+  },
+  "omp_num_threads": "1",
+  "platform": "linux",
+  "processes": 2,
+  "python": "/home/ubuntu/polyAI/.venv/bin/python",
+  "search": "tools/search_champion_candidates.py (f3)",
+  "seats": [
+   1,
+   2
+  ],
+  "seeds": [
+   30000,
+   30001,
+   30002,
+   30003,
+   30004,
+   30005,
+   30006,
+   30007,
+   30008,
+   30009
+  ],
+  "smoke_turns": 0,
+  "source_sha256": {
+   "pol_env/Tribes/py/polybots_env.py": "031561c1d8acb692",
+   "pol_env/Tribes/py/polybots_fast_encoder.py": "b0f705dd24f3c971",
+   "tools/kevinz_bot/champion.py": "53bfd0988818cd7a",
+   "tools/search_champion_candidates.py": "8672ff94e8bb331e",
+   "tools/search_polybots.py": "8676026d03a15018",
+   "tools/world_sampler.py": "b8488bb60979fee2"
+  },
+  "started": "2026-12-03T10:02:06.608844+00:00"
+ },
+ "games": [
+  {
+   "identical": true,
+   "moves": 180,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30000
+  },
+  {
+   "identical": true,
+   "moves": 268,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30000
+  },
+  {
+   "identical": true,
+   "moves": 425,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30001
+  },
+  {
+   "identical": true,
+   "moves": 346,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30001
+  },
+  {
+   "identical": true,
+   "moves": 115,
+   "outcome": "win",
+   "seat": 1,
+   "seed": 30002
+  },
+  {
+   "identical": true,
+   "moves": 405,
+   "outcome": "timeout",
+   "seat": 2,
+   "seed": 30002
+  },
+  {
+   "identical": true,
+   "moves": 185,
+   "outcome": "win",
+   "seat": 1,
+   "seed": 30003
+  },
+  {
+   "identical": true,
+   "moves": 260,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30003
+  },
+  {
+   "identical": true,
+   "moves": 172,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30004
+  },
+  {
+   "identical": true,
+   "moves": 480,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30004
+  },
+  {
+   "identical": true,
+   "moves": 326,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30005
+  },
+  {
+   "identical": true,
+   "moves": 521,
+   "outcome": "timeout",
+   "seat": 2,
+   "seed": 30005
+  },
+  {
+   "identical": true,
+   "moves": 275,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30006
+  },
+  {
+   "identical": true,
+   "moves": 361,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30006
+  },
+  {
+   "identical": true,
+   "moves": 421,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30007
+  },
+  {
+   "identical": true,
+   "moves": 178,
+   "outcome": "win",
+   "seat": 2,
+   "seed": 30007
+  },
+  {
+   "identical": true,
+   "moves": 347,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30008
+  },
+  {
+   "identical": true,
+   "moves": 486,
+   "outcome": "timeout",
+   "seat": 2,
+   "seed": 30008
+  },
+  {
+   "identical": true,
+   "moves": 334,
+   "outcome": "loss",
+   "seat": 1,
+   "seed": 30009
+  },
+  {
+   "identical": true,
+   "moves": 207,
+   "outcome": "loss",
+   "seat": 2,
+   "seed": 30009
+  }
+ ],
+ "identical_games": {
+  "compared": 20,
+  "divergent": [],
+  "identical": 20,
+  "missing": [],
+  "with_row_differences": []
+ },
+ "label": "DIAGNOSTIC (not canonical, CLAUDE.md rule 2): f3 search speed, POLYVISION_FAST_CHAMPION / POLYVISION_FAST_ENCODER / POLYVISION_FAST_POLICY / POLYVISION_FAST_TURN_MEMO off vs on, on data seeds; not a win-rate result",
+ "paired_turn_speedup": {
+  "max": 2.6098,
+  "mean": 1.2867,
+  "median": 1.3653,
+  "n": 302,
+  "p90": 1.5432,
+  "p99": 1.8669,
+  "total": 388.596
+ },
+ "speedup_slow_over_fast_search_seconds_per_turn": {
+  "mean": 1.2691,
+  "median": 1.268,
+  "p90": 1.301,
+  "p99": 1.2191,
+  "total": 1.2691
+ },
+ "written": "2026-12-03T17:41:31.418364+00:00"
+}
