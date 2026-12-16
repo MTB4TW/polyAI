@@ -851,6 +851,37 @@ def load_combat_reward_weights(environ=None) -> dict:
     return TribesGymWrapper._load_combat_reward_weights(environ)
 
 
+def econ_end_stats(state: dict, view=None, counts: Optional[dict] = None) -> dict:
+    """Per-game economy stats for W&B (CHANGELOG 178), as combat_end_raw_* keys, so CombatMetrics logs each as
+    combat_end_raw/<key>_last100 and _ema. From the end state (learner = tribe 0): cities, roads in territory,
+    giants, city levels (mean, max, sum, cities at level >= 5). From the learner's last own view: cities connected
+    to the capital (the capital not counted; 0 if we have no view or no capital). From `counts`: ruins examined."""
+    from pol_env.Tribes.py import combat_shaping
+
+    mine = combat_shaping.totals(state, "0").get("0", {})
+    levels = [int(c.get("level", 1)) for c in state.get("cities", []) if int(c["tribe"]) == 0]
+    out = {"combat_end_raw_numCities_ours": float(len(levels)),
+           "combat_end_raw_roads_ours": float(mine.get("roads", 0)),
+           "combat_end_raw_giants_ours": float(mine.get("giants", 0)),
+           "combat_end_raw_city_level_mean_ours": float(np.mean(levels)) if levels else 0.0,
+           "combat_end_raw_city_level_max_ours": float(max(levels, default=0)),
+           "combat_end_raw_city_level_sum_ours": float(sum(levels)),
+           "combat_end_raw_cities_level5plus_ours": float(sum(lv >= 5 for lv in levels)),
+           "combat_end_raw_ruins_examined_ours": float((counts or {}).get("ruins_examined", 0))}
+    connected = 0
+    if view is not None:
+        try:
+            from pol_env.Tribes.py import econ_rewards
+
+            b = econ_rewards.Board(view)
+            c = b.connected()
+            connected = max(0, len(c) - (1 if b.capital in c else 0))
+        except Exception:  # a stat must never end a game
+            connected = 0
+    out["combat_end_raw_connected_ours"] = float(connected)
+    return out
+
+
 class CombatReward:
     """The Tribes combat reward (register_env.py, step): outcome + early win + change in the weighted potential
     (paid out at `terminal_potential` at game end) + opt-in per-step events, on states from the two views."""
@@ -867,9 +898,13 @@ class CombatReward:
         # terms of register_env.COMBAT_OUTCOME_TERMS (win / loss / timeout, early_win, turn_penalty) are never
         # scaled. 1.0 (default) returns the reward bit for bit. Logged components and info fields stay unscaled.
         self.shaping_scale = 1.0
+        self.game_counts: Dict[str, int] = {"ruins_examined": 0}  # econ_end_stats (CHANGELOG 178)
+        self.last_view = None
 
     def reset(self, state: dict):
         h = self.host
+        self.game_counts = {"ruins_examined": 0}
+        self.last_view = None
         h._turn_count = 0
         h._combat_ep_research_turn = {}
         h._winter_paid = set()
@@ -891,6 +926,10 @@ class CombatReward:
         learner's own engine view at the decision (the threat of unit_exposed / exposed_loss reads only it)."""
         w, h = self.weights, self.host
         h._combat_learner_view = view
+        if view is not None:
+            self.last_view = view
+        if str(action.get("type")) == "EXAMINE":
+            self.game_counts["ruins_examined"] = self.game_counts.get("ruins_examined", 0) + 1
         if outcome == "win":
             outcome_reward = w["win"]
         elif outcome == "loss":
@@ -1857,6 +1896,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         })
         for name in ("RIDER", "WARRIOR", "SWORDMAN"):
             info[f"combat_end_raw_units_{name}_ours"] = float(sum(u["type"] == name for u in mine))
+        info.update(econ_end_stats(s, self.reward.last_view, self.reward.game_counts))
         for k, v in self.reward.components.items():
             info[f"combat_end_component_{k}"] = float(v)
         if self.kevinz_game:

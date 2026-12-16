@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Econ_End_Stats-178] - (2026-12-16)
+
+Per-game economy stats on W&B for polybots combat runs (`polybots_env.econ_end_stats`, called from `_end_info`).
+Each finished game's final info gets `combat_end_raw_*` keys, which `combat_metrics.CombatMetrics` already logs as
+`combat_end_raw/<key>_last100` and `_ema`: `numCities_ours`, `roads_ours` (road tiles in our territory),
+`giants_ours`, `city_level_mean_ours`, `city_level_max_ours`, `city_level_sum_ours`, `cities_level5plus_ours`,
+`connected_ours` (cities connected to the capital, the capital not counted, from the learner's last own view) and
+`ruins_examined_ours` (EXAMINE actions this game, counted by `CombatReward`). Logging only: rewards, observations
+and actions are unchanged, so no contract bump. Test: `tools/tests/test_econ_end_stats.py`.
+
 ## [Phase2-Focus_Rewards-177] - (2026-12-16)
 
 Opt-in combat reward terms from Devin's review of econ11's games (`pol_env/Tribes/py/focus_rewards.py`; every weight
