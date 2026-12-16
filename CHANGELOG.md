@@ -2,6 +2,167 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Unit_Safety_Filter-122] - (2026-12-04)
+
+### Scope (play time only: a filter on the moves a checkpoint plays, behind an explicit `--unit-safety` flag that is off by default; no environment, observation, action space, reward, network or training-loop change, so no contract version changes and existing results are unchanged with the flag off)
+
+### Changes
+- `tools/unit_safety.py` (new): vetoes our unit MOVEs onto tiles where the enemy units the acting seat can see could
+  kill the unit next turn, for no gain (Kevin's complaint about polyAI#7317: riders bouncing next to the enemy and
+  dying). It reads the acting seat's own fogged view only (the mover's `turn`, explored tiles only; an enemy under
+  fog does not exist for it), never the other seat's view or the true state. Model reused, not new: where each
+  visible enemy unit could attack next turn from `polybots_extra/threat.py` (Board.reach), the damage of each hit from
+  `combat_shaping.attack_damage`, hits applied strongest first as `combat_shaping.killable_next_turn`, with our
+  defence bonus at the tile (city 1.5 / walled 4, terrain 1.5 with its tech; no city bonus for swordsman, mind bender,
+  cloak, giant, catapult; the cloak attacks as a dagger: combat_shaping's table gives it 0). A lethal MOVE (damage >=
+  the unit's HP) is vetoed unless: it enters a village or enemy city (`capture`); it ends on our own city tile that a
+  visible enemy could reach or attack (`defence`; next to the city is no reason); the unit can still attack after it
+  (dash, not attacked, a fight can start this turn) and from there its attack would kill a visible enemy unit or
+  reach one standing in an enemy city (`attack_setup`, e.g. a rider push on a garrisoned capital); or the unit's own
+  tile is lethal and none of its MOVEs is safe (trapped: the policy's choice is left, `no_worse` / `no_safe_option`;
+  a unit on a lethal tile with a safe MOVE is vetoed onto any other lethal tile, and a unit on a safe tile can
+  always stay, so its lethal MOVEs are vetoed). Only MOVEs are ever vetoed. A vetoed choice falls back to the
+  policy's own choice (act called again with masked slots: highest logit for argmax) among the vetoed unit's safe
+  MOVEs when it stands on a lethal tile and has one (`fallback_escape`), else among all legal actions not vetoed
+  (`fallback_next_best`, possibly END_TURN or another unit's action; `fallback_lethal` counts those that are another
+  unit's exempt lethal MOVE); an act that refuses (a snapshot's catalog) keeps the choice. The result is always a
+  legal move. `LethalMoveTracker` counts per game, from the learner's own views: MOVEs onto lethal tiles, those
+  still lethal at our end of turn, and the units lost in the enemy's next turn after them, split by the filter's
+  verdict (`lethal_<reason>`, `lost_<reason>`); if the model fails on a turn the tracker stops for that game (its
+  fields None, `lethal_tracker_error` set) and play goes on.
+- `pol_env/Tribes/py/polybots_env.py`: `PolicySeat.guard` (default None = unchanged) is called on the chosen global id.
+- `tools/search_polybots.py`: `TurnSearchSeat.unit_safety` (default None = unchanged). When set
+  (`unit_safety.guard_search`): every candidate PolicySeat gets the filter (from our own view in its sampled world),
+  and in `_move_worlds` a planned move the filter vetoes in the real game drops the rest of the plan, which is
+  planned again exactly as a planned move that is not legal (`replans_vetoed`); the seat's memories (ViewMemory, the
+  champion candidates' memory, the extras' real memory) hear only the move actually played.
+- `tools/evaluate_polybots.py`: `--unit-safety` (the checkpoint's seat); `config.json` and `summary.json` record
+  `unit_safety`; every episode row now has `unit_safety`, `lethal_moves`, `lethal_at_end_turn`,
+  `lost_after_lethal_move` and their per-reason splits, plus `unit_safety_vetoes` with the flag (f3 evaluations
+  through `play_game` get the same rows; the search's own counters add `learner_kevinz_replans_vetoed`).
+- `tools/search_extras.py`: `--unit-safety` (any checkpoint), the live bot's f3 semantics; the label says so, and
+  the search's `config.json` / `summary.json` (tools/search_polybots.py) record `unit_safety` (false without the
+  flag), the total vetoes and units lost after lethal MOVEs; `replans_vetoed` is 0 in every f3 row without a veto.
+- `tools/real_game_bot.py`: `--unit-safety` for the plain policy and `--f3` (final veto on the played move, replan as
+  above; the fast no-search moves use the filtered policy), passed to every ParallelPlayer worker; `move` events
+  carry `unit_safety_vetoes`, `turn_done` events the turn's and the game's vetoes.
+
+### Numbers (polybots diagnostic, not canonical: dev seeds 5001-5004, both seats, 8 games per arm)
+- allfeat_1m (argmax, Oumaji) vs champion_polybots (argmax), filter off vs on: wins 0/8 vs 0/8 (off 7 losses and a
+  timeout, on 8 losses); the learner played 212 vs 128 MOVEs onto lethal tiles, of which 105 vs 0 were ones the
+  filter vetoes (44 vs 0 units lost after them); units lost in the enemy's turn after any lethal MOVE 83 vs 32; our
+  units killed by the enemy 139 vs 100; learner turns 119 vs 107. With it on: 217 vetoes, 80 fallbacks to the
+  unit's own safe MOVE, 137 to the next best (34 of them another unit's exempt lethal MOVE), never without one.
+  Far too few games for win rate: the paired evaluation belongs on the AWS fleet.
+- AWS fleet, 200 games per arm (dev seeds 5001-5100, both seats; diagnostic, paired by seed and seat):
+  - allfeat_1m plain (argmax), filter on vs off: vs champion 12.5% vs 16.5% (-4.0 +/- 3.3), vs champion:sample
+    26.0% vs 25.5% (+0.5), vs rush 95% vs 97%; units lost after a lethal MOVE 5.6 vs 10.5 per game (vs champion),
+    our units killed 12.4 vs 15.7, own cities at the end 2.58 vs 2.31. The filter keeps units alive and does not
+    win more games.
+  - allfeat_1m + f3, filter on vs off: vs champion 25.5% vs 42.5% (-17.0 +/- 4.0), vs champion:sample 32.0% vs
+    48.0% (-16.0 +/- 4.1). Real-game vetoes are rare (0.2-0.4 per game); almost all the filter's work is in the
+    candidates' imagined turns (about 2,300-2,900 imagined vetoes per game), which cut the plans the search finds
+    winning (`won_in_search` 9.2 vs 15.3 per game). Do not run the live bot's f3 with `--unit-safety`.
+- `tools/search_extras.py --unit-safety-real` (`unit_safety.SearchSafety(real_only=True)`): the filter on the real
+  moves only, with the candidates' imagined turns unfiltered. Since the planner cannot see the filter, a vetoed
+  planned move is not replanned from the same position (that proposed the same move again, up to max_replans
+  times, and then played the rest of the turn unplanned: found in review, those first runs were discarded); it is
+  replaced by the filtered argmax (`vetoed_argmax`), and the next decision plans afresh.
+- The model's single-hit damage equals the engine's attack previews on every non-killing attack checked (244 of
+  244, random play on dev seeds 5-12); 0.36 ms per decision for a full turn's verdicts.
+
+### Validation
+- `tools/tests/test_unit_safety.py` (new): lethal move vetoed, capture / defence (city tile only) / attack-setup
+  exemptions, no-worse only when trapped (a unit with a safe way out is vetoed onto an equally lethal tile),
+  all-lethal leaves the choice, fog never vetoes (constructed and on the engine: moves only the hidden units make
+  lethal), fallback returns the next-best legal action or the unit's own best safe MOVE, a refusing act and nothing
+  left keep the choice, a failing tracker never stops the game, damage vs the engine's previews, the
+  PolicySeat hook on engine positions (no veto = the same choice), the search's veto-replan path, the tracker, flags
+  default off.
+
+## [Phase2-Polybots_Monuments-121] - (2026-12-04)
+
+### Scope (combat on polybots-engine only, opt-in with `POLYVISION_POLYBOTS_MONUMENTS=1`; Phase 1, Tribes and every existing checkpoint are untouched; contract: new version suffix `+monuments_v1`)
+
+### Changes
+- `tools/arena_bot.py`: `MONUMENT_TO_BUILDING` maps the game's monument improvements 23-29 to our catalog's monument
+  buildings (23 ALTAR_OF_PEACE, 24 TOWER_OF_WISDOM, 25 GRAND_BAZAR, 26 EMPERORS_TOMB, 27 GATE_OF_POWER,
+  28 PARK_OF_FORTUNE, 29 EYE_OF_GOD). The rule data is not read for this: 27-29 follow what engine_fast shows
+  (27 is first offered when the progression task whose counter counts to 10 kills completes, 28 when a city reaches
+  level 5, 29 when all four corners are explored; champion games on dev seeds 1-100), 23-26 the order of
+  kevinz917's engine conditions. `translate(..., monuments=None)` (default: the variable) then offers monument
+  Build moves as BUILD actions and shows built monuments in the building channels; without the flag nothing changes
+  (`IMPROVEMENT_TO_BUILDING` keeps its 12 entries).
+- `pol_env/Tribes/py/environment_contract.py`: `MONUMENTS_ENV_VAR`, `MONUMENTS_VERSION_SUFFIX = "+monuments_v1"`,
+  `resolve_monuments` (refused with POLYVISION_ENGINE=tribes), `monuments_of_version`.
+- `pol_env/Tribes/py/polybots_env.py`: `polybots_environment_version` puts `+monuments_v1` right after the engine
+  marker when the flag is on; `checkpoint_interface` / `use_checkpoint_interface` carry the variable, so evaluators,
+  `tools/real_game_bot.py` and league snapshots follow the checkpoint, and a value set by hand that differs is
+  refused. `load_snapshot`: in a monuments run, a snapshot trained without monuments is checked against the version
+  it expects and never offered a monument BUILD (`hide_monument_builds` over its id map); it still sees built
+  monuments in the building channels. The turn memo key includes the flag.
+- `py_rl/cleanrl/cleanrl/ppo.py`: `--init-from` may add the variable to a checkpoint without it (growable). The catalog
+  and observation size are unchanged, so no weights grow: the 847 monument BUILD ids (7 x 121 tiles) already exist and
+  start untrained. `init_from._reward_version` ignores the suffix, so `--reset auto` keeps the critic.
+- `docs/polybots-engine.md`: the setting and the versions paragraph.
+
+### Numbers (diagnostics, dev seeds 1-100, not canonical)
+- Champion (`champion_polybots:sample`) self-play, Oumaji against Bardur/Imperius/Xin-xi, drylands 11x11, 20 turns
+  per side: 134 of 200 seat-games are offered at least one monument (27: 124, 28: 47, 29: 30, 23: 3, 24-26: 0),
+  median first offer turn 14; the champion builds 27 112 times, 28 44, 29 28 (monuments cost no stars).
+- allfeat_1m (Oumaji, argmax, monuments hidden from it) against the champion (argmax), dev seeds 1-40: allfeat_1m's
+  seat is offered a monument in 16 of 40 games (29: 13, 27: 10), the champion's in 29 of 40 (27: 29, 28: 8, 29: 4).
+- allfeat_1m's encoder with the flag offers the monument BUILD in every forced position tried (seeds 1, 2, 3, 5) and
+  the engine builds it; allfeat_1m itself puts p = 0.0000-0.02 on it (never trained on these ids).
+
+### Validation
+- `tools/tests/test_arena_bot.py` (`Monuments`, `MonumentsOnTheEngine`; the encoder check with
+  POLYVISION_RUN_JAVA_TESTS=1).
+
+## [Phase2-Coaching_Reward_Terms-120] - (2026-12-04)
+
+### Scope (combat reward only, every new term opt-in with default 0; no observation, action, network or training-loop change, so no contract version changes; Phase 1 untouched)
+
+### Changes
+- `pol_env/Tribes/py/combat_shaping.py`: pure helpers for the new terms. `attack_damage` (the game's formula
+  `round(a/(a+d) * attack * 4.5)` with health scaling and a defence bonus; public unit attack/defence in
+  `UNIT_COMBAT`), `killable_next_turn` (the visible enemy units within movement + range attack one after another,
+  strongest first; x1.5 in our city, x4 with a wall; terrain bonuses ignored), `exposed_units`, `lost_cost`,
+  `wasted_harvest` (with `pop_gain`, `completes_level`) and `city_levels`.
+- `pol_env/Tribes/py/register_env.py` (`COMBAT_REWARD_DEFAULTS`, read as `POLYVISION_COMBAT_REWARD_<NAME>`, shared
+  by the Tribes and polybots envs):
+  - `unit_exposed` (event, END_TURN): minus weight x the unit cost of our units that the enemy units visible in the
+    observation could kill next turn.
+  - `exposed_loss` (event, END_TURN): minus weight x the cost of those units that moved there this turn (MOVE
+    destinations) and are gone after the enemy's reply (riders "bouncing" next to enemies).
+  - `organization_first` (event): + for researching ORGANIZATION while we hold <= 2 cities; - for a village capture
+    while we hold >= 2 cities and RESEARCH ORGANIZATION is legal and affordable.
+  - `wasted_harvest` (event): - for a harvest or population building (fruit, game, fish +1; farm, mine +2; lumber
+    hut +1) that does not level its city when its cost leaves too few stars for a legal one that would level a city.
+  - `city_level` (potential): per city level of advantage.
+  - `train_rider_max_turn` (parameter, default -1 = every turn): `train_rider` pays only while the 0-based turn is
+    <= this.
+  - `POLYVISION_COMBAT_REWARD_OVERRIDES="name=value,..."`, applied after the per-term variables, so a recipe that
+    `cluster/cloud/train.sh` sources before the cap_all chain can still change weights that chain exports.
+- `pol_env/Tribes/py/polybots_env.py` (reward only): the combat state's cities carry `progress` (the engine's
+  `city_progress`: `population` there is a running total, bug M6) and `wall`; the polybots reward host has the new
+  helper; the coaching terms start at 0 in the per-game components when active, so they show as
+  `combat_end_component_<term>` (W&B `reward_component/<term>`) in every game, firing or not.
+- `cluster/combat_coach_v1.env` (new): a train.sh recipe from allfeat_1m with the champion + league setup of
+  kevin_b0_allfeat_e24 and unit_exposed 0.2, exposed_loss 0.1, organization_first 2, train_rider 0.5 for turns
+  0-3, wasted_harvest 0.5, city_level 1, hanging_population 0.1 -> 1.0 and giant 0.5 -> 4 (both through the
+  overrides). The horizon stays at 20: 30 or 40 turns changes the environment version, so `--init-from` would
+  reset the critic and the turns_remaining inputs would shift under the copied policy.
+
+### Validation
+- `pol_env/Tribes/py/tests/test_combat_coach_terms.py` (new): damage numbers, reach, visibility, city defence,
+  each event and potential, the overrides, the parameter not being scaled, the polybots reward host, and the recipe
+  sourced in train.sh's order (the chain's 0.1 still comes out as 1.0).
+- Smoke run (diagnostic only): `RECIPE=cluster/combat_coach_v1.env` train.sh from allfeat_1m, 4 envs, 3,072 steps
+  on the Mac, 24 games, exit 0. Per-game means over the games: unit_exposed -9.6, exposed_loss -1.9,
+  hanging_population -2.1, organization_first +2.0, train_rider +1.0, wasted_harvest -0.04, phi_city_level -0.27,
+  phi_giant -0.08 (every term fired; unit_exposed is about 13% of the |reward|).
+
 ## [Phase2-Real_Game_Explorer_Fix-119] - (2026-12-04)
 
 ### Scope (the real-game bot and the patched engine's state reader only; no environment, observation, action, reward, network or training change, so no contract version changes)

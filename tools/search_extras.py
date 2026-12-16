@@ -5,8 +5,10 @@ extra polybots inputs (POLYVISION_POLYBOTS_EXTRA, CHANGELOG 117), e.g. the B0 al
     PYTHONPATH=<patched engine_fast> KEVINZ_BOT_SRC=... OMP_NUM_THREADS=1 python tools/search_extras.py \
         <every tools/search_champion_candidates.py flag>
 
-For any other checkpoint (B0) this runs tools/search_champion_candidates.py unchanged: nothing below is installed,
-so B0 games are the same as before. The search files themselves are not edited (the subclass sits under the
+For a checkpoint with unit status but without the extras (e.g. the Tribes riders/no-rules checkpoints) only the
+B0-view fog critic is installed, and with --fog-critic the privileged critic is optional (install_b0_view). For any
+other checkpoint (B0) this runs tools/search_champion_candidates.py unchanged: nothing below is installed, so B0
+games are the same as before. The search files themselves are not edited (the subclass sits under the
 champion-candidates subclass, as that one sits under TurnSearchSeat).
 
 What changes for an extras checkpoint (CHANGELOG 118):
@@ -28,6 +30,11 @@ What changes for an extras checkpoint (CHANGELOG 118):
   those blocks dropped (the same ranges combat_selfplay.without_unit_status drops for a B0 league snapshot).
 * Every input is computed from the mover's own view of the real game (world_sampler.OwnView) or of the sampled
   world (fork.turn()): nothing beyond our own view is read.
+
+`--unit-safety` (any checkpoint, off by default; CHANGELOG 122) adds the play-time unit safety filter of
+tools/unit_safety.py with the live bot's f3 semantics (tools/real_game_bot.py --f3 --unit-safety): every candidate's
+PolicySeat filters its MOVEs from our own view in its sampled world, the unplanned argmax moves are filtered in the
+real game, and a planned move the filter vetoes in the real game drops the rest of the plan, which is planned again.
 
 polybots diagnostic (not canonical).
 """
@@ -358,12 +365,89 @@ def install():
     sp.search_label = search_label
 
 
+def checkpoint_has_unit_status(model_path) -> bool:
+    from pol_env.Tribes.py.environment_contract import read_checkpoint_metadata, unit_status_of_version
+
+    meta = read_checkpoint_metadata(str(model_path))
+    return unit_status_of_version(meta.get("phase1_environment_version"))
+
+
+class _NoPrivilegedCritic:
+    """Stands in for a checkpoint's missing privileged critic when --fog-critic scores every position (the search
+    reads self.critic only without a fog critic, tools/search_polybots.py _score)."""
+
+    def __call__(self, *a, **kw):
+        raise RuntimeError("this checkpoint has no privileged critic: the search must score with --fog-critic")
+
+
+def install_b0_view(fog_critic_given: bool):
+    """For a checkpoint without the extra inputs whose observation is B0's plus the unit-status planes (e.g. Kevin's
+    Tribes riders/no-rules checkpoints, every wrapper rule off and 9 extra action families): the fog critic reads
+    B0's view of the run's observation (the unit-status block dropped, as for an extras checkpoint), and with
+    --fog-critic a missing privileged critic is not required (it is never read then). Nothing else changes: the
+    policy, its memory-free PolicySeat and the search are tools/search_champion_candidates.py's."""
+    from py_rl.cleanrl.cleanrl.privileged_critic import privileged_critic_path
+    from tools import search_polybots as sp
+
+    sp.load_fog_critic = load_fog_critic_b0_view
+    load_critic = sp.load_critic
+
+    def load_critic_or_stub(model_path, obs_dim):
+        if fog_critic_given and not Path(privileged_critic_path(str(model_path))).exists():
+            return _NoPrivilegedCritic()
+        return load_critic(model_path, obs_dim)
+
+    sp.load_critic = load_critic_or_stub
+    label = sp.search_label
+
+    def search_label(args):
+        return label(args) + "; unit-status checkpoint: fog critic on B0's view of the observation (unit-status " \
+                             "planes dropped), privileged critic not used (tools/search_extras.py)"
+
+    sp.search_label = search_label
+
+
+def install_unit_safety(real_only=False):
+    """Put a subclass that turns the unit safety filter on (tools/unit_safety.guard_search) under
+    tools/search_polybots.TurnSearchSeat, and say so in the output folder's label."""
+    from tools import search_polybots as sp
+    from tools import unit_safety
+
+    base = sp.TurnSearchSeat
+
+    class UnitSafeSearch(base):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            unit_safety.guard_search(self, real_only)
+
+    sp.TurnSearchSeat = UnitSafeSearch
+    label = sp.search_label
+
+    def search_label(args):
+        return label(args) + "; unit safety filter on: our MOVEs onto tiles where visible enemy units could kill " \
+                             "the unit next turn are vetoed unless they gain something (tools/unit_safety.py)" + \
+            ("; real moves only (the candidates' imagined turns unfiltered)" if real_only else "")
+
+    sp.search_label = search_label
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     from tools import search_champion_candidates as scc
 
-    if checkpoint_reads_extra(model_path_of(argv)):
+    real_only = "--unit-safety-real" in argv  # the filter on real moves only, not the candidates' imagined turns
+    if real_only:
+        argv.remove("--unit-safety-real")
+    safety = real_only or "--unit-safety" in argv
+    if "--unit-safety" in argv:
+        argv.remove("--unit-safety")
+    model = model_path_of(argv)
+    if checkpoint_reads_extra(model):
         install()
+    elif checkpoint_has_unit_status(model):
+        install_b0_view("--fog-critic" in argv)
+    if safety:
+        install_unit_safety(real_only)
     scc.main(argv)
 
 
