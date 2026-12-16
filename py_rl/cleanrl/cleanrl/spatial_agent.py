@@ -29,7 +29,7 @@ def observation_sizes(rules_version=None):
     return layout.spatial_channels, layout.scalar_dim
 
 
-# Layer sizes of SpatialResNetAgent. DEFAULT_WIDTHS are those of every checkpoint before CHANGELOG 101; WIDE_WIDTHS
+# Layer sizes of SpatialResNetAgent. DEFAULT_WIDTHS are those of every checkpoint before CHANGELOG 109; WIDE_WIDTHS
 # are network_arch spatial_resnet_composed_wide's (2,064,226 parameters instead of 331,682).
 DEFAULT_WIDTHS = {"channels": 64, "blocks": 3, "spatial": 128, "state": 64, "scorer": 64}
 WIDE_WIDTHS = {"channels": 128, "blocks": 6, "spatial": 256, "state": 128, "scorer": 128}

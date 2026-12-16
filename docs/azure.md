@@ -263,7 +263,8 @@ python tools/evaluate_polybots.py --engine kevinz --model-path runs/PolybotsComb
   exploiter on the Mac. `TOTAL_TIMESTEPS=1944576` (2,532 iterations) is 12 h at 45 SPS, and the budget guard
   stops the run at $4.50 (about 14 h). Check the `SPS:` line in `logs/kevinz_az_cpu_champion_s1.log` after
   30 minutes. If it is far from 45, `launch.sh stop`, then restart with `TOTAL_TIMESTEPS` = SPS × 43,200 (the
-  resume keeps the steps already done).
+  resume keeps the steps already done). `launch.sh start` resets the spend counter, so also pass
+  `SPENT_USD` = the hours already run × `PRICE_PER_HOUR`, or the $4.50 stop counts from zero again.
 - With `SAVE_EVERY=1000000`, the run saves only one or two snapshots of its own, so its league is mostly run 1's
   final.
 

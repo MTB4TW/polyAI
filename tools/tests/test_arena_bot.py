@@ -30,7 +30,8 @@ KINDS = {"Build": 1, "Attack": 2, "Recover": 3, "HealOthers": 4, "Train": 5, "Mo
          "Research": 8, "Destroy": 9, "Disband": 10, "CityReward": 11, "Promote": 13, "ExamineRuins": 14,
          "EndTurn": 15, "Upgrade": 16, "EndMatch": 22, "Decompose": 26, "PeaceTreaty": 27,
          "PeaceRequestResponse": 28, "BreakPeace": 29, "EstablishEmbassy": 30, "Resign": 35, "Disembark": 36,
-         "FreezeArea": 17, "BreakIce": 18, "Explode": 24, "Boost": 25, "Swarm": 38, "ClearTileEffect": 39}
+         "FreezeArea": 17, "BreakIce": 18, "Explode": 24, "Boost": 25, "Swarm": 38, "ClearTileEffect": 39,
+         "ClearForest": 102, "GrowForest": 103}  # the last two: kevinz engine shim kinds (tools/kevinz_bot/engine.py)
 NAMES = {"type": "welcome", "protocol": 2, "tile_planes": TILE_PLANES, "scalar_fields": ["viewer", "turn", "stars"],
          "player_fields": ["seat", "tribe", "relation", "score"],
          "move_fields": ["kind", "source", "target", "option", "opponent", "price"],
@@ -254,6 +255,8 @@ JAVA_KEYS = {
     "BUILD_ROAD": {"src_x", "src_y", "target_x", "target_y"},
     "BURN_FOREST": {"city_id", "city_x", "city_y", "city_tile", "src_x", "src_y", "target_x", "target_y", "target_tile"},
     "DESTROY": {"city_id", "city_x", "city_y", "city_tile", "src_x", "src_y", "target_x", "target_y", "target_tile"},
+    "CLEAR_FOREST": {"city_id", "city_x", "city_y", "city_tile", "src_x", "src_y", "target_x", "target_y", "target_tile"},
+    "GROW_FOREST": {"city_id", "city_x", "city_y", "city_tile", "src_x", "src_y", "target_x", "target_y", "target_tile"},
     "DISBAND": {"unit_id", "src_x", "src_y", "target_x", "target_y"},
     "HEAL_OTHERS": {"unit_id", "src_x", "src_y", "target_x", "target_y"},
     "MAKE_VETERAN": {"unit_id", "src_x", "src_y", "target_x", "target_y"},
@@ -311,6 +314,23 @@ class ExtraMoves(unittest.TestCase):
         self.assertEqual((convert["unit_id"], convert["target_unit_id"]), (ab.unit_id_at(1, 4, N), ab.unit_id_at(3, 4, N)))
         self.assertNotIn("attack_damage", convert)
         self.assertEqual((self.by_index[8]["tribe_id"], self.by_index[8]["target_tribe_id"]), (0, 1))
+
+    def test_clear_and_grow_forest_map_to_the_base_catalogs_city_actions(self):
+        turn = extra_moves_scenario()
+        turn.moves = np.array([move("EndTurn"), move("ClearForest", -1, tile(1, 1), -1, 0),
+                               move("GrowForest", -1, tile(2, 1), -1, 5), move("ClearForest", -1, tile(7, 0), -1, 0)],
+                              dtype=np.int32)
+        tr = ab.translate(turn)
+        by_index = dict(zip(tr.arena_index, tr.legal))
+        cid = ab.city_id_at(2, 2, N)
+        self.assertEqual({i: a["type"] for i, a in by_index.items()}, {0: "END_TURN", 1: "CLEAR_FOREST", 2: "GROW_FOREST"})
+        for a in tr.legal[1:]:
+            self.assertEqual(set(a), COMMON_KEYS | JAVA_KEYS[a["type"]], a["type"])
+        clear, grow = by_index[1], by_index[2]
+        self.assertEqual((clear["city_id"], clear["target_tile"], clear["star_cost"], clear["repr"]),
+                         (cid, 1 * N + 1, 0, f"CLEAR_FOREST by city {cid} at 1 : 1"))
+        self.assertEqual((grow["target_x"], grow["target_y"], grow["star_cost"]), (2, 1, 5))
+        self.assertEqual(tr.unmapped, {"ClearForest": 1})  # (7, 0) is outside every city: skipped
 
     def test_road_without_a_ruling_city_is_still_a_road(self):
         turn = extra_moves_scenario()
@@ -736,6 +756,16 @@ class EncodeRidersInterface(EnvParity, unittest.TestCase):
         for t in ("BUILD_ROAD", "BURN_FOREST", "DESTROY", "DISBAND", "HEAL_OTHERS", "MAKE_VETERAN", "CONVERT"):
             self.assertIn(t, mapped, diag)
         self.assertIn("END_TURN", offered)
+
+    def test_clear_and_grow_forest_get_ids_in_the_checkpoints_catalog(self):
+        turn = extra_moves_scenario()
+        turn.moves = np.array([move("EndTurn"), move("ClearForest", -1, tile(1, 1), -1, 0),
+                               move("GrowForest", -1, tile(2, 1), -1, 5)], dtype=np.int32)
+        tr = ab.translate(turn, turn_count=3)
+        _mask, id_to_raw_all, diag = self.encoder.wrapper._build_action_mask_and_mapping(tr.legal, obs=tr.obs)
+        mapped = {tr.legal[r]["type"] for r in id_to_raw_all.values()}
+        self.assertIn("CLEAR_FOREST", mapped, diag)
+        self.assertIn("GROW_FOREST", mapped, diag)
 
     def test_attack_outcome_reaches_the_features_and_unit_status_the_observation(self):
         turn = scenario()
