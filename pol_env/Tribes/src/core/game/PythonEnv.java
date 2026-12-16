@@ -44,9 +44,33 @@ public class PythonEnv {
     private String loadedLevelFile = null;
     private Agent opponentAgent = null;
     private String opponentType = "simple";
+    // Search opponents ("mcts", "rhea"): settings, read when the agent is (re)built at every initFromLevel.
+    // Budget: forward-model calls per move (the engine's AlgParams.num_fmcalls default, as in Run/tournament.json).
+    public static final int DEFAULT_SEARCH_FM_CALLS = 2000;
+    // Search depth (MCTS tree+rollout length, RHEA individual length) and RHEA population: tournament.json values.
+    public static final int SEARCH_DEPTH = 20;
+    public static final int RHEA_POP_SIZE = 1;
+    // Most actions a search opponent may take in one turn before its turn is ended for it (it never throws).
+    public static final int SEARCH_MAX_ACTIONS_PER_TURN = 100;
+    private int searchFmCalls = DEFAULT_SEARCH_FM_CALLS;
+    // false (default): the search plans on gs.copy(tribe), the fogged view core.game.Game gives every agent.
+    // true: it plans on the full state (a privileged, harder opponent).
+    private boolean searchFullInformation = false;
+    private Random searchCopySource = null;
+    private int searchForcedEndTurns = 0;
+    private int searchInfeasibleActions = 0;
+    // Tribe the Python learner plays (combat seat swap, POLYVISION_COMBAT_LEAGUE_SWAP_PROB). 0 is the default and
+    // keeps the original behaviour: stepByIndex plays the Java opponent's turns itself. With 1, the opponent
+    // (tribe 0) moves first and Python asks for its turns with playOpponentTurn().
+    private int controlledTribeId = 0;
     // Combat only, opt-in (POLYVISION_FOG_MEMORY=1): one FogMemory per tribe; null when off.
     private boolean fogMemoryEnabled = false;
     private boolean fogMemorySeeMoves = true;
+    // Combat unit status (POLYVISION_UNIT_STATUS=1): unit JSON gains "maxHP", ATTACK actions gain the engine's
+    // attack outcome. Off by default; when off every output is unchanged.
+    private boolean combatDetail = false;
+    // Combat tribe inputs (POLYVISION_TRIBE_INPUTS=1): each tribe's JSON gains "tribesMet" (the tribes it has met).
+    private boolean tribesMetDetail = false;
     private FogMemory[] fogMemories = null;
 
     /**
@@ -76,6 +100,14 @@ public class PythonEnv {
      * nothing is tracked and every output is unchanged. Takes effect from the next initFromLevel.
      * @param seeMoves follow a watched move (the unit was visible, or had just attacked us) into the fog
      */
+    /** Combat only: add max HP to units and the deterministic attack outcome to ATTACK actions in the JSON. */
+    public void setCombatDetail(boolean enabled) { this.combatDetail = enabled; }
+
+    public boolean getCombatDetail() { return combatDetail; }
+
+    /** Combat tribe inputs: add each tribe's met tribes ("tribesMet") to the tribe JSON. */
+    public void setTribesMetDetail(boolean enabled) { this.tribesMetDetail = enabled; }
+
     public void setFogMemory(boolean enabled, boolean seeMoves) {
         this.fogMemoryEnabled = enabled;
         this.fogMemorySeeMoves = seeMoves;
@@ -159,9 +191,114 @@ public class PythonEnv {
             this.opponentAgent = new players.RandomAgent(seed);
         } else if ("donothing".equalsIgnoreCase(type)) {
             this.opponentAgent = new players.DoNothingAgent(seed);
+        } else if ("mcts".equalsIgnoreCase(type)) {
+            // As Run.getAgent(MCTS) with tournament.json (Search Depth 20, Rollouts false, Force End false).
+            players.mcts.MCTSParams p = new players.mcts.MCTSParams();
+            p.stop_type = p.STOP_FMCALLS;
+            p.num_fmcalls = searchFmCalls;
+            p.heuristic_method = p.DIFF_HEURISTIC;
+            p.PRIORITIZE_ROOT = true;
+            p.ROLLOUT_LENGTH = SEARCH_DEPTH;
+            p.FORCE_TURN_END = p.ROLLOUT_LENGTH + 1;
+            p.ROLOUTS_ENABLED = false;
+            this.opponentAgent = new players.mcts.MCTSPlayer(seed, p);
+        } else if ("rhea".equalsIgnoreCase(type)) {
+            // As Run.getAgent(RHEA) with tournament.json (Search Depth 20, Population Size 1).
+            players.rhea.RHEAParams p = new players.rhea.RHEAParams();
+            p.stop_type = p.STOP_FMCALLS;
+            p.num_fmcalls = searchFmCalls;
+            p.heuristic_method = p.DIFF_HEURISTIC;
+            p.INDIVIDUAL_LENGTH = SEARCH_DEPTH;
+            p.FORCE_TURN_END = p.INDIVIDUAL_LENGTH + 1;
+            p.POP_SIZE = RHEA_POP_SIZE;
+            this.opponentAgent = new players.rhea.RHEAAgent(seed, p);
+        } else if ("polyfish".equalsIgnoreCase(type)) {
+            // Greedy port of polyfish's move scorer (players.PolyfishAgent); plays its own fogged view like MCTS/RHEA.
+            this.opponentAgent = new players.PolyfishAgent(seed);
         } else {
             this.opponentAgent = null;
         }
+        // Copies the search makes draw their randomness from here, so its games are reproducible from the seed.
+        this.searchCopySource = playsOwnView() ? new Random(seed * 0x9E3779B97F4A7C15L + 0x5DEECE66DL) : null;
+        this.searchForcedEndTurns = 0;
+        this.searchInfeasibleActions = 0;
+    }
+
+    /** The opponent is a forward-model search (MCTS or RHEA). */
+    public boolean isSearchOpponent() {
+        return "mcts".equalsIgnoreCase(opponentType) || "rhea".equalsIgnoreCase(opponentType);
+    }
+
+    /**
+     * The opponent acts on its own copy of the state, fogged for its tribe unless full information is on, refreshed
+     * after every action (MCTS, RHEA and polyfish). SimpleAgent and the others act on the live state.
+     */
+    public boolean playsOwnView() {
+        return isSearchOpponent() || "polyfish".equalsIgnoreCase(opponentType);
+    }
+
+    /** Forward-model calls per move for search opponents; takes effect at the next setOpponentAgent/initFromLevel. */
+    public void setSearchOpponentBudget(int fmCalls) {
+        if (fmCalls < 1) throw new IllegalArgumentException("search budget must be >= 1 forward-model call");
+        this.searchFmCalls = fmCalls;
+    }
+
+    public int getSearchOpponentBudget() { return searchFmCalls; }
+
+    /** Search opponents plan on the full state (true) or on their own fogged view (false, the default). */
+    public void setSearchOpponentFullInformation(boolean full) { this.searchFullInformation = full; }
+
+    public boolean getSearchOpponentFullInformation() { return searchFullInformation; }
+
+    /** Turns this game the search opponent did not end itself within SEARCH_MAX_ACTIONS_PER_TURN actions. */
+    public int getSearchForcedEndTurns() { return searchForcedEndTurns; }
+
+    /** Actions the search opponent returned that were not feasible in the real state (replaced by END_TURN). */
+    public int getSearchInfeasibleActions() { return searchInfeasibleActions; }
+
+    /** The opponent's construction, for evaluation configs (JSON). */
+    public String opponentConfigJson() {
+        JSONObject o = new JSONObject();
+        o.put("type", opponentType);
+        if ("mcts".equalsIgnoreCase(opponentType)) {
+            o.put("agent", "players.mcts.MCTSPlayer");
+            o.put("heuristic", "DIFF_HEURISTIC");
+            o.put("rollouts", false);
+            o.put("rollout_length", SEARCH_DEPTH);
+            o.put("prioritize_root", true);
+            o.put("k", new players.mcts.MCTSParams().K);
+        } else if ("rhea".equalsIgnoreCase(opponentType)) {
+            players.rhea.RHEAParams d = new players.rhea.RHEAParams();
+            o.put("agent", "players.rhea.RHEAAgent");
+            o.put("heuristic", "DIFF_HEURISTIC");
+            o.put("individual_length", SEARCH_DEPTH);
+            o.put("population_size", RHEA_POP_SIZE);
+            o.put("mutation_rate", d.MUTATION_RATE);
+        } else if ("polyfish".equalsIgnoreCase(opponentType)) {
+            o.put("agent", "players.PolyfishAgent");
+            o.put("scorer", "players.heuristics.PolyfishScorer (port of HenBOMB/polyfish score_move, Apache-2.0)");
+            o.put("turn", "greedy argmax per action, seeded tie-break; turn ends when no action scores above END_TURN (0)");
+            o.put("full_information", searchFullInformation);
+            o.put("observation", searchFullInformation
+                    ? "full state copy (sees every unit and tile)"
+                    : "fogged copy gs.copy(tribe): unseen tiles are FOG and unseen enemy units/cities are removed, as core.game.Game gives agents");
+            o.put("max_actions_per_turn", SEARCH_MAX_ACTIONS_PER_TURN);
+            o.put("seeding", "agent seeded with the episode seed; state copies seeded from it");
+        } else if ("simple".equalsIgnoreCase(opponentType)) {
+            o.put("agent", "players.SimpleAgent");
+            o.put("observation", "full live state (PythonEnv passes the game state itself)");
+        }
+        if (isSearchOpponent()) {
+            o.put("budget_type", "forward_model_calls_per_move");
+            o.put("budget", searchFmCalls);
+            o.put("full_information", searchFullInformation);
+            o.put("observation", searchFullInformation
+                    ? "full state copy (sees every unit and tile)"
+                    : "fogged copy gs.copy(tribe): unseen tiles are FOG and unseen enemy units/cities are removed, as core.game.Game gives agents");
+            o.put("max_actions_per_turn", SEARCH_MAX_ACTIONS_PER_TURN);
+            o.put("seeding", "agent seeded with the episode seed; state copies seeded from it");
+        }
+        return o.toString();
     }
 
     public Agent getOpponentAgent() {
@@ -363,6 +500,17 @@ public class PythonEnv {
                 jo.put("target_x", defender.getPosition().x);
                 jo.put("target_y", defender.getPosition().y);
             }
+            if (combatDetail && attacker != null && defender != null) {
+                // Engine damage formula (deterministic): what this attack does, as the tactical search computes it.
+                utils.Pair<Integer, Integer> r = core.actions.unitactions.command.AttackCommand.computeAttackResults(attacker, defender, gs, false);
+                boolean kills = r.getFirst() >= defender.getCurrentHP();
+                boolean retaliates = !kills && utils.Vector2d.chebychevDistance(attacker.getPosition(), defender.getPosition()) <= defender.RANGE;
+                int retaliation = retaliates ? r.getSecond() : 0;
+                jo.put("attack_damage", r.getFirst());
+                jo.put("attack_retaliation", retaliation);
+                jo.put("attack_kills", kills);
+                jo.put("attack_attacker_dies", retaliates && retaliation >= attacker.getCurrentHP());
+            }
             return;
         }
 
@@ -400,6 +548,54 @@ public class PythonEnv {
                 jo.put("target_x", br.getPosition().x);
                 jo.put("target_y", br.getPosition().y);
             }
+            return;
+        }
+
+        // Action families the Python wrapper offers only when asked (POLYVISION_COMBAT_EXTRA_ACTIONS): their tiles.
+        if (a instanceof core.actions.cityactions.BurnForest || a instanceof core.actions.cityactions.Destroy) {
+            addCityFields(jo, (CityAction) a);
+            putTargetFieldsFromCityAction(jo, (CityAction) a);
+            return;
+        }
+        if (a instanceof core.actions.unitactions.Disband || a instanceof core.actions.unitactions.HealOthers) {
+            int unitId = ((core.actions.unitactions.UnitAction) a).getUnitId();
+            jo.put("unit_id", unitId);
+            Unit u = safeGetUnit(unitId);
+            if (u != null) {
+                jo.put("src_x", u.getPosition().x);
+                jo.put("src_y", u.getPosition().y);
+                jo.put("target_x", u.getPosition().x);
+                jo.put("target_y", u.getPosition().y);
+            }
+            return;
+        }
+        if (a instanceof core.actions.unitactions.Convert) {
+            core.actions.unitactions.Convert cv = (core.actions.unitactions.Convert) a;
+            jo.put("unit_id", cv.getUnitId());
+            jo.put("target_unit_id", cv.getTargetId());
+            Unit u = safeGetUnit(cv.getUnitId());
+            Unit t = safeGetUnit(cv.getTargetId());
+            if (u != null) {
+                jo.put("src_x", u.getPosition().x);
+                jo.put("src_y", u.getPosition().y);
+            }
+            if (t != null) {
+                jo.put("target_x", t.getPosition().x);
+                jo.put("target_y", t.getPosition().y);
+            }
+            return;
+        }
+        if (a instanceof core.actions.tribeactions.SendStars) {
+            core.actions.tribeactions.SendStars ss = (core.actions.tribeactions.SendStars) a;
+            jo.put("tribe_id", ss.getTribeId());
+            jo.put("target_tribe_id", ss.getTargetID());
+            jo.put("num_stars", ss.getNumStars());
+            return;
+        }
+        if (a instanceof core.actions.tribeactions.DeclareWar) {
+            core.actions.tribeactions.DeclareWar dw = (core.actions.tribeactions.DeclareWar) a;
+            jo.put("tribe_id", dw.getTribeId());
+            jo.put("target_tribe_id", dw.getTargetID());
         }
     }
 
@@ -437,6 +633,9 @@ public class PythonEnv {
         }
         if (a instanceof core.actions.tribeactions.BuildRoad) {
             return core.TribesConfig.roadCost();
+        }
+        if (a instanceof core.actions.tribeactions.SendStars) {
+            return ((core.actions.tribeactions.SendStars) a).getNumStars();  // the stars given away
         }
         if (a instanceof core.actions.unitactions.Upgrade) {
             core.actions.unitactions.Upgrade u = (core.actions.unitactions.Upgrade) a;
@@ -681,18 +880,84 @@ public class PythonEnv {
                 gs.initTurn(active);
                 gs.computePlayerActions(active);
             }
-        } else if (!gs.isGameOver() && opponentAgent != null && gs.getActiveTribeID() != 0) {
-            int maxOpponentActions = 100;
-            while (!gs.isGameOver() && gs.getActiveTribeID() != 0 && maxOpponentActions-- > 0) {
-                Action oppAct = opponentAgent.act(gs, null);
-                if (oppAct != null) {
-                    advanceCombatAction(oppAct);
-                } else {
-                    advanceCombatAction(new core.actions.tribeactions.EndTurn(gs.getActiveTribeID()));
+        } else if (!gs.isGameOver() && opponentAgent != null && controlledTribeId == 0 && gs.getActiveTribeID() != 0) {
+            playOpponentTurn();
+        }
+    }
+
+    /** Pushed units start their next turn fresh, as in the game (GameState.pushedUnitsStartFresh; play tool only). */
+    public void setPushedUnitsStartFresh(boolean v) {
+        GameState.pushedUnitsStartFresh = v;
+    }
+
+    /** Combat seat swap: the tribe Python plays (0 or 1). Kept across initFromLevel calls. */
+    public void setControlledTribe(int tribeId) {
+        if (tribeId < 0) throw new IllegalArgumentException("controlled tribe must be >= 0");
+        this.controlledTribeId = tribeId;
+    }
+
+    public int getControlledTribe() {
+        return controlledTribeId;
+    }
+
+    /**
+     * Plays the Java opponent agent (e.g. SimpleAgent) until the controlled tribe is active or the game is over.
+     * No-op without a Java opponent ("external": Python plays it).
+     */
+    public void playOpponentTurn() {
+        if (opponentAgent == null) return;
+        if (playsOwnView()) {
+            playSearchOpponentTurn();
+            return;
+        }
+        int maxOpponentActions = 100;
+        while (!gs.isGameOver() && gs.getActiveTribeID() != controlledTribeId && maxOpponentActions-- > 0) {
+            Action oppAct = opponentAgent.act(gs, null);
+            if (oppAct != null) {
+                advanceCombatAction(oppAct);
+            } else {
+                advanceCombatAction(new core.actions.tribeactions.EndTurn(gs.getActiveTribeID()));
+            }
+        }
+        if (!gs.isGameOver() && gs.getActiveTribeID() != controlledTribeId) {
+            throw new IllegalStateException("Opponent exceeded action budget without ending its turn");
+        }
+    }
+
+    /**
+     * MCTS/RHEA/polyfish turn, as core.game.Game plays an agent: it acts on a copy of the state (fogged for its tribe unless
+     * full information is on) refreshed after every action, with its player id set; after
+     * SEARCH_MAX_ACTIONS_PER_TURN actions, or when no unit or city has an action left, the turn ends.
+     */
+    private void playSearchOpponentTurn() {
+        int actions = 0;
+        while (!gs.isGameOver() && gs.getActiveTribeID() != controlledTribeId) {
+            int tribe = gs.getActiveTribeID();
+            Action oppAct;
+            if (actions > 2 * SEARCH_MAX_ACTIONS_PER_TURN) {
+                throw new IllegalStateException("Search opponent turn did not end (END_TURN not accepted)");
+            }
+            if (actions >= SEARCH_MAX_ACTIONS_PER_TURN) {
+                searchForcedEndTurns++;
+                oppAct = null;
+            } else {
+                ArrayList<Integer> ids = new ArrayList<>();
+                for (int i = 0; i < gs.getTribes().length; i++) ids.add(i);
+                opponentAgent.setPlayerIDs(tribe, ids);
+                GameState view = searchFullInformation ? gs.copy() : gs.copy(tribe);
+                view.setCopyRandomSource(searchCopySource);
+                oppAct = opponentAgent.act(view, null);
+                if (oppAct != null && oppAct.getActionType() != Types.ACTION.END_TURN && !oppAct.isFeasible(gs)) {
+                    searchInfeasibleActions++;
+                    oppAct = null;
                 }
             }
-            if (!gs.isGameOver() && gs.getActiveTribeID() != 0) {
-                throw new IllegalStateException("Opponent exceeded action budget without ending its turn");
+            if (oppAct == null) oppAct = new core.actions.tribeactions.EndTurn(tribe);
+            advanceCombatAction(oppAct);
+            actions++;
+            if (!gs.isGameOver() && gs.getActiveTribeID() == tribe && oppAct.getActionType() != Types.ACTION.END_TURN
+                    && !gs.existAvailableActions(gs.getTribe(tribe))) {
+                advanceCombatAction(new core.actions.tribeactions.EndTurn(tribe));
             }
         }
     }
@@ -775,6 +1040,7 @@ public class PythonEnv {
             uInfo.put("cityID", u.getCityId());
             uInfo.put("tribeId", u.getTribeId());
             uInfo.put("currentHP", u.getCurrentHP());
+            if (combatDetail) uInfo.put("maxHP", u.getMaxHP());
             uInfo.put("status", u.getStatus() != null ? u.getStatus().toString() : "FRESH");
             DiplomacyJson.addUnitFields(uInfo, u);  // 2.15 rules Cloak only
             unit.put(String.valueOf(u.getActorId()), uInfo);
@@ -827,6 +1093,7 @@ public class PythonEnv {
             tribeInfo.put("extraUnits", t.getExtraUnits());
             tribeInfo.put("nKills", t.getnKills());
             tribeInfo.put("nPacifistCount", t.getnPacifistCount());
+            if (tribesMetDetail) tribeInfo.put("tribesMet", new JSONArray(t.getTribesMet()));
 
             JSONObject techJson = new JSONObject();
             JSONArray researchedArr = new JSONArray();

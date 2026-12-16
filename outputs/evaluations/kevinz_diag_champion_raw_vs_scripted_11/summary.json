@@ -1,0 +1,30 @@
+{
+  "by_opponent": {
+    "random": {
+      "games": 100,
+      "loss_rate": 0.0,
+      "mean_decisions": 149.68,
+      "mean_learner_turns": 9.91,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.0,
+      "win_rate": 1.0,
+      "win_rate_seat1": 1.0,
+      "win_rate_seat2": 1.0
+    },
+    "rush": {
+      "games": 100,
+      "loss_rate": 0.0,
+      "mean_decisions": 204.24,
+      "mean_learner_turns": 12.38,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.0,
+      "win_rate": 1.0,
+      "win_rate_seat1": 1.0,
+      "win_rate_seat2": 1.0
+    }
+  },
+  "finished": "2026-11-24T03:07:28.665467+00:00",
+  "games": 200,
+  "label": "kevinz diagnostic (not canonical)",
+  "schema_version": "polybots_eval_v1"
+}

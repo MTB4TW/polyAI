@@ -4,7 +4,9 @@
 A checkpoint is two files that must stay together under their original names:
 the model (NAME.cleanrl_model) and its action-interface sidecar
 (NAME.cleanrl_model.action_interface.json). This tool uploads both as one
-artifact, records their SHA-256 hashes, and verifies them on download.
+artifact, records their SHA-256 hashes, and verifies them on download. A combat
+run's privileged critic (NAME.cleanrl_model.privileged_critic.pt, training only)
+goes along when it is there, so a fine-tune can start from the trained critic.
 
 Usage:
     python tools/wandb_checkpoint.py upload runs/experiments/NAME/NAME.cleanrl_model --name NAME
@@ -22,6 +24,7 @@ import sys
 from pathlib import Path
 
 SIDECAR_SUFFIX = ".action_interface.json"
+CRITIC_SUFFIX = ".privileged_critic.pt"
 ARTIFACT_TYPE = "polyvision-checkpoint"
 DEFAULT_PROJECT = "polyAI"
 
@@ -56,12 +59,18 @@ def upload(args) -> None:
     }
     if args.evaluation_id:
         metadata["evaluation_id"] = args.evaluation_id
+    critic = Path(str(model) + CRITIC_SUFFIX)
+    if critic.is_file():
+        metadata["critic_filename"] = critic.name
+        metadata["critic_sha256"] = sha256(critic)
 
     project, entity = project_and_entity(args)
     run = wandb.init(project=project, entity=entity, job_type="upload-checkpoint", name=f"upload-{args.name}")
     artifact = wandb.Artifact(args.name, type=ARTIFACT_TYPE, metadata=metadata)
     artifact.add_file(str(model))
     artifact.add_file(str(sidecar))
+    if critic.is_file():
+        artifact.add_file(str(critic))
     logged = run.log_artifact(artifact)
     logged.wait()
     print(f"uploaded {run.entity}/{project}/{args.name}:{logged.version}  model_sha256={metadata['model_sha256']}")
@@ -82,7 +91,10 @@ def download(args) -> None:
     meta = artifact.metadata
     model = dest / meta["model_filename"]
     sidecar = dest / meta["sidecar_filename"]
-    for path, expected in ((model, meta["model_sha256"]), (sidecar, meta["sidecar_sha256"])):
+    files = [(model, meta["model_sha256"]), (sidecar, meta["sidecar_sha256"])]
+    if meta.get("critic_filename"):
+        files.append((dest / meta["critic_filename"], meta["critic_sha256"]))
+    for path, expected in files:
         if not path.is_file():
             raise SystemExit(f"Download incomplete, missing: {path}")
         actual = sha256(path)

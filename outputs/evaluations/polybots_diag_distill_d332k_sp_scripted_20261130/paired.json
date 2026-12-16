@@ -1,0 +1,32 @@
+{
+  "baseline": "outputs/evaluations/polybots_diag_riders8m_scripted_20261123",
+  "by_opponent": {
+    "heuristic": {
+      "baseline_only_wins": 0,
+      "baseline_win_rate": 1.0,
+      "candidate_only_wins": 0,
+      "candidate_win_rate": 1.0,
+      "difference": 0.0,
+      "games": 200,
+      "standard_error": 0.0
+    },
+    "random": {
+      "baseline_only_wins": 0,
+      "baseline_win_rate": 0.995,
+      "candidate_only_wins": 1,
+      "candidate_win_rate": 1.0,
+      "difference": 0.005,
+      "games": 200,
+      "standard_error": 0.005000000000000001
+    },
+    "rush": {
+      "baseline_only_wins": 10,
+      "baseline_win_rate": 0.9,
+      "candidate_only_wins": 16,
+      "candidate_win_rate": 0.93,
+      "difference": 0.03,
+      "games": 200,
+      "standard_error": 0.02547044794645286
+    }
+  }
+}

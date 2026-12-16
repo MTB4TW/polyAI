@@ -1,0 +1,70 @@
+{
+ "cpus": 8,
+ "extra_flags": [],
+ "f3_flags": [
+  "--learner-tribe",
+  "oumaji",
+  "--map",
+  "1",
+  "--k",
+  "32",
+  "--worlds",
+  "4",
+  "--reply",
+  "--reply-model",
+  "champion",
+  "--terminal",
+  "critic",
+  "--replay-missing",
+  "stop",
+  "--replan-on",
+  "decisions",
+  "--champion-value",
+  "mix",
+  "--two-ply",
+  "--opponents",
+  "champion_polybots"
+ ],
+ "fog_critic": "/home/azureuser/polyAI/fog_critic_oumaji_s1.pt",
+ "git_dirty_files": [],
+ "git_head": "19fb57861d906cd1821c5f1f445d81b73371f899",
+ "host": "polyai-x5",
+ "label": "DIAGNOSTIC (not canonical, CLAUDE.md rule 2): f3 search speed, POLYVISION_FAST_CHAMPION / POLYVISION_FAST_ENCODER off vs on, on data seeds; not a win-rate result",
+ "model_path": "/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model",
+ "modes": {
+  "fast": {
+   "POLYVISION_FAST_CHAMPION": "1",
+   "POLYVISION_FAST_ENCODER": "1"
+  },
+  "slow": {
+   "POLYVISION_FAST_CHAMPION": "0",
+   "POLYVISION_FAST_ENCODER": "0"
+  }
+ },
+ "omp_num_threads": "1",
+ "platform": "linux",
+ "processes": 8,
+ "python": "/home/azureuser/polyAI/.venv/bin/python",
+ "search": "tools/search_champion_candidates.py (f3)",
+ "seats": [
+  1,
+  2
+ ],
+ "seeds": [
+  30000,
+  30001,
+  30002,
+  30003,
+  30004
+ ],
+ "smoke_turns": 0,
+ "source_sha256": {
+  "pol_env/Tribes/py/polybots_env.py": "031561c1d8acb692",
+  "pol_env/Tribes/py/polybots_fast_encoder.py": "b0f705dd24f3c971",
+  "tools/kevinz_bot/champion.py": "53bfd0988818cd7a",
+  "tools/search_champion_candidates.py": "8672ff94e8bb331e",
+  "tools/search_polybots.py": "76324784c4964e1a",
+  "tools/world_sampler.py": "b8488bb60979fee2"
+ },
+ "started": "2026-12-03T10:38:41.155340+00:00"
+}

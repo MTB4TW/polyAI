@@ -29,6 +29,12 @@ def observation_sizes(rules_version=None):
     return layout.spatial_channels, layout.scalar_dim
 
 
+# Layer sizes of SpatialResNetAgent. DEFAULT_WIDTHS are those of every checkpoint before CHANGELOG 109; WIDE_WIDTHS
+# are network_arch spatial_resnet_composed_wide's (2,064,226 parameters instead of 331,682).
+DEFAULT_WIDTHS = {"channels": 64, "blocks": 3, "spatial": 128, "state": 64, "scorer": 64}
+WIDE_WIDTHS = {"channels": 128, "blocks": 6, "spatial": 256, "state": 128, "scorer": 128}
+
+
 def layer_init(layer, std=np.sqrt(2), bias_const=0.0):
     if hasattr(layer, "weight") and layer.weight is not None:
         torch.nn.init.orthogonal_(layer.weight, std)
@@ -57,15 +63,16 @@ class ResBlock(nn.Module):
 class SpatialResNetBackbone(nn.Module):
     """Processes 52-channel 11x11 grid planes into a spatial embedding vector."""
 
-    def __init__(self, in_channels: int = SPATIAL_CHANNELS, hidden_channels: int = 64, out_dim: int = 128):
+    def __init__(self, in_channels: int = SPATIAL_CHANNELS, hidden_channels: int = 64, out_dim: int = 128,
+                 blocks: int = 3):
         super().__init__()
         self.stem = nn.Sequential(
             layer_init(nn.Conv2d(in_channels, hidden_channels, kernel_size=3, padding=1)),
             nn.ReLU(inplace=True),
         )
-        self.res1 = ResBlock(hidden_channels)
-        self.res2 = ResBlock(hidden_channels)
-        self.res3 = ResBlock(hidden_channels)
+        self.blocks = int(blocks)
+        for i in range(1, self.blocks + 1):  # res1, res2, ...: the keys of every checkpoint with 3 blocks
+            setattr(self, f"res{i}", ResBlock(hidden_channels))
         self.pool = nn.AdaptiveAvgPool2d((1, 1))
         self.head = nn.Sequential(
             layer_init(nn.Linear(hidden_channels, out_dim)),
@@ -75,9 +82,8 @@ class SpatialResNetBackbone(nn.Module):
     def forward(self, x: torch.Tensor, return_grid=False):
         # x: [B, 52, 11, 11]
         out = self.stem(x)
-        out = self.res1(out)
-        out = self.res2(out)
-        out = self.res3(out)
+        for i in range(1, self.blocks + 1):
+            out = getattr(self, f"res{i}")(out)
         grid = out
         out = self.head(self.pool(out).flatten(1))
         return (out, grid) if return_grid else out
@@ -100,8 +106,14 @@ class SpatialResNetAgent(nn.Module):
         scalar_dim: int | None = None,
         local_action_features: bool = False,
         composed_actions: bool = False,
+        widths: dict | None = None,
+        opponent_tribe_guess: bool = False,
     ):
         super().__init__()
+        # widths (network_arch spatial_resnet_composed_wide, CHANGELOG): trunk channels, residual blocks, spatial
+        # embedding, state (fusion) and action-scorer sizes. The defaults are every earlier checkpoint's.
+        w = {**DEFAULT_WIDTHS, **(widths or {})}
+        self.widths = w
         # composed_actions replaces the per-ID embedding with action type + local grid features.
         self.composed_actions = bool(composed_actions)
         self.local_action_features = bool(local_action_features) or self.composed_actions
@@ -132,7 +144,9 @@ class SpatialResNetAgent(nn.Module):
         self.legal_action_feature_dim = int(legal_action_feature_dim)
         n_actions = envs.single_action_space.n if envs is not None else action_space_n
 
-        self.spatial_backbone = SpatialResNetBackbone(in_channels=spatial_channels, hidden_channels=64, out_dim=128)
+        C, S, H, A = w["channels"], w["spatial"], w["state"], w["scorer"]
+        self.spatial_backbone = SpatialResNetBackbone(in_channels=spatial_channels, hidden_channels=C, out_dim=S,
+                                                      blocks=w["blocks"])
         self.scalar_backbone = nn.Sequential(
             layer_init(nn.Linear(scalar_dim, 64)),
             nn.ReLU(inplace=True),
@@ -140,20 +154,46 @@ class SpatialResNetAgent(nn.Module):
             nn.ReLU(inplace=True),
         )
 
+        # Opt-in guess of the opponent's tribe (network_arch "...+tribe_guess", ppo.py --opponent-tribe-aux-coef): a
+        # 16-way head on the fused spatial + scalar features and, directly, the raw tribe inputs (the last scalars:
+        # own tribe, contact, climate seen; on a warm start the trunk reads those through zero weights at first, so
+        # without the direct path the head could not use the climate early on). Trained against the true tribe; its
+        # detached softmax is added to the scalar branch's first layer. Head and input start at zero: the head
+        # predicts uniform and the guess has no effect, so a warm start computes exactly what its source did.
+        self.opponent_tribe_guess = bool(opponent_tribe_guess)
+        self.last_tribe_guess_logits = None
+        if self.opponent_tribe_guess:
+            from pol_env.Tribes.py.environment_contract import observation_layout
+
+            layout = observation_layout(BOARD_WIDTH, BOARD_HEIGHT)
+            self.tribe_input_dim = int(layout.tribe_scalar_end - layout.tribe_scalar_start)
+            if self.tribe_input_dim <= 0:
+                raise ValueError("the opponent-tribe guess head needs POLYVISION_TRIBE_INPUTS=1")
+            self.tribe_guess_head = nn.Sequential(
+                layer_init(nn.Linear(S + 64 + self.tribe_input_dim, 64)),
+                nn.ReLU(),
+                nn.Linear(64, 16),
+            )
+            self.tribe_guess_input = nn.Linear(16, 64, bias=False)
+            for layer in (self.tribe_guess_head[2], self.tribe_guess_input):  # zero output, no effect at first
+                nn.init.zeros_(layer.weight)
+                if layer.bias is not None:
+                    nn.init.zeros_(layer.bias)
+
         # Combined state representation
-        combined_dim = 128 + 64  # 192
+        combined_dim = S + 64  # 192 by default
         self.state_fusion = nn.Sequential(
-            layer_init(nn.Linear(combined_dim, 64)),
+            layer_init(nn.Linear(combined_dim, H)),
             nn.Tanh(),
         )
 
         # Critic evaluates combined spatial + scalar state
         self.critic = nn.Sequential(
-            layer_init(nn.Linear(combined_dim, 64)),
+            layer_init(nn.Linear(combined_dim, A)),
             nn.Tanh(),
-            layer_init(nn.Linear(64, 64)),
+            layer_init(nn.Linear(A, A)),
             nn.Tanh(),
-            layer_init(nn.Linear(64, 1), std=1.0),
+            layer_init(nn.Linear(A, 1), std=1.0),
         )
 
         # Action representations
@@ -167,10 +207,10 @@ class SpatialResNetAgent(nn.Module):
             self.register_buffer("action_type_starts", torch.tensor([s for _, s, _ in table], dtype=torch.long))
             self.register_buffer("action_type_has_tile", torch.tensor([t for _, _, t in table], dtype=torch.bool))
             self.action_embedding = None
-            self.action_type_embedding = nn.Embedding(len(table), 64)
+            self.action_type_embedding = nn.Embedding(len(table), H)
             nn.init.normal_(self.action_type_embedding.weight, mean=0.0, std=0.02)
         else:
-            self.action_embedding = nn.Embedding(n_actions, 64)
+            self.action_embedding = nn.Embedding(n_actions, H)
             nn.init.normal_(self.action_embedding.weight, mean=0.0, std=0.02)
 
         if self.actor_mode == "legal_features":
@@ -181,9 +221,9 @@ class SpatialResNetAgent(nn.Module):
                 nn.Tanh(),
             )
             self.action_scorer = nn.Sequential(
-                layer_init(nn.Linear(64 + 64 + 32 + (128 if self.local_action_features else 0), 64)),
+                layer_init(nn.Linear(H + H + 32 + (2 * C if self.local_action_features else 0), A)),
                 nn.Tanh(),
-                layer_init(nn.Linear(64, 1), std=0.01),
+                layer_init(nn.Linear(A, 1), std=0.01),
             )
         else:
             self.action_feature_encoder = None
@@ -195,7 +235,16 @@ class SpatialResNetAgent(nn.Module):
         scalar_raw = x[:, self.spatial_dim:].contiguous()
 
         spatial_emb, grid = self.spatial_backbone(spatial_raw, return_grid=True)
-        scalar_emb = self.scalar_backbone(scalar_raw)
+        if self.opponent_tribe_guess:
+            first, rest = self.scalar_backbone[0], self.scalar_backbone[1:]
+            pre = first(scalar_raw)
+            tribe_raw = scalar_raw[:, scalar_raw.shape[1] - self.tribe_input_dim:]
+            guess_logits = self.tribe_guess_head(torch.cat([spatial_emb, rest(pre.clone()), tribe_raw], dim=-1))
+            self.last_tribe_guess_logits = guess_logits  # read by ppo.py's auxiliary loss
+            guess = torch.softmax(guess_logits.float(), dim=-1).to(pre.dtype).detach()
+            scalar_emb = rest(pre + self.tribe_guess_input(guess))
+        else:
+            scalar_emb = self.scalar_backbone(scalar_raw)
         combined = torch.cat([spatial_emb, scalar_emb], dim=-1)
         h = self.state_fusion(combined)
         return (h, combined, grid) if return_grid else (h, combined)
@@ -258,7 +307,8 @@ class SpatialResNetAgent(nn.Module):
             elif self.local_action_features:
                 parts.append(self.gather_local_features(grid, features))
             logits = self.action_scorer(torch.cat(parts, dim=-1)).squeeze(-1)
-        return Categorical(logits=logits.masked_fill(~valid, -1e8))
+        # float() is a no-op in float32; under --update-precision bf16/fp16 the distribution is still float32.
+        return Categorical(logits=logits.float().masked_fill(~valid, -1e8))
 
     def get_action_and_value(
         self,

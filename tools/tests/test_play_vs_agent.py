@@ -303,5 +303,40 @@ class EngineGameTests(unittest.TestCase):
                 server.session.abort()
 
 
+class CuratedLabelTests(unittest.TestCase):
+    def test_labels_json_names_curated_checkpoints(self):
+        import json
+        d = Path(tempfile.mkdtemp())
+        meta = {"phase1_environment_version": "combat_v5_scaled_scalars_horizon_20+rules_polytopia_2_15_r2",
+                "network_arch": "spatial_resnet_composed"}
+        for f in ("a.cleanrl_model", "b.cleanrl_model"):
+            (d / f).write_bytes(b"x")
+            (d / (f + ".action_interface.json")).write_text(json.dumps(meta))
+        (d / "labels.json").write_text(json.dumps({"b.cleanrl_model": {"order": -1, "group": "Best", "name": "Best one",
+                                                                     "step": 2000000, "note": "try this"}}))
+        models = P.find_models([str(d / "*.cleanrl_model")])
+        self.assertEqual([m.path.name for m in models], ["b.cleanrl_model", "a.cleanrl_model"])
+        best = models[0].public()
+        self.assertEqual((best["run"], best["name"], best["step"]), ("Best", "Best one", 2000000))
+        self.assertEqual(best["label"], "Best one · step 2,000,000 · try this")
+        self.assertIsNone(models[1].public()["name"])  # unlabelled checkpoints keep the old label
+
+
+class TribeChoiceTests(unittest.TestCase):
+    def test_tribe_names(self):
+        self.assertIsNone(P._tribe_choice("any"))
+        self.assertIsNone(P._tribe_choice(None))
+        self.assertEqual(P._tribe_choice("xin-xi"), "XIN_XI")
+        with self.assertRaises(ValueError):
+            P._tribe_choice("LUXIDOOR")  # not in these maps' tribe set
+
+    @unittest.skipUnless(os.environ.get("POLYVISION_RUN_JAVA_TESTS") == "1", "requires Java")
+    def test_generated_map_puts_the_tribes_in_their_seats(self):
+        from tools.combat_eval_core import map_tribes
+        m = P.generate_map("OUMAJI", "IMPERIUS", 424242)
+        self.assertEqual((m.our_tribe, m.opponent_tribe), ("OUMAJI", "IMPERIUS"))
+        self.assertEqual(list(map_tribes(Path(m.path))), ["OUMAJI", "IMPERIUS"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,7 @@
 # docs and experiment results can be found at https://docs.cleanrl.dev/rl-algorithms/ppo/#ppopy
 import os
 import json
+import contextlib
 import hashlib
 import random
 import time
@@ -37,10 +38,13 @@ except Exception:
 
 from pol_env.Tribes.py.register_env import TribesGymWrapper  # adjust if folder name differs
 from py_rl.cleanrl.cleanrl.gae import compute_gae, per_turn_discounts
+from py_rl.cleanrl.cleanrl.agent_factory import unwrap_policy
 from py_rl.cleanrl.cleanrl.init_from import apply_init_from, format_report, load_checkpoint
 from py_rl.cleanrl.cleanrl.obs_normalization import OBS_NORMALIZATION_VERSION, ObsNormalizedAgent
 from py_rl.cleanrl.cleanrl.privileged_critic import privileged_critic_path
+from py_rl.cleanrl.cleanrl import resume as resume_lib
 from py_rl.cleanrl.cleanrl.return_normalization import ReturnNormalizer
+from py_rl.cleanrl.cleanrl.anchor_kl import anchor_kl, anchor_path, load_anchor
 from py_rl.cleanrl.cleanrl.teacher_kickstart import (
     TEACHER_ENV_VAR, TEACHER_SLOT_INFO_KEY, extract_teacher_slots, kickstart_cross_entropy, teacher_coef_at,
     validate_teacher_args,
@@ -78,6 +82,10 @@ class Args:
     """if toggled and CUDA is not in use, run the learner on the Apple-silicon GPU (MPS backend)"""
     init_from: Optional[str] = None
     """warm start: copy compatible weights from this .cleanrl_model (needs its sidecar); optimizer and schedule start fresh"""
+    resume: Optional[str] = None
+    """continue a stopped run exactly (resume.py): a checkpoint with its .resume.pt bundle, or the run directory
+    (its newest bundle). Weights, optimizer, schedule position, step count, return scale and random state are
+    restored and the run keeps writing into the same directory. Stop a run with runs/<run>/STOP or SIGUSR1."""
     init_from_reset: str = "auto"
     """with --init-from: key prefixes to keep freshly initialised ("auto" = critic when the environment version differs, "none", or e.g. "critic.,actor.")"""
     init_from_fold_scalars: bool = True
@@ -97,6 +105,11 @@ class Args:
     at most --privileged-critic-max-reinits times, then stop) or "stop" (end the run with an error)"""
     privileged_critic_max_reinits: int = 3
     """with --privileged-critic-flat-action reinit: stop the run instead once the critic has been reset this often"""
+    opponent_tribe_aux_coef: float = 0.0
+    """combat with POLYVISION_TRIBE_INPUTS=1 and --privileged-critic: > 0 adds the opponent-tribe guess head
+    (network_arch gains "+tribe_guess") and trains it with this weight on the cross-entropy to the true tribe, read
+    from the privileged observation (a training-only label). Its detached softmax feeds the policy, which can then
+    act on a guess before first contact. 0 (default): no head, nothing changes"""
     critic_warmup_steps: int = 0
     """train only the critic head for the first N environment steps (policy, shared trunk and teacher loss frozen);
     for warm starts with a fresh critic, so the policy is not pushed around by an untrained value estimate"""
@@ -129,6 +142,24 @@ class Args:
     """the number of parallel game environments"""
     num_steps: int = 128
     """the number of steps to run in each environment per policy rollout"""
+    async_update: bool = False
+    """overlap rollout and update: while the learner updates on rollout k (in a background thread, on its own CUDA
+    stream), the envs already collect rollout k+1 with the parameters from before that update. Rollout k+1 is thus
+    one update behind the learner (a policy lag of 1); PPO's ratio uses the stored behaviour log-probabilities, so
+    the update stays valid. Recorded in the checkpoint metadata (training_async_update)"""
+    trim_legal_padding: bool = False
+    """feed the network only up to the largest legal-action count of each step (rollout) and minibatch (update),
+    rounded up to --trim-legal-padding-multiple, instead of all --max-legal-actions slots. Same distribution,
+    log-probabilities equal up to float noise; the checkpoint format is unchanged. Sampling draws from fewer slots,
+    so runs differ from untrimmed ones"""
+    trim_legal_padding_multiple: int = 32
+    """with --trim-legal-padding: round the width up to this multiple (few distinct shapes; MPS recompiles per shape)"""
+    shm_privileged_obs: bool = False
+    """with --privileged-critic: env workers pass the privileged observation (27 KB per step) through shared memory
+    instead of pickling it through their pipe (shared_rows.py); the values are the same"""
+    update_precision: str = "fp32"
+    """PPO update forward pass: fp32 (default), bf16 or fp16 (autocast; fp16 uses a gradient scaler). Rollout
+    inference and the old-logprob check stay fp32. losses/first_minibatch_abs_logratio shows the precision noise"""
     overlap_rollout: bool = False
     """split the envs into two halves and run one half's policy forward while the other half steps
     (double buffering; same buffers, but actions are sampled in two batches, so runs differ from the default)"""
@@ -494,7 +525,74 @@ class SPSProfiler:
         return out
 
 
+# Combat on polybots-engine (POLYVISION_ENGINE=polybots): gym.make loads the env's module itself in each worker.
+POLYBOTS_ENV_ID = "PolybotsCombat-v0"
+
+
+def _gym_make_id(env_id):
+    return f"pol_env.Tribes.py.polybots_env:{POLYBOTS_ENV_ID}" if env_id == POLYBOTS_ENV_ID else env_id
+
+
+def _polybots_interface_from_init(args):
+    """POLYVISION_ENGINE=polybots with --init-from: the env takes the init checkpoint's interface (unit status, the
+    wrapper rules it trained without, its extra actions), set before any worker starts its wrapper. With --resume:
+    the resumed checkpoint's own interface, so a restart with a clean environment (launch.sh resume after a Spot
+    eviction) encodes what the run trained on, unit status it added included (CHANGELOG 115). On Tribes these stay
+    whatever the environment says, as before."""
+    if str(os.environ.get("POLYVISION_ENGINE", "") or "").strip().lower() != "polybots":
+        return None
+    from pol_env.Tribes.py.environment_contract import (
+        COMBAT_EXTRA_ACTIONS_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR, MONUMENTS_ENV_VAR, POLYBOTS_EXTRA_ENV_VAR,
+        TRIBE_INPUTS_ENV_VAR, UNIT_STATUS_ENV_VAR, read_checkpoint_metadata,
+    )
+    from pol_env.Tribes.py.polybots_env import use_checkpoint_interface
+
+    if getattr(args, "resume", None) and not args.init_from:  # both: refused below (exclusive)
+        checkpoint = resume_lib.find_resume_checkpoint(args.resume)
+        return use_checkpoint_interface(read_checkpoint_metadata(checkpoint), source="resumed checkpoint")
+    if not args.init_from:
+        return None
+    # POLYVISION_UNIT_STATUS=1 (CHANGELOG 115) and POLYVISION_TRIBE_INPUTS=1 (CHANGELOG 123) may be added to a
+    # checkpoint without them: zero-weight inputs.
+    return use_checkpoint_interface(read_checkpoint_metadata(args.init_from), source="--init-from checkpoint",
+                                    growable=(UNIT_STATUS_ENV_VAR, POLYBOTS_EXTRA_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR,
+                                              COMBAT_EXTRA_ACTIONS_ENV_VAR, MONUMENTS_ENV_VAR,  # CHANGELOG 121
+                                              TRIBE_INPUTS_ENV_VAR))
+
+
+def _configure_polybots_engine(args):
+    """POLYVISION_ENGINE=polybots: train combat on polybots-engine (pol_env/Tribes/py/polybots_env.py) instead of
+    the Tribes engine. Tribes stays the default; nothing changes unless the variable is set."""
+    if str(os.environ.get("POLYVISION_ENGINE", "") or "").strip().lower() in ("", "tribes"):
+        return False
+    from pol_env.Tribes.py.polybots_env import combat_mode_enabled, polybots_enabled
+
+    if not polybots_enabled():
+        return False
+    if not combat_mode_enabled():
+        raise SystemExit("POLYVISION_ENGINE=polybots is combat-only: set POLYVISION_COMBAT_MODE=1 / POLYVISION_PHASE=2")
+    if args.actor_mode == "dense_debug":
+        raise SystemExit("POLYVISION_ENGINE=polybots supports --actor-mode legal_only and legal_features")
+    if args.teacher and anchor_path(args.teacher) is None:
+        raise SystemExit("--teacher searches the Tribes engine's game; it is not available with POLYVISION_ENGINE=polybots "
+                         "(--teacher checkpoint:PATH, a frozen anchor policy, is)")
+    if args.capture_video:
+        raise SystemExit("--capture-video is not available with POLYVISION_ENGINE=polybots")
+    args.env_id = POLYBOTS_ENV_ID
+    if args.validate_action_interface:
+        # The validator samples the Tribes engine's own states; the polybots env encodes with the same wrapper code.
+        print("[POLYBOTS] skipping --validate-action-interface (it validates the Tribes engine)")
+        args.validate_action_interface = False
+    if os.environ.get("POLYVISION_POLYBOTS_ENGINE_MODULE", "").strip() == "tools.kevinz_bot.engine":
+        print(f"[POLYBOTS] combat on kevinz917's engine-rs (rules version 123, Bardur only): env {POLYBOTS_ENV_ID}")
+    else:
+        print(f"[POLYBOTS] combat on polybots-engine (rules version 124): env {POLYBOTS_ENV_ID}")
+    return True
+
+
 def make_env(env_id, idx, capture_video, run_name, startup_jitter_min_s=0.1, startup_jitter_max_s=2.0):
+    env_id = _gym_make_id(env_id)
+
     def thunk():
         # Spread out JVM launches to avoid a process-creation boot storm.
         startup_delay = random.uniform(startup_jitter_min_s, startup_jitter_max_s)
@@ -507,6 +605,10 @@ def make_env(env_id, idx, capture_video, run_name, startup_jitter_min_s=0.1, sta
         env = gym.wrappers.RecordEpisodeStatistics(env)
         if _compact_legal_info_enabled():
             env = CompactLegalInfoWrapper(env)
+        from py_rl.cleanrl.cleanrl.shared_rows import SharedInfoRowWrapper, shared_privileged_obs_enabled
+        if shared_privileged_obs_enabled():
+            from pol_env.Tribes.py.environment_contract import PRIVILEGED_OBS_INFO_KEY
+            env = SharedInfoRowWrapper(env, PRIVILEGED_OBS_INFO_KEY)
         return env
 
     return thunk
@@ -944,14 +1046,51 @@ def _extract_action_mask_from_info_dict(info, action_dim):
     return None
 
 
-def _extract_vector_legal_tensors(infos, num_envs, max_legal_actions, action_dim, device):
+def legal_width(valid_mask) -> int:
+    """Slots up to and including the last valid one in any row (at least 1): the columns a trimmed batch keeps."""
+    valid = np.asarray(valid_mask, dtype=bool)
+    if valid.ndim != 2 or valid.shape[1] == 0 or not valid.any():
+        return 1
+    return int(valid.shape[1] - np.argmax(valid[:, ::-1].any(axis=0)))
+
+
+def legal_widths_per_row(valid_mask: torch.Tensor) -> np.ndarray:
+    """Per row: index of the last valid slot + 1 (0 for a row without one), as a numpy array on the CPU."""
+    k = valid_mask.shape[1]
+    pos = torch.arange(1, k + 1, device=valid_mask.device).expand_as(valid_mask)
+    return (pos * valid_mask.bool()).max(dim=1).values.cpu().numpy()
+
+
+def round_legal_width(width, multiple, cap) -> int:
+    """width rounded up to a multiple of `multiple`, at most `cap`: a few distinct shapes instead of one per count
+    (the MPS backend compiles kernels per shape; CUDA and the CPU do not care)."""
+    m = max(1, int(multiple))
+    return min(int(cap), ((max(1, int(width)) + m - 1) // m) * m)
+
+
+def _extract_vector_legal_tensors(infos, num_envs, max_legal_actions, action_dim, device, trim=0, _width=None):
+    """[num_envs, max_legal_actions] legal ids and valid mask. trim=m > 0 (--trim-legal-padding): only the first
+    columns, up to the last valid slot of any row rounded up to a multiple of m (the rest is padding everywhere)."""
     if infos is None:
         raise RuntimeError("Missing infos payload; cannot extract legal tensors for legal_only actor.")
+    if trim:
+        compact_rows = _all_compact_legal_rows(infos, num_envs)
+        if compact_rows is not None:
+            longest = max([1] + [int(np.asarray(r[0]).reshape(-1).shape[0]) for r in compact_rows])
+            width = round_legal_width(longest, trim, max_legal_actions)
+            ids_t, valid_t = _extract_vector_legal_tensors(
+                infos, num_envs, max_legal_actions, action_dim, "cpu", _width=width)
+        else:
+            ids_t, valid_t = _extract_vector_legal_tensors(infos, num_envs, max_legal_actions, action_dim, "cpu")
+            width = round_legal_width(legal_width(valid_t.numpy()), trim, max_legal_actions)
+            ids_t, valid_t = ids_t[:, :width].contiguous(), valid_t[:, :width].contiguous()
+        return ids_t.to(device), valid_t.to(device)
     compact_rows = _all_compact_legal_rows(infos, num_envs)
     if compact_rows is not None:
         # Same checks and result as the padded branch below, reading only the valid rows.
-        ids_out = np.zeros((num_envs, max_legal_actions), dtype=np.int64)
-        valid_out = np.zeros((num_envs, max_legal_actions), dtype=np.bool_)
+        width = max_legal_actions if _width is None else int(_width)
+        ids_out = np.zeros((num_envs, width), dtype=np.int64)
+        valid_out = np.zeros((num_envs, width), dtype=np.bool_)
         for i, (ids_n, _feats_n, slots) in enumerate(compact_rows):
             valid_ids = np.asarray(ids_n, dtype=np.int64).reshape(-1)
             if int(slots) != max_legal_actions:
@@ -1069,9 +1208,33 @@ def _extract_vector_legal_tensors(infos, num_envs, max_legal_actions, action_dim
     )
 
 
-def _extract_vector_legal_feature_tensors(infos, num_envs, max_legal_actions, feature_dim, device):
+def _extract_vector_legal_feature_tensors(infos, num_envs, max_legal_actions, feature_dim, device, width=None):
+    """[num_envs, max_legal_actions, feature_dim] legal-action features; with width, only the first width slots
+    (the width of the matching trimmed legal tensors)."""
     if infos is None:
         raise RuntimeError("Missing infos payload; cannot extract legal action feature tensors.")
+    if width is not None and int(width) != int(max_legal_actions):
+        width = int(width)
+        compact_rows = _all_compact_legal_rows(infos, num_envs)
+        if compact_rows is None:
+            full = _extract_vector_legal_feature_tensors(infos, num_envs, max_legal_actions, feature_dim, "cpu")
+            return full[:, :width].contiguous().to(device)
+        feat_out = np.zeros((num_envs, width, feature_dim), dtype=np.float32)
+        for i, (_ids_n, feats_n, slots) in enumerate(compact_rows):
+            feat_rows = np.asarray(feats_n, dtype=np.float32)
+            if feat_rows.ndim != 2:
+                raise RuntimeError(f"legal feature tensor must be rank-2 at env={i}; got shape={feat_rows.shape}")
+            if int(slots) != max_legal_actions or feat_rows.shape[1] != feature_dim:
+                raise RuntimeError(
+                    f"legal feature shape mismatch at env={i}: got=({int(slots)}, {feat_rows.shape[1]}), "
+                    f"expected=({max_legal_actions}, {feature_dim})"
+                )
+            if feat_rows.shape[0] > width:
+                raise RuntimeError(f"legal feature rows ({feat_rows.shape[0]}) exceed the trimmed width {width} at env={i}")
+            if not np.all(np.isfinite(feat_rows)):
+                raise RuntimeError(f"Non-finite values in legal_action_features_padded at env={i}.")
+            feat_out[i, : feat_rows.shape[0]] = feat_rows
+        return torch.from_numpy(feat_out).to(device)
     feat_out = np.zeros((num_envs, max_legal_actions, feature_dim), dtype=np.float32)
     compact_rows = _all_compact_legal_rows(infos, num_envs)
     if compact_rows is not None:
@@ -1601,6 +1764,31 @@ def _validate_action_interface(
         env.close()
 
 
+def _configure_privileged_obs_and_tribe_guess(args, _combat_run):
+    """Set or clear POLYVISION_PRIVILEGED_OBS from --privileged-critic, and check the opponent-tribe guess flags
+    (which need the privileged observation for their label). Kept separate so a test can pin the pairing."""
+    from pol_env.Tribes.py.environment_contract import PRIVILEGED_OBS_ENV_VAR
+    if args.privileged_critic:
+        if not _combat_run:
+            raise SystemExit("--privileged-critic is combat-only (set POLYVISION_COMBAT_MODE=1 / POLYVISION_PHASE=2)")
+        if args.actor_mode == "dense_debug":
+            raise SystemExit("--privileged-critic does not support --actor-mode dense_debug")
+        os.environ[PRIVILEGED_OBS_ENV_VAR] = "1"
+        print("[PRIVILEGED_CRITIC] advantages from a full-information critic (training only)")
+    elif os.environ.pop(PRIVILEGED_OBS_ENV_VAR, None) not in (None, "", "0"):
+        print(f"[PRIVILEGED_CRITIC] ignoring {PRIVILEGED_OBS_ENV_VAR} from the environment; use --privileged-critic")
+    if float(args.opponent_tribe_aux_coef) > 0.0:
+        from pol_env.Tribes.py.environment_contract import TRIBE_GUESS_ARCH_SUFFIX, resolve_tribe_inputs
+        if not (_combat_run and resolve_tribe_inputs() and args.privileged_critic):
+            raise SystemExit("--opponent-tribe-aux-coef needs combat, POLYVISION_TRIBE_INPUTS=1 and --privileged-critic "
+                             "(the label is the opponent's tribe in the privileged observation)")
+        if not args.network_arch.endswith(TRIBE_GUESS_ARCH_SUFFIX):
+            args.network_arch = args.network_arch + TRIBE_GUESS_ARCH_SUFFIX
+        print(f"[TRIBE_GUESS] opponent-tribe guess head, aux coef {args.opponent_tribe_aux_coef}; arch {args.network_arch}")
+    elif str(args.network_arch).endswith("+tribe_guess"):
+        raise SystemExit("network_arch ...+tribe_guess needs --opponent-tribe-aux-coef > 0")
+
+
 if __name__ == "__main__":
     args = tyro.cli(Args)
     args.actor_mode = str(args.actor_mode).strip().lower()
@@ -1610,15 +1798,45 @@ if __name__ == "__main__":
         raise RuntimeError("--max-legal-actions must be > 0.")
     if int(args.legal_action_feature_dim) <= 0:
         raise RuntimeError("--legal-action-feature-dim must be > 0.")
+    _polybots_interface_from_init(args)
+    from pol_env.Tribes.py.environment_contract import UNIT_STATUS_ACTION_FEATURES, resolve_unit_status
+    if resolve_unit_status() and int(args.legal_action_feature_dim) == int(TribesGymWrapper.ACTION_FEATURE_DIM):
+        # POLYVISION_UNIT_STATUS=1 appends the attack-outcome features (environment_contract.UNIT_STATUS_ACTION_FEATURES).
+        args.legal_action_feature_dim = int(TribesGymWrapper.ACTION_FEATURE_DIM) + len(UNIT_STATUS_ACTION_FEATURES)
+        print(f"[UNIT_STATUS] legal-action features: {args.legal_action_feature_dim}")
+    from pol_env.Tribes.py.environment_contract import resolve_polybots_extra
+    if resolve_polybots_extra() and int(args.legal_action_feature_dim) <= int(TribesGymWrapper.ACTION_FEATURE_DIM) + 4:
+        # POLYVISION_POLYBOTS_EXTRA=1 appends its legal-action features after those (CHANGELOG 117).
+        from pol_env.Tribes.py import polybots_extra
+        args.legal_action_feature_dim = int(args.legal_action_feature_dim) + len(polybots_extra.legal_names())
+        print(f"[POLYBOTS_EXTRA] legal-action features: {args.legal_action_feature_dim}")
     if int(args.step_diagnostics_log_every) <= 0:
         raise RuntimeError("--step-diagnostics-log-every must be > 0.")
     os.environ.setdefault("POLYVISION_SOLO_NO_OPPONENT_MODE", "1")
     os.environ["POLYVISION_MAX_LEGAL_ACTIONS"] = str(int(args.max_legal_actions))
+    _configure_polybots_engine(args)
     args.batch_size = int(args.num_envs * args.num_steps)
     args.minibatch_size = int(args.batch_size // args.num_minibatches)
     args.num_iterations = args.total_timesteps // args.batch_size
-    run_name = f"{args.env_id}__{args.exp_name}__{args.seed}__{int(time.time())}"
-    run_dir = os.path.join("runs", run_name)
+    resume_checkpoint, resume_state = None, None
+    if args.resume:
+        if args.init_from:
+            raise SystemExit("--resume and --init-from are exclusive (a resume restores everything --init-from would)")
+        resume_checkpoint = resume_lib.find_resume_checkpoint(args.resume)
+        resume_state = resume_lib.load_resume_bundle(resume_checkpoint)
+        for w in resume_lib.check_resume_args(resume_state["args"], args):
+            print(f"[RESUME] warning: schedule setting changed: {w}")
+        if resume_state["iteration"] >= args.num_iterations:
+            raise SystemExit(f"--resume: the run already completed {resume_state['iteration']} of {args.num_iterations} "
+                             "iterations; raise --total-timesteps to train further")
+        # Keep writing into the same run directory: checkpoints, TensorBoard and the league's own snapshots.
+        run_dir = os.path.dirname(os.path.abspath(resume_checkpoint))
+        run_name = os.path.basename(run_dir)
+        print(f"[RESUME] {resume_checkpoint}: iteration {resume_state['iteration']}, global step "
+              f"{resume_state['global_step']:,} ({resume_state['reason']}, saved {resume_state['saved_utc']})")
+    else:
+        run_name = f"{args.env_id}__{args.exp_name}__{args.seed}__{int(time.time())}"
+        run_dir = os.path.join("runs", run_name)
     os.makedirs(run_dir, exist_ok=True)
     if _env_flag_bool("POLYVISION_COMBAT_LEAGUE_SELF", default=False):
         # Self-play league: env workers (started below, inheriting the environment) draw opponents from this run's
@@ -1700,12 +1918,35 @@ if __name__ == "__main__":
         str(os.environ.get("POLYVISION_PHASE", "1")).strip() == "2"
         or str(os.environ.get("POLYVISION_COMBAT_MODE", "0")).strip() in ("1", "true")
     )
-    teacher_mode = validate_teacher_args(
+    # --teacher checkpoint:PATH: KL to a frozen anchor policy in the learner (anchor_kl.py), no env-side teacher.
+    anchor_teacher = anchor_path(args.teacher)
+    teacher_mode = None if anchor_teacher else validate_teacher_args(
         args.teacher, float(args.teacher_coef), float(args.teacher_decay_frac), args.actor_mode, _combat_run)
+    if anchor_teacher and args.actor_mode == "dense_debug":
+        raise SystemExit("--teacher checkpoint:PATH needs a legal actor mode")
     if teacher_mode is not None and args.overlap_rollout:
         raise SystemExit("--teacher does not support --overlap-rollout (teacher labels are recorded on the plain path)")
     if os.environ.pop(TEACHER_ENV_VAR, None) is not None and teacher_mode is None:
         print(f"[TEACHER] ignoring {TEACHER_ENV_VAR} from the environment; use --teacher to enable it")
+    if device.type != "cpu":
+        # torch.distributions checks every Categorical's arguments with a device sync (it only ever raises; the
+        # values are the same). On a GPU that is several syncs per env step; the CPU path stays as it was.
+        torch.distributions.Distribution.set_default_validate_args(False)
+    args.update_precision = str(args.update_precision).strip().lower()
+    if args.update_precision not in ("fp32", "bf16", "fp16"):
+        raise SystemExit("--update-precision must be fp32, bf16 or fp16")
+    if args.async_update and args.overlap_rollout:
+        raise SystemExit("--async-update and --overlap-rollout are exclusive (the latter splits one rollout's envs)")
+    if args.async_update and teacher_mode is not None:
+        raise SystemExit("--teacher does not support --async-update")
+    if args.trim_legal_padding and (args.overlap_rollout or args.actor_mode == "dense_debug"):
+        raise SystemExit("--trim-legal-padding needs a legal actor mode and no --overlap-rollout")
+    legal_trim = int(args.trim_legal_padding_multiple) if args.trim_legal_padding else 0
+    if args.trim_legal_padding and legal_trim <= 0:
+        raise SystemExit("--trim-legal-padding-multiple must be >= 1")
+    update_autocast_dtype = {"fp32": None, "bf16": torch.bfloat16, "fp16": torch.float16}[args.update_precision]
+    print(f"[LEARNER] device={device} async_update={bool(args.async_update)} "
+          f"trim_legal_padding={bool(args.trim_legal_padding)} update_precision={args.update_precision}")
 
     if args.validate_action_interface:
         # The validator samples from the global RNGs only when it actually runs (not on a cache hit).
@@ -1730,16 +1971,10 @@ if __name__ == "__main__":
     if teacher_mode is not None:
         os.environ[TEACHER_ENV_VAR] = teacher_mode
         print(f"[TEACHER] mode={teacher_mode} coef={args.teacher_coef} decay_frac={args.teacher_decay_frac}")
-    from pol_env.Tribes.py.environment_contract import PRIVILEGED_OBS_ENV_VAR
-    if args.privileged_critic:
-        if not _combat_run:
-            raise SystemExit("--privileged-critic is combat-only (set POLYVISION_COMBAT_MODE=1 / POLYVISION_PHASE=2)")
-        if args.actor_mode == "dense_debug":
-            raise SystemExit("--privileged-critic does not support --actor-mode dense_debug")
-        os.environ[PRIVILEGED_OBS_ENV_VAR] = "1"
-        print("[PRIVILEGED_CRITIC] advantages from a full-information critic (training only)")
-    elif os.environ.pop(PRIVILEGED_OBS_ENV_VAR, None) not in (None, "", "0"):
-        print(f"[PRIVILEGED_CRITIC] ignoring {PRIVILEGED_OBS_ENV_VAR} from the environment; use --privileged-critic")
+    _configure_privileged_obs_and_tribe_guess(args, _combat_run)
+    from py_rl.cleanrl.cleanrl.shared_rows import ENV_VAR as SHM_PRIVILEGED_OBS_ENV_VAR
+    # Spawned workers inherit os.environ; only --shm-privileged-obs turns this on.
+    os.environ[SHM_PRIVILEGED_OBS_ENV_VAR] = "1" if (args.shm_privileged_obs and args.privileged_critic) else "0"
     envs = make_training_vector_env(
         [
             make_env(
@@ -1765,6 +2000,7 @@ if __name__ == "__main__":
     ).to(device)
     return_normalizer = ReturnNormalizer(args.num_envs, args.gamma) if args.norm_returns else None
     privileged_critic = None
+    privileged_critic_loaded = False
     if args.privileged_critic:
         from py_rl.cleanrl.cleanrl.privileged_critic import (
             PRIVILEGED_CRITIC_VERSION, FlatCriticGuard, PrivilegedCritic, reinitialize_critic,
@@ -1779,6 +2015,10 @@ if __name__ == "__main__":
         print(f"[PRIVILEGED_CRITIC] value_norm={bool(args.privileged_critic_value_norm)} "
               f"flat_check: patience={int(args.privileged_critic_flat_patience)} action={args.privileged_critic_flat_action}")
         print(f"[PRIVILEGED_CRITIC] {sum(p.numel() for p in privileged_critic.parameters())} critic parameters")
+        if args.init_from:
+            from py_rl.cleanrl.cleanrl.privileged_critic import load_privileged_critic_for_init
+            # Load the source run's critic when it saved one (then no --critic-warmup-steps is needed).
+            privileged_critic_loaded = load_privileged_critic_for_init(privileged_critic, args.init_from, map_location=device)
     trainable_params = list(agent.parameters()) + (list(privileged_critic.parameters()) if privileged_critic is not None else [])
     optimizer = optim.Adam(trainable_params, lr=args.learning_rate, eps=1e-5)
     # --critic-warmup-steps: everything except the critic head stays frozen during the warm-up.
@@ -1792,51 +2032,145 @@ if __name__ == "__main__":
             raise ValueError("--critic-warmup-steps: the agent has no parameters under 'critic.'")
         print(f"[CRITIC_WARMUP] critic only for the first {int(args.critic_warmup_steps)} steps ({n_critic} parameters)")
 
-    # ALGO Logic: Storage setup
-    obs = torch.zeros((args.num_steps, args.num_envs) + envs.single_observation_space.shape).to(device)
-    actions = torch.zeros((args.num_steps, args.num_envs) + envs.single_action_space.shape).to(device)
-    logprobs = torch.zeros((args.num_steps, args.num_envs)).to(device)
-    rewards = torch.zeros((args.num_steps, args.num_envs)).to(device)
-    dones = torch.zeros((args.num_steps, args.num_envs)).to(device)
-    values = torch.zeros((args.num_steps, args.num_envs)).to(device)
-    priv_obs = None
-    if privileged_critic is not None:
-        priv_obs = torch.zeros((args.num_steps, args.num_envs) + envs.single_observation_space.shape).to(device)
-    selected_slots = torch.zeros((args.num_steps, args.num_envs), dtype=torch.long, device=device)
-    teacher_slots_buf = None
-    if teacher_mode is not None:
-        teacher_slots_buf = torch.full((args.num_steps, args.num_envs), -1, dtype=torch.long, device=device)
-    legal_global_ids_buf = torch.zeros(
-        (args.num_steps, args.num_envs, args.max_legal_actions),
-        dtype=torch.long,
-        device=device,
-    )
-    legal_action_valid_mask_buf = torch.zeros(
-        (args.num_steps, args.num_envs, args.max_legal_actions),
-        dtype=torch.bool,
-        device=device,
-    )
-    legal_action_features_buf = None
-    if args.actor_mode == "legal_features":
-        legal_action_features_buf = torch.zeros(
-            (args.num_steps, args.num_envs, args.max_legal_actions, args.legal_action_feature_dim),
-            dtype=torch.float32,
-            device=device,
-        )
-    action_masks = None
-    if args.actor_mode == "dense_debug":
-        action_masks = torch.zeros(
-            (args.num_steps, args.num_envs, envs.single_action_space.n),
-            dtype=torch.bool,
-            device=device,
-        )
+    # ALGO Logic: Storage setup. One set of rollout buffers, or two with --async-update (the envs fill one while
+    # the learner reads the other). The loop binds the names below (obs, actions, ...) to the current set.
+    def _alloc_rollout_buffers():
+        R = {
+            "obs": torch.zeros((args.num_steps, args.num_envs) + envs.single_observation_space.shape).to(device),
+            "actions": torch.zeros((args.num_steps, args.num_envs) + envs.single_action_space.shape).to(device),
+            "logprobs": torch.zeros((args.num_steps, args.num_envs)).to(device),
+            "rewards": torch.zeros((args.num_steps, args.num_envs)).to(device),
+            "dones": torch.zeros((args.num_steps, args.num_envs)).to(device),
+            "values": torch.zeros((args.num_steps, args.num_envs)).to(device),
+            "priv_obs": None,
+            "selected_slots": torch.zeros((args.num_steps, args.num_envs), dtype=torch.long, device=device),
+            "teacher_slots": None,
+            "legal_global_ids": torch.zeros(
+                (args.num_steps, args.num_envs, args.max_legal_actions), dtype=torch.long, device=device),
+            "legal_action_valid_mask": torch.zeros(
+                (args.num_steps, args.num_envs, args.max_legal_actions), dtype=torch.bool, device=device),
+            "legal_action_features": None,
+            "action_masks": None,
+            # Columns written at each step (--trim-legal-padding writes fewer and zeroes what a wider earlier
+            # rollout left there, so the buffers hold exactly what full-width writes would).
+            "legal_width": [0] * args.num_steps,
+        }
+        if privileged_critic is not None:
+            R["priv_obs"] = torch.zeros((args.num_steps, args.num_envs) + envs.single_observation_space.shape).to(device)
+        if teacher_mode is not None:
+            R["teacher_slots"] = torch.full((args.num_steps, args.num_envs), -1, dtype=torch.long, device=device)
+        if args.actor_mode == "legal_features":
+            R["legal_action_features"] = torch.zeros(
+                (args.num_steps, args.num_envs, args.max_legal_actions, args.legal_action_feature_dim),
+                dtype=torch.float32, device=device)
+        if args.actor_mode == "dense_debug":
+            R["action_masks"] = torch.zeros(
+                (args.num_steps, args.num_envs, envs.single_action_space.n), dtype=torch.bool, device=device)
+        return R
 
+    rollout_buffer_sets = [_alloc_rollout_buffers() for _ in range(2 if args.async_update else 1)]
+
+    def _bind_rollout_buffers(R):
+        global obs, actions, logprobs, rewards, dones, values, priv_obs, selected_slots, teacher_slots_buf
+        global legal_global_ids_buf, legal_action_valid_mask_buf, legal_action_features_buf, action_masks
+        obs, actions, logprobs, rewards, dones, values = (
+            R["obs"], R["actions"], R["logprobs"], R["rewards"], R["dones"], R["values"])
+        priv_obs, selected_slots, teacher_slots_buf = R["priv_obs"], R["selected_slots"], R["teacher_slots"]
+        legal_global_ids_buf, legal_action_valid_mask_buf = R["legal_global_ids"], R["legal_action_valid_mask"]
+        legal_action_features_buf, action_masks = R["legal_action_features"], R["action_masks"]
+
+    def _store_legal_step(R, step, ids, valid, feats):
+        """Write one step's legal tensors (width k <= max_legal_actions) into the rollout buffers."""
+        k, prev = int(ids.shape[1]), int(R["legal_width"][step])
+        R["legal_global_ids"][step, :, :k] = ids
+        R["legal_action_valid_mask"][step, :, :k] = valid
+        if feats is not None:
+            R["legal_action_features"][step, :, :k] = feats
+        if prev > k:
+            R["legal_global_ids"][step, :, k:prev] = 0
+            R["legal_action_valid_mask"][step, :, k:prev] = False
+            if feats is not None:
+                R["legal_action_features"][step, :, k:prev] = 0
+        R["legal_width"][step] = k
+
+    _bind_rollout_buffers(rollout_buffer_sets[0])
+
+    start_iteration, start_global_step = 1, 0
+    if resume_state is not None:
+        agent.load_state_dict(torch.load(resume_checkpoint, map_location=device, weights_only=True))
+        if privileged_critic is not None:
+            pc_path = privileged_critic_path(resume_checkpoint)
+            if not os.path.isfile(pc_path):
+                raise SystemExit(f"--resume: {pc_path} is missing")
+            privileged_critic.load_state_dict(torch.load(pc_path, map_location=device, weights_only=True))
+        optimizer.load_state_dict(resume_state["optimizer"])
+        resume_lib.restore_return_normalizer(return_normalizer, resume_state["return_normalizer"])
+        extras = resume_state.get("extras") or {}
+        if privileged_critic is not None:
+            privileged_critic_guard.flat_updates = int(extras.get("privileged_critic_flat_updates", 0))
+            privileged_critic_reinits = int(extras.get("privileged_critic_reinits", 0))
+        start_iteration = int(resume_state["iteration"]) + 1
+        start_global_step = int(resume_state["global_step"])
     # TRY NOT TO MODIFY: start the game
-    global_step = 0
+    global_step = start_global_step
     profiler.start_perf = time.perf_counter()
     start_time = time.time()
     t0_env_reset = time.perf_counter()
-    next_obs, reset_infos = envs.reset(seed=args.seed)
+    # A resumed run starts fresh episodes; offsetting the reset seed avoids replaying the run's first games.
+    next_obs, reset_infos = envs.reset(seed=args.seed + (start_iteration - 1) * 7919)
+    if resume_state is not None:
+        resume_lib.restore_rng(resume_state["rng"])
+
+    def _resume_extras():
+        if privileged_critic is None:
+            return {}
+        return {"privileged_critic_flat_updates": int(privileged_critic_guard.flat_updates),
+                "privileged_critic_reinits": int(privileged_critic_reinits)}
+
+    def _save_checkpoint(path, completed_iteration, step_count, reason):
+        """Weights + sidecar + resume bundle; returns the path. Used by periodic saves and by stop requests."""
+        torch.save(agent.state_dict(), path)
+        if privileged_critic is not None:
+            torch.save(privileged_critic.state_dict(), privileged_critic_path(path))
+        try:
+            with open(path + ".action_interface.json", "w", encoding="utf-8") as f:
+                json.dump(action_interface_meta, f, indent=2, sort_keys=True, default=str)
+        except Exception as e:
+            print(f"warning: failed to save action interface metadata: {e}")
+        resume_lib.save_resume_bundle(path, global_step=step_count, iteration=completed_iteration, optimizer=optimizer,
+                                      args=args, return_normalizer=return_normalizer, extras=_resume_extras(),
+                                      reason=reason)
+        return path
+
+    # The last state that a resume can continue from exactly: after `completed` iterations.
+    resume_point = {"completed": start_iteration - 1, "global_step": start_global_step}
+
+    def _save_on_terminate():
+        if not args.save_model:
+            return
+        if args.async_update:
+            try:
+                _finish_pending_update()  # never save weights the learner thread is still changing
+            except BaseException as e:
+                print(f"warning: the in-flight update failed while stopping: {e}")
+        path = os.path.join(run_dir, f"model_checkpoint_{global_step}.cleanrl_model")
+        _save_checkpoint(path, resume_point["completed"], resume_point["global_step"], "SIGTERM")
+        print(f"checkpoint_saved={path} (SIGTERM; resumes after iteration {resume_point['completed']})", flush=True)
+        _write_resume_marker("SIGTERM")
+
+    def _write_resume_marker(reason):
+        # Lets the sbatch script resubmit the run (AUTO_RESUME=1): logs/resume_<job id>.txt holds the run dir.
+        job = os.environ.get("SLURM_JOB_ID")
+        if job:
+            try:
+                os.makedirs("logs", exist_ok=True)
+                with open(os.path.join("logs", f"resume_{job}.txt"), "w", encoding="utf-8") as f:
+                    f.write(os.path.abspath(run_dir) + "\n" + reason + "\n")
+            except OSError as e:
+                print(f"warning: could not write the resume marker: {e}")
+
+    stop_requests = resume_lib.StopRequests(run_dir, on_terminate=_save_on_terminate)
+    stopped_early = None
     profiler.add("trainer/envs_reset_wall", time.perf_counter() - t0_env_reset)
     t0_reset_tensor = time.perf_counter()
     next_obs = torch.Tensor(next_obs).to(device)
@@ -1859,6 +2193,14 @@ if __name__ == "__main__":
     combat_outcome_500 = {}
     combat_ema = {}
     COMBAT_EMA_ALPHA = 2.0 / 101.0
+
+    # Self-play league: per-opponent picks and results over all env workers (combat_selfplay.LeagueStatsTracker).
+    league_stats = None
+    league_stats_path = os.path.join(run_dir, "league_stats.json")
+    if _env_flag_bool("POLYVISION_COMBAT_LEAGUE", default=False):
+        from pol_env.Tribes.py.combat_selfplay import LeagueStatsTracker
+        league_stats = LeagueStatsTracker(power=float(os.environ.get("POLYVISION_COMBAT_LEAGUE_PFSP_POWER", "2")))
+    league_games_since_log = 0
 
     def combat_track(key, value):
         combat_breakdown_windows.setdefault(key, deque(maxlen=100)).append(float(value))
@@ -1889,6 +2231,7 @@ if __name__ == "__main__":
             int(args.max_legal_actions),
             envs.single_action_space.n,
             device,
+            trim=legal_trim,
         )
         profiler.add("trainer/reset_info_extract", time.perf_counter() - t0_extract_legal)
         if args.actor_mode == "legal_features":
@@ -1899,6 +2242,7 @@ if __name__ == "__main__":
                 int(args.max_legal_actions),
                 int(args.legal_action_feature_dim),
                 device,
+                width=int(next_legal_global_ids.shape[1]),
             )
             profiler.add("trainer/reset_feature_extract", time.perf_counter() - t0_extract_features)
     next_priv_obs = None
@@ -1976,6 +2320,10 @@ if __name__ == "__main__":
             "mode": teacher_mode, "coef": float(args.teacher_coef), "decay_frac": float(args.teacher_decay_frac),
             "loss": "kickstart_cross_entropy_v1",
         }
+    if anchor_teacher:
+        action_interface_meta["training_teacher"] = {
+            "mode": "checkpoint", "path": anchor_teacher, "coef": float(args.teacher_coef),
+            "decay_frac": float(args.teacher_decay_frac), "loss": "anchor_kl_v1"}
     for k in [
         "catalog_version",
         "phase1_opening_version",
@@ -2000,6 +2348,9 @@ if __name__ == "__main__":
                 f"Reported global_action_space_n={action_interface_meta['global_action_space_n']} "
                 f"does not match env action space n={envs.single_action_space.n}"
             )
+    # Loaded before any update (also --async-update's learner thread): frozen, no gradients, read only. Refused if
+    # its action interface differs from this run's (its embeddings would read the wrong slots).
+    anchor_agent = load_anchor(anchor_teacher, envs, device, expected_meta=action_interface_meta) if anchor_teacher else None
     info_mode_values = _extract_vector_field(reset_infos, "info_mode", args.num_envs, default_value=None)
     detected_info_mode = next((str(v).strip().lower() for v in info_mode_values if v is not None), "fast")
     debug_chart_mode = detected_info_mode == "debug"
@@ -2026,16 +2377,423 @@ if __name__ == "__main__":
     if privileged_critic is not None:
         # Training-only: the policy checkpoint is unaffected; recorded so the run's lineage is visible.
         action_interface_meta["privileged_critic"] = PRIVILEGED_CRITIC_VERSION
+        if args.init_from:
+            action_interface_meta["privileged_critic_init"] = "loaded" if privileged_critic_loaded else "fresh"
+    if resume_state is not None:
+        action_interface_meta["resumed_from"] = {"checkpoint": os.path.basename(resume_checkpoint),
+                                                 "global_step": start_global_step}
     writer.add_text("meta/action_interface", json.dumps(action_interface_meta, sort_keys=True, default=str))
 
+    # --async-update: the rollout acts with a copy of the policy (policy_net) that is refreshed after each update;
+    # behaviour_net keeps the parameters that collected the rollout being updated on (for the old-logprob check).
+    policy_net = agent
+    behaviour_net = agent
+    learner_stream = None
+    learner_pool = None
+    pending_update = {"future": None, "iteration": None, "global_step": None}
+    deferred_checkpoints = []
+    class _NoGradScaler:
+        """fp32/bf16: plain backward and step (torch.amp.GradScaler needs torch 2.3+; the requirements allow 2.2)."""
+
+        def scale(self, loss):
+            return loss
+
+        def unscale_(self, _optimizer):
+            pass
+
+        def step(self, opt):
+            opt.step()
+
+        def update(self):
+            pass
+
+    grad_scaler = torch.amp.GradScaler(device.type) if update_autocast_dtype is torch.float16 else _NoGradScaler()
+    if args.async_update:
+        import copy
+        from concurrent.futures import ThreadPoolExecutor
+
+        policy_net, behaviour_net = copy.deepcopy(agent), copy.deepcopy(agent)
+        for _net in (policy_net, behaviour_net):
+            _net.requires_grad_(False)
+        learner_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ppo-learner")
+        if device.type == "cuda":
+            learner_stream = torch.cuda.Stream()
+        # Informational (training only): rollout k+1 is collected with the parameters from before update k.
+        action_interface_meta["training_async_update"] = {"version": "async_update_v1", "policy_lag_updates": 1}
+        print("[LEARNER] --async-update: rollouts act with the parameters one update behind the learner")
+    if args.trim_legal_padding:
+        action_interface_meta["training_legal_padding"] = "trimmed_to_batch_max_v1"
+    if args.update_precision != "fp32":
+        action_interface_meta["training_update_precision"] = args.update_precision
+
+    def _finish_pending_update():
+        """--async-update: wait for the learner, log its scalars at its rollout's step, advance the resume point,
+        then write the checkpoints the rollout deferred (the learner's weights are stable only now)."""
+        fut = pending_update["future"]
+        if fut is not None:
+            pending_update["future"] = None
+            logs, _ = fut.result()
+            for name, value in logs:
+                log_scalar(name, value, pending_update["global_step"])
+            speed["update_s"] = dict(logs).get("perf/update_s", 0.0)
+            resume_point["completed"], resume_point["global_step"] = pending_update["iteration"], pending_update["global_step"]
+        while deferred_checkpoints:
+            checkpoint_path = os.path.join(run_dir, f"model_checkpoint_{deferred_checkpoints.pop(0)}.cleanrl_model")
+            t0_ckpt = time.perf_counter()
+            _save_checkpoint(checkpoint_path, resume_point["completed"], resume_point["global_step"], "periodic")
+            print(f"checkpoint_saved={checkpoint_path}")
+            profiler.add("trainer/checkpoint_save", time.perf_counter() - t0_ckpt)
+
+    def _run_ppo_update(R, boot, it, rollout_step, teacher_coef_now, behaviour_net):
+        """The PPO update on one rollout (buffers R, bootstrap tensors boot) for iteration `it`. Runs in the main
+        thread, or with --async-update in the learner thread while the next rollout is collected. Returns the
+        scalars to log (at the rollout's step) and the teacher statistics; the main thread does the logging.
+        behaviour_net holds the parameters that collected R (the old-logprob check recomputes with it)."""
+        global privileged_critic_reinits
+        t0_update = time.perf_counter()
+        out = []
+        # Annealing the rate if instructed to do so.
+        if args.anneal_lr:
+            frac = 1.0 - (it - 1.0) / args.num_iterations
+            optimizer.param_groups[0]["lr"] = frac * args.learning_rate
+        obs, actions, logprobs, rewards = R["obs"], R["actions"], R["logprobs"], R["rewards"]
+        dones, values, priv_obs, selected_slots = R["dones"], R["values"], R["priv_obs"], R["selected_slots"]
+        teacher_slots_buf = R["teacher_slots"]
+        next_obs, next_done, next_priv_obs = boot["next_obs"], boot["next_done"], boot["next_priv_obs"]
+
+        # bootstrap value if not done (rollout buffers R)
+        with torch.no_grad():
+            if privileged_critic is not None:
+                # The rollout's value estimates (from the policy's own head) are replaced by the privileged critic's.
+                # copy_ keeps the buffer object the overlap stepper writes into.
+                values.copy_(privileged_critic.values(priv_obs.reshape(-1, priv_obs.shape[-1])).view(args.num_steps, args.num_envs))
+                next_value = privileged_critic.values(next_priv_obs).reshape(1, -1)
+            else:
+                next_value = agent.get_value(next_obs).reshape(1, -1)
+            step_discounts = None
+            if args.gamma_per_turn:
+                step_discounts = per_turn_discounts(actions.long(), args.gamma).to(rewards.dtype)
+            advantages, returns = compute_gae(
+                rewards, values, dones, next_value, next_done, args.gamma, args.gae_lambda, step_discounts
+            )
+            if privileged_critic is not None:
+                # Value normalisation: move the return statistics to this rollout (outputs preserved) before training.
+                privileged_critic.update_return_stats(returns)
+
+        # flatten the batch
+        b_obs = obs.reshape((-1,) + envs.single_observation_space.shape)
+        b_logprobs = logprobs.reshape(-1)
+        b_actions = actions.reshape((-1,) + envs.single_action_space.shape)
+        b_advantages = advantages.reshape(-1)
+        b_returns = returns.reshape(-1)
+        b_values = values.reshape(-1)
+        b_priv_obs = priv_obs.reshape(-1, priv_obs.shape[-1]) if priv_obs is not None else None
+        b_action_masks = None
+        b_selected_slots = selected_slots.reshape(-1)
+        b_teacher_slots = teacher_slots_buf.reshape(-1) if teacher_slots_buf is not None else None
+        critic_warmup_now = rollout_step <= int(args.critic_warmup_steps)
+        use_teacher_loss = (not critic_warmup_now and b_teacher_slots is not None and teacher_coef_now > 0.0
+                            and bool((b_teacher_slots >= 0).any()))
+        use_anchor_loss = anchor_agent is not None and not critic_warmup_now and teacher_coef_now > 0.0
+        # Both losses go through teacher_ce: the modes are exclusive (an anchor run has no teacher_mode / labels).
+        assert not (use_anchor_loss and use_teacher_loss), "--teacher checkpoint: and a kickstart teacher are exclusive"
+        teacher_ce_sum, teacher_ce_n, teacher_argmax_agree, teacher_argmax_n = 0.0, 0, 0, 0
+        b_legal_global_ids = R["legal_global_ids"].reshape((-1, int(args.max_legal_actions)))
+        b_legal_action_valid_mask = R["legal_action_valid_mask"].reshape((-1, int(args.max_legal_actions)))
+        b_legal_action_features = None
+        if args.actor_mode == "legal_features":
+            b_legal_action_features = R["legal_action_features"].reshape(
+                (-1, int(args.max_legal_actions), int(args.legal_action_feature_dim))
+            )
+        if args.actor_mode == "dense_debug":
+            b_action_masks = R["action_masks"].reshape((-1, envs.single_action_space.n))
+        # --trim-legal-padding: each forward pass sees the slots up to its batch's last valid one.
+        b_widths = None
+        if args.trim_legal_padding and args.actor_mode in ("legal_only", "legal_features"):
+            b_widths = legal_widths_per_row(b_legal_action_valid_mask)
+            out.append(("charts/update_legal_width_max", float(b_widths.max())))
+
+        def _legal_batch(inds):
+            """(ids, valid, features) for sample indices inds (None = the whole batch), trimmed if requested."""
+            k = int(args.max_legal_actions)
+            if b_widths is not None:
+                k = round_legal_width(b_widths.max() if inds is None else b_widths[inds].max(), legal_trim, k)
+            sel = slice(None) if inds is None else inds
+            feats = None
+            if b_legal_action_features is not None:
+                feats = b_legal_action_features[sel, :k] if k < int(args.max_legal_actions) else b_legal_action_features[sel]
+            if k < int(args.max_legal_actions):
+                return b_legal_global_ids[sel, :k], b_legal_action_valid_mask[sel, :k], feats
+            return b_legal_global_ids[sel], b_legal_action_valid_mask[sel], feats
+
+        if args.actor_mode in ("legal_only", "legal_features"):
+            with torch.no_grad():
+                slot_valid = b_legal_action_valid_mask.gather(1, b_selected_slots.unsqueeze(1)).squeeze(1)
+                if not bool(torch.all(slot_valid)):
+                    raise RuntimeError("Pre-update invariant failed: selected_slot points to invalid slot.")
+                slot_global_ids = b_legal_global_ids.gather(1, b_selected_slots.unsqueeze(1)).squeeze(1)
+                if not bool(torch.equal(slot_global_ids.long(), b_actions.long().view(-1))):
+                    raise RuntimeError("Pre-update invariant failed: selected_slot does not map to selected_global_id.")
+                all_ids, all_valid, all_feats = _legal_batch(None)
+                _, _, recomputed_old_logprob, _, _ = behaviour_net.get_action_and_value(
+                    b_obs,
+                    legal_global_ids=all_ids,
+                    legal_action_valid_mask=all_valid,
+                    legal_action_features=all_feats if args.actor_mode == "legal_features" else None,
+                    selected_slot=b_selected_slots,
+                )
+                max_abs_diff = float(torch.max(torch.abs(recomputed_old_logprob - b_logprobs)).item())
+                out.append(("losses/old_logprob_recompute_max_abs_diff", max_abs_diff))
+                if max_abs_diff > float(args.old_logprob_recompute_tol):
+                    raise RuntimeError(
+                        f"Pre-update old_logprob invariant failed: max_abs_diff={max_abs_diff:.8f} "
+                        f"> tol={float(args.old_logprob_recompute_tol):.8f}"
+                    )
+
+        # Opponent-tribe guess (--opponent-tribe-aux-coef): labels from the privileged observation.
+        tribe_aux = None
+        if float(args.opponent_tribe_aux_coef) > 0.0 and b_priv_obs is not None:
+            from py_rl.cleanrl.cleanrl.tribe_guess import TribeGuessAux
+            tribe_aux = TribeGuessAux(b_obs, b_priv_obs, max_turns=int(os.environ.get("POLYVISION_MAX_TURNS", "20")))
+
+        # Optimizing the policy and value network
+        t0_ppo_update = time.perf_counter()
+        b_inds = np.arange(args.batch_size)
+        clipfracs = []
+        pcritic_grad_norms = []
+        epochs_completed = 0
+        teacher_ce = None
+        first_mb_abs_logratio = None
+        amp_on = update_autocast_dtype is not None
+        for epoch in range(args.update_epochs):
+            epochs_completed = epoch + 1
+            np.random.shuffle(b_inds)
+            for start in range(0, args.batch_size, args.minibatch_size):
+                end = start + args.minibatch_size
+                mb_inds = b_inds[start:end]
+
+                with (torch.autocast(device_type=device.type, dtype=update_autocast_dtype) if amp_on else contextlib.nullcontext()):
+                    if args.actor_mode == "dense_debug":
+                        _, _, newlogprob, entropy, newvalue = agent.get_action_and_value(
+                            b_obs[mb_inds],
+                            action=b_actions.long()[mb_inds],
+                            action_mask=b_action_masks[mb_inds],
+                        )
+                    else:
+                        mb_slots = b_selected_slots[mb_inds]
+                        mb_legal_ids, mb_legal_valid, mb_legal_features = _legal_batch(mb_inds)
+                        if args.actor_mode != "legal_features":
+                            mb_legal_features = None
+                        slot_global_ids = mb_legal_ids.gather(1, mb_slots.unsqueeze(1)).squeeze(1)
+                        if not bool(torch.equal(slot_global_ids.long(), b_actions.long().view(-1)[mb_inds])):
+                            raise RuntimeError("Minibatch invariant failed: legal_global_ids_padded[selected_slot] != selected_global_id.")
+                        _, _, newlogprob, entropy, newvalue, *mb_dist = agent.get_action_and_value(
+                            b_obs[mb_inds],
+                            legal_global_ids=mb_legal_ids,
+                            legal_action_valid_mask=mb_legal_valid,
+                            legal_action_features=mb_legal_features,
+                            selected_slot=mb_slots,
+                            return_distribution=use_teacher_loss or use_anchor_loss,
+                        )
+                    if privileged_critic is not None and privileged_critic.value_norm:
+                        pc_newvalue = privileged_critic.normalized(b_priv_obs[mb_inds])
+                    elif privileged_critic is not None:
+                        pc_newvalue = privileged_critic(b_priv_obs[mb_inds])
+                tribe_guess_ce = None
+                if tribe_aux is not None:
+                    tribe_guess_ce = tribe_aux.loss(unwrap_policy(agent).last_tribe_guess_logits, mb_inds,
+                                                    record=epoch == 0)
+                if amp_on:
+                    # Losses in float32 (the network ran under autocast).
+                    newlogprob, entropy, newvalue = newlogprob.float(), entropy.float(), newvalue.float()
+                    if privileged_critic is not None:
+                        pc_newvalue = pc_newvalue.float()
+                if args.actor_mode != "dense_debug" and use_anchor_loss:
+                    # KL(anchor || policy) over the same (possibly trimmed) legal slots, in float32 (anchor_kl.py)
+                    teacher_ce = anchor_kl(anchor_agent, mb_dist[0], b_obs[mb_inds], mb_legal_ids, mb_legal_valid,
+                                           mb_legal_features)
+                    teacher_ce_sum += float(teacher_ce.item()) * len(mb_inds)
+                    teacher_ce_n += len(mb_inds)
+                if args.actor_mode != "dense_debug" and use_teacher_loss:
+                    mb_teacher = b_teacher_slots[mb_inds]
+                    teacher_ce, n_lab = kickstart_cross_entropy(mb_dist[0], mb_teacher)
+                    if n_lab > 0:
+                        teacher_ce_sum += float(teacher_ce.item()) * n_lab
+                        teacher_ce_n += n_lab
+                        with torch.no_grad():
+                            lab = mb_teacher >= 0
+                            greedy = mb_dist[0].logits.argmax(dim=-1)
+                            teacher_argmax_agree += int((greedy[lab] == mb_teacher[lab]).sum().item())
+                            teacher_argmax_n += n_lab
+                logratio = newlogprob - b_logprobs[mb_inds]
+                ratio = logratio.exp()
+                if first_mb_abs_logratio is None:
+                    # Before any step this measures only numerical noise (precision, trimming) or, with
+                    # --async-update, the one-update policy lag.
+                    first_mb_abs_logratio = float(logratio.detach().abs().mean().item())
+
+                with torch.no_grad():
+                    # calculate approx_kl http://joschu.net/blog/kl-approx.html
+                    old_approx_kl = (-logratio).mean()
+                    approx_kl = ((ratio - 1) - logratio).mean()
+                    clipfracs += [((ratio - 1.0).abs() > args.clip_coef).float().mean().item()]
+
+                mb_advantages = b_advantages[mb_inds]
+                if args.norm_adv:
+                    mb_advantages = (mb_advantages - mb_advantages.mean()) / (mb_advantages.std() + 1e-8)
+
+                # Policy loss
+                pg_loss1 = -mb_advantages * ratio
+                pg_loss2 = -mb_advantages * torch.clamp(ratio, 1 - args.clip_coef, 1 + args.clip_coef)
+                pg_loss = torch.max(pg_loss1, pg_loss2).mean()
+
+                # Value loss
+                if privileged_critic is not None and privileged_critic.value_norm:
+                    # Standardised targets (PopArt value normalisation); --clip-vloss's range applies in those units.
+                    newvalue = pc_newvalue.view(-1)
+                    v_target = privileged_critic.normalize_returns(b_returns[mb_inds])
+                    v_old = privileged_critic.normalize_returns(b_values[mb_inds])
+                else:
+                    if privileged_critic is not None:
+                        newvalue = pc_newvalue
+                    newvalue = newvalue.view(-1)
+                    v_target = b_returns[mb_inds]
+                    v_old = b_values[mb_inds]
+                if args.clip_vloss:
+                    v_loss_unclipped = (newvalue - v_target) ** 2
+                    v_clipped = v_old + torch.clamp(
+                        newvalue - v_old,
+                        -args.clip_coef,
+                        args.clip_coef,
+                    )
+                    v_loss_clipped = (v_clipped - v_target) ** 2
+                    v_loss_max = torch.max(v_loss_unclipped, v_loss_clipped)
+                    v_loss = 0.5 * v_loss_max.mean()
+                else:
+                    v_loss = 0.5 * ((newvalue - v_target) ** 2).mean()
+
+                entropy_loss = entropy.mean()
+                if critic_warmup_now:
+                    # Critic warm-up: value loss only, and only the critic head moves (gradients elsewhere dropped,
+                    # so Adam leaves those parameters exactly as they are).
+                    loss = v_loss * args.vf_coef
+                else:
+                    loss = pg_loss - args.ent_coef * entropy_loss + v_loss * args.vf_coef
+                    if teacher_ce is not None:
+                        # Kickstarting: cross-entropy to the teacher's legal slot, weighted by the decaying coefficient.
+                        loss = loss + teacher_coef_now * teacher_ce
+                    if tribe_guess_ce is not None:
+                        loss = loss + float(args.opponent_tribe_aux_coef) * tribe_guess_ce
+
+                optimizer.zero_grad()
+                grad_scaler.scale(loss).backward()
+                if critic_warmup_now:
+                    for p in non_critic_params:
+                        p.grad = None
+                grad_scaler.unscale_(optimizer)
+                nn.utils.clip_grad_norm_(agent.parameters(), args.max_grad_norm)
+                if privileged_critic is not None:
+                    pcritic_grad_norms.append(float(nn.utils.clip_grad_norm_(privileged_critic.parameters(), args.max_grad_norm)))
+                grad_scaler.step(optimizer)
+                grad_scaler.update()
+
+            if args.target_kl is not None and approx_kl > args.target_kl:
+                break
+        profiler.add("trainer/ppo_update", time.perf_counter() - t0_ppo_update)
+
+        # Observation statistics change only here, after the update, so each rollout and its PPO
+        # update (including the old-logprob recompute check) see one fixed normalisation.
+        if args.norm_obs:
+            agent.obs_normalizer.update(b_obs)
+            if privileged_critic is not None:
+                privileged_critic.update_normalizer(b_priv_obs)
+
+        y_pred, y_true = b_values.cpu().numpy(), b_returns.cpu().numpy()
+        var_y = np.var(y_true)
+        explained_var = np.nan if var_y == 0 else 1 - np.var(y_true - y_pred) / var_y
+
+        # TRY NOT TO MODIFY: record rewards for plotting purposes
+        out.append(("charts/learning_rate", optimizer.param_groups[0]["lr"]))
+        if int(args.critic_warmup_steps) > 0:
+            out.append(("charts/critic_warmup", float(critic_warmup_now)))
+        if privileged_critic is not None and privileged_critic.value_norm:
+            # Trained in standardised units; logged in return units so the curve stays comparable with older runs.
+            out.append(("privileged_critic/value_loss_normalized", v_loss.item()))
+            out.append(("losses/value_loss", v_loss.item() * float(privileged_critic.return_std()) ** 2))
+        else:
+            out.append(("losses/value_loss", v_loss.item()))
+        out.append(("losses/policy_loss", pg_loss.item()))
+        out.append(("losses/entropy", entropy_loss.item()))
+        if tribe_aux is not None:
+            out.extend(tribe_aux.scalars())
+        out.append(("losses/old_approx_kl", old_approx_kl.item()))
+        out.append(("losses/approx_kl", approx_kl.item()))
+        out.append(("losses/clipfrac", np.mean(clipfracs)))
+        out.append(("losses/explained_variance", explained_var))
+        out.append(("losses/first_minibatch_abs_logratio", first_mb_abs_logratio))
+        # A collapsed critic shows up as value_std ~ 0 (explained_variance then sits at exactly 0).
+        out.append(("losses/value_mean", float(np.mean(y_pred))))
+        out.append(("losses/value_std", float(np.std(y_pred))))
+        out.append(("losses/return_std", float(np.std(y_true))))
+        if privileged_critic is not None:
+            # Critic health (CHANGELOG 080): feature spread, tanh saturation, grad norm, return statistics.
+            pc_diag = privileged_critic.diagnostics(b_priv_obs[: min(4096, b_priv_obs.shape[0])])
+            for k, v in pc_diag.items():
+                out.append((f"privileged_critic/{k}", v))
+            if pcritic_grad_norms:
+                out.append(("privileged_critic/grad_norm", float(np.mean(pcritic_grad_norms))))
+            if privileged_critic.value_norm:
+                out.append(("privileged_critic/return_mean", float(privileged_critic.return_mean)))
+                out.append(("privileged_critic/return_scale", float(privileged_critic.return_std())))
+            # Flat-critic guard: predictions with no spread while the returns have some.
+            pc_value_std, pc_return_std = float(np.std(y_pred)), float(np.std(y_true))
+            if privileged_critic_guard.observe(pc_value_std, pc_return_std):
+                msg = (f"[PRIVILEGED_CRITIC] FLAT CRITIC at step {rollout_step}: value_std={pc_value_std:.3g} "
+                       f"return_std={pc_return_std:.3g} for {privileged_critic_guard.patience} updates "
+                       f"(tanh saturation {pc_diag['tanh1_sat_frac']:.2f}/{pc_diag['tanh2_sat_frac']:.2f})")
+                if (args.privileged_critic_flat_action == "stop"
+                        or privileged_critic_reinits >= int(args.privileged_critic_max_reinits)):
+                    if wandb_run is not None:
+                        try:
+                            wandb_run.alert(title="Privileged critic collapsed", text=msg)
+                        except Exception as e:  # alerts are best-effort; the stop below is what matters
+                            print(f"warning: W&B alert failed: {e}")
+                    raise SystemExit(msg + "; stopping (--privileged-critic-flat-action / max reinits)")
+                privileged_critic_reinits += 1
+                reinitialize_critic(privileged_critic, optimizer)
+                print(msg + f"; reinitialising the critic ({privileged_critic_reinits}/{int(args.privileged_critic_max_reinits)})",
+                      flush=True)
+            print(f"[PRIVILEGED_CRITIC] step={rollout_step} value_std={pc_value_std:.3g} return_std={pc_return_std:.3g} "
+                  + " ".join(f"{k}={v:.3g}" for k, v in pc_diag.items() if k != "value_std"), flush=True)
+            out.append(("privileged_critic/flat_updates", privileged_critic_guard.flat_updates))
+            out.append(("privileged_critic/reinits", privileged_critic_reinits))
+        out.append(("losses/epochs_completed", epochs_completed))
+        if learner_stream is not None:
+            learner_stream.synchronize()
+        profiler.add("trainer/update_total", time.perf_counter() - t0_update)
+        out.append(("perf/update_s", time.perf_counter() - t0_update))
+        if use_anchor_loss and teacher_ce_n > 0:  # logged with the update's scalars (also under --async-update)
+            out.append(("losses/anchor_kl", teacher_ce_sum / teacher_ce_n))
+        teacher_stats = (teacher_ce_sum, teacher_ce_n, teacher_argmax_agree, teacher_argmax_n)
+        return out, teacher_stats
+
+    def _run_ppo_update_on_learner_stream(*a):
+        """--async-update on CUDA: the learner thread's kernels go to their own stream (after the rollout's writes),
+        so the rollout's device syncs do not wait for them."""
+        with torch.cuda.stream(learner_stream):
+            learner_stream.wait_event(a[-1])
+            return _run_ppo_update(*a[:-1])
+
+    speed = {"rollout_s": 0.0, "rollout_main_cpu_s": 0.0, "update_s": 0.0, "wait_s": 0.0, "last_print": time.perf_counter()}
     overlap_stepper = None
     if args.overlap_rollout:
         overlap_stepper = _make_overlap_stepper(
             args, envs, agent, device, profiler, values, actions, selected_slots, logprobs,
         )
 
-    for iteration in range(1, args.num_iterations + 1):
+    for iteration in range(start_iteration, args.num_iterations + 1):
         t0_rollout_iter = time.perf_counter()
+        cpu0_rollout_iter = time.thread_time()  # the main thread's own CPU time: the serial part of a rollout
         # Per-iteration diagnostics for dashboard clarity.
         iter_valid_actions_sum = 0.0
         iter_valid_actions_count = 0
@@ -2061,20 +2819,17 @@ if __name__ == "__main__":
         teacher_coef_now = 0.0
         iter_teacher_labelled = 0
         iter_teacher_agree = 0
-        if teacher_mode is not None:
+        if teacher_mode is not None or anchor_agent is not None:
             teacher_coef_now = teacher_coef_at(iteration, args.num_iterations, args.teacher_coef, args.teacher_decay_frac)
             if teacher_coef_now <= 0.0 and teacher_workers_enabled and args.teacher_disable_after_decay:
                 envs.call("set_teacher_enabled", False)
                 teacher_workers_enabled = False
                 print(f"[TEACHER] coefficient reached 0 at iteration {iteration}; teacher search switched off")
 
-        # Annealing the rate if instructed to do so.
-        if args.anneal_lr:
-            frac = 1.0 - (iteration - 1.0) / args.num_iterations
-            lrnow = frac * args.learning_rate
-            optimizer.param_groups[0]["lr"] = lrnow
-
+        # The learning rate is annealed in _run_ppo_update (same value: it depends on the iteration only).
         rollout_max_legal = 0
+        R = rollout_buffer_sets[(iteration - start_iteration) % len(rollout_buffer_sets)]
+        _bind_rollout_buffers(R)
         for step in range(0, args.num_steps):
             prev_global_step = global_step
             global_step += args.num_envs
@@ -2085,10 +2840,8 @@ if __name__ == "__main__":
             if args.actor_mode == "dense_debug":
                 action_masks[step] = next_action_mask > 0
             else:
-                legal_global_ids_buf[step] = next_legal_global_ids
-                legal_action_valid_mask_buf[step] = next_legal_action_valid_mask
-                if args.actor_mode == "legal_features":
-                    legal_action_features_buf[step] = next_legal_action_features
+                _store_legal_step(R, step, next_legal_global_ids, next_legal_action_valid_mask,
+                                  next_legal_action_features if args.actor_mode == "legal_features" else None)
 
             if overlap_stepper is not None:
                 # Double-buffered: policy and env step interleaved per half; buffers rows [step] are written
@@ -2102,17 +2855,18 @@ if __name__ == "__main__":
                 )
                 infos = _normalize_final_infos(infos, args.num_envs)
                 profiler.add("trainer/overlap_step_wall", time.perf_counter() - t0_env_step)
+                action_host = action.cpu().numpy()
             else:
                 # ALGO LOGIC: action logic
                 t0_policy = time.perf_counter()
                 with torch.no_grad():
                     if args.actor_mode == "dense_debug":
-                        action, action_slot, logprob, _, value = agent.get_action_and_value(
+                        action, action_slot, logprob, _, value = policy_net.get_action_and_value(
                             next_obs,
                             action_mask=next_action_mask,
                         )
                     else:
-                        action, action_slot, logprob, _, value = agent.get_action_and_value(
+                        action, action_slot, logprob, _, value = policy_net.get_action_and_value(
                             next_obs,
                             legal_global_ids=next_legal_global_ids,
                             legal_action_valid_mask=next_legal_action_valid_mask,
@@ -2140,6 +2894,7 @@ if __name__ == "__main__":
                 t0_action_numpy = time.perf_counter()
                 action_np = action.cpu().numpy()
                 profiler.add("trainer/action_to_numpy", time.perf_counter() - t0_action_numpy)
+                action_host = action_np
                 t0_env_step = time.perf_counter()
                 next_obs, reward, terminations, truncations, infos = envs.step(action_np)
                 infos = _normalize_final_infos(infos, args.num_envs)
@@ -2204,6 +2959,18 @@ if __name__ == "__main__":
                             # Share of the game's total |reward| that came from this component.
                             combat_track(f"reward_share/{comp_name}", abs(comp_value) / total_abs if total_abs > 0 else 0.0)
                         combat_track("reward_component/total", sum(comps.values()))
+                if league_stats is not None:
+                    league_games_since_log += sum(int(league_stats.add(row)) for row in final_infos)
+                    # Every ~200 league games: dozens of per-opponent keys, so not on every finished game.
+                    if league_games_since_log >= 200:
+                        league_games_since_log = 0
+                        for name, value in league_stats.scalars().items():
+                            log_scalar(name, value, global_step)
+                        try:
+                            with open(league_stats_path, "w") as fh:
+                                json.dump({"global_step": int(global_step), "opponents": league_stats.table()}, fh, indent=1)
+                        except OSError:
+                            pass
                 for outcome, window500 in combat_outcome_500.items():
                     log_scalar(f"combat_outcome/{outcome}_rate_last500", float(np.mean(window500)), global_step)
                 for metric_key, metric_window in combat_breakdown_windows.items():
@@ -2257,6 +3024,7 @@ if __name__ == "__main__":
                     int(args.max_legal_actions),
                     envs.single_action_space.n,
                     device,
+                    trim=legal_trim,
                 )
                 profiler.add("trainer/step_info_extract", time.perf_counter() - t0_extract_legal)
                 if next_legal_action_valid_mask is not None:
@@ -2269,6 +3037,7 @@ if __name__ == "__main__":
                         int(args.max_legal_actions),
                         int(args.legal_action_feature_dim),
                         device,
+                        width=int(next_legal_global_ids.shape[1]),
                     )
                     profiler.add("trainer/step_feature_extract", time.perf_counter() - t0_extract_features)
                 if teacher_slots_buf is not None:
@@ -2277,9 +3046,10 @@ if __name__ == "__main__":
                 for env_i, v in enumerate(selected_global_values):
                     if v is None:
                         continue
-                    if int(v) != int(action[env_i].item()):
+                    # The actions as sent (host copy): one device sync per step instead of one per env.
+                    if int(v) != int(action_host[env_i]):
                         raise RuntimeError(
-                            f"Env selected_global_id mismatch at env={env_i}: env={int(v)} actor={int(action[env_i].item())}"
+                            f"Env selected_global_id mismatch at env={env_i}: env={int(v)} actor={int(action_host[env_i])}"
                         )
 
             collision_values = _extract_vector_field(infos, "duplicate_global_id_collisions", args.num_envs, default_value=0)
@@ -2755,273 +3525,52 @@ if __name__ == "__main__":
                 last_checkpoint = (global_step // args.save_frequency) * args.save_frequency
                 if first_checkpoint <= last_checkpoint:
                     for checkpoint_step in range(first_checkpoint, last_checkpoint + 1, args.save_frequency):
-                        if checkpoint_step > 0 and checkpoint_step % args.save_frequency == 0:
+                        if checkpoint_step > 0 and checkpoint_step % args.save_frequency == 0 and args.async_update:
+                            deferred_checkpoints.append(checkpoint_step)  # saved once the in-flight update is done
+                        elif checkpoint_step > 0 and checkpoint_step % args.save_frequency == 0:
                             checkpoint_path = os.path.join(run_dir, f"model_checkpoint_{checkpoint_step}.cleanrl_model")
                             t0_ckpt = time.perf_counter()
-                            torch.save(agent.state_dict(), checkpoint_path)
-                            if privileged_critic is not None:
-                                torch.save(privileged_critic.state_dict(), privileged_critic_path(checkpoint_path))
-                            meta_path = checkpoint_path + ".action_interface.json"
-                            try:
-                                with open(meta_path, "w", encoding="utf-8") as f:
-                                    json.dump(action_interface_meta, f, indent=2, sort_keys=True, default=str)
-                            except Exception as e:
-                                print(f"warning: failed to save action interface metadata: {e}")
+                            # Saved mid-rollout with the weights of the last update: resuming redoes this iteration.
+                            _save_checkpoint(checkpoint_path, iteration - 1, (iteration - 1) * args.batch_size, "periodic")
                             print(f"checkpoint_saved={checkpoint_path}")
                             profiler.add("trainer/checkpoint_save", time.perf_counter() - t0_ckpt)
 
         profiler.add("trainer/rollout_collection", time.perf_counter() - t0_rollout_iter)
+        speed["rollout_s"] = time.perf_counter() - t0_rollout_iter
+        speed["rollout_main_cpu_s"] = time.thread_time() - cpu0_rollout_iter
 
-        # bootstrap value if not done
+        # The PPO update: now, or with --async-update in the learner thread while the next rollout is collected.
         t0_update_iter = time.perf_counter()
-        with torch.no_grad():
-            if privileged_critic is not None:
-                # The rollout's value estimates (from the policy's own head) are replaced by the privileged critic's.
-                # copy_ keeps the buffer object the overlap stepper writes into.
-                values.copy_(privileged_critic.values(priv_obs.reshape(-1, priv_obs.shape[-1])).view(args.num_steps, args.num_envs))
-                next_value = privileged_critic.values(next_priv_obs).reshape(1, -1)
-            else:
-                next_value = agent.get_value(next_obs).reshape(1, -1)
-            step_discounts = None
-            if args.gamma_per_turn:
-                step_discounts = per_turn_discounts(actions.long(), args.gamma).to(rewards.dtype)
-            advantages, returns = compute_gae(
-                rewards, values, dones, next_value, next_done, args.gamma, args.gae_lambda, step_discounts
-            )
-            if privileged_critic is not None:
-                # Value normalisation: move the return statistics to this rollout (outputs preserved) before training.
-                privileged_critic.update_return_stats(returns)
-
-        # flatten the batch
-        b_obs = obs.reshape((-1,) + envs.single_observation_space.shape)
-        b_logprobs = logprobs.reshape(-1)
-        b_actions = actions.reshape((-1,) + envs.single_action_space.shape)
-        b_advantages = advantages.reshape(-1)
-        b_returns = returns.reshape(-1)
-        b_values = values.reshape(-1)
-        b_priv_obs = priv_obs.reshape(-1, priv_obs.shape[-1]) if priv_obs is not None else None
-        b_action_masks = None
-        b_selected_slots = selected_slots.reshape(-1)
-        b_teacher_slots = teacher_slots_buf.reshape(-1) if teacher_slots_buf is not None else None
-        critic_warmup_now = global_step <= int(args.critic_warmup_steps)
-        use_teacher_loss = (not critic_warmup_now and b_teacher_slots is not None and teacher_coef_now > 0.0
-                            and bool((b_teacher_slots >= 0).any()))
+        boot = {"next_obs": next_obs.clone(), "next_done": next_done.clone(),
+                "next_priv_obs": next_priv_obs.clone() if next_priv_obs is not None else None}
         teacher_ce_sum, teacher_ce_n, teacher_argmax_agree, teacher_argmax_n = 0.0, 0, 0, 0
-        b_legal_global_ids = legal_global_ids_buf.reshape((-1, int(args.max_legal_actions)))
-        b_legal_action_valid_mask = legal_action_valid_mask_buf.reshape((-1, int(args.max_legal_actions)))
-        b_legal_action_features = None
-        if args.actor_mode == "legal_features":
-            b_legal_action_features = legal_action_features_buf.reshape(
-                (-1, int(args.max_legal_actions), int(args.legal_action_feature_dim))
-            )
-        if args.actor_mode == "dense_debug":
-            b_action_masks = action_masks.reshape((-1, envs.single_action_space.n))
-
-        if args.actor_mode in ("legal_only", "legal_features"):
-            with torch.no_grad():
-                slot_valid = b_legal_action_valid_mask.gather(1, b_selected_slots.unsqueeze(1)).squeeze(1)
-                if not bool(torch.all(slot_valid)):
-                    raise RuntimeError("Pre-update invariant failed: selected_slot points to invalid slot.")
-                slot_global_ids = b_legal_global_ids.gather(1, b_selected_slots.unsqueeze(1)).squeeze(1)
-                if not bool(torch.equal(slot_global_ids.long(), b_actions.long().view(-1))):
-                    raise RuntimeError("Pre-update invariant failed: selected_slot does not map to selected_global_id.")
-                _, _, recomputed_old_logprob, _, _ = agent.get_action_and_value(
-                    b_obs,
-                    legal_global_ids=b_legal_global_ids,
-                    legal_action_valid_mask=b_legal_action_valid_mask,
-                    legal_action_features=b_legal_action_features if args.actor_mode == "legal_features" else None,
-                    selected_slot=b_selected_slots,
-                )
-                max_abs_diff = float(torch.max(torch.abs(recomputed_old_logprob - b_logprobs)).item())
-                if max_abs_diff > float(args.old_logprob_recompute_tol):
-                    raise RuntimeError(
-                        f"Pre-update old_logprob invariant failed: max_abs_diff={max_abs_diff:.8f} "
-                        f"> tol={float(args.old_logprob_recompute_tol):.8f}"
-                    )
-
-        # Optimizing the policy and value network
-        t0_ppo_update = time.perf_counter()
-        b_inds = np.arange(args.batch_size)
-        clipfracs = []
-        pcritic_grad_norms = []
-        epochs_completed = 0
-        teacher_ce = None
-        for epoch in range(args.update_epochs):
-            epochs_completed = epoch + 1
-            np.random.shuffle(b_inds)
-            for start in range(0, args.batch_size, args.minibatch_size):
-                end = start + args.minibatch_size
-                mb_inds = b_inds[start:end]
-
-                if args.actor_mode == "dense_debug":
-                    _, _, newlogprob, entropy, newvalue = agent.get_action_and_value(
-                        b_obs[mb_inds],
-                        action=b_actions.long()[mb_inds],
-                        action_mask=b_action_masks[mb_inds],
-                    )
-                else:
-                    mb_slots = b_selected_slots[mb_inds]
-                    mb_legal_ids = b_legal_global_ids[mb_inds]
-                    mb_legal_valid = b_legal_action_valid_mask[mb_inds]
-                    mb_legal_features = b_legal_action_features[mb_inds] if args.actor_mode == "legal_features" else None
-                    slot_global_ids = mb_legal_ids.gather(1, mb_slots.unsqueeze(1)).squeeze(1)
-                    if not bool(torch.equal(slot_global_ids.long(), b_actions.long().view(-1)[mb_inds])):
-                        raise RuntimeError("Minibatch invariant failed: legal_global_ids_padded[selected_slot] != selected_global_id.")
-                    _, _, newlogprob, entropy, newvalue, *mb_dist = agent.get_action_and_value(
-                        b_obs[mb_inds],
-                        legal_global_ids=mb_legal_ids,
-                        legal_action_valid_mask=mb_legal_valid,
-                        legal_action_features=mb_legal_features,
-                        selected_slot=mb_slots,
-                        return_distribution=use_teacher_loss,
-                    )
-                    if use_teacher_loss:
-                        mb_teacher = b_teacher_slots[mb_inds]
-                        teacher_ce, n_lab = kickstart_cross_entropy(mb_dist[0], mb_teacher)
-                        if n_lab > 0:
-                            teacher_ce_sum += float(teacher_ce.item()) * n_lab
-                            teacher_ce_n += n_lab
-                            with torch.no_grad():
-                                lab = mb_teacher >= 0
-                                greedy = mb_dist[0].logits.argmax(dim=-1)
-                                teacher_argmax_agree += int((greedy[lab] == mb_teacher[lab]).sum().item())
-                                teacher_argmax_n += n_lab
-                logratio = newlogprob - b_logprobs[mb_inds]
-                ratio = logratio.exp()
-
-                with torch.no_grad():
-                    # calculate approx_kl http://joschu.net/blog/kl-approx.html
-                    old_approx_kl = (-logratio).mean()
-                    approx_kl = ((ratio - 1) - logratio).mean()
-                    clipfracs += [((ratio - 1.0).abs() > args.clip_coef).float().mean().item()]
-
-                mb_advantages = b_advantages[mb_inds]
-                if args.norm_adv:
-                    mb_advantages = (mb_advantages - mb_advantages.mean()) / (mb_advantages.std() + 1e-8)
-
-                # Policy loss
-                pg_loss1 = -mb_advantages * ratio
-                pg_loss2 = -mb_advantages * torch.clamp(ratio, 1 - args.clip_coef, 1 + args.clip_coef)
-                pg_loss = torch.max(pg_loss1, pg_loss2).mean()
-
-                # Value loss
-                if privileged_critic is not None and privileged_critic.value_norm:
-                    # Standardised targets (PopArt value normalisation); --clip-vloss's range applies in those units.
-                    newvalue = privileged_critic.normalized(b_priv_obs[mb_inds]).view(-1)
-                    v_target = privileged_critic.normalize_returns(b_returns[mb_inds])
-                    v_old = privileged_critic.normalize_returns(b_values[mb_inds])
-                else:
-                    if privileged_critic is not None:
-                        newvalue = privileged_critic(b_priv_obs[mb_inds])
-                    newvalue = newvalue.view(-1)
-                    v_target = b_returns[mb_inds]
-                    v_old = b_values[mb_inds]
-                if args.clip_vloss:
-                    v_loss_unclipped = (newvalue - v_target) ** 2
-                    v_clipped = v_old + torch.clamp(
-                        newvalue - v_old,
-                        -args.clip_coef,
-                        args.clip_coef,
-                    )
-                    v_loss_clipped = (v_clipped - v_target) ** 2
-                    v_loss_max = torch.max(v_loss_unclipped, v_loss_clipped)
-                    v_loss = 0.5 * v_loss_max.mean()
-                else:
-                    v_loss = 0.5 * ((newvalue - v_target) ** 2).mean()
-
-                entropy_loss = entropy.mean()
-                if critic_warmup_now:
-                    # Critic warm-up: value loss only, and only the critic head moves (gradients elsewhere dropped,
-                    # so Adam leaves those parameters exactly as they are).
-                    loss = v_loss * args.vf_coef
-                else:
-                    loss = pg_loss - args.ent_coef * entropy_loss + v_loss * args.vf_coef
-                    if teacher_ce is not None:
-                        # Kickstarting: cross-entropy to the teacher's legal slot, weighted by the decaying coefficient.
-                        loss = loss + teacher_coef_now * teacher_ce
-
-                optimizer.zero_grad()
-                loss.backward()
-                if critic_warmup_now:
-                    for p in non_critic_params:
-                        p.grad = None
-                nn.utils.clip_grad_norm_(agent.parameters(), args.max_grad_norm)
-                if privileged_critic is not None:
-                    pcritic_grad_norms.append(float(nn.utils.clip_grad_norm_(privileged_critic.parameters(), args.max_grad_norm)))
-                optimizer.step()
-
-            if args.target_kl is not None and approx_kl > args.target_kl:
-                break
-        profiler.add("trainer/ppo_update", time.perf_counter() - t0_ppo_update)
-
-        # Observation statistics change only here, after the update, so each rollout and its PPO
-        # update (including the old-logprob recompute check) see one fixed normalisation.
-        if args.norm_obs:
-            agent.obs_normalizer.update(b_obs)
-            if privileged_critic is not None:
-                privileged_critic.update_normalizer(b_priv_obs)
+        if args.async_update:
+            t0_wait = time.perf_counter()
+            _finish_pending_update()
+            speed["wait_s"] = time.perf_counter() - t0_wait
+            profiler.add("trainer/async_wait_for_learner", speed["wait_s"])
+            behaviour_net.load_state_dict(policy_net.state_dict())
+            policy_net.load_state_dict(agent.state_dict())
+            job = (R, boot, iteration, global_step, teacher_coef_now, behaviour_net)
+            if learner_stream is not None:
+                rollout_done = torch.cuda.Event()
+                rollout_done.record()
+                fut = learner_pool.submit(_run_ppo_update_on_learner_stream, *job, rollout_done)
+            else:
+                fut = learner_pool.submit(_run_ppo_update, *job)
+            pending_update.update(future=fut, iteration=iteration, global_step=global_step)
+        else:
+            update_logs, (teacher_ce_sum, teacher_ce_n, teacher_argmax_agree, teacher_argmax_n) = _run_ppo_update(
+                R, boot, iteration, global_step, teacher_coef_now, agent)
+            for name, value in update_logs:
+                log_scalar(name, value, global_step)
+            speed["update_s"] = dict(update_logs).get("perf/update_s", 0.0)
         if return_normalizer is not None:
             log_scalar("charts/return_norm_scale", return_normalizer.scale, global_step)
-
-        y_pred, y_true = b_values.cpu().numpy(), b_returns.cpu().numpy()
-        var_y = np.var(y_true)
-        explained_var = np.nan if var_y == 0 else 1 - np.var(y_true - y_pred) / var_y
-
-        # TRY NOT TO MODIFY: record rewards for plotting purposes
-        log_scalar("charts/learning_rate", optimizer.param_groups[0]["lr"], global_step)
-        if int(args.critic_warmup_steps) > 0:
-            log_scalar("charts/critic_warmup", float(critic_warmup_now), global_step)
-        if privileged_critic is not None and privileged_critic.value_norm:
-            # Trained in standardised units; logged in return units so the curve stays comparable with older runs.
-            log_scalar("privileged_critic/value_loss_normalized", v_loss.item(), global_step)
-            log_scalar("losses/value_loss", v_loss.item() * float(privileged_critic.return_std()) ** 2, global_step)
-        else:
-            log_scalar("losses/value_loss", v_loss.item(), global_step)
-        log_scalar("losses/policy_loss", pg_loss.item(), global_step)
-        log_scalar("losses/entropy", entropy_loss.item(), global_step)
-        log_scalar("losses/old_approx_kl", old_approx_kl.item(), global_step)
-        log_scalar("losses/approx_kl", approx_kl.item(), global_step)
-        log_scalar("losses/clipfrac", np.mean(clipfracs), global_step)
-        log_scalar("losses/explained_variance", explained_var, global_step)
-        # A collapsed critic shows up as value_std ~ 0 (explained_variance then sits at exactly 0).
-        log_scalar("losses/value_mean", float(np.mean(y_pred)), global_step)
-        log_scalar("losses/value_std", float(np.std(y_pred)), global_step)
-        log_scalar("losses/return_std", float(np.std(y_true)), global_step)
-        if privileged_critic is not None:
-            # Critic health (CHANGELOG 080): feature spread, tanh saturation, grad norm, return statistics.
-            pc_diag = privileged_critic.diagnostics(b_priv_obs[: min(4096, b_priv_obs.shape[0])])
-            for k, v in pc_diag.items():
-                log_scalar(f"privileged_critic/{k}", v, global_step)
-            if pcritic_grad_norms:
-                log_scalar("privileged_critic/grad_norm", float(np.mean(pcritic_grad_norms)), global_step)
-            if privileged_critic.value_norm:
-                log_scalar("privileged_critic/return_mean", float(privileged_critic.return_mean), global_step)
-                log_scalar("privileged_critic/return_scale", float(privileged_critic.return_std()), global_step)
-            # Flat-critic guard: predictions with no spread while the returns have some.
-            pc_value_std, pc_return_std = float(np.std(y_pred)), float(np.std(y_true))
-            if privileged_critic_guard.observe(pc_value_std, pc_return_std):
-                msg = (f"[PRIVILEGED_CRITIC] FLAT CRITIC at step {global_step}: value_std={pc_value_std:.3g} "
-                       f"return_std={pc_return_std:.3g} for {privileged_critic_guard.patience} updates "
-                       f"(tanh saturation {pc_diag['tanh1_sat_frac']:.2f}/{pc_diag['tanh2_sat_frac']:.2f})")
-                if (args.privileged_critic_flat_action == "stop"
-                        or privileged_critic_reinits >= int(args.privileged_critic_max_reinits)):
-                    if wandb_run is not None:
-                        try:
-                            wandb_run.alert(title="Privileged critic collapsed", text=msg)
-                        except Exception as e:  # alerts are best-effort; the stop below is what matters
-                            print(f"warning: W&B alert failed: {e}")
-                    raise SystemExit(msg + "; stopping (--privileged-critic-flat-action / max reinits)")
-                privileged_critic_reinits += 1
-                reinitialize_critic(privileged_critic, optimizer)
-                print(msg + f"; reinitialising the critic ({privileged_critic_reinits}/{int(args.privileged_critic_max_reinits)})",
-                      flush=True)
-            print(f"[PRIVILEGED_CRITIC] step={global_step} value_std={pc_value_std:.3g} return_std={pc_return_std:.3g} "
-                  + " ".join(f"{k}={v:.3g}" for k, v in pc_diag.items() if k != "value_std"), flush=True)
-            log_scalar("privileged_critic/flat_updates", privileged_critic_guard.flat_updates, global_step)
-            log_scalar("privileged_critic/reinits", privileged_critic_reinits, global_step)
-        log_scalar("losses/epochs_completed", epochs_completed, global_step)
         log_scalar("charts/max_legal_action_count", rollout_max_legal, global_step)
         log_scalar("charts/max_legal_action_fraction", rollout_max_legal / float(args.max_legal_actions), global_step)
+        if anchor_agent is not None:
+            log_scalar("charts/teacher_coef", teacher_coef_now, global_step)
         if teacher_mode is not None:
             log_scalar("charts/teacher_coef", teacher_coef_now, global_step)
             if teacher_ce_n > 0:
@@ -3099,7 +3648,7 @@ if __name__ == "__main__":
             global_step,
         )
         elapsed_seconds = max(1e-9, time.time() - start_time)
-        average_sps = global_step / elapsed_seconds
+        average_sps = (global_step - start_global_step) / elapsed_seconds
         scheduled_total_steps = int(args.num_iterations * args.batch_size)
         remaining_steps = max(0, scheduled_total_steps - global_step)
         eta_seconds = remaining_steps / max(1e-9, average_sps)
@@ -3109,23 +3658,48 @@ if __name__ == "__main__":
             f"SPS: {int(average_sps)} | progress={global_step:,}/{scheduled_total_steps:,} "
             f"({progress_pct:.1f}%) | ETA={_format_duration(eta_seconds)} | "
             f"finish~={estimated_finish.strftime('%Y-%m-%d %H:%M %Z')}"
+            # Seconds this iteration: rollout wall (main-thread CPU in it), the learner's last update and, with
+            # --async-update, the main thread's wait for it. tools/speed_report.py reads these.
+            f" | rollout={speed['rollout_s']:.2f}s (main cpu {speed['rollout_main_cpu_s']:.2f}s)"
+            f" update={speed['update_s']:.2f}s wait={speed['wait_s']:.2f}s"
+            f" sps_now={args.batch_size / max(1e-9, time.perf_counter() - speed['last_print']):.0f}"
         )
+        speed["last_print"] = time.perf_counter()
+        for _k in ("rollout_s", "rollout_main_cpu_s", "wait_s"):
+            log_scalar(f"perf/{_k}", speed[_k], global_step)
         log_scalar("charts/SPS", int(average_sps), global_step)
         profiler.add("trainer/update_and_logging_iteration", time.perf_counter() - t0_update_iter)
         profiler.maybe_report(global_step, args.num_envs)
+        if not args.async_update:
+            resume_point["completed"], resume_point["global_step"] = iteration, global_step
 
-    if args.save_model:
+        stop_reason = stop_requests.requested()
+        if stop_reason is not None and iteration < args.num_iterations:
+            if args.async_update:
+                _finish_pending_update()  # the update of this rollout; the resume point is then (iteration, global_step)
+            if args.save_model:
+                path = os.path.join(run_dir, f"model_checkpoint_{global_step}.cleanrl_model")
+                _save_checkpoint(path, resume_point["completed"], resume_point["global_step"], stop_reason)
+                print(f"checkpoint_saved={path}")
+            print(f"[RESUME] stopped after iteration {iteration}/{args.num_iterations} ({stop_reason}); continue with "
+                  f"--resume {run_dir}", flush=True)
+            if stop_reason == "STOP file":
+                try:
+                    os.remove(stop_requests.stop_file())
+                except OSError:
+                    pass
+            _write_resume_marker(stop_reason)
+            stopped_early = stop_reason
+            break
+
+    if args.async_update:
+        _finish_pending_update()
+        learner_pool.shutdown()
+    stop_requests.restore()
+    if args.save_model and stopped_early is None:
         t0_final_save = time.perf_counter()
         model_path = args.model_path or os.path.join(run_dir, f"{args.exp_name}.cleanrl_model")
-        torch.save(agent.state_dict(), model_path)
-        if privileged_critic is not None:
-            torch.save(privileged_critic.state_dict(), privileged_critic_path(model_path))
-        meta_path = model_path + ".action_interface.json"
-        try:
-            with open(meta_path, "w", encoding="utf-8") as f:
-                json.dump(action_interface_meta, f, indent=2, sort_keys=True, default=str)
-        except Exception as e:
-            print(f"warning: failed to save action interface metadata: {e}")
+        _save_checkpoint(model_path, args.num_iterations, global_step, "final")
         print(f"model_saved={model_path}")
         profiler.add("trainer/final_model_save", time.perf_counter() - t0_final_save)
 
@@ -3161,3 +3735,7 @@ if __name__ == "__main__":
 
     envs.close()
     writer.close()
+    if stopped_early is not None:
+        # Not a finished run: a nonzero exit keeps SLURM `afterok` chains from starting the next segment from a
+        # final model that does not exist (cluster/trainer_signals.sh resubmits with AUTO_RESUME=1).
+        sys.exit(resume_lib.EXIT_STOPPED_EARLY)

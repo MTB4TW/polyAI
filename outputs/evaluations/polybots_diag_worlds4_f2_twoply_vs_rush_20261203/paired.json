@@ -1,0 +1,14 @@
+{
+  "baseline": "outputs/evaluations/polybots_diag_worlds4_f2_vs_rush_20261203",
+  "by_opponent": {
+    "rush": {
+      "baseline_only_wins": 0,
+      "baseline_win_rate": 1.0,
+      "candidate_only_wins": 0,
+      "candidate_win_rate": 1.0,
+      "difference": 0.0,
+      "games": 100,
+      "standard_error": 0.0
+    }
+  }
+}

@@ -116,6 +116,9 @@ class ModelInfo:
     arch: str
     init_from: Optional[str] = None
     evaluation: Optional[dict] = None
+    name: Optional[str] = None           # display name (labels.json next to the checkpoint)
+    note: Optional[str] = None           # one-line description shown with it
+    order: int = 0                       # position in the list (labels.json), before newest-first
     _sha: Optional[str] = field(default=None, repr=False)
 
     @property
@@ -131,13 +134,15 @@ class ModelInfo:
     def label(self) -> str:
         step = f"step {self.step:,}" if self.step is not None else "final"
         ev = f" · eval {self.evaluation['win']:.1%}" if self.evaluation and self.evaluation.get("win") is not None else ""
+        if self.name:
+            return f"{self.name} · {step}" + (f" · {self.note}" if self.note else "") + ev
         return f"{step} · saved {self.saved}{ev}"
 
     def public(self, with_sha: bool = False) -> dict:
         d = {"key": self.key, "run": self.run, "seed": self.seed, "step": self.step, "saved": self.saved,
              "file": self.path.name, "path": str(self.path), "env_version": self.env_version, "rules": self.rules,
              "max_turns": self.max_turns, "arch": self.arch, "init_from": self.init_from,
-             "evaluation": self.evaluation, "label": self.label()}
+             "evaluation": self.evaluation, "label": self.label(), "name": self.name, "note": self.note}
         if with_sha:
             d["sha256"] = self.sha256
         return d
@@ -196,8 +201,25 @@ def find_models(patterns: List[str]) -> List[ModelInfo]:
                 rules=rules_of_version(version), max_turns=int(horizon.group(1)),
                 arch=str(meta.get("network_arch", "mlp")), init_from=Path(init).parent.name if init else None,
                 evaluation=evaluations.get((path.parent.name, path.name))))
-    models.sort(key=lambda x: (-x.mtime, x.run, -(x.step or 10**12)))
+            # Optional labels.json next to the checkpoint: {"<file>": {"name", "group", "step", "note", "order"}},
+            # for curated copies whose file and folder names say nothing about the run (runs/play_models/).
+            labels = _labels_for(path.parent).get(path.name)
+            if labels:
+                info = models[-1]
+                info.name, info.note = labels.get("name"), labels.get("note")
+                info.run = labels.get("group", info.run)
+                info.step = int(labels["step"]) if labels.get("step") is not None else info.step
+                info.order = int(labels.get("order", 0))
+    models.sort(key=lambda x: (x.order, -x.mtime, x.run, -(x.step or 10**12)))
     return models
+
+
+def _labels_for(folder: Path) -> dict:
+    f = folder / "labels.json"
+    try:
+        return json.loads(f.read_text(encoding="utf-8")) if f.is_file() else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
 
 
 # --- environment set-up -------------------------------------------------------------------------------------
@@ -207,22 +229,33 @@ def configure_environment(checkpoint_meta: Optional[dict], pool: str, rules: str
     from tools.evaluate_combat import environment_settings
 
     rules, max_turns, max_legal = environment_settings(checkpoint_meta, rules, max_turns)
-    fog_memory = False
-    if checkpoint_meta is not None:
-        from pol_env.Tribes.py.environment_contract import fog_memory_of_version
-        fog_memory = bool(fog_memory_of_version(checkpoint_meta.get("phase1_environment_version")))
+    from pol_env.Tribes.py.environment_contract import (
+        extra_actions_of_version, fog_memory_of_version, rules_off_of_version, tribe_inputs_of_version,
+        unit_status_of_version)
+    version = (checkpoint_meta or {}).get("phase1_environment_version")
+    # Everything that changes what the checkpoint sees or may do follows the checkpoint (CHANGELOG 087, 090).
+    fog_memory = bool(fog_memory_of_version(version)) if checkpoint_meta is not None else False
+    unit_status = bool(unit_status_of_version(version)) if checkpoint_meta is not None else False
+    tribe_inputs = bool(tribe_inputs_of_version(version)) if checkpoint_meta is not None else False
+    rules_off = sorted(rules_off_of_version(version)) if checkpoint_meta is not None else []
+    extra_actions = list(extra_actions_of_version(version)) if checkpoint_meta is not None else []
+    map_pool = os.environ.get("POLYVISION_COMBAT_POOL", "").strip() or "phase2_pool_1v1"
     for key in [k for k in os.environ if k.startswith(("POLYVISION_COMBAT_REWARD_", "POLYVISION_COMBAT_LEAGUE",
                                                         "POLYVISION_COMBAT_TEACHER", "POLYVISION_PRIVILEGED"))]:
         del os.environ[key]
     settings = {
         "POLYVISION_PHASE": "2", "POLYVISION_COMBAT_MODE": "1", "POLYVISION_SOLO_NO_OPPONENT_MODE": "0",
-        "POLYVISION_LEVEL_POOL_GLOB": f"levels/phase2_pool_1v1/{pool}/*.csv",
+        "POLYVISION_LEVEL_POOL_GLOB": f"levels/{map_pool}/{pool}/*.csv",
         "POLYVISION_LEVEL_SELECTION_MODE": "round_robin", "POLYVISION_INFO_MODE": "fast",
         "POLYVISION_MAX_TURNS": str(max_turns), "POLYVISION_RULES": rules,
         "POLYVISION_FOG_MEMORY": "1" if fog_memory else "0", "POLYVISION_MAX_LEGAL_ACTIONS": str(max_legal),
+        "POLYVISION_UNIT_STATUS": "1" if unit_status else "0",
+        "POLYVISION_TRIBE_INPUTS": "1" if tribe_inputs else "0",
+        "POLYVISION_COMBAT_RULES_OFF": ",".join(rules_off), "POLYVISION_COMBAT_EXTRA_ACTIONS": ",".join(extra_actions),
     }
     os.environ.update(settings)
-    return {"rules": rules, "max_turns": int(max_turns), "fog_memory": fog_memory, "max_legal_actions": int(max_legal)}
+    return {"rules": rules, "max_turns": int(max_turns), "fog_memory": fog_memory, "max_legal_actions": int(max_legal),
+            "unit_status": unit_status, "tribe_inputs": tribe_inputs, "wrapper_rules_off": rules_off, "extra_actions": extra_actions, "map_pool": map_pool}
 
 
 def make_env(model_path: Optional[Path], pool: str, rules: str, max_turns: int, recorded: Optional[dict] = None):
@@ -235,9 +268,25 @@ def make_env(model_path: Optional[Path], pool: str, rules: str, max_turns: int, 
         os.environ["POLYVISION_MAX_TURNS"] = str(recorded.get("max_turns", settings["max_turns"]))
         os.environ["POLYVISION_FOG_MEMORY"] = "1" if recorded.get("fog_memory") else "0"
         os.environ["POLYVISION_MAX_LEGAL_ACTIONS"] = str(recorded.get("max_legal_actions", settings["max_legal_actions"]))
-        settings.update({k: recorded[k] for k in ("rules", "max_turns", "fog_memory", "max_legal_actions") if k in recorded})
+        # What the checkpoint saw and could do (CHANGELOG 087, 090): the human's legal actions depend on it too.
+        os.environ["POLYVISION_UNIT_STATUS"] = "1" if recorded.get("unit_status") else "0"
+        os.environ["POLYVISION_TRIBE_INPUTS"] = "1" if recorded.get("tribe_inputs") else "0"
+        os.environ["POLYVISION_COMBAT_RULES_OFF"] = ",".join(recorded.get("wrapper_rules_off") or [])
+        os.environ["POLYVISION_COMBAT_EXTRA_ACTIONS"] = ",".join(recorded.get("extra_actions") or [])
+        if "map_pool" in recorded:
+            os.environ["POLYVISION_LEVEL_POOL_GLOB"] = os.environ["POLYVISION_LEVEL_POOL_GLOB"].replace(
+                settings["map_pool"], str(recorded["map_pool"]), 1)
+        settings.update({k: recorded[k] for k in ("rules", "max_turns", "fog_memory", "max_legal_actions", "map_pool",
+                                                  "unit_status", "tribe_inputs", "wrapper_rules_off", "extra_actions")
+                         if k in recorded})
     from pol_env.Tribes.py.register_env import TribesGymWrapper
-    return TribesGymWrapper(), settings
+    env = TribesGymWrapper()
+    # As in the game, a unit pushed off a tile moves normally on its next turn (CHANGELOG 101). Records made before
+    # this replay without it.
+    fresh = bool(recorded.get("pushed_units_start_fresh", False)) if recorded else True
+    env.tribes_env._env.setPushedUnitsStartFresh(fresh)
+    settings["pushed_units_start_fresh"] = fresh
+    return env, settings
 
 
 class AgentPlayer:
@@ -906,7 +955,7 @@ class GameSession:
                   "agent": self.agent.name, "agent_search": bool(getattr(self.agent, "search", False)),
                   "agent_search_moves": int(getattr(self.agent, "search_moves", 0)),
                   "model": model, "agent_tribe": self.agent_tribe, "human_tribe": self.human,
-                  "settings": self.settings, "tribe0_outcome": "abandoned" if self.outcome == "aborted" else self.outcome,
+                  "tribes": self.state.get("tribes"), "settings": self.settings, "tribe0_outcome": "abandoned" if self.outcome == "aborted" else self.outcome,
                   "human_result": "abandoned" if self.outcome == "aborted" else self.result,
                   "turns": self._round(), "actions": self.history}
         self.record_path = base.with_suffix(".json")
@@ -1005,7 +1054,7 @@ class Server:
 
     def new_game(self, model_key: Optional[str] = None, map_name: Optional[str] = None,
                  episode_seed: Optional[int] = None, seat: str = "second", sampled: bool = False,
-                 search: bool = False) -> GameSession:
+                 search: bool = False, your_tribe: Optional[str] = None, agent_tribe: Optional[str] = None) -> GameSession:
         with self.lock:
             if self.session is not None:
                 self.session.abort()
@@ -1015,17 +1064,32 @@ class Server:
                 info = self.by_key.get(model_key)
                 if info is None:
                     raise ValueError("Unknown model")
+            if seat == "random":
+                seat = self.rng.choice(["first", "second"])
+            if seat not in ("first", "second"):
+                raise ValueError("seat must be first, second or random")
+            your_tribe, agent_tribe = _tribe_choice(your_tribe), _tribe_choice(agent_tribe)
+            if your_tribe and your_tribe == agent_tribe:
+                raise ValueError("Choose two different tribes: the engine cannot play a tribe against itself")
             if map_name:
                 matches = [m for m in self.maps if m.filename == Path(map_name).name]
                 if not matches:
                     raise ValueError(f"{map_name} is not in the pool")
                 game_map = matches[0]
+            elif your_tribe or agent_tribe:
+                # Tribe 0 moves first. A pool map with this pairing if there is one, else a new map generated for it
+                # (the tribes shape the terrain and resources, so the map has to be made for them).
+                want0, want1 = (your_tribe, agent_tribe) if seat == "first" else (agent_tribe, your_tribe)
+                fits = [m for m in self.maps if (want0 is None or m.our_tribe == want0)
+                        and (want1 is None or m.opponent_tribe == want1)]
+                if fits:
+                    game_map = self.rng.choice(fits)
+                else:
+                    t0 = want0 or self.rng.choice([t for t in PLAYABLE_TRIBES if t != want1])
+                    t1 = want1 or self.rng.choice([t for t in PLAYABLE_TRIBES if t != t0])
+                    game_map = generate_map(t0, t1, self.rng.randrange(100000, 999999))
             else:
                 game_map = self.rng.choice(self.maps)
-            if seat == "random":
-                seat = self.rng.choice(["first", "second"])
-            if seat not in ("first", "second"):
-                raise ValueError("seat must be first, second or random")
             seed = int(episode_seed) if episode_seed is not None else self.rng.randrange(1, 2**31 - 1)
             settings = self._prepare(info, sampled, search)
             self.session = GameSession(self.env, self.agent, game_map, seed, settings, self.record_dir, self.player,
@@ -1088,7 +1152,7 @@ class Server:
                     try:
                         server.new_game(body.get("model") or None, body.get("map") or None, body.get("seed"),
                                         str(body.get("seat") or "second"), bool(body.get("sampled")),
-                                        bool(body.get("search")))
+                                        bool(body.get("search")), body.get("your_tribe"), body.get("agent_tribe"))
                     except (ValueError, TypeError) as exc:
                         return self._json(400, {"error": str(exc)})
                     except Exception as exc:  # e.g. a checkpoint that does not fit this environment
@@ -1140,10 +1204,51 @@ def load_maps(pool: str):
     return maps
 
 
+PLAYABLE_TRIBES = ("BARDUR", "IMPERIUS", "XIN_XI", "OUMAJI")
+GENERATED_MAP_DIR = REPO_ROOT / "runs" / "generated_maps"
+
+
+def _tribe_choice(name: Optional[str]) -> Optional[str]:
+    """A tribe name from the page ("any" or empty: no preference)."""
+    t = str(name or "").strip().upper().replace("-", "_")
+    if t in ("", "ANY"):
+        return None
+    if t not in PLAYABLE_TRIBES:
+        raise ValueError(f"tribe must be one of {', '.join(PLAYABLE_TRIBES)} or any")
+    return t
+
+
+def generate_map(tribe0: str, tribe1: str, seed: int):
+    """A new 11x11 Drylands map with tribe0 moving first, made by the same generator as the pools
+    (core.levelgen.GenerateLevelCli, as tools/generate_phase2_maps.py). Kept in runs/generated_maps/ so records
+    replay."""
+    import shutil
+    import subprocess
+
+    from tools.combat_eval_core import CombatMap
+    from tools.phase1_eval_core import sha256_file
+
+    GENERATED_MAP_DIR.mkdir(parents=True, exist_ok=True)
+    out = GENERATED_MAP_DIR / f"map_2p_gen_{seed:06d}_{tribe0.lower()}_vs_{tribe1.lower()}.csv"
+    jdks = sorted((REPO_ROOT / ".runtime").glob("jdk-*"))
+    java = str(jdks[-1] / "bin" / "java") if jdks else (shutil.which("java") or "java")
+    tribes_dir = REPO_ROOT / "pol_env" / "Tribes"
+    res = subprocess.run([java, "-cp", "out:lib/json.jar", "core.levelgen.GenerateLevelCli", str(seed), "11",
+                          str(out), "1.0", "DRYLANDS", tribe0, tribe1], cwd=tribes_dir, capture_output=True, text=True)
+    if res.returncode != 0 or not out.is_file():
+        raise RuntimeError(f"Map generation failed: {res.stderr.strip()[-300:]}")
+    return CombatMap(out.name, str(out.resolve()), sha256_file(out), int(seed), tribe0, tribe1)
+
+
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--models", action="append", default=[],
                    help="Glob of checkpoints to offer (repeatable; quote it). This checkout's runs/ is always searched.")
+    p.add_argument("--only-models", action="store_true",
+                   help="Offer only the --models globs (do not also search this checkout's runs/)")
+    p.add_argument("--map-pool", default=None,
+                   help="Map pool version under pol_env/Tribes/levels (default: POLYVISION_COMBAT_POOL, else "
+                        "phase2_pool_1v1; the league runs since CHANGELOG 088 train on phase2_pool_1v1_wiki)")
     p.add_argument("--model-path", type=Path, help="Checkpoint for the first game (default: the newest found)")
     p.add_argument("--seat", default="second", choices=["first", "second", "random"], help="Your seat in the first game")
     p.add_argument("--sampled", action="store_true", help="The agent samples its actions instead of playing argmax")
@@ -1171,7 +1276,15 @@ def verify(record_path: Path, pool: str, rebuild: bool = False) -> bool:
     s = record.get("settings", {})
     env, _ = make_env(None, pool, s.get("rules", "tribes_2020"), int(s.get("max_turns", 20)), recorded=s)
     try:
-        game_map = [m for m in load_maps(pool) if m.filename == record["map"]][0]
+        found = [m for m in load_maps(pool) if m.filename == record["map"]]
+        if found:
+            game_map = found[0]
+        else:  # a map generated for a tribe choice: its file is kept next to the records' runs/ folder
+            from tools.combat_eval_core import CombatMap
+            from tools.phase1_eval_core import sha256_file
+            path = Path(record["map_path"])
+            t = record.get("tribes") or [None, None]
+            game_map = CombatMap(path.name, str(path), sha256_file(path), 0, t[0], t[1])
         outcome, history, session = replay_record(env, record, game_map)
         session.player = record.get("player", "")
         if rebuild:
@@ -1191,6 +1304,8 @@ def verify(record_path: Path, pool: str, rebuild: bool = False) -> bool:
 
 def main():
     args = parse_args()
+    if args.map_pool:  # before tools.combat_eval_core is imported: it reads the pool version once
+        os.environ["POLYVISION_COMBAT_POOL"] = args.map_pool
     if args.pool == "eval_test" and not args.confirm_test:
         raise SystemExit("eval_test maps are for the human protocol only: pass --confirm-test when a human asked for it")
     if args.verify_record:
@@ -1198,7 +1313,7 @@ def main():
     if args.rebuild_replay:
         sys.exit(0 if all([verify(p, args.pool, rebuild=True) for p in args.rebuild_replay]) else 1)
 
-    patterns = [str(REPO_ROOT / "runs" / "**" / "*.cleanrl_model")] + args.models
+    patterns = ([] if args.only_models else [str(REPO_ROOT / "runs" / "**" / "*.cleanrl_model")]) + args.models
     patterns += [g for g in os.environ.get("POLYAI_MODEL_GLOBS", "").split(":") if g]
     if args.model_path:
         patterns.append(str(args.model_path))

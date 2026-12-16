@@ -1,0 +1,31 @@
+{
+  "adapter_version": "arena_adapter_v3",
+  "checkpoint_environment_version": "combat_v5_scaled_scalars_horizon_20+polybots_r124_v1+rules_polytopia_2_15_r2",
+  "checkpoint_origin": "polybots",
+  "engine_rules_version": 124,
+  "environment_version": "combat_v5_scaled_scalars_horizon_20+polybots_r124_v1+rules_polytopia_2_15_r2",
+  "id_changes_from_rule_data": {},
+  "ids": "rules",
+  "label": "polybots diagnostic (not canonical)",
+  "map": 1,
+  "max_turns": 20,
+  "model_path": "/Users/devin/repos/polyAI/.claude/worktrees/polybots-engine-training-52159d/runs/PolybotsCombat-v0__polybots_ft_league4m_400k_mac__1__1795487081/polybots_ft_league4m_400k_mac.cleanrl_model",
+  "opponents": [
+    "rush",
+    "heuristic",
+    "random"
+  ],
+  "policy": "argmax",
+  "removed_training_settings": [],
+  "schema_version": "polybots_eval_v1",
+  "seats": [
+    1,
+    2
+  ],
+  "seed": 42,
+  "seeds": [
+    1,
+    100
+  ],
+  "started": "2026-11-24T04:56:08.233442+00:00"
+}

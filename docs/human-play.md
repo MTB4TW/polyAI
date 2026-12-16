@@ -11,6 +11,41 @@ A browser game against a trained combat (Phase 2) checkpoint, followed by a step
 ssh -L 8765:127.0.0.1:8765 <you>@rice-03.stanford.edu     # then open http://127.0.0.1:8765 locally
 ```
 
+## The current best checkpoints (2026-11-20)
+
+The play tool on `feat/play-current-models` runs the current league checkpoints. Copies of the best ones are in
+`runs/play_models/` of that worktree, named so the list explains itself:
+
+| File | What it is |
+|---|---|
+| `rules_on_best_2.0M` | League run with the wrapper rules on: its strongest checkpoint (flat from 2.0M to 4.8M) |
+| `no_rules_latest_<step>` | League run with every wrapper rule off and all extra actions: still improving |
+| `no_rules_riders_latest_<step>` | The same, branched at 4.0M with Riding, Rider and Roads rewards |
+| `devin_league_4m_reference` | Devin's 4M league checkpoint, the earlier deployed model: old map pool, rules on, no unit status |
+
+```bash
+cd /home/users/kevlai/polyAI/.claude/worktrees/play
+.venv/bin/python tools/play_vs_agent.py --player alias1 --only-models \
+  --models 'runs/play_models/*.cleanrl_model' --models 'runs/play_models_older/*.cleanrl_model' \
+  --map-pool phase2_pool_1v1_wiki
+# then, from your laptop, to the login node the server runs on:  ssh -L 8765:127.0.0.1:8765 <you>@rice-0N.farmshare.stanford.edu
+```
+
+- Each game follows the checkpoint it plays: unit-status inputs (087), wrapper rules switched off and extra
+  action families (090). Records store these settings and the map pool, so they replay exactly.
+- The wrapper's rules apply to both seats. Against `rules_on_best_2.0M` or the 4M reference, your units are also
+  frozen on villages while you have fewer than 2 cities, and so on. Against the no-rules checkpoints, you have every
+  legal engine action, as the agent does, including roads and promoting veterans.
+- `--map-pool phase2_pool_1v1_wiki`: these runs train on the wiki-parity maps (CHANGELOG 088).
+- **Tribes:** pick yours and the agent's in the "New game" panel. Bardur moving first against Imperius, Xin-xi or Oumaji uses
+  a pool map. Any other pairing or seat generates a map for those tribes (`runs/generated_maps/`).
+- `runs/play_models_older/` holds labelled copies of earlier models, for comparison:
+  - Devin's league at 2M, 6M, 8M, 10M and 12M;
+  - the pre-league 2M families (privileged-critic teacher, v2b with privileged critic, cap_all v2b).
+  All play with the rules on and without unit status, as they were trained.
+- `runs/play_models/labels.json` names each copy in the opponent list and the banner. Format:
+  `{"<file>": {"name", "group", "step", "note", "order"}}`. Any folder of checkpoints can have one.
+
 ## Choosing the opponent
 
 The "New game" panel lists every combat checkpoint found in this checkout's `runs/` plus the `--models` globs.

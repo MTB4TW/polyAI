@@ -229,6 +229,353 @@ def fog_memory_of_version(environment_version) -> bool:
     return FOG_MEMORY_VERSION_SUFFIX in str(environment_version or "")
 
 
+# Combat unit status (opt-in, POLYVISION_UNIT_STATUS=1, combat only). Without it the policy sees each unit's type and
+# owner but not its health, veteran status or whether it has already acted, so it cannot tell whether an attack kills.
+# Adds spatial channels after the fog-memory channels and, for ATTACK actions, the engine's deterministic outcome as
+# extra legal-action features (UNIT_STATUS_ACTION_FEATURES). The version gains UNIT_STATUS_VERSION_SUFFIX.
+UNIT_STATUS_ENV_VAR = "POLYVISION_UNIT_STATUS"
+UNIT_STATUS_VERSION_SUFFIX = "+unit_status_v1"
+UNIT_STATUS_CHANNELS = ("unit_hp_fraction", "unit_hp_absolute", "unit_veteran", "unit_can_move", "unit_can_attack")
+UNIT_STATUS_HP_SCALE = 40.0  # a Giant's max HP: absolute HP / 40 stays in [0, 1.1]
+UNIT_STATUS_ACTION_FEATURES = ("attack_damage", "attack_retaliation", "attack_kills", "attack_attacker_dies")
+UNIT_STATUS_DAMAGE_SCALE = 10.0
+UNIT_STATUS_FEATURE_VERSION_SUFFIX = "+attack_outcome_v1"
+
+
+def resolve_unit_status(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether the combat unit-status inputs are on. Combat-only: asking for them outside combat is an error."""
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(UNIT_STATUS_ENV_VAR, "") or "").strip()
+    if raw in ("", "0"):
+        return False
+    if raw != "1":
+        raise ValueError(f"{UNIT_STATUS_ENV_VAR}={raw!r}: expected 0 or 1")
+    combat = str(environ.get("POLYVISION_COMBAT_MODE", "")).strip() == "1" or \
+        str(environ.get("POLYVISION_PHASE", "")).strip() == "2"
+    if not combat:
+        raise ValueError(f"{UNIT_STATUS_ENV_VAR}=1 is combat-only (set POLYVISION_COMBAT_MODE=1 / POLYVISION_PHASE=2)")
+    return True
+
+
+def versioned_for_unit_status(environment_version: str, unit_status: bool) -> str:
+    return f"{environment_version}{UNIT_STATUS_VERSION_SUFFIX}" if unit_status else str(environment_version)
+
+
+def unit_status_of_version(environment_version) -> bool:
+    return UNIT_STATUS_VERSION_SUFFIX in str(environment_version or "")
+
+
+# Combat tribe inputs (opt-in, POLYVISION_TRIBE_INPUTS=1, combat only), appended at the very end of the scalars:
+# a one-hot of the tribe the policy plays, a one-hot of the opponent's tribe, whether we have met the opponent, and
+# the opponent's score. As in the real game (polybots-engine viewer.rs: only `known_players` are shown), the
+# opponent's tribe and score stay hidden (zeros) until first contact: the first sight of one of its units or of its
+# territory on our own turn, or a diplomatic message / embassy (Tribes engine: Tribe.tribesMet, the same rule under
+# the 2.15 rules). The one-hots are over the real game's 16 tribe ids (2..17, the rule data's and the arena's ids),
+# so the same inputs work on the Tribes engine (its 12 tribes, mapped through TRIBES_ENGINE_TO_GAME_TRIBE), on
+# polybots-engine, in the arena and for the special tribes. The version gains TRIBE_INPUTS_VERSION_SUFFIX (after
+# the unit-status suffix). Last, the climate seen: for each tribe, 1 if we have explored a tile whose climate (the
+# tribe whose land it is, polybots-engine's per-tile "climate") is that tribe's. Climate is
+# visible on every explored tile in the real game, so the opponent's land can show before contact. The Tribes
+# engine has no climate: zeros there. v1 and v2 (smoke tests only) lacked the contact rule / the climate.
+# With the extra polybots inputs on too (POLYVISION_POLYBOTS_EXTRA), the tribe inputs follow their scalars and the
+# tribe suffix follows the polybots-extra suffix, so the tribe inputs stay the last values of the observation.
+TRIBE_INPUTS_ENV_VAR = "POLYVISION_TRIBE_INPUTS"
+TRIBE_INPUTS_VERSION_SUFFIX = "+tribe_inputs_v3"
+# The real game's tribe ids in one-hot order (polybots-engine rules-124 / the arena: 2 Ai-Mo, 3 Aquarion, 4 Bardur,
+# 5 Elyrion, 6 Hoodrick, 7 Imperius, 8 Kickoo, 9 Luxidoor, 10 Oumaji, 11 Quetzali, 12 Vengir, 13 Xin-xi, 14 Yadakk,
+# 15 Zebasi, 16 Polaris, 17 Cymanti).
+GAME_TRIBE_IDS = tuple(range(2, 18))
+GAME_TRIBE_NAMES = {2: "Ai-Mo", 3: "Aquarion", 4: "Bardur", 5: "Elyrion", 6: "Hoodrick", 7: "Imperius", 8: "Kickoo",
+                    9: "Luxidoor", 10: "Oumaji", 11: "Quetzali", 12: "Vengir", 13: "Xin-xi", 14: "Yadakk",
+                    15: "Zebasi", 16: "Polaris", 17: "Cymanti"}
+# Tribes engine Types.TRIBE key -> game tribe id (the inverse of tools/arena_bot.TRIBE_TO_OURS; a test checks it).
+TRIBES_ENGINE_TO_GAME_TRIBE = {0: 13, 1: 7, 2: 4, 3: 10, 4: 8, 5: 6, 6: 9, 7: 12, 8: 15, 9: 2, 10: 11, 11: 14}
+# An observation's tribe record may carry the game id directly (tools/arena_bot.translate sets it, which covers
+# polybots-engine, the arena and the special tribes the Tribes engine lacks); otherwise its "type" is mapped.
+GAME_TRIBE_FIELD = "gameTribe"
+# Whether we have met the opponent: the arena translation sets MET_FIELD on the opponent's record (its row is in the
+# view's player table); the Tribes engine lists the met tribes in our own record's TRIBES_MET_FIELD
+# (PythonEnv.setTribesMetDetail).
+MET_FIELD = "met"
+TRIBES_MET_FIELD = "tribesMet"
+# An observation dict with this key set (the privileged critic's full-information view) shows the opponent's tribe
+# and score whether or not we have met it.
+REVEAL_OPPONENT_FIELD = "revealOpponentTribe"
+# Explored tiles per climate, in GAME_TRIBE_IDS order (tools/arena_bot.translate), at the observation's top level.
+CLIMATE_FIELD = "climateSeen"
+TRIBE_INPUTS_SCORE_SCALE = 1000.0  # as our own score in the combat legacy scalars
+TRIBE_INPUTS_SCALARS = tuple(f"own_tribe_{GAME_TRIBE_NAMES[t]}" for t in GAME_TRIBE_IDS) + \
+    tuple(f"opponent_tribe_{GAME_TRIBE_NAMES[t]}" for t in GAME_TRIBE_IDS) + ("opponent_met", "opponent_score") + \
+    tuple(f"climate_seen_{GAME_TRIBE_NAMES[t]}" for t in GAME_TRIBE_IDS)
+TRIBE_INPUTS_SCALAR_DIM = len(TRIBE_INPUTS_SCALARS)  # 50
+N_GAME_TRIBES = len(GAME_TRIBE_IDS)  # 16
+# Offsets inside the tribe-input block (layout.tribe_scalar_start + ...).
+TRIBE_OWN_OFFSET, TRIBE_OPPONENT_OFFSET, TRIBE_MET_OFFSET, TRIBE_SCORE_OFFSET, TRIBE_CLIMATE_OFFSET = 0, 16, 32, 33, 34
+# Opt-in learned guess of the opponent's tribe (ppo.py --opponent-tribe-aux-coef): the network gains a 16-way head
+# whose detached softmax feeds its scalar branch. Recorded as this suffix of network_arch, so every loader rebuilds
+# the head and older code refuses the checkpoint.
+TRIBE_GUESS_ARCH_SUFFIX = "+tribe_guess"
+
+
+def resolve_tribe_inputs(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether the combat tribe one-hots are on. Combat-only: asking for them outside combat is an error."""
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(TRIBE_INPUTS_ENV_VAR, "") or "").strip()
+    if raw in ("", "0"):
+        return False
+    if raw != "1":
+        raise ValueError(f"{TRIBE_INPUTS_ENV_VAR}={raw!r}: expected 0 or 1")
+    combat = str(environ.get("POLYVISION_COMBAT_MODE", "")).strip() == "1" or \
+        str(environ.get("POLYVISION_PHASE", "")).strip() == "2"
+    if not combat:
+        raise ValueError(f"{TRIBE_INPUTS_ENV_VAR}=1 is combat-only (set POLYVISION_COMBAT_MODE=1 / POLYVISION_PHASE=2)")
+    return True
+
+
+def versioned_for_tribe_inputs(environment_version: str, tribe_inputs: bool) -> str:
+    return f"{environment_version}{TRIBE_INPUTS_VERSION_SUFFIX}" if tribe_inputs else str(environment_version)
+
+
+def tribe_inputs_of_version(environment_version) -> bool:
+    return TRIBE_INPUTS_VERSION_SUFFIX in str(environment_version or "")
+
+
+def game_tribe_of(tribe_record) -> int | None:
+    """The game tribe id (2..17) of one observation tribe record, or None if it has none we know."""
+    if not isinstance(tribe_record, Mapping):
+        return None
+    gid = tribe_record.get(GAME_TRIBE_FIELD)
+    if gid is not None:
+        gid = int(gid)
+        return gid if gid in GAME_TRIBE_IDS else None
+    key = tribe_record.get("type")
+    return None if key is None else TRIBES_ENGINE_TO_GAME_TRIBE.get(int(key))
+
+
+def tribe_one_hot(game_tribe) -> list:
+    """16 values: 1 at the game tribe's position, all zero for an unknown tribe."""
+    out = [0.0] * len(GAME_TRIBE_IDS)
+    if game_tribe is not None and int(game_tribe) in GAME_TRIBE_IDS:
+        out[GAME_TRIBE_IDS.index(int(game_tribe))] = 1.0
+    return out
+# Extra polybots inputs (opt-in, POLYVISION_POLYBOTS_EXTRA=1, combat on POLYVISION_ENGINE=polybots only; CHANGELOG
+# 117): per-tile planes after the unit-status block, scalars at the very end, and legal-action features after the
+# unit-status ones, computed from the mover's own view by pol_env/Tribes/py/polybots_extra (its GROUPS and name
+# tuples are the layout). The version gains POLYBOTS_EXTRA_VERSION_SUFFIX, the features ..._FEATURE_VERSION_SUFFIX.
+POLYBOTS_EXTRA_ENV_VAR = "POLYVISION_POLYBOTS_EXTRA"
+POLYBOTS_EXTRA_VERSION_SUFFIX = "+polybots_extra_v1"
+POLYBOTS_EXTRA_FEATURE_VERSION_SUFFIX = "+polybots_extra_features_v1"
+
+
+def resolve_polybots_extra(environ: Mapping[str, str] | None = None) -> bool:
+    import os
+
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(POLYBOTS_EXTRA_ENV_VAR, "") or "").strip()
+    if raw in ("", "0"):
+        return False
+    if raw != "1":
+        raise ValueError(f"{POLYBOTS_EXTRA_ENV_VAR}={raw!r}: expected 0 or 1")
+    # Refused on an explicit other engine (the Tribes env never gives these inputs). Unset is allowed: the
+    # polybots tools (evaluate_polybots, start_tribes_wrapper) start the encoder's wrapper without the variable.
+    if str(environ.get("POLYVISION_ENGINE", "polybots") or "polybots").strip().lower() != "polybots":
+        raise ValueError(f"{POLYBOTS_EXTRA_ENV_VAR}=1 needs POLYVISION_ENGINE=polybots (its inputs come from that engine)")
+    return True
+
+
+def versioned_for_polybots_extra(environment_version: str, extra: bool) -> str:
+    return f"{environment_version}{POLYBOTS_EXTRA_VERSION_SUFFIX}" if extra else str(environment_version)
+
+
+def polybots_extra_of_version(environment_version) -> bool:
+    return POLYBOTS_EXTRA_VERSION_SUFFIX in str(environment_version or "")
+
+
+# Monuments on polybots-engine (opt-in, POLYVISION_POLYBOTS_MONUMENTS=1, combat on POLYVISION_ENGINE=polybots only;
+# CHANGELOG 121). Without it tools/arena_bot.translate leaves the game's monument Build moves (improvements 23-29) out
+# of the legal actions and the building channels. With it they become BUILD actions on catalog ids that already exist
+# (ALTAR_OF_PEACE .. TOWER_OF_WISDOM, arena_bot.MONUMENT_TO_BUILDING) and show in the building channels. Neither the
+# catalog nor the observation size changes, only what is legal and seen, so the version gains MONUMENTS_VERSION_SUFFIX
+# (polybots_env puts it right after the engine marker): a checkpoint without it is never offered monuments silently.
+MONUMENTS_ENV_VAR = "POLYVISION_POLYBOTS_MONUMENTS"
+MONUMENTS_VERSION_SUFFIX = "+monuments_v1"
+
+
+def resolve_monuments(environ: Mapping[str, str] | None = None) -> bool:
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(MONUMENTS_ENV_VAR, "") or "").strip()
+    if raw in ("", "0"):
+        return False
+    if raw != "1":
+        raise ValueError(f"{MONUMENTS_ENV_VAR}={raw!r}: expected 0 or 1")
+    if str(environ.get("POLYVISION_ENGINE", "polybots") or "polybots").strip().lower() != "polybots":
+        raise ValueError(f"{MONUMENTS_ENV_VAR}=1 needs POLYVISION_ENGINE=polybots (the Tribes engine is unchanged)")
+    return True
+
+
+def monuments_of_version(environment_version) -> bool:
+    return MONUMENTS_VERSION_SUFFIX in str(environment_version or "")
+
+
+_POLYBOTS_EXTRA_SIZES: tuple = ()
+
+
+def polybots_extra_sizes() -> tuple:
+    """(planes, scalars, legal features) of the extra polybots inputs (read once per process)."""
+    global _POLYBOTS_EXTRA_SIZES
+    if not _POLYBOTS_EXTRA_SIZES:
+        from pol_env.Tribes.py import polybots_extra
+
+        _POLYBOTS_EXTRA_SIZES = (len(polybots_extra.plane_names()), len(polybots_extra.scalar_names()),
+                                 len(polybots_extra.legal_names()))
+    return _POLYBOTS_EXTRA_SIZES
+
+
+# Optional wrapper rules (combat only). The wrapper hard-codes some rules on the learner's choices; each can be
+# switched off with POLYVISION_COMBAT_RULES_OFF (comma-separated names, or "all"). Switching any off changes what a
+# checkpoint may do, so the environment version gains "+wrapper_rules_off_<names>" (sorted). Observations are unchanged.
+COMBAT_RULES_OFF_ENV_VAR = "POLYVISION_COMBAT_RULES_OFF"
+COMBAT_OPTIONAL_RULES = {
+    # With fewer than 2 cities, a unit standing on a capturable village is frozen (no move, no capture) and the
+    # wrapper captures it when the turn ends.
+    "village_capture_freeze": "units on a capturable village are frozen and auto-capture at END_TURN (<2 cities)",
+    # With fewer than 2 cities and no capture available: if some unit can move onto a visible village, only such
+    # moves are legal (no attack, spawn, research or END_TURN).
+    "village_forced_moves": "only moves onto a visible village are legal when one exists (<2 cities)",
+    # Otherwise, with villages visible: only moves of the unit closest to one that get closer are legal.
+    "village_progress_moves": "only the closest unit's moves towards visible villages are legal (<2 cities)",
+    # Phase 1 opening relic: on turns 1-2, unit id 2 may not step back to its previous tile.
+    "unit2_backtrack": "unit 2 may not move back to its previous tile on turns 1-2",
+    # LEVEL_UP to CITY_WALL is never offered.
+    "city_wall_mask": "the CITY_WALL level-up choice is masked",
+    # RESEARCH FISHING is masked on Drylands.
+    "fishing_mask": "researching Fishing is masked on Drylands",
+}
+COMBAT_RULES_OFF_PREFIX = "+wrapper_rules_off_"  # not "+rules_...": that is the game-rules suffix
+
+
+def resolve_combat_rules_off(environ: Mapping[str, str] | None = None) -> frozenset:
+    """The optional wrapper rules switched off. Combat-only: switching rules off in Phase 1 is an error."""
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(COMBAT_RULES_OFF_ENV_VAR, "") or "").strip()
+    if not raw or raw.lower() == "none":
+        return frozenset()
+    names = set(COMBAT_OPTIONAL_RULES) if raw.lower() == "all" else {n.strip() for n in raw.split(",") if n.strip()}
+    unknown = sorted(names - set(COMBAT_OPTIONAL_RULES))
+    if unknown:
+        raise ValueError(f"{COMBAT_RULES_OFF_ENV_VAR}: unknown rule(s) {unknown}; known: {sorted(COMBAT_OPTIONAL_RULES)}")
+    combat = str(environ.get("POLYVISION_COMBAT_MODE", "")).strip() == "1" or \
+        str(environ.get("POLYVISION_PHASE", "")).strip() == "2"
+    if not combat:
+        raise ValueError(f"{COMBAT_RULES_OFF_ENV_VAR} is combat-only (Phase 1 behaviour stays unchanged)")
+    return frozenset(names)
+
+
+def versioned_for_rules_off(environment_version: str, rules_off) -> str:
+    if not rules_off:
+        return str(environment_version)
+    return f"{environment_version}{COMBAT_RULES_OFF_PREFIX}{'-'.join(sorted(rules_off))}"
+
+
+def rules_off_of_version(environment_version) -> frozenset:
+    """The rules a checkpoint was trained with switched off (empty for every older checkpoint)."""
+    v = str(environment_version or "")
+    if COMBAT_RULES_OFF_PREFIX not in v:
+        return frozenset()
+    tail = v.split(COMBAT_RULES_OFF_PREFIX, 1)[1].split("+", 1)[0]
+    return frozenset(n for n in tail.split("-") if n)
+
+
+def with_rules_off(environment_version, rules_off) -> str:
+    """`environment_version` with its rules-off part replaced (placed where versioned_for_rules_off puts it)."""
+    v = str(environment_version or "")
+    if COMBAT_RULES_OFF_PREFIX in v:
+        head, tail = v.split(COMBAT_RULES_OFF_PREFIX, 1)
+        rest = tail.split("+", 1)[1] if "+" in tail else ""
+        v = head + ("+" + rest if rest else "")
+    if not rules_off:
+        return v
+    # Before the rules suffix, as in the wrapper (unit status, then rules off, then rules).
+    marker = "+rules_"
+    i = v.find(marker)
+    suffix = f"{COMBAT_RULES_OFF_PREFIX}{'-'.join(sorted(rules_off))}"
+    return v[:i] + suffix + v[i:] if i >= 0 else v + suffix
+
+
+# Optional extra action families (combat only): engine actions the wrapper never offers by default. Each one asked
+# for with POLYVISION_COMBAT_EXTRA_ACTIONS (comma-separated names, or "all") gets a block of global ids appended
+# to the catalog, after every existing block, in this order. The catalog grows, so the environment version gains
+# "+extra_actions_<names>" and action_space_n grows; observations are unchanged. Kinds: "tile" (one id per tile:
+# the unit's, the city action's or the road's tile), "pair" (source tile x target tile) and "tribe" (one id per
+# target tribe; SEND_STARS: per target tribe and star amount 1..SEND_STARS_MAX).
+COMBAT_EXTRA_ACTIONS_ENV_VAR = "POLYVISION_COMBAT_EXTRA_ACTIONS"
+COMBAT_EXTRA_ACTION_FAMILIES = {
+    "BUILD_ROAD": "tile",     # Roads tech; roads are rewarded but were never offered
+    "DISBAND": "tile",        # Free Spirit
+    "BURN_FOREST": "tile",    # Chivalry: forest -> field (city action, its target tile)
+    "DESTROY": "tile",        # Construction: remove a building (city action, its target tile)
+    "MAKE_VETERAN": "tile",   # a unit with 3 kills becomes a veteran: the only promotion the engine has
+    "HEAL_OTHERS": "tile",    # Mind bender
+    "CONVERT": "pair",        # Mind bender: source unit tile x target unit tile
+    "DECLARE_WAR": "tribe",
+    "SEND_STARS": "tribe_stars",
+}
+SEND_STARS_MAX = 14  # the engine offers 1 .. min(stars, 15) - 1
+COMBAT_EXTRA_ACTIONS_PREFIX = "+extra_actions_"
+
+
+def resolve_combat_extra_actions(environ: Mapping[str, str] | None = None) -> tuple:
+    """The extra action families asked for, in catalog order. Combat-only."""
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(COMBAT_EXTRA_ACTIONS_ENV_VAR, "") or "").strip()
+    if not raw or raw.lower() == "none":
+        return ()
+    names = set(COMBAT_EXTRA_ACTION_FAMILIES) if raw.lower() == "all" else {n.strip().upper() for n in raw.split(",") if n.strip()}
+    unknown = sorted(names - set(COMBAT_EXTRA_ACTION_FAMILIES))
+    if unknown:
+        raise ValueError(f"{COMBAT_EXTRA_ACTIONS_ENV_VAR}: unknown action(s) {unknown}; known: {list(COMBAT_EXTRA_ACTION_FAMILIES)}")
+    combat = str(environ.get("POLYVISION_COMBAT_MODE", "")).strip() == "1" or \
+        str(environ.get("POLYVISION_PHASE", "")).strip() == "2"
+    if not combat:
+        raise ValueError(f"{COMBAT_EXTRA_ACTIONS_ENV_VAR} is combat-only (Phase 1 behaviour stays unchanged)")
+    return tuple(n for n in COMBAT_EXTRA_ACTION_FAMILIES if n in names)
+
+
+def versioned_for_extra_actions(environment_version: str, extra_actions) -> str:
+    if not extra_actions:
+        return str(environment_version)
+    return f"{environment_version}{COMBAT_EXTRA_ACTIONS_PREFIX}{'-'.join(n.lower() for n in extra_actions)}"
+
+
+def extra_actions_of_version(environment_version) -> tuple:
+    v = str(environment_version or "")
+    if COMBAT_EXTRA_ACTIONS_PREFIX not in v:
+        return ()
+    names = {n.upper() for n in v.split(COMBAT_EXTRA_ACTIONS_PREFIX, 1)[1].split("+", 1)[0].split("-") if n}
+    return tuple(n for n in COMBAT_EXTRA_ACTION_FAMILIES if n in names)
+
+
+def extra_action_block_size(family: str, n_tiles: int) -> int:
+    kind = COMBAT_EXTRA_ACTION_FAMILIES[family]
+    return {"tile": n_tiles, "pair": n_tiles * n_tiles, "tribe": DIPLOMACY_MAX_TRIBES,
+            "tribe_stars": DIPLOMACY_MAX_TRIBES * SEND_STARS_MAX}[kind]
+
+
+def with_extra_actions(environment_version, extra_actions) -> str:
+    """`environment_version` with its extra-actions part replaced, where the wrapper puts it: after unit status and
+    before the rules-off part and the game-rules suffix."""
+    v = str(environment_version or "")
+    if COMBAT_EXTRA_ACTIONS_PREFIX in v:
+        head, tail = v.split(COMBAT_EXTRA_ACTIONS_PREFIX, 1)
+        v = head + ("+" + tail.split("+", 1)[1] if "+" in tail else "")
+    if not extra_actions:
+        return v
+    suffix = f"{COMBAT_EXTRA_ACTIONS_PREFIX}{'-'.join(n.lower() for n in extra_actions)}"
+    cut = [i for i in (v.find(COMBAT_RULES_OFF_PREFIX), v.find("+rules_")) if i >= 0]
+    i = min(cut) if cut else len(v)
+    return v[:i] + suffix + v[i:]
+
+
 # Privileged critic observation (opt-in, POLYVISION_PRIVILEGED_OBS=1, combat only): the env also returns the same
 # observation layout built from the true, unfogged game state in info["privileged_obs"]. Training-time only (the
 # PPO critic reads it; the policy never does), so it changes neither the observation nor any version string.
@@ -453,8 +800,19 @@ class ObservationLayout:
     # Combat fog memory only; empty ranges when it is off.
     fog_memory_start: int = 0
     fog_memory_end: int = 0
+    # Combat unit status only; empty range when it is off.
+    unit_status_start: int = 0
+    unit_status_end: int = 0
     fog_scalar_start: int = 0
     fog_scalar_end: int = 0
+    # Extra polybots inputs only; empty ranges when they are off.
+    polybots_extra_start: int = 0
+    polybots_extra_end: int = 0
+    polybots_extra_scalar_start: int = 0
+    polybots_extra_scalar_end: int = 0
+    # Combat tribe inputs only; empty range when they are off.
+    tribe_scalar_start: int = 0
+    tribe_scalar_end: int = 0
 
     @property
     def spatial_channels(self) -> int:
@@ -467,11 +825,18 @@ class ObservationLayout:
 
 
 def observation_layout(width: int, height: int, rules_version: str | None = None,
-                       fog_memory: bool | None = None) -> ObservationLayout:
-    """Observation layout for a board; ``rules_version`` defaults to the POLYVISION_RULES setting and
-    ``fog_memory`` to the POLYVISION_FOG_MEMORY setting."""
+                       fog_memory: bool | None = None, unit_status: bool | None = None,
+                       polybots_extra: bool | None = None, tribe_inputs: bool | None = None) -> ObservationLayout:
+    """Observation layout for a board; ``rules_version`` defaults to the POLYVISION_RULES setting, ``fog_memory`` to
+    POLYVISION_FOG_MEMORY, ``unit_status`` to POLYVISION_UNIT_STATUS, ``polybots_extra`` to POLYVISION_POLYBOTS_EXTRA
+    and ``tribe_inputs`` to POLYVISION_TRIBE_INPUTS. With both of the last two, the tribe inputs come after the extra
+    polybots scalars (they are the very last values)."""
     diplomacy = rules_have_diplomacy(rules_version)
     fog_memory = resolve_fog_memory() if fog_memory is None else bool(fog_memory)
+    unit_status = resolve_unit_status() if unit_status is None else bool(unit_status)
+    polybots_extra = resolve_polybots_extra() if polybots_extra is None else bool(polybots_extra)
+    extra_planes, extra_scalars, _ = polybots_extra_sizes() if polybots_extra else (0, 0, 0)
+    tribe_inputs = resolve_tribe_inputs() if tribe_inputs is None else bool(tribe_inputs)
     width = int(width)
     height = int(height)
     if width <= 0 or height <= 0:
@@ -517,6 +882,15 @@ def observation_layout(width: int, height: int, rules_version: str | None = None
         cur += len(FOG_MEMORY_CHANNELS) * n_tiles
     fog_memory_end = cur
 
+    unit_status_start = cur
+    if unit_status:
+        cur += len(UNIT_STATUS_CHANNELS) * n_tiles
+    unit_status_end = cur
+
+    polybots_extra_start = cur
+    cur += extra_planes * n_tiles
+    polybots_extra_end = cur
+
     legacy_scalar_start = cur
     cur += LEGACY_SCALAR_DIM
     legacy_scalar_end = cur
@@ -542,6 +916,15 @@ def observation_layout(width: int, height: int, rules_version: str | None = None
     if fog_memory:
         cur += FOG_MEMORY_SCALAR_DIM
     fog_scalar_end = cur
+
+    polybots_extra_scalar_start = cur
+    cur += extra_scalars
+    polybots_extra_scalar_end = cur
+
+    tribe_scalar_start = cur
+    if tribe_inputs:
+        cur += TRIBE_INPUTS_SCALAR_DIM
+    tribe_scalar_end = cur
 
     expected_obs_dim = cur
 
@@ -580,8 +963,16 @@ def observation_layout(width: int, height: int, rules_version: str | None = None
         diplomacy_scalar_end=diplomacy_scalar_end,
         fog_memory_start=fog_memory_start,
         fog_memory_end=fog_memory_end,
+        unit_status_start=unit_status_start,
+        unit_status_end=unit_status_end,
         fog_scalar_start=fog_scalar_start,
         fog_scalar_end=fog_scalar_end,
+        polybots_extra_start=polybots_extra_start,
+        polybots_extra_end=polybots_extra_end,
+        polybots_extra_scalar_start=polybots_extra_scalar_start,
+        polybots_extra_scalar_end=polybots_extra_scalar_end,
+        tribe_scalar_start=tribe_scalar_start,
+        tribe_scalar_end=tribe_scalar_end,
     )
 
 
