@@ -69,6 +69,8 @@ public class PythonEnv {
     // Combat unit status (POLYVISION_UNIT_STATUS=1): unit JSON gains "maxHP", ATTACK actions gain the engine's
     // attack outcome. Off by default; when off every output is unchanged.
     private boolean combatDetail = false;
+    // Combat tribe inputs (POLYVISION_TRIBE_INPUTS=1): each tribe's JSON gains "tribesMet" (the tribes it has met).
+    private boolean tribesMetDetail = false;
     private FogMemory[] fogMemories = null;
 
     /**
@@ -102,6 +104,9 @@ public class PythonEnv {
     public void setCombatDetail(boolean enabled) { this.combatDetail = enabled; }
 
     public boolean getCombatDetail() { return combatDetail; }
+
+    /** Combat tribe inputs: add each tribe's met tribes ("tribesMet") to the tribe JSON. */
+    public void setTribesMetDetail(boolean enabled) { this.tribesMetDetail = enabled; }
 
     public void setFogMemory(boolean enabled, boolean seeMoves) {
         this.fogMemoryEnabled = enabled;
@@ -1088,6 +1093,7 @@ public class PythonEnv {
             tribeInfo.put("extraUnits", t.getExtraUnits());
             tribeInfo.put("nKills", t.getnKills());
             tribeInfo.put("nPacifistCount", t.getnPacifistCount());
+            if (tribesMetDetail) tribeInfo.put("tribesMet", new JSONArray(t.getTribesMet()));
 
             JSONObject techJson = new JSONObject();
             JSONArray researchedArr = new JSONArray();

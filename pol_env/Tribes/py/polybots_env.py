@@ -187,16 +187,18 @@ def checkpoint_origin(meta: dict, env_meta: dict) -> str:
 
 def checkpoint_interface(meta: Optional[dict]) -> dict:
     """The wrapper settings a checkpoint was trained with, read from its environment version: unit status
-    (observation planes and attack-outcome features), the optional wrapper rules it trained without, and its extra
-    action families (environment_contract). Empty strings / "0" for a checkpoint with the default interface."""
+    (observation planes and attack-outcome features), tribe inputs, the optional wrapper rules it trained without,
+    and its extra action families (environment_contract). Empty strings / "0" for a checkpoint with the default
+    interface."""
     from pol_env.Tribes.py.environment_contract import (
         COMBAT_EXTRA_ACTIONS_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR, MONUMENTS_ENV_VAR, POLYBOTS_EXTRA_ENV_VAR,
-        UNIT_STATUS_ENV_VAR, extra_actions_of_version, monuments_of_version, polybots_extra_of_version,
-        rules_off_of_version, unit_status_of_version,
+        TRIBE_INPUTS_ENV_VAR, UNIT_STATUS_ENV_VAR, extra_actions_of_version, monuments_of_version,
+        polybots_extra_of_version, rules_off_of_version, tribe_inputs_of_version, unit_status_of_version,
     )
 
     version = str((meta or {}).get("phase1_environment_version", "") or "")
     return {UNIT_STATUS_ENV_VAR: "1" if unit_status_of_version(version) else "0",
+            TRIBE_INPUTS_ENV_VAR: "1" if tribe_inputs_of_version(version) else "0",
             POLYBOTS_EXTRA_ENV_VAR: "1" if polybots_extra_of_version(version) else "0",
             COMBAT_RULES_OFF_ENV_VAR: ",".join(sorted(rules_off_of_version(version))),
             COMBAT_EXTRA_ACTIONS_ENV_VAR: ",".join(extra_actions_of_version(version)),
@@ -287,11 +289,18 @@ class EngineGame:
         self.batch.reset([self.slot], seeds=[int(seed)], tribes=[int(t) for t in tribes], map=int(map_preset),
                          mode=int(mode), action_limit=int(action_limit))
         self.seats = list(range(1, len(tribes) + 1))
+        self.tribes = {s: int(t) for s, t in zip(self.seats, tribes)}  # seat -> game tribe id
         self.kills = {s: 0 for s in self.seats}
         self.turns_ended = {s: 0 for s in self.seats}
         self.decisions = 0
         self._turn = self._other = None
         self.snapshot_ids()
+
+    def tribe_pair(self, seat: int):
+        """(game tribe of `seat`, of the other seat) from the game's setup (1v1), for the tribe inputs."""
+        tribes = getattr(self, "tribes", None) or {}
+        other = next((s for s in tribes if s != seat), None)
+        return (tribes.get(seat), tribes.get(other) if other is not None else None)
 
     # Unit identity. The view has no unit ids, so a unit's id is its tile's (as in tools/arena_bot, whose legal
     # actions name units by tile). Between two snapshots the game follows each unit through the moves played (a Move,
@@ -521,6 +530,21 @@ def encoder_reads_extra(encoder) -> bool:
     return bool(getattr(getattr(encoder, "wrapper", None), "POLYBOTS_EXTRA", False))
 
 
+def encoder_reads_tribes(encoder, game_tribes) -> bool:
+    """Whether this encoder's wrapper encodes the tribe inputs (POLYVISION_TRIBE_INPUTS=1) and the game's tribes are
+    given: the translation then depends on them, not on the turn alone."""
+    return game_tribes is not None and bool(getattr(getattr(encoder, "wrapper", None), "TRIBE_INPUTS", False))
+
+
+def seat_move(seat, turn, turns_ended: int, game_tribes=None) -> int:
+    """`seat.move(turn, turns_ended)`, giving the game's tribes (ours, theirs) to a PolicySeat, which takes them for
+    a checkpoint with tribe inputs. Other seats (the search's candidate seats, tools/search_polybots) take the turn
+    alone."""
+    if isinstance(seat, PolicySeat):
+        return seat.move(turn, turns_ended, game_tribes=game_tribes)
+    return seat.move(turn, turns_ended)
+
+
 def snapshot_reads_extra(snapshot) -> bool:
     """Whether a SnapshotOpponent reads the extra polybots inputs (False for B0 and other older snapshots)."""
     from pol_env.Tribes.py.environment_contract import polybots_extra_of_version
@@ -551,27 +575,31 @@ class PolicySeat:
         self.pending = None
         self.memory = {}
 
-    def move(self, turn, turns_ended: int) -> int:
-        index, source = self._move(turn, turns_ended)
+    def move(self, turn, turns_ended: int, game_tribes=None) -> int:
+        """`game_tribes`: (this seat's game tribe, the other's), for a checkpoint with tribe inputs."""
+        index, source = self._move(turn, turns_ended, game_tribes)
         self.counts[source] = self.counts.get(source, 0) + 1
         return index
 
-    def _move(self, turn, turns_ended):
+    def _move(self, turn, turns_ended, game_tribes=None):
         if self.pending is not None:
             i = deferred_capture_index(turn, turns_ended, self.pending)
             if i is not None:
                 return i, "deferred_capture"
             self.pending = None
             return end_turn_index(turn), "policy"
-        if self.needs_extra and encoder_reads_extra(self.encoder):
-            # the extra inputs depend on this seat's memory, so the turn memo (keyed by the turn alone) is bypassed
-            tr = ab.translate(turn, turns_ended)
-            attach_extra(self.encoder, tr, turn, turns_ended, self.memory)  # before the heuristic: memory in order
+        reads_extra = self.needs_extra and encoder_reads_extra(self.encoder)
+        if reads_extra or encoder_reads_tribes(self.encoder, game_tribes):
+            # the extra inputs depend on this seat's memory and the tribe inputs on the game's setup, so the turn
+            # memo (keyed by the turn alone) is bypassed
+            tr = ab.translate(turn, turns_ended, game_tribes=game_tribes)
+            if reads_extra:
+                attach_extra(self.encoder, tr, turn, turns_ended, self.memory)  # before the heuristic: memory in order
             enc = self.encoder.encode(tr.obs, tr.legal, turns_ended) if tr.legal else None
         elif hasattr(self.encoder, "translate_encode"):
             tr, enc = self.encoder.translate_encode(turn, turns_ended)
         else:
-            tr = ab.translate(turn, turns_ended)
+            tr = ab.translate(turn, turns_ended, game_tribes=game_tribes)
             enc = self.encoder.encode(tr.obs, tr.legal, turns_ended) if tr.legal else None
         if not tr.legal:
             return ab.heuristic_move(turn), "heuristic"
@@ -1000,7 +1028,10 @@ def _turn_key(turn, turns_ended: int) -> bytes:
     import hashlib
 
     m = hashlib.blake2b(digest_size=32)
-    m.update(f"{int(turns_ended)};{int(getattr(turn, 'seat', -1))};{int(turn.size)};{int(ab.monuments_enabled())};".encode())
+    # the translation also depends on POLYVISION_TRIBE_INPUTS (tools/arena_bot.translate adds the tribe fields)
+    tribes = int(os.environ.get("POLYVISION_TRIBE_INPUTS", "").strip() == "1")
+    m.update(f"{int(turns_ended)};{int(getattr(turn, 'seat', -1))};{int(turn.size)};{int(ab.monuments_enabled())};"
+             f"{tribes};".encode())
     for name in _TURN_FIELDS:
         v = getattr(turn, name, None)
         if v is None:
@@ -1209,7 +1240,9 @@ def load_snapshot(path: str, encoder: WrapperEncoder, memo: bool = True):
 
     memo=True (evaluation and search) adds the bit-exact exact-input memo of polybots_fast_policy to its policy
     forward (POLYVISION_FAST_POLICY, default on, checked on every call); the training league passes memo=False."""
-    from pol_env.Tribes.py.combat_selfplay import SnapshotOpponent, fewer_extra_actions, without_unit_status
+    from pol_env.Tribes.py.combat_selfplay import (
+        SnapshotOpponent, fewer_extra_actions, without_tribe_inputs, without_unit_status,
+    )
     from pol_env.Tribes.py.environment_contract import (
         monuments_of_version, read_checkpoint_metadata, rules_off_of_version, with_rules_off,
     )
@@ -1226,6 +1259,8 @@ def load_snapshot(path: str, encoder: WrapperEncoder, memo: bool = True):
             env_meta["phase1_environment_version"]))
     older = without_unit_status(encoder.wrapper, meta, env_meta)
     base = older[0] if older is not None else env_meta
+    no_tribes = without_tribe_inputs(encoder.wrapper, meta, base)  # a snapshot without tribe inputs plays here too
+    base = no_tribes[0] if no_tribes is not None else base
     fewer = fewer_extra_actions(encoder.wrapper, meta, base)  # a snapshot with fewer extra families (CHANGELOG 117)
     base = dict(fewer[0] if fewer is not None else base)
     # wrapper rules switched off change what is legal, not what the snapshot reads (as SnapshotOpponent)
@@ -1614,7 +1649,8 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             elif hasattr(self.opponent_seat_policy, "move_game"):  # kevinz917's bot: plays the engine's own actions
                 index = self.opponent_seat_policy.move_game(self.game)
             elif self.opponent_seat_policy is not None:
-                index = self.opponent_seat_policy.move(turn, self.game.turns_ended.get(seat, 0))
+                index = seat_move(self.opponent_seat_policy, turn, self.game.turns_ended.get(seat, 0),
+                                  self.game.tribe_pair(seat))
             else:
                 index = SCRIPTED[self.config.opponent](turn, self._opp_rng)
             kind = self.game.play(index)
@@ -1625,7 +1661,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         """Translate and encode the learner's turn (the learner is to move)."""
         turns = self.game.turns_ended[self.learner_seat]
         self._turn = self.game.turn()
-        self._tr = ab.translate(self._turn, turns)
+        self._tr = ab.translate(self._turn, turns, game_tribes=self.game.tribe_pair(self.learner_seat))
         attach_extra(self.encoder, self._tr, self._turn, turns, self._pbx_memory)
         for k, v in self._tr.unmapped.items():
             self.unmapped[k] = self.unmapped.get(k, 0) + v
@@ -1660,9 +1696,11 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
 
             if self.game.playing() and self.game.mover() == self.learner_seat:
                 merged = merge_views(self._turn, self.game.other_turn())
-                full_tr = ab.translate(merged, self.game.turns_ended[self.learner_seat], with_moves=False)
+                full_tr = ab.translate(merged, self.game.turns_ended[self.learner_seat], with_moves=False,
+                                       game_tribes=self.game.tribe_pair(self.learner_seat))
                 # The privileged critic's extra inputs stay zero (it sees the whole board; saves ~1/3 of a step).
                 full = full_tr.obs
+                full["revealOpponentTribe"] = True  # tribe inputs: the critic sees the opponent's tribe (and score)
                 self._priv_vec = self.encoder.array(full, self.game.turns_ended[self.learner_seat])
             info[PRIVILEGED_OBS_INFO_KEY] = getattr(self, "_priv_vec", self._obs_vec)
         if reset:

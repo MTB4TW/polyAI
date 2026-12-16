@@ -65,6 +65,9 @@ def wrapper_supported(w) -> bool:
     # was trained on
     if getattr(w, "POLYBOTS_EXTRA", False) or getattr(w, "EXTRA_ACTIONS", ()):
         return False
+    # the combat tribe inputs (CHANGELOG 123) are not written here either: a tribe-input checkpoint takes the slow path
+    if getattr(w, "TRIBE_INPUTS", False):
+        return False
     if getattr(w, "_filter_equiv_check_enabled", False):
         return False
     # the slow path's village-coordinate validation can print (debug info mode) or raise (strict)
