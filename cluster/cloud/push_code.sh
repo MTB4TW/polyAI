@@ -16,5 +16,5 @@ scp -q "$BUNDLE" "$HOST:polyai.bundle"
 rm -f "$BUNDLE"
 ssh "$HOST" "set -e; if [ -d polyAI/.git ]; then cd polyAI && git fetch -q ../polyai.bundle '$BRANCH:refs/remotes/bundle/$BRANCH' \
     && git checkout -q -B '$BRANCH' 'refs/remotes/bundle/$BRANCH'; else git clone -q -b '$BRANCH' polyai.bundle polyAI; fi; \
-    cd polyAI && git log --oneline -1"
+    cd ~/polyAI && git log --oneline -1"
 echo "code on $HOST:~/polyAI (branch $BRANCH)"

@@ -38,6 +38,7 @@ except Exception:
 
 from pol_env.Tribes.py.register_env import TribesGymWrapper  # adjust if folder name differs
 from py_rl.cleanrl.cleanrl.gae import compute_gae, per_turn_discounts
+from py_rl.cleanrl.cleanrl.agent_factory import unwrap_policy
 from py_rl.cleanrl.cleanrl.init_from import apply_init_from, format_report, load_checkpoint
 from py_rl.cleanrl.cleanrl.obs_normalization import OBS_NORMALIZATION_VERSION, ObsNormalizedAgent
 from py_rl.cleanrl.cleanrl.privileged_critic import privileged_critic_path
@@ -104,6 +105,11 @@ class Args:
     at most --privileged-critic-max-reinits times, then stop) or "stop" (end the run with an error)"""
     privileged_critic_max_reinits: int = 3
     """with --privileged-critic-flat-action reinit: stop the run instead once the critic has been reset this often"""
+    opponent_tribe_aux_coef: float = 0.0
+    """combat with POLYVISION_TRIBE_INPUTS=1 and --privileged-critic: > 0 adds the opponent-tribe guess head
+    (network_arch gains "+tribe_guess") and trains it with this weight on the cross-entropy to the true tribe, read
+    from the privileged observation (a training-only label). Its detached softmax feeds the policy, which can then
+    act on a guess before first contact. 0 (default): no head, nothing changes"""
     critic_warmup_steps: int = 0
     """train only the critic head for the first N environment steps (policy, shared trunk and teacher loss frozen);
     for warm starts with a fresh critic, so the policy is not pushed around by an untrained value estimate"""
@@ -529,14 +535,29 @@ def _gym_make_id(env_id):
 
 def _polybots_interface_from_init(args):
     """POLYVISION_ENGINE=polybots with --init-from: the env takes the init checkpoint's interface (unit status, the
-    wrapper rules it trained without, its extra actions), set before any worker starts its wrapper. On Tribes these
-    stay whatever the environment says, as before."""
-    if not args.init_from or str(os.environ.get("POLYVISION_ENGINE", "") or "").strip().lower() != "polybots":
+    wrapper rules it trained without, its extra actions), set before any worker starts its wrapper. With --resume:
+    the resumed checkpoint's own interface, so a restart with a clean environment (launch.sh resume after a Spot
+    eviction) encodes what the run trained on, unit status it added included (CHANGELOG 115). On Tribes these stay
+    whatever the environment says, as before."""
+    if str(os.environ.get("POLYVISION_ENGINE", "") or "").strip().lower() != "polybots":
         return None
-    from pol_env.Tribes.py.environment_contract import read_checkpoint_metadata
+    from pol_env.Tribes.py.environment_contract import (
+        COMBAT_EXTRA_ACTIONS_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR, MONUMENTS_ENV_VAR, POLYBOTS_EXTRA_ENV_VAR,
+        TRIBE_INPUTS_ENV_VAR, UNIT_STATUS_ENV_VAR, read_checkpoint_metadata,
+    )
     from pol_env.Tribes.py.polybots_env import use_checkpoint_interface
 
-    return use_checkpoint_interface(read_checkpoint_metadata(args.init_from), source="--init-from checkpoint")
+    if getattr(args, "resume", None) and not args.init_from:  # both: refused below (exclusive)
+        checkpoint = resume_lib.find_resume_checkpoint(args.resume)
+        return use_checkpoint_interface(read_checkpoint_metadata(checkpoint), source="resumed checkpoint")
+    if not args.init_from:
+        return None
+    # POLYVISION_UNIT_STATUS=1 (CHANGELOG 115) and POLYVISION_TRIBE_INPUTS=1 (CHANGELOG 123) may be added to a
+    # checkpoint without them: zero-weight inputs.
+    return use_checkpoint_interface(read_checkpoint_metadata(args.init_from), source="--init-from checkpoint",
+                                    growable=(UNIT_STATUS_ENV_VAR, POLYBOTS_EXTRA_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR,
+                                              COMBAT_EXTRA_ACTIONS_ENV_VAR, MONUMENTS_ENV_VAR,  # CHANGELOG 121
+                                              TRIBE_INPUTS_ENV_VAR))
 
 
 def _configure_polybots_engine(args):
@@ -1743,6 +1764,31 @@ def _validate_action_interface(
         env.close()
 
 
+def _configure_privileged_obs_and_tribe_guess(args, _combat_run):
+    """Set or clear POLYVISION_PRIVILEGED_OBS from --privileged-critic, and check the opponent-tribe guess flags
+    (which need the privileged observation for their label). Kept separate so a test can pin the pairing."""
+    from pol_env.Tribes.py.environment_contract import PRIVILEGED_OBS_ENV_VAR
+    if args.privileged_critic:
+        if not _combat_run:
+            raise SystemExit("--privileged-critic is combat-only (set POLYVISION_COMBAT_MODE=1 / POLYVISION_PHASE=2)")
+        if args.actor_mode == "dense_debug":
+            raise SystemExit("--privileged-critic does not support --actor-mode dense_debug")
+        os.environ[PRIVILEGED_OBS_ENV_VAR] = "1"
+        print("[PRIVILEGED_CRITIC] advantages from a full-information critic (training only)")
+    elif os.environ.pop(PRIVILEGED_OBS_ENV_VAR, None) not in (None, "", "0"):
+        print(f"[PRIVILEGED_CRITIC] ignoring {PRIVILEGED_OBS_ENV_VAR} from the environment; use --privileged-critic")
+    if float(args.opponent_tribe_aux_coef) > 0.0:
+        from pol_env.Tribes.py.environment_contract import TRIBE_GUESS_ARCH_SUFFIX, resolve_tribe_inputs
+        if not (_combat_run and resolve_tribe_inputs() and args.privileged_critic):
+            raise SystemExit("--opponent-tribe-aux-coef needs combat, POLYVISION_TRIBE_INPUTS=1 and --privileged-critic "
+                             "(the label is the opponent's tribe in the privileged observation)")
+        if not args.network_arch.endswith(TRIBE_GUESS_ARCH_SUFFIX):
+            args.network_arch = args.network_arch + TRIBE_GUESS_ARCH_SUFFIX
+        print(f"[TRIBE_GUESS] opponent-tribe guess head, aux coef {args.opponent_tribe_aux_coef}; arch {args.network_arch}")
+    elif str(args.network_arch).endswith("+tribe_guess"):
+        raise SystemExit("network_arch ...+tribe_guess needs --opponent-tribe-aux-coef > 0")
+
+
 if __name__ == "__main__":
     args = tyro.cli(Args)
     args.actor_mode = str(args.actor_mode).strip().lower()
@@ -1758,6 +1804,12 @@ if __name__ == "__main__":
         # POLYVISION_UNIT_STATUS=1 appends the attack-outcome features (environment_contract.UNIT_STATUS_ACTION_FEATURES).
         args.legal_action_feature_dim = int(TribesGymWrapper.ACTION_FEATURE_DIM) + len(UNIT_STATUS_ACTION_FEATURES)
         print(f"[UNIT_STATUS] legal-action features: {args.legal_action_feature_dim}")
+    from pol_env.Tribes.py.environment_contract import resolve_polybots_extra
+    if resolve_polybots_extra() and int(args.legal_action_feature_dim) <= int(TribesGymWrapper.ACTION_FEATURE_DIM) + 4:
+        # POLYVISION_POLYBOTS_EXTRA=1 appends its legal-action features after those (CHANGELOG 117).
+        from pol_env.Tribes.py import polybots_extra
+        args.legal_action_feature_dim = int(args.legal_action_feature_dim) + len(polybots_extra.legal_names())
+        print(f"[POLYBOTS_EXTRA] legal-action features: {args.legal_action_feature_dim}")
     if int(args.step_diagnostics_log_every) <= 0:
         raise RuntimeError("--step-diagnostics-log-every must be > 0.")
     os.environ.setdefault("POLYVISION_SOLO_NO_OPPONENT_MODE", "1")
@@ -1919,16 +1971,7 @@ if __name__ == "__main__":
     if teacher_mode is not None:
         os.environ[TEACHER_ENV_VAR] = teacher_mode
         print(f"[TEACHER] mode={teacher_mode} coef={args.teacher_coef} decay_frac={args.teacher_decay_frac}")
-    from pol_env.Tribes.py.environment_contract import PRIVILEGED_OBS_ENV_VAR
-    if args.privileged_critic:
-        if not _combat_run:
-            raise SystemExit("--privileged-critic is combat-only (set POLYVISION_COMBAT_MODE=1 / POLYVISION_PHASE=2)")
-        if args.actor_mode == "dense_debug":
-            raise SystemExit("--privileged-critic does not support --actor-mode dense_debug")
-        os.environ[PRIVILEGED_OBS_ENV_VAR] = "1"
-        print("[PRIVILEGED_CRITIC] advantages from a full-information critic (training only)")
-    elif os.environ.pop(PRIVILEGED_OBS_ENV_VAR, None) not in (None, "", "0"):
-        print(f"[PRIVILEGED_CRITIC] ignoring {PRIVILEGED_OBS_ENV_VAR} from the environment; use --privileged-critic")
+    _configure_privileged_obs_and_tribe_guess(args, _combat_run)
     from py_rl.cleanrl.cleanrl.shared_rows import ENV_VAR as SHM_PRIVILEGED_OBS_ENV_VAR
     # Spawned workers inherit os.environ; only --shm-privileged-obs turns this on.
     os.environ[SHM_PRIVILEGED_OBS_ENV_VAR] = "1" if (args.shm_privileged_obs and args.privileged_critic) else "0"
@@ -2507,6 +2550,12 @@ if __name__ == "__main__":
                         f"> tol={float(args.old_logprob_recompute_tol):.8f}"
                     )
 
+        # Opponent-tribe guess (--opponent-tribe-aux-coef): labels from the privileged observation.
+        tribe_aux = None
+        if float(args.opponent_tribe_aux_coef) > 0.0 and b_priv_obs is not None:
+            from py_rl.cleanrl.cleanrl.tribe_guess import TribeGuessAux
+            tribe_aux = TribeGuessAux(b_obs, b_priv_obs, max_turns=int(os.environ.get("POLYVISION_MAX_TURNS", "20")))
+
         # Optimizing the policy and value network
         t0_ppo_update = time.perf_counter()
         b_inds = np.arange(args.batch_size)
@@ -2550,6 +2599,10 @@ if __name__ == "__main__":
                         pc_newvalue = privileged_critic.normalized(b_priv_obs[mb_inds])
                     elif privileged_critic is not None:
                         pc_newvalue = privileged_critic(b_priv_obs[mb_inds])
+                tribe_guess_ce = None
+                if tribe_aux is not None:
+                    tribe_guess_ce = tribe_aux.loss(unwrap_policy(agent).last_tribe_guess_logits, mb_inds,
+                                                    record=epoch == 0)
                 if amp_on:
                     # Losses in float32 (the network ran under autocast).
                     newlogprob, entropy, newvalue = newlogprob.float(), entropy.float(), newvalue.float()
@@ -2629,6 +2682,8 @@ if __name__ == "__main__":
                     if teacher_ce is not None:
                         # Kickstarting: cross-entropy to the teacher's legal slot, weighted by the decaying coefficient.
                         loss = loss + teacher_coef_now * teacher_ce
+                    if tribe_guess_ce is not None:
+                        loss = loss + float(args.opponent_tribe_aux_coef) * tribe_guess_ce
 
                 optimizer.zero_grad()
                 grad_scaler.scale(loss).backward()
@@ -2669,6 +2724,8 @@ if __name__ == "__main__":
             out.append(("losses/value_loss", v_loss.item()))
         out.append(("losses/policy_loss", pg_loss.item()))
         out.append(("losses/entropy", entropy_loss.item()))
+        if tribe_aux is not None:
+            out.extend(tribe_aux.scalars())
         out.append(("losses/old_approx_kl", old_approx_kl.item()))
         out.append(("losses/approx_kl", approx_kl.item()))
         out.append(("losses/clipfrac", np.mean(clipfracs)))

@@ -1,0 +1,14 @@
+{
+  "baseline": "outputs/evaluations/diag_unit_safety_off_allfeat1m_vs_champion_dev5001-5004",
+  "by_opponent": {
+    "champion_polybots": {
+      "baseline_only_wins": 0,
+      "baseline_win_rate": 0.0,
+      "candidate_only_wins": 0,
+      "candidate_win_rate": 0.0,
+      "difference": 0.0,
+      "games": 8,
+      "standard_error": 0.0
+    }
+  }
+}
