@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Econ_Probe-176] - (2026-12-15)
+
+`tools/econ_probe.py`: the roads/farms probe of Kevin's econ runs. It runs `tools/evaluate_polybots.py` with the same
+arguments (so the same games) and adds `roads_turn`, `end_roads`, `end_connected` and `end_farms` to each
+`episodes.jsonl` row, read from the learner's own view with `econ_rewards.Board` (the board the econ rewards read), then
+writes `econ_probe_summary.json`. On v7 it reproduces Kevin's probe exactly (13/40 Roads at turn 12.3, 0.88 roads,
+1.95 farms, 0 connected). Evaluation only; training and `evaluate_polybots.py` are unchanged.
+
 ## [Phase2-Econ_Preset_Roads-175] - (2026-12-15)
 
 `tools/batched/launch_lever_run.py --econ 5` (Run R): econ preset 4 (v7's) with stronger road terms. `ECON_CONNECT`
