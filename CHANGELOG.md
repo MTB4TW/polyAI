@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Econ_Preset_Roads-175] - (2026-12-15)
+
+`tools/batched/launch_lever_run.py --econ 5` (Run R): econ preset 4 (v7's) with stronger road terms. `ECON_CONNECT`
+6.0 -> 15.0, `ECON_CONNECT_PROGRESS` 0.8 -> 2.5, `ECON_TECH_MISSED` 2.0 -> 3.0, and `ECON_WINDOW_END` 14 (the default)
+-> 10, so the Roads purchase bonus and the missed-tech penalty apply on turns 4-10. Farm, road-attack and boost terms
+are as in preset 4. Why: in a 40-game probe vs the champion (seeds 5001-5020, both seats), v7 researched Roads in
+13/40 games, built 0.88 roads/game and connected 0 cities; road rewards were about 4-5% of its return. Reward weights
+only, set by the launcher's environment: no observation, action or network change, so no contract bump. Presets 1-4
+are unchanged. Test `tools/tests/test_launch_lever_run.py`.
+
 ## [Phase2-WandB_Step_Is_Global_Step-174] - (2026-12-15)
 
 `--track` (CHANGELOG 166) and `tools/wandb_backfill_tb.py` log every W&B row with `step=global_step`, so W&B's own Step

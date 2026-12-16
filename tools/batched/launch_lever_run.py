@@ -12,7 +12,7 @@ Base: winter B_250k's rewards and the coach league mix (tools/batched/bench_comb
 on, 4 shards x 512 slots, 4096 rows per rollout, --async-update, advantage filtering (q 0.75). Levers (--arm, any
 combination of the digits, or C for control): 1 = anchor-KL teacher (B_250k), 2 = shaping decays to 0 over the last
 40% (terminal potential off), 3 = AlphaStar-style league mix 0.35/0.50/0.15, 4 = human behaviour cloning.
---econ N adds the econ reward preset N (CHANGELOG 167-171): 4 is v7's. The run logs to W&B unless --no-track.
+--econ N adds the econ reward preset N (CHANGELOG 167-171, 175): 4 is v7's, 5 is Run R's (stronger roads). The run logs to W&B unless --no-track.
 The device is CUDA when available, else MPS (the recipe's --mps is ignored on a CUDA machine), else CPU.
 Prints the trainer command, then replaces this process with it."""
 from __future__ import annotations
@@ -54,6 +54,11 @@ ECON = {
             ECON_CONNECT_PROGRESS="0.8", ECON_ROAD_ATTACK="0.8", ECON_ROAD_ATTACK_CAP="6", ECON_FARM="0.5",
             ECON_FARM_LEVEL="0.25", ECON_FARM_LEVELUP="1.0", ECON_CAPITAL_LEVEL="0.5"),
 }
+# Run R (CHANGELOG 175): v7 researched Roads in 13/40 probe games, built 0.88 roads/game and connected 0 cities, so
+# preset 4 with stronger road terms: connections 6->15, progress 0.8->2.5, missed 2->3, middle game ends at turn 10
+# (default 14). Farm, road-attack and boost terms as in preset 4.
+ECON[5] = dict(ECON[4], ECON_CONNECT="15.0", ECON_CONNECT_PROGRESS="2.5", ECON_TECH_MISSED="3.0",
+               ECON_WINDOW_END="10")
 
 
 def build(a) -> tuple:
@@ -131,7 +136,7 @@ def main(argv=None):
     p.add_argument("--prefix", default="kevin_lev")
     p.add_argument("--base", default=str(B_250K), help="B_250k: the league's first snapshot and lever 1's teacher")
     p.add_argument("--init", help="start from this checkpoint (default --base); joins the league glob as ancestor")
-    p.add_argument("--econ", type=int, choices=sorted(ECON), help="econ reward preset (4 = v7)")
+    p.add_argument("--econ", type=int, choices=sorted(ECON), help="econ reward preset (4 = v7, 5 = Run R: stronger roads)")
     p.add_argument("--critic-actor-pbx", action="store_true", help="critic reads the actor's extra inputs (173)")
     p.add_argument("--boost-techs", help="research boost techs, e.g. ROADS or ROADS,FARMING (171)")
     p.add_argument("--boost-eps", type=float, default=0.1)
