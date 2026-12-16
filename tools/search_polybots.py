@@ -74,7 +74,8 @@ class TurnSearchSeat:
                  max_replans=8, world_agg="mean", world_oracle=(), terminal="fixed", terminal_values=(100.0, -30.0),
                  replay_missing="skip", keep_argmax="never", replan_on="all", research_candidates=0,
                  spend_candidates=0, temperature=1.0, belief=None, phase_budget=None, deviation_candidates=0,
-                 two_ply=False, extra_cycles=0, halving=None, turn_deadline=None, cap_fallback="argmax"):
+                 two_ply=False, extra_cycles=0, halving=None, turn_deadline=None, cap_fallback="argmax",
+                 counter_candidates=0):
         import torch
 
         self.snap, self.encoder, self.critic = snap, encoder, critic
@@ -118,6 +119,10 @@ class TurnSearchSeat:
         if self.research_candidates + self.spend_candidates >= self.k:
             raise ValueError("structured candidates must leave candidate 0 (the argmax) to the policy")
         self.two_ply = bool(two_ply)
+        # rank 3: where the reply model kills one of our units after the argmax candidate, up to this many
+        # duplicate candidates' slots are refilled with turns that open by attacking the attacker, moving the
+        # threatened unit away from it, or retreating it toward our nearest city (the argmax policy plays the rest)
+        self.counter_candidates = int(counter_candidates or 0)
         self.halving = tuple(int(x) for x in halving) if halving else None  # (two-ply survivors, deep survivors)
         # finals only: wall-clock seconds per turn; past it no deeper halving level and no further replan (the
         # best plan so far, else the argmax policy, plays on). Dev runs leave it None so games stay reproducible.
@@ -200,6 +205,7 @@ class TurnSearchSeat:
             self.queue_views = []  # our view in the world after each queued move (None after EndTurn)
             self.check_view = None  # what our view should be now, if the plan held
             self.replans_this_turn, self.plan_turn = 0, None
+            self._plan_cost_max = 0.0
 
     # --- the real game ---------------------------------------------------------------------------------------
 
@@ -216,8 +222,11 @@ class TurnSearchSeat:
             # per game (play_game zeroes the counts after each game): our turns' wall time, total and slowest
             ms = (time.perf_counter() - t0) * 1000.0
             if game_turn != getattr(self, "_timed_turn", None):
-                self._timed_turn, self._turn_ms = game_turn, 0.0
+                self._timed_turn, self._turn_ms, self._turn_late = game_turn, 0.0, False
             self._turn_ms += ms
+            if self.turn_deadline is not None and not self._turn_late and self._turn_ms > 1000 * self.turn_deadline:
+                self._turn_late = True  # a turn whose search time went past the deadline (counted once)
+                self.counts["deadline_turns"] = self.counts.get("deadline_turns", 0) + 1
             self.counts["turn_ms_total"] = self.counts.get("turn_ms_total", 0) + int(ms)
             self.counts["turn_ms_max"] = max(self.counts.get("turn_ms_max", 0), int(self._turn_ms))
             return index
@@ -554,7 +563,7 @@ class TurnSearchSeat:
             differs = view_differences(turn, self.check_view)
             if self.replan_on == "decisions":
                 differs = {k: v for k, v in differs.items() if k in DECISION_PLANES}
-            capped = self.replans_this_turn > self.max_replans or (self.replans_this_turn and self._over_deadline())
+            capped = self.replans_this_turn > self.max_replans or (self.replans_this_turn and self._no_time_to_replan())
             if differs and capped and self.cap_fallback == "plan":
                 self.counts["kept_plan_at_cap"] += 1  # no more replans: the plan we have plays on
             elif differs:
@@ -564,12 +573,14 @@ class TurnSearchSeat:
         index = None
         while index is None:
             if not self.queue:
-                if self.replans_this_turn > self.max_replans or (self.replans_this_turn and self._over_deadline()):
+                if self.replans_this_turn > self.max_replans or (self.replans_this_turn and self._no_time_to_replan()):
                     self.counts["unplanned_moves"] += 1
                     index = self._candidate_seat(0).move(turn, view.turns_ended[me])
                     break
                 self.counts["turns"] += int(self.replans_this_turn == 0)
+                t_plan = time.perf_counter()
                 self._plan_worlds(view)
+                self._plan_cost_max = max(getattr(self, "_plan_cost_max", 0.0), time.perf_counter() - t_plan)
                 self.replans_this_turn += 1
             desc = self.queue.pop(0)
             expect = self.queue_views.pop(0)
@@ -682,8 +693,18 @@ class TurnSearchSeat:
             else:
                 first[key] = plan[0]
                 unique.append(plan)
+        counter_ks = set()
         if self.lockstep:
             scores = self._finish_lockstep(forks, unique, me)
+            dup_ks = [p[0] for p in plans if first[tuple(p[2])] != p[0]]
+            if self.counter_candidates and dup_ks and not self._over_deadline():
+                extra = self._counter_plans(view, worlds, forks, plans[0], dup_ks, set(first), me)
+                if extra:
+                    scores.update(self._finish_lockstep(forks, extra, me))
+                    for plan in extra:
+                        counter_ks.add(plan[0])
+                        plans[plan[0]] = plan
+                        first[tuple(plan[2])] = plan[0]
         else:
             scores = {}
             for k, home, descs, kinds, _ in unique:
@@ -710,9 +731,106 @@ class TurnSearchSeat:
         self.counts["chose_sampled"] += int(best[1] != 0)
         self.counts["won_in_search"] += sum(int(v == self.win_value) for v in best[5])
         self.counts["lost_in_reply"] += sum(int(v == self.loss_value) for v in best[5])
+        if self.counter_candidates:
+            self.counts["chose_counter"] = self.counts.get("chose_counter", 0) + int(best[1] in counter_ks)
         home = forks[best[1] * n + best[1] % n]
         self.counts["reply_unit_moves"] += int(getattr(home, "reply_unit_moves", 0))
         self.counts["reply_hidden_unit_moves"] += int(getattr(home, "reply_hidden_unit_moves", 0))
+
+    def _rollout(self, fork, seat, me):
+        """Our turn in one fork, played by `seat`: (descs, kinds, views), as the candidate loop of _plan_worlds."""
+        descs, views, kinds = [], [], []
+        for _ in range(ab.MAX_DECISIONS_PER_TURN + 1):
+            if not fork.playing() or fork.mover() != me:
+                break
+            turn = fork.turn()
+            if len(descs) >= ab.MAX_DECISIONS_PER_TURN:
+                index = pe.end_turn_index(turn)
+            else:
+                index = seat.move(turn, fork.turns_ended[me])
+            kind = fork.kind(index)
+            descs.append(tuple(int(x) for x in np.asarray(turn.moves)[index][:5]))
+            kinds.append(kind)
+            if kind == "EndTurn" and not self.reply:
+                break
+            fork.play(index)
+            views.append(None if kind == "EndTurn" or not fork.playing() or fork.mover() != me else fork.turn())
+            if kind == "EndTurn":
+                break
+        return descs, kinds, views
+
+    def _counter_openers(self, turn, base, forks, me):
+        """First moves that answer the kills the reply model made after the argmax candidate `base` (its descs and
+        kinds), most frequent threat first: attack the attacker, move the threatened unit away, retreat it to the
+        nearest city of ours. Reads our view and the forks' replies only."""
+        n = self.worlds
+        size = int(turn.size)
+        _, _, descs0, kinds0, _ = base
+        threats = {}
+        for w in range(n):
+            for mover, src, dst in getattr(forks[w], "kill_log", []):  # candidate 0's forks are slots 0..n-1
+                if mover == me:
+                    continue
+                tile = dst  # where our unit stood after our turn: trace it back through the candidate's moves
+                for d, kind in zip(reversed(descs0), reversed(kinds0)):
+                    if kind == "Move" and d[2] == tile:
+                        tile = d[1]
+                threats[(tile, src)] = threats.get((tile, src), 0) + 1
+        if not threats:
+            return []
+        self.counts["counter_threat_plans"] = self.counts.get("counter_threat_plans", 0) + 1
+        moves = np.asarray(turn.moves)
+        if not len(moves):
+            return []
+        kinds = pe.move_kinds(turn)
+        owner, pop = _planes(turn, "unit_owner"), _planes(turn, "city_population")
+        city_owner = _planes(turn, "owner")
+        ours = [t for t in range(size * size) if int(pop[t]) > 0 and int(city_owner[t]) == me]
+        previews = np.asarray(turn.previews) if len(turn.previews) else None
+        openers = []
+
+        def add(i):
+            d = tuple(int(x) for x in moves[i][:5])
+            if d not in openers:
+                openers.append(d)
+
+        for (tile, attacker), _ in sorted(threats.items(), key=lambda kv: -kv[1]):
+            hits = [i for i, k in enumerate(kinds) if k == "Attack" and pe._cheb(int(moves[i][2]), attacker, size) <= 1]
+            if hits:  # attack the attacker (or a unit next to where it struck from), a kill first
+                kills = [i for i in hits if previews is not None and len(previews) > i
+                         and int(previews[i][3]) & pe.PREVIEW_KILLS]
+                add((kills or hits)[0])
+            if 0 <= tile < owner.size and int(owner[tile]) == me:
+                mv = [i for i, k in enumerate(kinds) if k == "Move" and int(moves[i][1]) == tile]
+                if mv:  # dodge: the reachable tile farthest from the attacker
+                    add(max(mv, key=lambda i: (pe._cheb(int(moves[i][2]), attacker, size), -i)))
+                    if ours:  # retreat: the reachable tile nearest to one of our cities
+                        add(min(mv, key=lambda i: (min(pe._cheb(int(moves[i][2]), c, size) for c in ours), i)))
+        return openers
+
+    def _counter_plans(self, view, worlds, forks, base, dup_ks, known, me):
+        """Counter-candidates in the slots of duplicate candidates (no extra K): reset those slots to their worlds,
+        play the opener then the argmax policy in the home world; returns plans for _finish_lockstep."""
+        n = self.worlds
+        openers = self._counter_openers(view.turn(), base, forks, me)
+        out = []
+        for k, desc in zip(dup_ks[:self.counter_candidates], openers):
+            for w in range(n):
+                self.sim.import_state(k * n + w, worlds[w].checkpoint)
+                f = pe.EngineGame(self.sim, self.ef, k * n + w)
+                f.seats = list(view.seats)
+                f.kills, f.turns_ended = view.kills, view.turns_ended
+                f.decisions = 0
+                forks[k * n + w] = f
+            home = k % n
+            descs, kinds, views = self._rollout(forks[k * n + home], OpenerSeat(self._candidate_seat(0), desc), me)
+            if tuple(descs) in known or not descs or descs[0] != desc:
+                self.counts["counter_dropped"] = self.counts.get("counter_dropped", 0) + 1
+                continue
+            known.add(tuple(descs))
+            out.append((k, home, descs, kinds, views))
+        self.counts["counter_candidates"] = self.counts.get("counter_candidates", 0) + len(out)
+        return out
 
     def _replay(self, f, descs, kinds, me):
         """Candidate moves found in another world, looked up among this world's legal moves (skipped if absent)."""
@@ -754,6 +872,9 @@ class TurnSearchSeat:
                 raise RuntimeError(f"engine rejected move {index} ({kind}) in slot {f.slot}")
             if kill:
                 f.kills[mover] = f.kills.get(mover, 0) + 1
+                if not hasattr(f, "kill_log"):
+                    f.kill_log = []
+                f.kill_log.append((mover, src, dst))
             if kind == "EndTurn":
                 f.turns_ended[mover] = f.turns_ended.get(mover, 0) + 1
             f.decisions += 1
@@ -812,7 +933,7 @@ class TurnSearchSeat:
                 if ending:
                     self._step_forks(ending)
                 self._replies_lockstep([f for f in used if f.playing() and f.mover() != me], me)
-            if self.two_ply:  # rank 7: our next turn by the argmax policy in each world, then the score
+            if self.two_ply and not self._over_deadline():  # rank 7: our next turn (argmax policy) in each world
                 nxt = [f for f in used if f.playing() and f.mover() == me]
                 if hasattr(self.snap, "act_batch") and not os.environ.get("POLYAI_TWOPLY_SEQUENTIAL"):
                     self._next_turns_lockstep(nxt, me)
@@ -877,6 +998,13 @@ class TurnSearchSeat:
 
     def _over_deadline(self) -> bool:
         return self.turn_deadline is not None and time.perf_counter() - self._turn_t0 > self.turn_deadline
+
+    def _no_time_to_replan(self) -> bool:
+        """With a deadline: a replan starts only if the time left exceeds 1.2 x the slowest plan of this game."""
+        if self.turn_deadline is None:
+            return False
+        left = self.turn_deadline - (time.perf_counter() - self._turn_t0)
+        return left < 1.2 * getattr(self, "_plan_cost_max", 0.0)
 
     def _replies_lockstep(self, forks, me):
         """The reply model's whole turn in every fork, its network batched over the forks."""
@@ -1122,6 +1250,22 @@ def load_critic(model_path: Path, obs_dim: int):
     return critic
 
 
+class OpenerSeat:
+    """A candidate that opens its turn with one given move (kind, source, target, option, opponent), then lets
+    `seat` play (rank 3 counter-candidates)."""
+
+    def __init__(self, seat, desc):
+        self.seat, self.desc, self.opened = seat, tuple(desc), False
+
+    def move(self, turn, turns_ended):
+        if not self.opened:
+            self.opened = True
+            index = _find_move(turn, self.desc)
+            if index is not None:
+                return index
+        return self.seat.move(turn, turns_ended)
+
+
 class StructuredSeat:
     """A candidate that opens its turn with a fixed kind of move, then lets the policy play:
     "research": the j-th affordable research (cheapest first, cycling), once; "spend": Train moves (the cheapest,
@@ -1280,6 +1424,7 @@ def search_label(args) -> str:
                      + (f", learned belief {args.belief}" if getattr(args, "belief", None) else "")
                      + (f", phase budget {args.phase_budget}" if getattr(args, "phase_budget", "") else "")
                      + (f", {args.deviation_candidates} deviation candidates" if getattr(args, "deviation_candidates", 0) else "")
+                     + (f", {args.counter_candidates} counter-candidates in duplicate slots" if getattr(args, "counter_candidates", 0) else "")
                      + "".join(f", {k}={getattr(args, k)}" for k, d in (("terminal", "fixed"), ("replay_missing", "skip"),
                                                                        ("keep_argmax", "never"), ("replan_on", "all"))
                                if getattr(args, k, d) != d))
@@ -1318,6 +1463,10 @@ def main(argv=None):
     p.add_argument("--reply-model", choices=["exact", "champion"], default="exact",
                    help="with --reply: exact = a copy of the real opponent (champion_polybots argmax, with its game "
                         "memory; ORACLE); champion = a generic argmax champion with fresh memory, against any opponent")
+    p.add_argument("--trace", action="store_true", help="per-learner-turn trace in each episode row (diagnostic)")
+    p.add_argument("--counter-candidates", type=int, default=0,
+                   help="rank 3: refill up to N duplicate candidates' slots with turns that answer the kills the reply "
+                        "model makes after the argmax candidate (attack the attacker, dodge, retreat to a city)")
     p.add_argument("--reply", action="store_true",
                    help="score each candidate after the opponent's whole reply (champion_polybots only; ORACLE: "
                         "the forks use the real opponent policy)")
@@ -1411,7 +1560,8 @@ def main(argv=None):
                              deviation_candidates=args.deviation_candidates, two_ply=args.two_ply,
                              extra_cycles=args.extra_cycles,
                              halving=[int(x) for x in args.halving.split(",")] if args.halving else None,
-                             turn_deadline=args.turn_deadline, cap_fallback=args.cap_fallback)
+                             turn_deadline=args.turn_deadline, cap_fallback=args.cap_fallback,
+                             counter_candidates=args.counter_candidates)
     if args.no_lockstep:
         learner.lockstep = False
     seat = WorldDiagnostics(learner) if args.worlds else learner
@@ -1445,6 +1595,7 @@ def main(argv=None):
                                                "two_ply": args.two_ply, "extra_cycles": args.extra_cycles,
                                                "halving": args.halving or None, "turn_deadline": args.turn_deadline,
                                                "cap_fallback": args.cap_fallback,
+                                               "counter_candidates": args.counter_candidates,
                                                "world_oracle": args.world_oracle or None,
                                                "max_replans": args.max_replans if args.worlds else None,
                                                "oracle": (not args.worlds) or bool(args.world_oracle)},
@@ -1476,7 +1627,7 @@ def main(argv=None):
             if learner.world_oracle:  # ORACLE ablation: the true state, for the named components only
                 learner.oracle_truth = lambda: json.loads(game.batch.export_state(game.slot))
             t0 = time.perf_counter()
-            row = ev.play_game(game, g, seat, opp, max_turns)  # adds learner_kevinz_<count> (the search's counts)
+            row = ev.play_game(game, g, seat, opp, max_turns, trace=args.trace)  # adds learner_kevinz_<count> (the search's counts)
             rows.append(row)
             if writer is not None:
                 writer.end_game(row["outcome"])

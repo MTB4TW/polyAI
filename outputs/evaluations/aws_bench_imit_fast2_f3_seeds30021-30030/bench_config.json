@@ -1,0 +1,87 @@
+{
+ "cpus": 8,
+ "extra_flags": [],
+ "f3_flags": [
+  "--learner-tribe",
+  "oumaji",
+  "--map",
+  "1",
+  "--k",
+  "32",
+  "--worlds",
+  "4",
+  "--reply",
+  "--reply-model",
+  "champion",
+  "--terminal",
+  "critic",
+  "--replay-missing",
+  "stop",
+  "--replan-on",
+  "decisions",
+  "--champion-value",
+  "mix",
+  "--two-ply",
+  "--opponents",
+  "champion_polybots"
+ ],
+ "fog_critic": "/home/azureuser/polyAI/fog_critic_oumaji_s1.pt",
+ "git_dirty_files": [
+  "?? fog_critic_oumaji_s1.pt",
+  "?? fog_critic_oumaji_s1.pt.json",
+  "?? pol_env/Tribes/out"
+ ],
+ "git_head": "cb645fbc69c5b07207b61b0d767f1ec58921dd04",
+ "host": "polyai-imit",
+ "label": "DIAGNOSTIC (not canonical, CLAUDE.md rule 2): f3 search speed, POLYVISION_FAST_CHAMPION / POLYVISION_FAST_ENCODER / POLYVISION_FAST_POLICY / POLYVISION_FAST_TURN_MEMO off vs on, on data seeds; not a win-rate result",
+ "model_path": "/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model",
+ "modes": {
+  "fast": {
+   "POLYVISION_FAST_CHAMPION": "1",
+   "POLYVISION_FAST_ENCODER": "1",
+   "POLYVISION_FAST_POLICY": "1",
+   "POLYVISION_FAST_TURN_MEMO": "1",
+   "POLYVISION_POLICY_TRIM": "0"
+  },
+  "slow": {
+   "POLYVISION_FAST_CHAMPION": "0",
+   "POLYVISION_FAST_ENCODER": "0",
+   "POLYVISION_FAST_POLICY": "0",
+   "POLYVISION_FAST_TURN_MEMO": "0",
+   "POLYVISION_POLICY_TRIM": "0"
+  }
+ },
+ "omp_num_threads": "1",
+ "platform": "linux",
+ "processes": 4,
+ "python": "/home/azureuser/imit-fast2/.venv/bin/python",
+ "search": "tools/search_champion_candidates.py (f3)",
+ "seats": [
+  1,
+  2
+ ],
+ "seeds": [
+  30021,
+  30022,
+  30023,
+  30024,
+  30025,
+  30026,
+  30027,
+  30028,
+  30029,
+  30030
+ ],
+ "smoke_turns": 0,
+ "source_sha256": {
+  "pol_env/Tribes/py/polybots_env.py": "3af986c2408b448f",
+  "pol_env/Tribes/py/polybots_fast_encoder.py": "b0f705dd24f3c971",
+  "pol_env/Tribes/py/polybots_fast_policy.py": "2092fa5456f62b1f",
+  "pol_env/Tribes/py/polybots_trim_policy.py": "3e97ff3a87ad4956",
+  "tools/kevinz_bot/champion.py": "53bfd0988818cd7a",
+  "tools/search_champion_candidates.py": "8672ff94e8bb331e",
+  "tools/search_polybots.py": "825ef3697a13b929",
+  "tools/world_sampler.py": "b8488bb60979fee2"
+ },
+ "started": "2026-12-03T18:00:53.187934+00:00"
+}

@@ -91,7 +91,7 @@ def schedule(opponents, seeds, seats=(1, 2), map_preset=1, learner_tribe=pe.TRIB
 
 
 def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, mode: int = pe.MODE_MIGHT,
-              action_limit: int = 3000, max_decisions_per_turn: int = 200) -> dict:
+              action_limit: int = 3000, max_decisions_per_turn: int = 200, trace: bool = False) -> dict:
     """Play one scheduled game. `learner` is a PolicySeat; `opponent` a PolicySeat or a function (turn) -> index.
     Each side plays at most `max_turns` turns (as in training); the game stops when the mover has played them.
     The row also counts, from the learner's own views (tools/unit_safety.py), its MOVEs onto tiles the unit-safety
@@ -111,6 +111,8 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
             seat_policy.reset()
     this_turn = 0
     last_state = None
+    turn_trace, traced_turn = [], -1
+    spend, turn_counts, start_stars = [], {}, None
     while game.playing():
         mover = game.mover()
         if game.turns_ended[mover] >= max_turns:
@@ -118,6 +120,9 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
         turn = game.turn()
         if mover == g.seat:
             last_state = pe.combat_state_from_views(turn, game.other_turn(), game.kills)
+            if trace and game.turns_ended[mover] != traced_turn:  # start of each learner turn (diagnostic only)
+                traced_turn = game.turns_ended[mover]
+                turn_trace.append(_trace_entry(traced_turn, turn, last_state, g.seat))
             tracker.own_decision(turn)
         if this_turn >= max_decisions_per_turn:
             index = pe.end_turn_index(turn)
@@ -132,6 +137,14 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
         if mover == g.seat:
             tracker.played(turn, index, pe.move_kind(turn, index))
         kind = game.play(index)
+        if trace and mover == g.seat:  # what we did with our stars this turn (diagnostic only)
+            if start_stars is None:
+                start_stars = _stars(turn)
+            turn_counts[kind] = turn_counts.get(kind, 0) + 1
+            if kind == "EndTurn":
+                spend.append([int(game.turns_ended[mover]) - 1, start_stars, _stars(turn)] +
+                             [turn_counts.get(k, 0) for k in SPEND_KINDS])
+                turn_counts, start_stars = {}, None
         this_turn = 0 if kind == "EndTurn" else this_turn + 1
     tracker.finish(game)
     status = game.status
@@ -154,6 +167,9 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
            "unit_safety": int(guard is not None), **tracker.row()}
     if guard is not None:
         row.update({f"unit_safety_{k}": int(v) for k, v in guard.take_counts().items()})
+    if trace:
+        row["trace"] = turn_trace
+        row["spend"] = spend
     b = game.batch
     if hasattr(b, "capitals_held"):  # their engine: the true end state (not just the learner's view)
         held = b.capitals_held()
@@ -173,6 +189,31 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
         for k in learner.counts:
             learner.counts[k] = 0
     return row
+
+
+TRACE_FIELDS = ["turn", "own_cities", "enemy_cities", "kills_ours", "kills_theirs", "explored", "own_units",
+                "enemy_units", "own_score", "enemy_score"]
+
+
+SPEND_FIELDS = ["turn", "stars_start", "stars_unspent", "train", "research", "build", "capture", "city_reward",
+                "upgrade", "move", "attack"]
+SPEND_KINDS = ["Train", "Research", "Build", "Capture", "CityReward", "Upgrade", "Move", "Attack"]
+
+
+def _stars(turn) -> int:
+    return int(turn.scalars[list(turn.names["scalar_fields"]).index("stars")])
+
+
+def _trace_entry(turn_index, turn, state, seat) -> list:
+    """One `--trace` entry at the start of a learner turn: true counts for both sides (from both views) and the
+    learner's explored tiles. Read only for loss analysis; never shown to either policy."""
+    names = list(turn.names["tile_planes"])
+    explored = int((np.asarray(turn.tiles)[names.index("explored")] == 1).sum())
+    units = state["units"]
+    own_units = sum(1 for u in units if int(u.get("tribe", u.get("owner", -1))) == 0)
+    t = state["tribes"]
+    return [int(turn_index), t["0"]["cities"], t["1"]["cities"], t["0"]["kills"], t["1"]["kills"], explored,
+            own_units, len(units) - own_units, int(t["0"]["score"]), int(t["1"]["score"])]
 
 
 def summarize(rows) -> dict:
@@ -256,6 +297,8 @@ def parse_args(argv=None):
     p.add_argument("--seed-start", "--first-seed", dest="seed_start", type=int, default=1,
                    help="first map seed (default 1; seeds 20000-29999 are held out and refused); --first-seed is "
                         "the same flag under the name tools/search_polybots.py uses")
+    p.add_argument("--trace", action="store_true", help="add a per-learner-turn trace to each episode row "
+                   "(cities, kills, explored tiles, units, score; diagnostic)")
     p.add_argument("--seats", type=int, nargs="+", default=[1, 2], choices=[1, 2])
     p.add_argument("--learner-tribe", choices=sorted(LEARNER_TRIBES), default="bardur",
                    help="the tribe our checkpoint plays (polybots engine only; their engine is Bardur only)")
@@ -367,7 +410,7 @@ def main(argv=None):
               "environment_version": encoder.metadata()["phase1_environment_version"] if encoder else None,
               "engine_rules_version": ef.RULES if kevinz else pe.ENGINE_RULES_VERSION,
               "adapter_version": pe.ab.ADAPTER_VERSION,
-              "opponents": args.opponents, "seeds": [seeds[0], seeds[-1]], "seats": args.seats, "map": args.map,
+              "opponents": args.opponents, "seeds": [seeds[0], seeds[-1]], "trace": args.trace, "seats": args.seats, "map": args.map,
               "policy": args.policy, "unit_safety": bool(args.unit_safety), "seed": args.seed, "max_turns": max_turns, "encoder_horizon": horizon, "ids": args.ids,
               "id_changes_from_rule_data": id_changes, "interface": pe.checkpoint_interface(meta) if meta else {}, "removed_training_settings": removed,
               "started": datetime.now(timezone.utc).isoformat()}
@@ -390,7 +433,7 @@ def main(argv=None):
                 opp = make_opponent(g.opponent, encoder, g.seed)
             if learner_snap is not None:
                 learner_snap.reseed(args.seed * 1_000_003 + g.index)
-            row = play_game(game, g, learner, opp, max_turns)
+            row = play_game(game, g, learner, opp, max_turns, trace=args.trace)
             rows.append(row)
             fh.write(json.dumps(row, sort_keys=True) + "\n")
             fh.flush()

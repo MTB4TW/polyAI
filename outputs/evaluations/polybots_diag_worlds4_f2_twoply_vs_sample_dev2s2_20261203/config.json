@@ -1,0 +1,127 @@
+{
+  "checkpoint_environment_version": "combat_v5_scaled_scalars_horizon_20+polybots_r124_v1+rules_polytopia_2_15_r2",
+  "encoder_horizon": 20,
+  "engine": "polybots",
+  "label": "polybots diagnostic (not canonical); search on 4 sampled worlds per turn: the forks are worlds built from our own view (tools/world_sampler.py), never the true state, critic of our view, replies by a generic argmax champion, terminal=critic, replay_missing=stop, replan_on=decisions; score: the champion's value of our view (mix, range (-1.0, 1.0) -> loss..win); two-ply scoring: after the reply our next turn is played by the argmax policy",
+  "learner_tribe": "oumaji",
+  "map": 1,
+  "max_turns": 20,
+  "model_path": "/home/azureuser/polyAI/runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model",
+  "opponents": [
+    "champion_polybots:sample"
+  ],
+  "policy": "argmax",
+  "record": null,
+  "removed_training_settings": [],
+  "schema_version": "polybots_eval_v1",
+  "search": {
+    "belief": null,
+    "deviation_candidates": 0,
+    "fog_critic": "/home/azureuser/polyAI/fog_critic_oumaji_s1.pt",
+    "k": 32,
+    "keep_argmax": "never",
+    "kind": "best_of_k_turns",
+    "lockstep": true,
+    "loss_value": -30.0,
+    "max_replans": 8,
+    "oracle": false,
+    "phase_budget": null,
+    "replan_on": "decisions",
+    "replay_missing": "stop",
+    "reply": true,
+    "reply_model": "champion",
+    "research_candidates": 0,
+    "score": "fog critic after the opponent's reply",
+    "spend_candidates": 0,
+    "temperature": 1.0,
+    "terminal": "critic",
+    "two_ply": true,
+    "watch_moves": false,
+    "win_value": 100.0,
+    "world_agg": "mean",
+    "world_oracle": null,
+    "worlds": 4
+  },
+  "seats": [
+    1,
+    2
+  ],
+  "seed": 42,
+  "seeds": [
+    5101,
+    5200
+  ],
+  "started": "2026-12-03T05:04:05.126455+00:00",
+  "workers": [
+    {
+      "seeds": [
+        5101,
+        5110
+      ],
+      "started": "2026-12-03T05:04:05.216989+00:00"
+    },
+    {
+      "seeds": [
+        5111,
+        5120
+      ],
+      "started": "2026-12-03T05:04:05.311964+00:00"
+    },
+    {
+      "seeds": [
+        5121,
+        5130
+      ],
+      "started": "2026-12-03T05:04:05.233361+00:00"
+    },
+    {
+      "seeds": [
+        5131,
+        5140
+      ],
+      "started": "2026-12-03T05:04:05.126455+00:00"
+    },
+    {
+      "seeds": [
+        5141,
+        5150
+      ],
+      "started": "2026-12-03T05:45:24.104508+00:00"
+    },
+    {
+      "seeds": [
+        5151,
+        5160
+      ],
+      "started": "2026-12-03T05:09:23.681947+00:00"
+    },
+    {
+      "seeds": [
+        5161,
+        5170
+      ],
+      "started": "2026-12-03T05:09:23.515428+00:00"
+    },
+    {
+      "seeds": [
+        5171,
+        5180
+      ],
+      "started": "2026-12-03T05:09:23.667713+00:00"
+    },
+    {
+      "seeds": [
+        5181,
+        5190
+      ],
+      "started": "2026-12-03T05:09:23.588280+00:00"
+    },
+    {
+      "seeds": [
+        5191,
+        5200
+      ],
+      "started": "2026-12-03T05:41:06.715023+00:00"
+    }
+  ]
+}
