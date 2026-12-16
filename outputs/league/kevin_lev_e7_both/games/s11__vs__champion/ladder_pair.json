@@ -1,0 +1,29 @@
+{
+  "schema_version": "league_ladder_v1",
+  "label": "polybots diagnostic (not canonical)",
+  "learner": {
+    "name": "s11",
+    "spec": "model:/Users/kevinlai/repos/polyAI/.worktrees/winter/runs/init/coach_s11_1500k/model_checkpoint_1500000.cleanrl_model",
+    "held_out": false,
+    "note": ""
+  },
+  "opponent": {
+    "name": "champion",
+    "spec": "champion_polybots",
+    "held_out": false,
+    "note": ""
+  },
+  "seeds": [
+    5001,
+    5040
+  ],
+  "seats": [
+    1,
+    2
+  ],
+  "learner_tribe": "oumaji",
+  "policy": "argmax",
+  "max_turns": 20,
+  "unit_safety": "off",
+  "played": "2026-12-15T15:22:53.198948+00:00"
+}

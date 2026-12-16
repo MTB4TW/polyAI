@@ -1,0 +1,29 @@
+{
+  "schema_version": "league_ladder_v1",
+  "label": "polybots diagnostic (not canonical)",
+  "learner": {
+    "name": "lev_2",
+    "spec": "model:runs/PolybotsCombat-v0__kevin_lev_n2_2__1__1797329033/model_checkpoint_246843.cleanrl_model",
+    "held_out": false,
+    "note": ""
+  },
+  "opponent": {
+    "name": "lev_3",
+    "spec": "model:runs/PolybotsCombat-v0__kevin_lev_n2_3__1__1797329704/model_checkpoint_246897.cleanrl_model",
+    "held_out": false,
+    "note": ""
+  },
+  "seeds": [
+    5001,
+    5040
+  ],
+  "seats": [
+    1,
+    2
+  ],
+  "learner_tribe": "oumaji",
+  "policy": "argmax",
+  "max_turns": 20,
+  "unit_safety": "off",
+  "played": "2026-12-15T15:59:36.546733+00:00"
+}
