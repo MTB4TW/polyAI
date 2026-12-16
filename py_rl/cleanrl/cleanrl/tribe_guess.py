@@ -1,4 +1,4 @@
-"""Auxiliary loss for the opponent-tribe guess head (ppo.py --opponent-tribe-aux-coef, CHANGELOG 113).
+"""Auxiliary loss for the opponent-tribe guess head (ppo.py --opponent-tribe-aux-coef, CHANGELOG 123).
 
 The head (SpatialResNetAgent(opponent_tribe_guess=True), network_arch "...+tribe_guess") predicts the opponent's
 tribe, 16-way over the game's tribe ids, from the policy's own features. Its label is the opponent's one-hot in the

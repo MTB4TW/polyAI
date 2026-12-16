@@ -19,7 +19,7 @@
 #   LEARNER_TRIBES / OPPONENT_TRIBES  game tribe ids drawn per game (POLYVISION_POLYBOTS_LEARNER_TRIBES /
 #                        _OPPONENT_TRIBES; default 4 / 7,13,10), e.g. LEARNER_TRIBES=10 for Oumaji
 #   TRIBE_INPUTS=1       our tribe, the opponent's (from first contact), a met bit and its score in the observation
-#                        (POLYVISION_TRIBE_INPUTS, CHANGELOG 113); a warm start without them grows at zero weight
+#                        (POLYVISION_TRIBE_INPUTS, CHANGELOG 123); a warm start without them grows at zero weight
 #   TRIBE_GUESS=0.1      with TRIBE_INPUTS=1: the opponent-tribe guess head, trained with this weight
 #                        (--opponent-tribe-aux-coef; 0 or unset: none)
 #   NUM_ENVS             default: CPU count - 2 (the trainer's main thread and learner thread need a core each);
@@ -72,7 +72,7 @@ fi
 # combat_cap_all_v2.env turned INIT_FROM into --init-from in EXTRA_PPO_ARGS; a resume must not pass it.
 EXTRA_PPO_ARGS="$(echo "${EXTRA_PPO_ARGS:-}" | sed -E 's/--init-from [^ ]+//g')"
 
-NPROC=$(nproc 2>/dev/null || sysctl -n hw.ncpu)
+NPROC=$(nproc --all 2>/dev/null || sysctl -n hw.ncpu)
 NUM_ENVS="${USER_NUM_ENVS:-$(( NPROC > 4 ? NPROC - 2 : 2 ))}"
 NUM_STEPS="${NUM_STEPS:-128}"
 MINIBATCH_SIZE="${MINIBATCH_SIZE:-512}"

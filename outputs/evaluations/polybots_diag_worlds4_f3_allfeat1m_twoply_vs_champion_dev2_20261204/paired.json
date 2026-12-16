@@ -1,0 +1,47 @@
+[
+  {
+    "baseline": "outputs/evaluations/polybots_diag_worlds4_f2_twoply_vs_champion_dev2s1_20261203",
+    "baseline_label": "B0 + f3 (Devin, two-ply, commit fd155b9)",
+    "by_opponent": {
+      "champion_polybots": {
+        "baseline_only_wins": 17,
+        "baseline_win_rate": 0.235,
+        "candidate_only_wins": 55,
+        "candidate_win_rate": 0.425,
+        "difference": 0.19,
+        "games": 200,
+        "standard_error": 0.040343998202394045
+      }
+    }
+  },
+  {
+    "baseline": "scratchpad train/evals/model_checkpoint_1000000/model_checkpoint_1000000_dev2_*",
+    "baseline_label": "allfeat 1M plain argmax, no search (Kevin, local diagnostic chunks)",
+    "by_opponent": {
+      "champion_polybots": {
+        "baseline_only_wins": 13,
+        "baseline_win_rate": 0.165,
+        "candidate_only_wins": 65,
+        "candidate_win_rate": 0.425,
+        "difference": 0.26,
+        "games": 200,
+        "standard_error": 0.04025047207813298
+      }
+    }
+  },
+  {
+    "baseline": "outputs/evaluations/polybots_diag_oumaji_s1_final_vs_champions_dev2s1_20261203",
+    "baseline_label": "B0 plain argmax, no search (Devin, commit 2a79074)",
+    "by_opponent": {
+      "champion_polybots": {
+        "baseline_only_wins": 5,
+        "baseline_win_rate": 0.085,
+        "candidate_only_wins": 73,
+        "candidate_win_rate": 0.425,
+        "difference": 0.34,
+        "games": 200,
+        "standard_error": 0.03713346835890514
+      }
+    }
+  }
+]

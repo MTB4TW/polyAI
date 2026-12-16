@@ -18,6 +18,7 @@ pool (CLAUDE.md rule 2).
 | Their virtualenv (JAX 0.11.2, their package, the engine wheel) | `~/repos/kevinz-bot/.venv` (`KEVINZ_BOT_PYTHON`) | no |
 | Their engine as a Python extension | wheel built from `engine-rs/` with maturin, installed into their venv and into ours (it needs only numpy) | no |
 | Our adapter | `tools/kevinz_bot/` (engine shim, client, server), `tools/evaluate_polybots.py --engine kevinz`, `pol_env/Tribes/py/polybots_env.py` | yes |
+| The raw champion ported onto polybots-engine | `tools/kevinz_bot/champion.py` (needs only their weights file) | yes |
 
 ### Audit before running (2026-11-23)
 
@@ -117,6 +118,9 @@ We chose **(b)**:
 4. **The rules are the same as 124 for us.** 123 and 124 share one data file, GameLogicData28 (see below), so a
    result on their engine carries over to polybots-engine and the arena.
 
+Since 2026-12-01 the raw champion (no search) also runs under (a), for training on the exact rules against any
+tribe: see "The champion on polybots-engine" below. The validation that (b) avoided is done there.
+
 ### Rules 123 vs 124
 
 They share **the same rule data** (GameLogicData28). Kenzim/polytopia-sim maps game versions 120 to 124 to
@@ -214,6 +218,194 @@ Notes for training:
   checkpoint at 12 steps/s while 4 evaluations ran beside it.
 - The same run with the default `--old-logprob-recompute-tol 1e-5` stopped at the first update with a difference of
   6.6e-5. That is float noise between the batched and single forward passes, so use 1e-4.
+
+## The champion on polybots-engine (`champion_polybots`)
+
+Option (a) for the raw policy (2026-12-01): the champion, without search, plays a seat of a polybots-engine game,
+so a learner of any tribe trains against it on the game's rules 124. `tools/kevinz_bot/champion.py` re-implements
+in numpy, in the env worker's own process, what their policy needs: their observation, their feature encoder, their
+network and their action catalog. Their search is not ported; for it, use their engine (`kevinz:champion+search`).
+
+```bash
+# a fixed opponent
+POLYVISION_POLYBOTS_OPPONENT=champion_polybots
+# or a share of the league's games
+POLYVISION_COMBAT_LEAGUE=1 POLYVISION_COMBAT_LEAGUE_SCRIPTED=champion_polybots POLYVISION_COMBAT_LEAGUE_SCRIPTED_PROB=0.5
+# evaluate a checkpoint against it (polybots diagnostic)
+python tools/evaluate_polybots.py --model-path X.cleanrl_model --opponents champion_polybots rush --seeds 50
+```
+
+- **What it needs:** only the weights file, `$KEVINZ_BOT_SRC/weights/champion/final.npz`, or `KEVINZ_CHAMPION_WEIGHTS`.
+  Its SHA-256 is checked against `final.json` and the champion's known hash; never commit it. No JAX, no policy
+  server, no engine wheel.
+- **Tribe:** the champion always plays Bardur (the env and the evaluator set it); the learner can be any tribe.
+- **Logging:** games are logged like the other kevinz bots: `combat_end_raw_win_vs_kevinz`,
+  `combat_league_opponent=champion_polybots`, `kevinz_policy` / `kevinz_unmapped_moves` / `kevinz_fallback` counts.
+- **`:sample`** samples the policy instead of taking its argmax.
+
+### Their observation and actions, exactly
+
+The champion was trained at observation version 1. The fields of `kernels.rs observe` it reads (the history fields
+and `unit_direction` of versions 2 and 3 are not read) are encoded by `rl/observation.encode_view` into 138 board
+channels and 397 globals:
+- **Board channels:** one-hots of terrain (0–7), resource (0–7), structure (35 ids) and unit type (46 ids). Then
+  the owner, unit owner and capital, each as none / mine / theirs. Then 23 scalars:
+  - explored, x, y, road, structure level / 10, health / 40, veteran, detect
+  - six own-unit flags (moved, attacked, poisoned, frozen, boosted, invisible)
+  - own unit kills / 10, home / n, passenger / 128
+  - own city level, progress, population and production, each / 20; connected, riot
+  
+  Last, the own city's 9 reward counts / 10. Every board channel is zero on unexplored tiles.
+- **Globals:** turn / 100, log(1 + stars) / 8, the seat (0 / 1), techs, monuments earned and buildings built
+  (128 each), and the five relations (known, peace, embassies sent and received, peace offers) of the viewer and the
+  other seat.
+
+Their head is autoregressive:
+1. a family (17 logits from the global vector)
+2. a source tile (one logit per tile and family)
+3. a target, from a query built from the source tile's features, the global vector and the family. Move and attack
+   targets are keyed by tile features; the other families by a learned embedding of the parameter id.
+
+Each step is a softmax over the legal entries only. The catalog (`rl/actions.py`, version 2) and how each
+engine_fast move row maps onto it (`champion.row_to_triple`):
+
+| Family (rows, columns) | engine_fast move |
+|---|---|
+| move (n, n), attack (n, n) | Move, Attack: source, target |
+| summon (n, 128) | Train: target = the city, option = the unit; Upgrade (Raft into a Rammership, Scoutship or Bomber): source, option |
+| build (n, 128) | Build: target, option = the game's improvement id, except the rows below |
+| research (1, 128) | Research: option |
+| harvest (n, 1) | Build of 7 fishing, 9 hunting or 15 harvest fruit |
+| forest (n, 3) | Build of 11 burn forest (column 0), 10 clear forest (1), 14 grow forest (2) |
+| reward (n, 9) | CityReward: target, option = the reward id |
+| capture (n, 1) | Capture or ExamineRuins: source; Build of 46 starfishing: target |
+| recover (n, 2) | Recover (column 0), Disembark (1) |
+| promote, disband, heal, destroy (n, 1) | Promote, Disband, HealOthers: source; Destroy: target |
+| diplomatic (1, 18) | BreakPeace (0), PeaceRequestResponse decline (1) and accept (2), EstablishEmbassy (3), PeaceTreaty (4); column 5 (their ability 22) has no engine_fast move |
+| end (1, 1) | EndTurn |
+| resign (1, 1) | none: their training never allowed it (`no_resign`), so Resign stays out, as does EndMatch |
+
+`tools/arena_bot`'s ids are the game's, as are theirs. Every id in their rule table (35 structures, 46 units,
+42 techs) has the same id in rules-124.json; names differ only by alias (Village = city, AltarOfPeace = monument1,
+Strategy = shields, Raft = transportship, ...).
+
+### Where engine_fast and their engine differ, and what the port does
+
+Their engine plays rules 123 and polybots-engine 124. Both use one rule data file (GameLogicData28, see "Rules 123
+vs 124"), so unit stats, costs, the tech tree and the city rewards are identical, and the 124-only changes concern
+other tribes. What differs is what each engine's view shows:
+
+| Their field | engine_fast | The port |
+|---|---|---|
+| terrain, owner, capital, road, structure, unit type / owner / veteran, explored, techs, stars, turn, own unit moved / attacked / kills / passenger | same meaning, same ids | copied (their home is tile + 1) |
+| unit health | `ceil(hp)` | copied: health is whole HP in both engines (their float never had a fraction in 2,568 sampled states) |
+| poisoned, frozen, boosted, invisible | `unit_effects` bits 1, 0, 2, 3 | decoded |
+| structure level | cities only | city: level − 1 (theirs counts from 0); temples by age (1 + turns since built / 2, at most 5; age from the champion's memory); windmill, sawmill, forge: adjacent same-owner farms / lumber huts / mines; market: its neighbours' levels (at most 8); ruins and lighthouses 0; everything else 1 |
+| resource | hidden under an improvement | farm → crop, mine → metal, otherwise the resource the champion last saw there; then their tech rule (crop without Organization / Farming / Construction, metal without Climbing / Mining / Smithery, starfish without Sailing / Navigation hidden) |
+| detect | not shown | own units next to an enemy unit hidden from us (an invisible unit not at peace), from the other seat's view, which their `observe` reads from the true state |
+| city rewards (9 counts) | walls, parks, super units | the champion's own choices, plus what a captured city shows: a workshop adds a star to `city_work`, a border growth widens the territory to radius 2, and resources is the wall's alternative |
+| city production | not shown | level + parks + workshops (their economy.rs). `city_work` is that plus 1 in the owner's own capital, checked on 3,548 city observations |
+| city riot | not shown | 0 (comes from infiltration) |
+| monuments earned, buildings built | progression row | built monuments and completed tasks (task k unlocks monument k); temples from the champion's memory |
+| embassies, peace offers | progression row; pending PeaceRequestResponse moves | read from those (attacks destroy embassies, so memory alone would be wrong) |
+
+Rule and engine differences that touch its inputs or its games:
+- **Win condition.** polybots-engine's might mode ends the game when a capital falls; their engine ends it when the
+  last city falls. The champion never learned that its capital is decisive.
+- **Other tribes.** The learner's units are mostly the shared ones. Ids outside their table (other tribes' units
+  and buildings) get no one-hot, but their owner, health and so on still show.
+- **Map generator.** The game's own Drylands generator, where their engine has a port of it.
+- **Board size.** 11×11 here; the champion trained on 14×14, but its network is size-independent.
+- **Engine deviations.** Each engine has its own small list of known deviations from the game (theirs:
+  `docs/rules-alignment-2026-10-27.md`).
+
+### Validation (`tools/kevinz_bot/validate_champion.py`)
+
+Positions come from their engine, from 20 games (seeds 1–20) of the ported champion against itself (sampled, 10%
+random moves), up to 1,500 decisions each: 24,502 positions in all. At each one, the engine_fast turn
+polybots-engine's `view.rs` would show is emulated from their full state. `build_view` builds the champion's
+observation from that turn, and it is compared with their own `observe()`. Results
+(`outputs/kevinz_champion_port/validation_11x11.json`):
+- **Catalog:** the engine_fast-format rows map back to exactly their legal entries at all 24,502 positions, one row
+  each.
+- **Network:** against their JAX network through their policy server's label op, on 6,125 positions and 415,769
+  legal entries, the largest log-probability difference was 2.9e-5 (mean 1.2e-6). The argmax was the same at every
+  position.
+- **Fields:** 35 of the 40 fields the champion reads were identical at every position. The others differed in a
+  share of positions:
+
+  | Field | Positions differing | Why |
+  |---|---|---|
+  | resource | 9.2% | a hunt and a lumber hut in one enemy turn, or a ruin standing on a resource since the map was made |
+  | structure level | 8.5% | an enemy windmill, sawmill or forge whose neighbours we have not explored; enemy temples (age counted from first sight) |
+  | riot | 0.4% | no plane in engine_fast |
+  | rewards, production | 0.03% | a city's level-up reward on offer at that moment |
+
+  Features: board channels differed at 16% of positions (resource one-hots and structure level), the globals never.
+- **Decisions:** the champion's argmax move was the same from the emulated view as from their own at **99.8%** of
+  positions (24,459 of 24,502).
+- **Real engine_fast:** the champion played polybots-engine games to the end against the rush bot (Oumaji). Its
+  only unmapped moves were Resign and the EndMatch that confirms a win; that confirmation is the only time the
+  fallback plays. It won 16 of 16.
+
+### Results on polybots-engine (polybots diagnostics, not canonical)
+
+Setup:
+- 11×11 Drylands, map seeds 1–50, each in both seats, 30 turns each (as the kevinz diagnostics)
+- our checkpoint plays its argmax as Bardur; the champion plays its argmax as Bardur
+
+| Side | Opponent | W / L / T | Seat 1 / seat 2 wins | Folder | On their engine |
+|---|---|---|---|---|---|
+| riders 8M | champion_polybots | **1 / 98 / 1** | 1/50, 0/50 | `polybots_diag_riders8m_vs_champion_polybots_11` | 0 / 96 / 4 |
+| riders 8M | rush | 99 / 0 / 1 | 50/50, 49/50 | same | 100 / 0 / 0 |
+| d332k_sp | champion_polybots | **3 / 95 / 2** | 3/50, 0/50 | `polybots_diag_d332k_sp_vs_champion_polybots_11` | 9 / 72 / 19 |
+| d332k_sp | rush | 100 / 0 / 0 | 50/50, 50/50 | same | 100 / 0 / 0 |
+
+- **Riders:** the same as on their engine.
+- **d332k_sp:** fewer wins (3 vs 9; about 1.8 standard errors, unpaired: the maps differ) and far fewer timeouts
+  (2 vs 19). The likely cause is the win condition. On their engine d332k_sp often survived to the turn limit by
+  holding one city; here, losing the capital ends the game. Its 9 wins there also took every champion city, which
+  is harder than taking one capital, so the two numbers do not measure the same thing.
+- **Not a gap from the port:** the decision agreement (99.8%) and the network check rule out a weaker champion
+  from the port.
+
+### Cost
+
+On one Mac core, per champion decision: 0.6 ms in all.
+- network 0.39 ms
+- view 0.12 ms
+- features 0.08 ms
+- catalog 0.01 ms
+
+Their JAX policy server cost 2.0 ms per decision on the same machine (0.57 ms inside JAX; the rest is the state
+export, pipes and npz frames), plus a 300–400 MB process per env worker.
+
+With the champion as the opponent, one env with random learner moves runs 409 learner steps/s (1,420 against rush;
+the champion plays every turn in full). That is far above the trainer's own rate, so batching the champion or moving
+it to PyTorch would not pay. A 3,072-step smoke run through `cluster/cloud/train.sh` with the recipe below ran at
+170–330 SPS on 2 Mac envs, saved and reloaded checkpoints, and logged champion, snapshot and rush games.
+
+### Launch recipe: the Oumaji learner against the ported champion
+
+`cluster/cloud/recipes/champion_polybots.env`:
+- learner Oumaji (`POLYVISION_POLYBOTS_LEARNER_TRIBES=10`)
+- 50% of the games against the champion (argmax)
+- of the rest, 20% rush and the others league snapshots (`LEAGUE_GLOB` plus the run's own checkpoints)
+- the env's usual seat swap, might mode, 11×11 Drylands
+
+On the VM, only the weights file is needed (at `~/kevinz-bot/src/weights/champion/` or `KEVINZ_CHAMPION_WEIGHTS`).
+After `polybots_az_cpu_oumaji_s1` has finished:
+
+```bash
+RUN1=$(ls runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__*/polybots_az_cpu_oumaji_s1.cleanrl_model)
+EXP_NAME=polybots_az_cpu_oumaji_vs_champion_s1 TOTAL_TIMESTEPS=... INIT_FROM="$RUN1" LEAGUE_GLOB="$RUN1" \
+    CRITIC_WARMUP=0 SAVE_EVERY=1000000 SEED=1 WANDB_UPLOAD=1 RECIPE=cluster/cloud/recipes/champion_polybots.env \
+    bash cluster/cloud/launch.sh start
+```
+
+- `CRITIC_WARMUP=0`: the run continues on the same engine and win condition, and keeps run 1's privileged critic.
+- Evaluate with `--opponents champion_polybots rush` (add `--learner-tribe oumaji` once that option is merged).
+  Pair against run 1's final with `--baseline`.
 
 ## Exploiter runs
 

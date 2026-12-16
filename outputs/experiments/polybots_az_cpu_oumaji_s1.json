@@ -1,0 +1,19 @@
+{
+  "name": "polybots_az_cpu_oumaji_s1",
+  "engine": "polybots-engine 0.2.0 (rules version 124), POLYVISION_ENGINE=polybots",
+  "network_arch": "spatial_resnet_composed (331,870 parameters)",
+  "total_timesteps": 6500000,
+  "trained_timesteps": 6832896,
+  "num_envs": 6,
+  "seed": 1,
+  "recipe": "recipes/oumaji.env on the VM (Oumaji learner, POLYVISION_POLYBOTS_LEARNER_TRIBES=10); the file is not in git",
+  "launch": "EXP_NAME=polybots_az_cpu_oumaji_s1 SEED=1 RECIPE=recipes/oumaji.env INIT_FROM=runs/init/d332k_sp.cleanrl_model CRITIC_WARMUP=200000 SAVE_EVERY=1000000 NUM_ENVS=6 TOTAL_TIMESTEPS=6500000 WANDB_UPLOAD=1 bash cluster/cloud/launch.sh start",
+  "init_from": "W&B polyai-stanford/polyAI/distill_d332k_sp:v0 (distilled kevinz917 champion)",
+  "submitted_by": "devinlai (Claude agent), Devin's Azure VM (CPU)",
+  "git_commit": "97aed2b (local branch vm-oumaji-champion = main d863b12 + champion port d4167f9, both now on main)",
+  "model_path": "runs/PolybotsCombat-v0__polybots_az_cpu_oumaji_s1__1__1796109974/model_checkpoint_6832896.cleanrl_model (VM; copy on Devin's Mac)",
+  "wandb_run": "gfvm1w4r",
+  "evaluation_id": "polybots_diag_oumaji_s1_final_vs_champion_20261201",
+  "evaluated_on": "Mac (tools/evaluate_polybots.py --learner-tribe oumaji, diagnostic, not canonical)",
+  "search_evaluations": "polybots_diag_search_oracle_*_20261201 (tools/search_polybots.py, oracle diagnostics)"
+}

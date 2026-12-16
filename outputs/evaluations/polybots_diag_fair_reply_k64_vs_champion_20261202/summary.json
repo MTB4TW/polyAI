@@ -1,0 +1,25 @@
+{
+  "by_opponent": {
+    "champion_polybots": {
+      "games": 100,
+      "loss_rate": 0.53,
+      "mean_decisions": 295.67,
+      "mean_learner_turns": 14.2,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.15,
+      "win_rate": 0.32,
+      "win_rate_seat1": 0.42,
+      "win_rate_seat2": 0.22
+    }
+  },
+  "finished": "2026-12-02T12:13:40.204176+00:00",
+  "games": 100,
+  "label": "polybots diagnostic (not canonical); PARTLY ORACLE search: the score reads only our view and the reply model is a generic argmax champion with no game memory, but the forks are still the true state (hidden units and terrain under fog take part)",
+  "schema_version": "polybots_eval_v1",
+  "timing_seconds": {
+    "replay": 312.2,
+    "reply": 1956.1,
+    "rollout": 2946.7,
+    "score": 191.5
+  }
+}

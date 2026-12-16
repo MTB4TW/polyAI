@@ -1,4 +1,4 @@
-"""Combat tribe inputs (POLYVISION_TRIBE_INPUTS=1, CHANGELOG 113) and the opponent-tribe guess head.
+"""Combat tribe inputs (POLYVISION_TRIBE_INPUTS=1, CHANGELOG 123) and the opponent-tribe guess head.
 
 The inputs: a one-hot of our tribe, one of the opponent's (zero until first contact), a met bit and the opponent's
 score (zero until contact). Pure tests always run (contract, the encoder on hand-built observations, the arena
@@ -41,7 +41,7 @@ def game_id_of(one_hot):
 
 
 def layout_215(unit_status=False, tribe_inputs=True):
-    return C.observation_layout(11, 11, "polytopia_2_15", False, unit_status, tribe_inputs)
+    return C.observation_layout(11, 11, "polytopia_2_15", False, unit_status, tribe_inputs=tribe_inputs)
 
 
 class ContractTests(unittest.TestCase):
@@ -59,6 +59,18 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(C.TRIBE_INPUTS_SCALARS[C.TRIBE_CLIMATE_OFFSET], "climate_seen_Ai-Mo")
         self.assertEqual(C.TRIBE_INPUTS_SCALARS[C.TRIBE_MET_OFFSET], "opponent_met")
         self.assertEqual(C.TRIBE_INPUTS_SCALARS[C.TRIBE_SCORE_OFFSET], "opponent_score")
+
+    def test_tribe_inputs_follow_the_polybots_extra_scalars(self):
+        # Both opt-in blocks on (merge with CHANGELOG 117): the tribe inputs stay the very last values, so a snapshot
+        # without them drops the tail and every other index (the extra planes and scalars included) is unchanged.
+        extra = C.observation_layout(11, 11, "polytopia_2_15", False, True, True, tribe_inputs=False)
+        both = C.observation_layout(11, 11, "polytopia_2_15", False, True, True, tribe_inputs=True)
+        self.assertGreater(both.polybots_extra_scalar_end, both.polybots_extra_scalar_start)
+        self.assertEqual(both.tribe_scalar_start, both.polybots_extra_scalar_end)
+        self.assertEqual(both.tribe_scalar_end, both.expected_obs_dim)
+        self.assertEqual(both.tribe_scalar_start, extra.expected_obs_dim)
+        self.assertEqual((both.polybots_extra_start, both.polybots_extra_scalar_start),
+                         (extra.polybots_extra_start, extra.polybots_extra_scalar_start))
 
     def test_version_suffix_and_combat_only(self):
         v = C.versioned_for_tribe_inputs("combat_v5_x", True)
@@ -403,7 +415,7 @@ class TribesEngineTests(unittest.TestCase):
         # Under tribes_2020 each tribe meets itself while the level loads; that is not contact (review of #53).
         env = self.make_env(True, POLYVISION_RULES="tribes_2020", POLYVISION_COMBAT_LEAGUE="1",
                             POLYVISION_COMBAT_LEAGUE_SIMPLE_PROB="1", POLYVISION_COMBAT_LEAGUE_SWAP_PROB="0.5")
-        layout = C.observation_layout(11, 11, "tribes_2020", False, False, True)
+        layout = C.observation_layout(11, 11, "tribes_2020", False, False, tribe_inputs=True)
         seats, hidden = set(), 0
         for seed in range(10):
             obs, _ = env.reset(seed=seed)

@@ -277,6 +277,8 @@ def unit_status_of_version(environment_version) -> bool:
 # tribe whose land it is, polybots-engine's per-tile "climate") is that tribe's. Climate is
 # visible on every explored tile in the real game, so the opponent's land can show before contact. The Tribes
 # engine has no climate: zeros there. v1 and v2 (smoke tests only) lacked the contact rule / the climate.
+# With the extra polybots inputs on too (POLYVISION_POLYBOTS_EXTRA), the tribe inputs follow their scalars and the
+# tribe suffix follows the polybots-extra suffix, so the tribe inputs stay the last values of the observation.
 TRIBE_INPUTS_ENV_VAR = "POLYVISION_TRIBE_INPUTS"
 TRIBE_INPUTS_VERSION_SUFFIX = "+tribe_inputs_v3"
 # The real game's tribe ids in one-hot order (polybots-engine rules-124 / the arena: 2 Ai-Mo, 3 Aquarion, 4 Bardur,
@@ -356,6 +358,77 @@ def tribe_one_hot(game_tribe) -> list:
     if game_tribe is not None and int(game_tribe) in GAME_TRIBE_IDS:
         out[GAME_TRIBE_IDS.index(int(game_tribe))] = 1.0
     return out
+# Extra polybots inputs (opt-in, POLYVISION_POLYBOTS_EXTRA=1, combat on POLYVISION_ENGINE=polybots only; CHANGELOG
+# 117): per-tile planes after the unit-status block, scalars at the very end, and legal-action features after the
+# unit-status ones, computed from the mover's own view by pol_env/Tribes/py/polybots_extra (its GROUPS and name
+# tuples are the layout). The version gains POLYBOTS_EXTRA_VERSION_SUFFIX, the features ..._FEATURE_VERSION_SUFFIX.
+POLYBOTS_EXTRA_ENV_VAR = "POLYVISION_POLYBOTS_EXTRA"
+POLYBOTS_EXTRA_VERSION_SUFFIX = "+polybots_extra_v1"
+POLYBOTS_EXTRA_FEATURE_VERSION_SUFFIX = "+polybots_extra_features_v1"
+
+
+def resolve_polybots_extra(environ: Mapping[str, str] | None = None) -> bool:
+    import os
+
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(POLYBOTS_EXTRA_ENV_VAR, "") or "").strip()
+    if raw in ("", "0"):
+        return False
+    if raw != "1":
+        raise ValueError(f"{POLYBOTS_EXTRA_ENV_VAR}={raw!r}: expected 0 or 1")
+    # Refused on an explicit other engine (the Tribes env never gives these inputs). Unset is allowed: the
+    # polybots tools (evaluate_polybots, start_tribes_wrapper) start the encoder's wrapper without the variable.
+    if str(environ.get("POLYVISION_ENGINE", "polybots") or "polybots").strip().lower() != "polybots":
+        raise ValueError(f"{POLYBOTS_EXTRA_ENV_VAR}=1 needs POLYVISION_ENGINE=polybots (its inputs come from that engine)")
+    return True
+
+
+def versioned_for_polybots_extra(environment_version: str, extra: bool) -> str:
+    return f"{environment_version}{POLYBOTS_EXTRA_VERSION_SUFFIX}" if extra else str(environment_version)
+
+
+def polybots_extra_of_version(environment_version) -> bool:
+    return POLYBOTS_EXTRA_VERSION_SUFFIX in str(environment_version or "")
+
+
+# Monuments on polybots-engine (opt-in, POLYVISION_POLYBOTS_MONUMENTS=1, combat on POLYVISION_ENGINE=polybots only;
+# CHANGELOG 121). Without it tools/arena_bot.translate leaves the game's monument Build moves (improvements 23-29) out
+# of the legal actions and the building channels. With it they become BUILD actions on catalog ids that already exist
+# (ALTAR_OF_PEACE .. TOWER_OF_WISDOM, arena_bot.MONUMENT_TO_BUILDING) and show in the building channels. Neither the
+# catalog nor the observation size changes, only what is legal and seen, so the version gains MONUMENTS_VERSION_SUFFIX
+# (polybots_env puts it right after the engine marker): a checkpoint without it is never offered monuments silently.
+MONUMENTS_ENV_VAR = "POLYVISION_POLYBOTS_MONUMENTS"
+MONUMENTS_VERSION_SUFFIX = "+monuments_v1"
+
+
+def resolve_monuments(environ: Mapping[str, str] | None = None) -> bool:
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(MONUMENTS_ENV_VAR, "") or "").strip()
+    if raw in ("", "0"):
+        return False
+    if raw != "1":
+        raise ValueError(f"{MONUMENTS_ENV_VAR}={raw!r}: expected 0 or 1")
+    if str(environ.get("POLYVISION_ENGINE", "polybots") or "polybots").strip().lower() != "polybots":
+        raise ValueError(f"{MONUMENTS_ENV_VAR}=1 needs POLYVISION_ENGINE=polybots (the Tribes engine is unchanged)")
+    return True
+
+
+def monuments_of_version(environment_version) -> bool:
+    return MONUMENTS_VERSION_SUFFIX in str(environment_version or "")
+
+
+_POLYBOTS_EXTRA_SIZES: tuple = ()
+
+
+def polybots_extra_sizes() -> tuple:
+    """(planes, scalars, legal features) of the extra polybots inputs (read once per process)."""
+    global _POLYBOTS_EXTRA_SIZES
+    if not _POLYBOTS_EXTRA_SIZES:
+        from pol_env.Tribes.py import polybots_extra
+
+        _POLYBOTS_EXTRA_SIZES = (len(polybots_extra.plane_names()), len(polybots_extra.scalar_names()),
+                                 len(polybots_extra.legal_names()))
+    return _POLYBOTS_EXTRA_SIZES
 
 
 # Optional wrapper rules (combat only). The wrapper hard-codes some rules on the learner's choices; each can be
@@ -732,6 +805,11 @@ class ObservationLayout:
     unit_status_end: int = 0
     fog_scalar_start: int = 0
     fog_scalar_end: int = 0
+    # Extra polybots inputs only; empty ranges when they are off.
+    polybots_extra_start: int = 0
+    polybots_extra_end: int = 0
+    polybots_extra_scalar_start: int = 0
+    polybots_extra_scalar_end: int = 0
     # Combat tribe inputs only; empty range when they are off.
     tribe_scalar_start: int = 0
     tribe_scalar_end: int = 0
@@ -748,12 +826,16 @@ class ObservationLayout:
 
 def observation_layout(width: int, height: int, rules_version: str | None = None,
                        fog_memory: bool | None = None, unit_status: bool | None = None,
-                       tribe_inputs: bool | None = None) -> ObservationLayout:
+                       polybots_extra: bool | None = None, tribe_inputs: bool | None = None) -> ObservationLayout:
     """Observation layout for a board; ``rules_version`` defaults to the POLYVISION_RULES setting, ``fog_memory`` to
-    POLYVISION_FOG_MEMORY, ``unit_status`` to POLYVISION_UNIT_STATUS and ``tribe_inputs`` to POLYVISION_TRIBE_INPUTS."""
+    POLYVISION_FOG_MEMORY, ``unit_status`` to POLYVISION_UNIT_STATUS, ``polybots_extra`` to POLYVISION_POLYBOTS_EXTRA
+    and ``tribe_inputs`` to POLYVISION_TRIBE_INPUTS. With both of the last two, the tribe inputs come after the extra
+    polybots scalars (they are the very last values)."""
     diplomacy = rules_have_diplomacy(rules_version)
     fog_memory = resolve_fog_memory() if fog_memory is None else bool(fog_memory)
     unit_status = resolve_unit_status() if unit_status is None else bool(unit_status)
+    polybots_extra = resolve_polybots_extra() if polybots_extra is None else bool(polybots_extra)
+    extra_planes, extra_scalars, _ = polybots_extra_sizes() if polybots_extra else (0, 0, 0)
     tribe_inputs = resolve_tribe_inputs() if tribe_inputs is None else bool(tribe_inputs)
     width = int(width)
     height = int(height)
@@ -805,6 +887,10 @@ def observation_layout(width: int, height: int, rules_version: str | None = None
         cur += len(UNIT_STATUS_CHANNELS) * n_tiles
     unit_status_end = cur
 
+    polybots_extra_start = cur
+    cur += extra_planes * n_tiles
+    polybots_extra_end = cur
+
     legacy_scalar_start = cur
     cur += LEGACY_SCALAR_DIM
     legacy_scalar_end = cur
@@ -830,6 +916,10 @@ def observation_layout(width: int, height: int, rules_version: str | None = None
     if fog_memory:
         cur += FOG_MEMORY_SCALAR_DIM
     fog_scalar_end = cur
+
+    polybots_extra_scalar_start = cur
+    cur += extra_scalars
+    polybots_extra_scalar_end = cur
 
     tribe_scalar_start = cur
     if tribe_inputs:
@@ -877,6 +967,10 @@ def observation_layout(width: int, height: int, rules_version: str | None = None
         unit_status_end=unit_status_end,
         fog_scalar_start=fog_scalar_start,
         fog_scalar_end=fog_scalar_end,
+        polybots_extra_start=polybots_extra_start,
+        polybots_extra_end=polybots_extra_end,
+        polybots_extra_scalar_start=polybots_extra_scalar_start,
+        polybots_extra_scalar_end=polybots_extra_scalar_end,
         tribe_scalar_start=tribe_scalar_start,
         tribe_scalar_end=tribe_scalar_end,
     )

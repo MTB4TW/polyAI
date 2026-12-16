@@ -170,6 +170,13 @@ version for the 4M checkpoint's settings is `combat_v5_scaled_scalars_horizon_20
   checkpoint, with one exception: `ppo.py --init-from X` may add them to a checkpoint without them (they start at
   zero weight). The env takes both tribes from the game's setup; the opponent's (and its score) is shown only after
   first contact, as in the view.
+- **Monuments (opt-in, CHANGELOG 121).** `POLYVISION_POLYBOTS_MONUMENTS=1` offers the game's monument Build moves
+  (improvements 23-29) as BUILD actions on the catalog's existing monument ids and shows built monuments in the
+  building channels (`tools/arena_bot.MONUMENT_TO_BUILDING`). The catalog and observation size stay the same; the
+  version gains `+monuments_v1` right after the engine marker, and `use_checkpoint_interface` sets the variable from
+  it, so a checkpoint without monuments is never offered them. `--init-from` may add it (the monument ids start
+  untrained; the critic is kept). In a monuments run, a league or evaluation snapshot trained without them is loaded
+  with monument builds taken out of its choices (`load_snapshot`, `hide_monument_builds`).
 
 ## Settings
 
@@ -182,11 +189,12 @@ version for the 4M checkpoint's settings is `combat_v5_scaled_scalars_horizon_20
 | `POLYVISION_POLYBOTS_MAP` | 1 | map preset(s): 1 drylands, 2 lakes, 3 continents, 4 archipelago, 5 water world, 6 pangea; `1,6` draws per game |
 | `POLYVISION_POLYBOTS_MODE` | 4 | game mode (4 might) |
 | `POLYVISION_POLYBOTS_LEARNER_TRIBES` / `_OPPONENT_TRIBES` | 4 / 7,13,10 | game tribe ids, drawn per game |
-| `POLYVISION_TRIBE_INPUTS` | 0 | 1: our tribe, the opponent's from first contact, a met bit and its score (CHANGELOG 113) |
+| `POLYVISION_TRIBE_INPUTS` | 0 | 1: our tribe, the opponent's from first contact, a met bit and its score (CHANGELOG 123) |
 | `POLYVISION_POLYBOTS_OPPONENT` | rush | rush, heuristic or random |
 | `POLYVISION_POLYBOTS_SWAP_PROB` | 0 | share of games with the learner in seat 2 (the cluster job sets 0.5) |
 | `POLYVISION_POLYBOTS_ACTION_LIMIT` | 3000 | engine decisions (both seats) before the engine truncates a game |
 | `POLYVISION_POLYBOTS_MAX_DECISIONS` | 1000 | learner decisions per game before truncation |
+| `POLYVISION_POLYBOTS_MONUMENTS` | 0 | 1: monuments are legal BUILD actions and shown (version `+monuments_v1`; set from the checkpoint when one is loaded) |
 | `POLYVISION_POLYBOTS_IDS` | rules | ids from the rule file's names when there is one, or `adapter` for the adapter's tables |
 | `POLYVISION_POLYBOTS_ENGINE_MODULE` | engine_fast | another engine module; `tools.tests.polybots_fakes` runs the trainer on the fake game (smoke tests only) |
 
@@ -412,6 +420,25 @@ an asynchronous learner.
   `outputs/evaluations/polybots_diag_riders8m_scripted_20261123`, for fine-tunes from it, and the 4M league
   checkpoint, `outputs/evaluations/polybots_diag_league4m_scripted_20261123`, for fine-tunes from that one. A
   `snapshot:` opponent must have the evaluated checkpoint's interface.
+
+### Turn search on sampled worlds (no hidden information)
+
+`tools/search_polybots.py --worlds N` plays each candidate turn, and the reply model's turn, in N worlds built from our
+own view (`tools/world_sampler.py`, priors in its docstring), never in forks of the true game. The engine cannot copy
+a state, and a `Batch.load` state plays one seat only. So this needs the small engine patch in `tools/engine_patches/`
+(`Batch.export_state`/`import_state`, the engine's own JSON checkpoint), built into its own directory:
+
+```bash
+PYTHONPATH=~/engine-fast-patched .venv/bin/python tools/search_polybots.py --model-path X.cleanrl_model \
+    --learner-tribe oumaji --opponents champion_polybots --k 32 --worlds 4 --reply --reply-model champion \
+    --fog-critic fog_critic_oumaji_s1.pt --baseline outputs/evaluations/<plain eval>
+```
+
+Polytopia's fog is the unexplored tiles only, so every explored tile is copied from the view. Each world shows us
+exactly our real view (`world_view_mismatch`). It also offers our real legal moves, except moves into the clouds,
+which depend on the terrain there (`world_move_mismatch`). The search reads the real game only through `OwnView`,
+which raises on the rest (`tools/tests/test_world_search.py`). `WorldDiagnostics` checks the worlds against the true
+state for the record (`diag_*` counters in `episodes.jsonl`). Results: docs/experiments.md, 2026-12-02.
 
 ## Known limits
 

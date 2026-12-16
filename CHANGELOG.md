@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented in this file.
 
-## [Phase2-Combat_Tribe_Inputs-113] - (2026-12-01)
+## [Phase2-Combat_Tribe_Inputs-123] - (2026-12-01)
 
 ### Scope (combat only, opt-in: `POLYVISION_TRIBE_INPUTS=1`, `--opponent-tribe-aux-coef`; Phase 1 and every default are untouched)
 - New observation inputs, the last 50 scalars:
@@ -137,6 +137,529 @@ All notable changes to this project are documented in this file.
   which showed the opponent's tribe and score from turn 0.
 - `--teacher checkpoint:...` cannot anchor a tribe-input run with a checkpoint trained without them (different
   `observation_dim`; `anchor_kl.check_interface` refuses it). There is no tribe-input adapter for anchors yet.
+
+### Merge with main (polybots extra inputs 117, monuments 121, fast paths 116)
+- Written as entry 113; renumbered 123 at the merge (main's 113 is World_Search). The contract suffix stays
+  `+tribe_inputs_v3`: nothing changes for a checkpoint with only one of the two input sets.
+- With `POLYVISION_POLYBOTS_EXTRA=1` too, the tribe inputs follow the extra polybots scalars (they stay the last
+  values of the observation) and `+tribe_inputs_v3` follows `+polybots_extra_v1` in the version.
+  `observation_layout(..., polybots_extra, tribe_inputs=...)`: tribe inputs are a keyword argument.
+- League and evaluation snapshots without tribe inputs drop them before main's unit-status / extra-input ranges
+  (`SnapshotOpponent._strip_inputs`, `act_batch` included); `load_snapshot` checks them after main's monuments and
+  unit-status adaptations. `use_checkpoint_interface` growables: main's list plus `POLYVISION_TRIBE_INPUTS`;
+  `init_from` "auto" keeps the critic when only tribe inputs are added (main's `_reward_version`).
+- polybots: a tribe-input seat bypasses main's turn memo (the translation depends on the game's tribes) and the
+  fast encoder hands tribe-input wrappers to the slow path. `polybots_env.seat_move` gives the game's tribes only
+  to a `PolicySeat`, so the search's candidate seats (`move(turn, turns_ended)`) still play through
+  `evaluate_polybots.play_game`.
+- `evaluate_polybots.py --learner-tribe` is main's (a tribe name); this entry's `--opponent-tribes` (game ids) stays.
+
+## [Phase2-Unit_Safety_Filter-122] - (2026-12-04)
+
+### Scope (play time only: a filter on the moves a checkpoint plays, behind an explicit `--unit-safety` flag that is off by default; no environment, observation, action space, reward, network or training-loop change, so no contract version changes and existing results are unchanged with the flag off)
+
+### Changes
+- `tools/unit_safety.py` (new): vetoes our unit MOVEs onto tiles where the enemy units the acting seat can see could
+  kill the unit next turn, for no gain (Kevin's complaint about polyAI#7317: riders bouncing next to the enemy and
+  dying). It reads the acting seat's own fogged view only (the mover's `turn`, explored tiles only; an enemy under
+  fog does not exist for it), never the other seat's view or the true state. Model reused, not new: where each
+  visible enemy unit could attack next turn from `polybots_extra/threat.py` (Board.reach), the damage of each hit from
+  `combat_shaping.attack_damage`, hits applied strongest first as `combat_shaping.killable_next_turn`, with our
+  defence bonus at the tile (city 1.5 / walled 4, terrain 1.5 with its tech; no city bonus for swordsman, mind bender,
+  cloak, giant, catapult; the cloak attacks as a dagger: combat_shaping's table gives it 0). A lethal MOVE (damage >=
+  the unit's HP) is vetoed unless: it enters a village or enemy city (`capture`); it ends on our own city tile that a
+  visible enemy could reach or attack (`defence`; next to the city is no reason); the unit can still attack after it
+  (dash, not attacked, a fight can start this turn) and from there its attack would kill a visible enemy unit or
+  reach one standing in an enemy city (`attack_setup`, e.g. a rider push on a garrisoned capital); or the unit's own
+  tile is lethal and none of its MOVEs is safe (trapped: the policy's choice is left, `no_worse` / `no_safe_option`;
+  a unit on a lethal tile with a safe MOVE is vetoed onto any other lethal tile, and a unit on a safe tile can
+  always stay, so its lethal MOVEs are vetoed). Only MOVEs are ever vetoed. A vetoed choice falls back to the
+  policy's own choice (act called again with masked slots: highest logit for argmax) among the vetoed unit's safe
+  MOVEs when it stands on a lethal tile and has one (`fallback_escape`), else among all legal actions not vetoed
+  (`fallback_next_best`, possibly END_TURN or another unit's action; `fallback_lethal` counts those that are another
+  unit's exempt lethal MOVE); an act that refuses (a snapshot's catalog) keeps the choice. The result is always a
+  legal move. `LethalMoveTracker` counts per game, from the learner's own views: MOVEs onto lethal tiles, those
+  still lethal at our end of turn, and the units lost in the enemy's next turn after them, split by the filter's
+  verdict (`lethal_<reason>`, `lost_<reason>`); if the model fails on a turn the tracker stops for that game (its
+  fields None, `lethal_tracker_error` set) and play goes on.
+- `pol_env/Tribes/py/polybots_env.py`: `PolicySeat.guard` (default None = unchanged) is called on the chosen global id.
+- `tools/search_polybots.py`: `TurnSearchSeat.unit_safety` (default None = unchanged). When set
+  (`unit_safety.guard_search`): every candidate PolicySeat gets the filter (from our own view in its sampled world),
+  and in `_move_worlds` a planned move the filter vetoes in the real game drops the rest of the plan, which is
+  planned again exactly as a planned move that is not legal (`replans_vetoed`); the seat's memories (ViewMemory, the
+  champion candidates' memory, the extras' real memory) hear only the move actually played.
+- `tools/evaluate_polybots.py`: `--unit-safety` (the checkpoint's seat); `config.json` and `summary.json` record
+  `unit_safety`; every episode row now has `unit_safety`, `lethal_moves`, `lethal_at_end_turn`,
+  `lost_after_lethal_move` and their per-reason splits, plus `unit_safety_vetoes` with the flag (f3 evaluations
+  through `play_game` get the same rows; the search's own counters add `learner_kevinz_replans_vetoed`).
+- `tools/search_extras.py`: `--unit-safety` (any checkpoint), the live bot's f3 semantics; the label says so, and
+  the search's `config.json` / `summary.json` (tools/search_polybots.py) record `unit_safety` (false without the
+  flag), the total vetoes and units lost after lethal MOVEs; `replans_vetoed` is 0 in every f3 row without a veto.
+- `tools/real_game_bot.py`: `--unit-safety` for the plain policy and `--f3` (final veto on the played move, replan as
+  above; the fast no-search moves use the filtered policy), passed to every ParallelPlayer worker; `move` events
+  carry `unit_safety_vetoes`, `turn_done` events the turn's and the game's vetoes.
+
+### Numbers (polybots diagnostic, not canonical: dev seeds 5001-5004, both seats, 8 games per arm)
+- allfeat_1m (argmax, Oumaji) vs champion_polybots (argmax), filter off vs on: wins 0/8 vs 0/8 (off 7 losses and a
+  timeout, on 8 losses); the learner played 212 vs 128 MOVEs onto lethal tiles, of which 105 vs 0 were ones the
+  filter vetoes (44 vs 0 units lost after them); units lost in the enemy's turn after any lethal MOVE 83 vs 32; our
+  units killed by the enemy 139 vs 100; learner turns 119 vs 107. With it on: 217 vetoes, 80 fallbacks to the
+  unit's own safe MOVE, 137 to the next best (34 of them another unit's exempt lethal MOVE), never without one.
+  Far too few games for win rate: the paired evaluation belongs on the AWS fleet.
+- AWS fleet, 200 games per arm (dev seeds 5001-5100, both seats; diagnostic, paired by seed and seat):
+  - allfeat_1m plain (argmax), filter on vs off: vs champion 12.5% vs 16.5% (-4.0 +/- 3.3), vs champion:sample
+    26.0% vs 25.5% (+0.5), vs rush 95% vs 97%; units lost after a lethal MOVE 5.6 vs 10.5 per game (vs champion),
+    our units killed 12.4 vs 15.7, own cities at the end 2.58 vs 2.31. The filter keeps units alive and does not
+    win more games.
+  - allfeat_1m + f3, filter on vs off: vs champion 25.5% vs 42.5% (-17.0 +/- 4.0), vs champion:sample 32.0% vs
+    48.0% (-16.0 +/- 4.1). Real-game vetoes are rare (0.2-0.4 per game); almost all the filter's work is in the
+    candidates' imagined turns (about 2,300-2,900 imagined vetoes per game), which cut the plans the search finds
+    winning (`won_in_search` 9.2 vs 15.3 per game). Do not run the live bot's f3 with `--unit-safety`.
+- `tools/search_extras.py --unit-safety-real` (`unit_safety.SearchSafety(real_only=True)`): the filter on the real
+  moves only, with the candidates' imagined turns unfiltered. Since the planner cannot see the filter, a vetoed
+  planned move is not replanned from the same position (that proposed the same move again, up to max_replans
+  times, and then played the rest of the turn unplanned: found in review, those first runs were discarded); it is
+  replaced by the filtered argmax (`vetoed_argmax`), and the next decision plans afresh.
+- The model's single-hit damage equals the engine's attack previews on every non-killing attack checked (244 of
+  244, random play on dev seeds 5-12); 0.36 ms per decision for a full turn's verdicts.
+
+### Validation
+- `tools/tests/test_unit_safety.py` (new): lethal move vetoed, capture / defence (city tile only) / attack-setup
+  exemptions, no-worse only when trapped (a unit with a safe way out is vetoed onto an equally lethal tile),
+  all-lethal leaves the choice, fog never vetoes (constructed and on the engine: moves only the hidden units make
+  lethal), fallback returns the next-best legal action or the unit's own best safe MOVE, a refusing act and nothing
+  left keep the choice, a failing tracker never stops the game, damage vs the engine's previews, the
+  PolicySeat hook on engine positions (no veto = the same choice), the search's veto-replan path, the tracker, flags
+  default off.
+
+## [Phase2-Polybots_Monuments-121] - (2026-12-04)
+
+### Scope (combat on polybots-engine only, opt-in with `POLYVISION_POLYBOTS_MONUMENTS=1`; Phase 1, Tribes and every existing checkpoint are untouched; contract: new version suffix `+monuments_v1`)
+
+### Changes
+- `tools/arena_bot.py`: `MONUMENT_TO_BUILDING` maps the game's monument improvements 23-29 to our catalog's monument
+  buildings (23 ALTAR_OF_PEACE, 24 TOWER_OF_WISDOM, 25 GRAND_BAZAR, 26 EMPERORS_TOMB, 27 GATE_OF_POWER,
+  28 PARK_OF_FORTUNE, 29 EYE_OF_GOD). The rule data is not read for this: 27-29 follow what engine_fast shows
+  (27 is first offered when the progression task whose counter counts to 10 kills completes, 28 when a city reaches
+  level 5, 29 when all four corners are explored; champion games on dev seeds 1-100), 23-26 the order of
+  kevinz917's engine conditions. `translate(..., monuments=None)` (default: the variable) then offers monument
+  Build moves as BUILD actions and shows built monuments in the building channels; without the flag nothing changes
+  (`IMPROVEMENT_TO_BUILDING` keeps its 12 entries).
+- `pol_env/Tribes/py/environment_contract.py`: `MONUMENTS_ENV_VAR`, `MONUMENTS_VERSION_SUFFIX = "+monuments_v1"`,
+  `resolve_monuments` (refused with POLYVISION_ENGINE=tribes), `monuments_of_version`.
+- `pol_env/Tribes/py/polybots_env.py`: `polybots_environment_version` puts `+monuments_v1` right after the engine
+  marker when the flag is on; `checkpoint_interface` / `use_checkpoint_interface` carry the variable, so evaluators,
+  `tools/real_game_bot.py` and league snapshots follow the checkpoint, and a value set by hand that differs is
+  refused. `load_snapshot`: in a monuments run, a snapshot trained without monuments is checked against the version
+  it expects and never offered a monument BUILD (`hide_monument_builds` over its id map); it still sees built
+  monuments in the building channels. The turn memo key includes the flag.
+- `py_rl/cleanrl/cleanrl/ppo.py`: `--init-from` may add the variable to a checkpoint without it (growable). The catalog
+  and observation size are unchanged, so no weights grow: the 847 monument BUILD ids (7 x 121 tiles) already exist and
+  start untrained. `init_from._reward_version` ignores the suffix, so `--reset auto` keeps the critic.
+- `docs/polybots-engine.md`: the setting and the versions paragraph.
+
+### Numbers (diagnostics, dev seeds 1-100, not canonical)
+- Champion (`champion_polybots:sample`) self-play, Oumaji against Bardur/Imperius/Xin-xi, drylands 11x11, 20 turns
+  per side: 134 of 200 seat-games are offered at least one monument (27: 124, 28: 47, 29: 30, 23: 3, 24-26: 0),
+  median first offer turn 14; the champion builds 27 112 times, 28 44, 29 28 (monuments cost no stars).
+- allfeat_1m (Oumaji, argmax, monuments hidden from it) against the champion (argmax), dev seeds 1-40: allfeat_1m's
+  seat is offered a monument in 16 of 40 games (29: 13, 27: 10), the champion's in 29 of 40 (27: 29, 28: 8, 29: 4).
+- allfeat_1m's encoder with the flag offers the monument BUILD in every forced position tried (seeds 1, 2, 3, 5) and
+  the engine builds it; allfeat_1m itself puts p = 0.0000-0.02 on it (never trained on these ids).
+
+### Validation
+- `tools/tests/test_arena_bot.py` (`Monuments`, `MonumentsOnTheEngine`; the encoder check with
+  POLYVISION_RUN_JAVA_TESTS=1).
+
+## [Phase2-Coaching_Reward_Terms-120] - (2026-12-04)
+
+### Scope (combat reward only, every new term opt-in with default 0; no observation, action, network or training-loop change, so no contract version changes; Phase 1 untouched)
+
+### Changes
+- `pol_env/Tribes/py/combat_shaping.py`: pure helpers for the new terms. `attack_damage` (the game's formula
+  `round(a/(a+d) * attack * 4.5)` with health scaling and a defence bonus; public unit attack/defence in
+  `UNIT_COMBAT`), `killable_next_turn` (the visible enemy units within movement + range attack one after another,
+  strongest first; x1.5 in our city, x4 with a wall; terrain bonuses ignored), `exposed_units`, `lost_cost`,
+  `wasted_harvest` (with `pop_gain`, `completes_level`) and `city_levels`.
+- `pol_env/Tribes/py/register_env.py` (`COMBAT_REWARD_DEFAULTS`, read as `POLYVISION_COMBAT_REWARD_<NAME>`, shared
+  by the Tribes and polybots envs):
+  - `unit_exposed` (event, END_TURN): minus weight x the unit cost of our units that the enemy units visible in the
+    observation could kill next turn.
+  - `exposed_loss` (event, END_TURN): minus weight x the cost of those units that moved there this turn (MOVE
+    destinations) and are gone after the enemy's reply (riders "bouncing" next to enemies).
+  - `organization_first` (event): + for researching ORGANIZATION while we hold <= 2 cities; - for a village capture
+    while we hold >= 2 cities and RESEARCH ORGANIZATION is legal and affordable.
+  - `wasted_harvest` (event): - for a harvest or population building (fruit, game, fish +1; farm, mine +2; lumber
+    hut +1) that does not level its city when its cost leaves too few stars for a legal one that would level a city.
+  - `city_level` (potential): per city level of advantage.
+  - `train_rider_max_turn` (parameter, default -1 = every turn): `train_rider` pays only while the 0-based turn is
+    <= this.
+  - `POLYVISION_COMBAT_REWARD_OVERRIDES="name=value,..."`, applied after the per-term variables, so a recipe that
+    `cluster/cloud/train.sh` sources before the cap_all chain can still change weights that chain exports.
+- `pol_env/Tribes/py/polybots_env.py` (reward only): the combat state's cities carry `progress` (the engine's
+  `city_progress`: `population` there is a running total, bug M6) and `wall`; the polybots reward host has the new
+  helper; the coaching terms start at 0 in the per-game components when active, so they show as
+  `combat_end_component_<term>` (W&B `reward_component/<term>`) in every game, firing or not.
+- `cluster/combat_coach_v1.env` (new): a train.sh recipe from allfeat_1m with the champion + league setup of
+  kevin_b0_allfeat_e24 and unit_exposed 0.2, exposed_loss 0.1, organization_first 2, train_rider 0.5 for turns
+  0-3, wasted_harvest 0.5, city_level 1, hanging_population 0.1 -> 1.0 and giant 0.5 -> 4 (both through the
+  overrides). The horizon stays at 20: 30 or 40 turns changes the environment version, so `--init-from` would
+  reset the critic and the turns_remaining inputs would shift under the copied policy.
+
+### Validation
+- `pol_env/Tribes/py/tests/test_combat_coach_terms.py` (new): damage numbers, reach, visibility, city defence,
+  each event and potential, the overrides, the parameter not being scaled, the polybots reward host, and the recipe
+  sourced in train.sh's order (the chain's 0.1 still comes out as 1.0).
+- Smoke run (diagnostic only): `RECIPE=cluster/combat_coach_v1.env` train.sh from allfeat_1m, 4 envs, 3,072 steps
+  on the Mac, 24 games, exit 0. Per-game means over the games: unit_exposed -9.6, exposed_loss -1.9,
+  hanging_population -2.1, organization_first +2.0, train_rider +1.0, wasted_harvest -0.04, phi_city_level -0.27,
+  phi_giant -0.08 (every term fired; unit_exposed is about 13% of the |reward|).
+
+## [Phase2-Real_Game_Explorer_Fix-119] - (2026-12-04)
+
+### Scope (the real-game bot and the patched engine's state reader only; no environment, observation, action, reward, network or training change, so no contract version changes)
+
+### Changes
+- `tools/engine_patches/polybots-engine-0.2.0-scout-wire.patch` (new, applied on top of the export/import patch):
+  polybots-engine's reader of the game's own state (`src/wire.rs`) refused any state with a queued action of
+  wire kind 30, an explorer's walk waiting behind a pending choice (the walk stops at a popup, e.g. a city
+  level-up, with its remaining steps queued). The bot could not load such a state, so the game froze on its turn
+  until the turn timer skipped it. Kind 30 is now read as the engine's `Economy::Scout`: unit u32, steps left i32,
+  seed u32, the tile it stands on, the path count i32 and the tiles visited (start first); the game stores no
+  `behaviour` (non-zero only for the tutorial's explorer). Bounds as the engine queues it: 1 to 12 steps left, at
+  most 12 tiles, path and steps left at most 13 together.
+- `tools/real_game_bot.py`: a state the engine refuses is saved once to `~/.local/state/polyai-bot/unreadable/`
+  (mode 600; the whole game, fog included; the bot never reads these files) and logged as `unreadable_state`.
+
+### Validation
+- Three real frozen states (games 9a65b778, a9b5ead7, 0d24b6f2) load with the patched engine; the unpatched
+  engine refuses them. On 9a65b778 the bot chose the capital's level-up reward and built the 17-byte command
+  (rules 124, kind 11, tile (8,3), option 7) with command index 68; live, after the restart, the game resumed with
+  that move. The engine's tests pass (29). Two independent reviews derived the layout from the bytes; every other
+  layout tried (64-bit steps, `behaviour` stored, path before tile, 16-bit count) fails to parse the state to its end.
+
+## [Phase2-F3_For_Extras_Checkpoints-118] - (2026-12-04)
+
+### Scope (evaluation only: the f3 search and evaluation of extras checkpoints; no environment, observation, action, reward, network or training change, so no contract version changes)
+- Branch `exp/kevin-allfeat-f3` = the all-features branch (117) merged with `kevin/overnight-speed` (Devin's
+  sampled-world search, 113, and the exact fast paths, 116). B0 and every checkpoint without the extra polybots
+  inputs play exactly as before: same f3 game on data seed 30000 seat 1 (B0, 180 moves) at 9bf6387, at the merge
+  and with this entry.
+- New `tools/search_extras.py`: f3 (`tools/search_champion_candidates.py` flags, unchanged) for a checkpoint that
+  reads `POLYVISION_POLYBOTS_EXTRA`. For any other checkpoint it runs `search_champion_candidates.py` with nothing
+  installed. The search files (`search_polybots.py`, `search_champion_candidates.py`, `world_sampler.py`) are not
+  edited: a subclass goes under the champion-candidates class.
+  - The extras' per-seat game memory: a real memory updated from our real own view after every real decision, by
+    PolicySeat's rule (not at the env's held-back village captures). Every candidate (and the unplanned argmax
+    seat) plays on a copy of it as it was before the decision; each replayed world gets its own copy, updated at
+    each replayed move of ours from that world's own view; the two-ply turn reads each fork's own memory. Imagined
+    moves never touch the real memory.
+  - The fog critic keeps B0's input (it was distilled from B0's privileged critic): built with B0's layout, it
+    reads the run's observation without the unit-status planes and the extra planes and scalars.
+- `polybots_extra.copy_memory`: an independent copy of a seat's memory (without the last turn object it holds by
+  identity).
+- Merge fixes: `PolicySeat` encodes an extras seat on the slow path without the turn memo (the extras depend on the
+  seat's memory, the memo key is the turn alone); `polybots_fast_encoder.wrapper_supported` is False for extras or
+  extra-action wrappers (no extra block in its layout); `SnapshotOpponent.act_batch` strips an older snapshot's
+  inputs with 117's range list; `evaluate_polybots --first-seed` is an alias of `--seed-start`.
+
+### Validation (polybots diagnostics on data seeds 30000+, not canonical)
+- Extras plain evaluation unchanged by the merge: the 1M all-features checkpoint vs champion_polybots, seed 30700
+  seat 1, 499 moves, identical at 98ee20f and here.
+- Memory: f3's code with K=1, 1 world (the argmax policy planned in a sampled world) plays the same 499 moves as the
+  plain evaluation; without `search_extras.py` (fresh memory per candidate) it departs at move 85.
+- Replayed worlds: with every hidden component from the true state (ORACLE worlds, K=4, 2 worlds, seed 30701),
+  46/53 replay-built memories equal the home seat's exactly; the 7 others are the forks whose own views departed
+  during our turn.
+- Fog critic: on 600 positions (seeds 30710-30711, random play) its input from the 1M run's observation and its
+  value are bit-identical to B0's.
+- `tools/tests/test_search_extras.py`.
+- Speed: one f3 game of the 1M checkpoint vs champion_polybots (seed 30700 seat 1, Mac, one process beside a
+  training run): 79 s of search per learner turn (B0 on the same Mac: 3-8 s). The extras take the slow encoder,
+  every decision computes the extra inputs, and the replayed worlds' memory updates took 152 s of the 1351 s.
+
+## [Phase2-Polybots_Extra_Inputs-117] - (2026-12-03)
+
+### Scope (combat on polybots-engine only, opt-in; Phase 1, Tribes and every existing checkpoint are untouched)
+- `POLYVISION_POLYBOTS_EXTRA=1`: the inputs B0 cannot see (audit: Kevin's `b0-missing-features-handoff.md`), computed
+  from the mover's own view by the new package `pol_env/Tribes/py/polybots_extra` (8 groups: units, cities,
+  territory, terrain, threat, memory, opponent, actions). Each group lists its planes, scalars and legal-action
+  features. The order of the groups and of the names is the layout, so new names may only be appended.
+- **Contract:** the environment version gains `+polybots_extra_v1` (after `+unit_status_v1`). The legal-action
+  feature version gains `+polybots_extra_features_v1`. Old checkpoints are refused by an extras env, and the reverse
+  holds too. Turning it on requires `POLYVISION_ENGINE=polybots`.
+- **Layout:** extra planes come after the unit-status planes, and extra scalars at the very end
+  (`ObservationLayout.polybots_extra*`, init_from's `_LAYOUT_BLOCKS`). Extra legal-action features come after the
+  unit-status ones.
+- **Warm start:** `ppo.py --init-from` B0 may add, in one step, `POLYVISION_UNIT_STATUS=1`, `POLYVISION_POLYBOTS_EXTRA=1`,
+  `POLYVISION_COMBAT_RULES_OFF=<list>` and `POLYVISION_COMBAT_EXTRA_ACTIONS=<list>` (growable). New inputs start at
+  zero weight, and the critic is kept, because these suffixes do not change the reward.
+
+### Changes
+- `environment_contract`: `POLYBOTS_EXTRA_*` constants, `resolve_polybots_extra`, `polybots_extra_of_version`,
+  `polybots_extra_sizes`, and `observation_layout(..., polybots_extra=)`.
+- `register_env.TribesGymWrapper`:
+  - `POLYBOTS_EXTRA`, the version suffix, and the feature names `pbx.<group>.<name>`;
+  - `_dict_to_array` copies the planes and scalars `polybots_env` put in `obs["_polybots_extra"]` (zeros when absent,
+    e.g. the wrapper's own Tribes reset that sizes the observation space);
+  - `_append_polybots_extra_features` fills the extra feature columns.
+- `polybots_env`:
+  - `attach_extra` computes the extras for the learner (one memory per game), for every `PolicySeat` (league
+    snapshots, evaluations; one memory per seat per game) and for the privileged critic's merged view (no memory:
+    memory features are zero);
+  - `checkpoint_interface` and `use_checkpoint_interface` know the new setting, and list settings may grow over a
+    checkpoint that had none;
+  - `load_snapshot` lets an older snapshot (B0) play in such a run: inputs it never had are dropped, the run's extra
+    action families are masked, and wrapper rules off don't matter.
+- `combat_selfplay.without_unit_status`: drops unit status and/or the extra inputs (a list of observation ranges).
+- `init_from._reward_version`: unit status, extra inputs, rules off and extra actions keep the critic.
+- `ppo.py`: legal-action feature dim includes the extras, and the growable settings are listed.
+- `tools/widen_checkpoint.py --extra` and `tools/check_widened_logits.py --extra`: the widened B0 is checked against
+  B0 on real games (logits, argmax, value, privileged critic).
+- `tools/diag_step0_extra_actions.py`: the policy mass per action type at step 0 of such a run (diagnostic).
+
+### Numbers (diagnostics, data seeds 30200+)
+- Sizes: 123 planes, 240 scalars and 110 legal-action features. With unit status, the observation grows from
+  6,695 to 22,423 and the features from 47 to 161. With the 7 extra action families, the catalog grows from 93,454
+  to 108,821.
+- Step 0: B0 grown by `--init-from` vs B0, 300 decisions against the argmax champion on seeds 30200+
+  (`check_widened_logits --extra`, inputs only): max |delta logit| 1.1e-5, 0 argmax differences, value 4.8e-7,
+  privileged critic 1.5e-5.
+- None of the seven extra action types was legal in 400 step-0 decisions against rush. Each needs a tech or 3 kills
+  first.
+- Cost: 1.8 ms per decision for all 8 groups (measured over 500 decisions). The learner's env step goes from about
+  18 ms to about 26 ms. League snapshots that do not read the extras (B0) skip computing them, and the privileged
+  critic's extras stay zero.
+- Tests: `tools/tests/test_polybots_extra_*.py` (8 groups, written and adversarially reviewed one by one) and
+  `test_polybots_extra_integration.py`.
+
+## [Phase2-Fast_Paths-116] - (2026-12-03)
+
+### Scope (speed only; every output is bit-identical, so no contract version changes)
+- `tools/kevinz_bot/champion.py`: a fast inference path for the champion (views, encoding, trunk, heads), on by
+  default. `POLYVISION_FAST_CHAMPION=0` runs the original code. A per-shape runtime self-test keeps the original
+  trunk on a machine whose BLAS is not bit-identical; `champion.fast_stats()` reports the gates and that test.
+- `pol_env/Tribes/py/polybots_fast_encoder.py` (new), used by `WrapperEncoder.encode`, `array` and `copy`: a
+  vectorised encoder, on by default. `POLYVISION_FAST_ENCODER=0` runs the original code. Settings it does not
+  reproduce (debug info mode, strict coordinate asserts, equivalence checks) hand back to the original path.
+- `pol_env/Tribes/py/polybots_fast_policy.py` (new): `load_snapshot` wraps a snapshot's `get_action_distribution`
+  with a memo keyed on the exact input bytes (batch 1, inference mode only) that returns the network's own earlier
+  output. `POLYVISION_FAST_POLICY=0` turns it off; `POLYVISION_FAST_POLICY_VERIFY=1` reruns the network on every hit
+  and raises on any bit difference. The training league calls `load_snapshot(..., memo=False)`.
+- `WrapperEncoder.translate_encode` (used by `PolicySeat`): a memo of translate + encode per exact turn (BLAKE2b
+  digest of every turn field translate reads, plus the turn count), shared by an encoder and its copies, LRU of 256.
+  `POLYVISION_FAST_TURN_MEMO=0` turns it off. `PolybotsCombatEnv` (training) gives its opponent encoder no memo and
+  the league loads snapshots with `memo=False`, so training uses neither memo (it still uses the bit-exact fast
+  encoder and fast champion unless those are turned off).
+- APPROXIMATE, opt-in, default off: `pol_env/Tribes/py/polybots_trim_policy.py` (`POLYVISION_POLICY_TRIM=1`) runs a
+  composed spatial snapshot's action head on the valid slots only instead of all 512 padded slots. Not bit-exact
+  (last-bit differences in about a third of logits; no argmax change on 2,699 recorded positions), so judge it by
+  win rate. `tools/bench_search.py compare --fast-env POLYVISION_POLICY_TRIM=1` measures it against slow.
+- `POLYVISION_FAST_CHAMPION` is read once, at import; the other toggles are read on every call. The four toggles at 0
+  do not turn the trim off: `POLYVISION_POLICY_TRIM=1` trims on its own (`bench_search.py` sets it to 0 in both modes
+  unless `--fast-env` asks for it).
+- New tools: `tools/bench_search.py` (f3 slow vs fast: identical-games check and s/turn), `tools/check_fast_paths.py`
+  and `tools/check_fast_champion.py` (equivalence on recorded positions), `tools/bench_champion_hooks.py`.
+- Tests: `tools/tests/test_fast_champion.py`, `test_fast_encoder.py`, `test_fast_policy.py`, `test_trim_policy.py`,
+  `test_bench_search.py`.
+- The search files (`search_polybots.py`, `search_champion_candidates.py`, `world_sampler.py`) are not changed.
+- Results (diagnostics): 20/20 identical f3 games fast vs slow on data seeds 30000-30009 x 2 seats
+  (`outputs/evaluations/aws_bench_f3_seeds30000-30009`, champion and encoder paths: 1.27x s/turn), and 20/20 again
+  with both memos too (`aws_bench_f3memo_seeds30000-30009`: 1.30x), and 20/20 at the final code
+  (`aws_bench_f3x_seeds30000-30009`: 1.30x). With the opt-in trim: 1.43x on the same seeds
+  (`aws_bench_f3trim_seeds30000-30009`) and 1.42x on seeds 30010-30020 (`aws_bench_f3trim_seeds30010-30020`), every
+  game identical (42/42), which the trim does not guarantee. The section number
+  may need renumbering when merged next to other branches' entries.
+
+## [Phase2-Unit_Status_Growth-115] - (2026-12-02)
+
+### Scope (combat on polybots-engine only, opt-in; Phase 1, the Tribes default and every existing run are untouched)
+- Fine-tuning a polybots checkpoint trained without unit status (B0, Devin's Oumaji policy) with
+  `POLYVISION_UNIT_STATUS=1` (CHANGELOG 087), with the new inputs at zero weight so step 0 is B0, and anchoring it to
+  B0 with `--teacher checkpoint:PATH`. Before this `ppo.py --init-from` refused the flag on polybots, and the anchor
+  check refused B0 in a unit-status run.
+- No contract bump: the widened interface is the existing unit-status contract (`+unit_status_v1`,
+  `+attack_outcome_v1`, 7,300 observation dims, 51 features), and the widened network computes what the source
+  computes (numbers below).
+
+### Changes
+- `polybots_env.use_checkpoint_interface(..., growable=())` (the mechanism and name of PR #53, which uses it for
+  tribe inputs): a setting in `growable` may be given as "1" over a checkpoint without it (logged); anything else
+  that differs is still refused. Only `ppo.py --init-from` passes `growable=(POLYVISION_UNIT_STATUS,)`;
+  evaluators (`start_tribes_wrapper`), `load_snapshot` (league snapshots) and the benchmarks pass none and keep
+  refusing.
+- `polybots_env.load_snapshot`: in a unit-status run, a snapshot without unit status is checked against the
+  interface it expects (`combat_selfplay.without_unit_status`, applied before `checkpoint_origin`), and it plays with
+  those inputs dropped, as `SnapshotOpponent` already did on Tribes. This covers raw B0 in the league (`cluster/cloud/
+  train.sh` defaults `LEAGUE_GLOB` to `INIT_FROM`) and `finish.sh`'s head-to-head against `snapshot:$INIT_FROM`.
+  Before, the check refused it, and `CombatLeague.choose` dropped it into `rejected` without a word, so B0 never
+  played and snapshot games fell back to the default opponent. Any other mismatch is still refused.
+- `CombatLeague.choose` prints each rejected snapshot once, with its path and the reason (`[LEAGUE] snapshot
+  rejected`).
+- `ppo.py --resume` on polybots re-applies the resumed checkpoint's own interface (`use_checkpoint_interface` on its
+  sidecar, nothing growable) before the unit-status feature-dim adjustment. `cluster/cloud/launch.sh` also saves
+  `POLYVISION_UNIT_STATUS` with the run's settings. Before, a resume with a clean environment (a Spot eviction, then
+  `launch.sh resume` at boot) built 47 features against the run's 51 and `check_resume_args` exited on every boot.
+  An explicit setting that differs from the run's interface is refused.
+- `init_from.py`: `--init-from-reset auto` no longer resets the critic when the only version difference is
+  `+unit_status_v1` (inputs only, same reward). The report names grown legal-action features as such. The tensors
+  unit status widens on `spatial_resnet_composed` were already grown correctly: `spatial_backbone.stem.0.weight`
+  54 → 59 channels (by layout block) and `action_feature_encoder.0.weight` 47 → 51; the scalar branch (161) and the
+  action-type table are unchanged.
+- `privileged_critic.load_privileged_critic_for_init`: with the checkpoint's sidecar, input layers (stem, scalar
+  layer, normaliser statistics) are now remapped by observation layout with init_from's code. Before, new stem
+  channels were assumed to come last (true for unit status, wrong for a rules change). Without a sidecar it falls
+  back to that behaviour.
+- New `tools/widen_checkpoint.py SOURCE --unit-status --output OUT`: writes the unit-status copy of a checkpoint
+  with the same growth code as `--init-from` (policy, and the privileged critic when one is beside the source).
+  - The sidecar gets the observation dim, feature dim, feature version and environment version a fresh unit-status
+    run records (same types), plus `widened_from` (source path, SHA-256, critic SHA-256, source interface).
+  - It refuses any growth that leaves a tensor fresh or a source tensor unused, and checks that the new inputs hold
+    exactly zero weight and every other tensor is unchanged.
+  - The copy loads as `--teacher checkpoint:OUT` in a unit-status run, as a league snapshot (`load_snapshot`) and in
+    `evaluate_polybots.py`.
+- New `tools/check_widened_logits.py`: two `PolybotsCombatEnv`s in lockstep from the same seeds. One has unit
+  status off and plays the source; the other has it on and plays the widened copy, or the network
+  `--init-from` builds in-process.
+  - At every decision it asserts the same legal actions, the same observation outside the unit-status planes and
+    the same base features.
+  - It compares logits, argmax, the policy's value and the privileged critic's value, then steps both envs with
+    the same action.
+  - It exits 1 if max |Δ logit| > 1e-4 or any argmax differs. It refuses held-out (20000-29999) and training seeds.
+- `tools/evaluate_polybots.py`: `--seed-start` (default 1), so `--seed-start 5001 --seeds 200` plays 5001-5200.
+  Seeds 20000-29999 are held out and refused (by `schedule` and the CLI), as are training seeds. Pairing
+  (`--baseline`) stays keyed by seed. The docstring no longer says to export `ENGINE_FAST_RULES` (engine_fast 0.2.0
+  carries rules 124). `--engine kevinz` with another learner tribe now fails in argument parsing; before it raised a
+  NameError.
+- `tools/pair_polybots_evals.py` from PR #50, unchanged (self-contained: it imports only `evaluate_polybots.paired`).
+
+### Validation (polybots diagnostics on development seeds, not canonical)
+- B0 (`polybots_az_cpu_oumaji_s1_final:v0`, step 6,832,896, sha256 842b3493…) widened, then
+  `check_widened_logits.py`: Oumaji learner, rush opponent, Drylands, 20 turns, argmax. The champion's weights were
+  not on this machine.
+  - Seeds 5001-5002, 200 decisions: max |Δ logit| 0, 0 argmax differences, Δ value 0, Δ privileged critic 0.
+  - Seeds 5001-5006, 1,000 decisions:
+    - widened file: max |Δ logit| 7.6e-6, 0 argmax differences, Δ value 2.1e-7, Δ critic 1.5e-5;
+    - in-process `--init-from` network: the same numbers;
+    - `--policy sampled`: 7.6e-6, 0 differences.
+  - Seeds 1-6, 1,000 decisions: max |Δ logit| 8.6e-6, 0 differences.
+  - Every decision had non-zero unit-status planes; 42-46% had attack-outcome features. A copy with 0.5 added to the
+    new feature weights fails (Δ logit 1.33).
+- The widened sidecar equals, field by field, the sidecar a fresh `POLYVISION_UNIT_STATUS=1` polybots run writes
+  (all `CHECKPOINT_REQUIRED_FIELDS`, network arch, privileged critic).
+- After the fixes above: `check_widened_logits.py` on B0 and the widened copy, seeds 5001-5002 (3 games), 200
+  decisions: max |Δ logit| 0, 0 argmax differences, Δ value 0, Δ critic 0. `evaluate_polybots.py` with the widened
+  copy against `snapshot:<raw B0>` (seeds 5001-5003, both seats, scratch output): 6 games completed, seat-1 win
+  rate 2/3 and seat-2 1/3, as expected for two copies of one policy.
+- Smoke training runs (scratch, deleted):
+  - `ppo.py` with `POLYVISION_ENGINE=polybots POLYVISION_UNIT_STATUS=1 POLYVISION_POLYBOTS_LEARNER_TRIBES=10`,
+    `--init-from` B0, `--teacher checkpoint:<widened B0>` and `--privileged-critic`, 2 envs.
+  - It ran with observation 6,695 → 7,300 remapped and features 47 → 51 grown. The critic loaded grown
+    (`privileged_critic_init: loaded`), nothing was left fresh or unused, and no source tensor was dropped.
+  - With 1 epoch and 1 minibatch (the KL is taken before any optimizer step), `losses/anchor_kl` = 0.0.
+  - With `--async-update --trim-legal-padding --shm-privileged-obs`, 2 iterations × 2 epochs × 2 minibatches: it
+    completed and saved.
+  - `--resume` smoke with the planned run's shape: league on, `LEAGUE_GLOB` = raw B0, `SIMPLE_PROB` 0,
+    `--teacher checkpoint:<widened B0>`, LR 1e-4, the three speed options, 2 envs.
+    - Run 1: `--init-from` B0 with `POLYVISION_UNIT_STATUS=1`, 1,024 steps, saved. Every finished game was against
+      a snapshot (pool size 1, B0), and nothing was rejected. Before the `load_snapshot` fix, the same setup logged B0
+      as rejected.
+    - Run 2: `--resume RUN_DIR` with `POLYVISION_UNIT_STATUS` unset, to 2,048 steps. It took unit status from the
+      resumed sidecar (51 features) and completed with league games (pool size 3: B0 and its own snapshots).
+- `tools/tests/test_unit_status_growth.py` (new, 14 tests; the live league-snapshot test needs
+  `POLYVISION_RUN_JAVA_TESTS=1`):
+  - growable refusal and acceptance, and `ppo._polybots_interface_from_init`, for `--init-from` and for `--resume`
+    from a clean environment (and a refusal of an explicit `POLYVISION_UNIT_STATUS=0`);
+  - `launch.sh` saves `POLYVISION_UNIT_STATUS`;
+  - the auto reset;
+  - version insertion;
+  - the widen round trip: shapes, sidecar, provenance, zero new weights, equal logits, value and critic on random
+    unit-status inputs;
+  - anchor and snapshot acceptance of the copy. The anchor still refuses the source, but `load_snapshot` takes it
+    (offline with a stub wrapper, and live: both play a move in a unit-status env).
+- `tools/tests/test_combat_selfplay.py`: a rejected snapshot is logged once.
+- `tools/tests/test_evaluate_polybots.py`: `--seed-start`, held-out refusal, pairing by seed across ranges.
+
+
+## [Phase2-World_Search-113] - (2026-12-02)
+
+### Scope (evaluation tool only; no environment, observation, action, reward, network or training change)
+- `tools/search_polybots.py --worlds N`: the turn search plays each candidate turn, and the reply model's turn, in N
+  worlds sampled from our own view instead of in forks of the true game, and averages the score over the worlds (a
+  game that ends in a world scores the outcome reward, 30 for a win and -10 for a loss). The search reaches the real
+  game only through `world_sampler.OwnView`, which raises on anything but our view, our legal moves, the public
+  settings, the turn counts and our own city incomes and progression row. A plan is played on the real game by move
+  descriptor. It is dropped and the turn planned again when our real view departs from the world's, or when the next
+  move is not legal (`--max-replans`, 8 per turn). Needs `--reply-model champion`; `--record` is refused.
+- New `tools/world_sampler.py`: the sampler (priors in its docstring) and `ViewMemory` (enemy units seen walking
+  into the clouds, our city rewards, our stars at the end of each turn).
+- New `tools/engine_patches/`: a patch for polybots-engine 0.2.0 that adds `Batch.export_state` and
+  `Batch.import_state` (the engine's own JSON checkpoint; a loaded `Batch.load` state plays only one seat). It is
+  built into a separate directory; the stock engine in `.venv` is unchanged, and everything else runs without it.
+- `WorldDiagnostics` (search_polybots.py) checks the worlds against the true state, for the record only. Its `diag_*`
+  counters land in `episodes.jsonl`.
+- Tests: `tools/tests/test_world_search.py`, skipped without the patched engine. They check that:
+  - OwnView refuses the hidden state;
+  - each world shows exactly our view and keeps playing;
+  - two true states with the same view give the same world;
+  - a world-mode game runs with the real game's other-seat view and true-state forks made to raise.
+
+### Later the same day (search mission; diagnostics)
+- `search_polybots.py --worlds`: lockstep forks with a batched champion reply, `--terminal critic`,
+  `--replay-missing stop`, `--keep-argmax majority`, `--replan-on decisions`, `--world-agg`, `--watch-moves`,
+  structured candidates (`--research-candidates`, `--spend-candidates`), `--temperature`, and the ORACLE ablation
+  `--world-oracle` (labelled ORACLE).
+- `--phase-budget` (K and worlds by turn, one batch per budget) and `--deviation-candidates` (the argmax turn with
+  the second-ranked choice at one decision).
+- `--two-ply` (rank 7): after the reply, the argmax policy plays our next turn in every fork or world, then the
+  critic scores. In world mode the follow-up turns run in lockstep with one batched policy call per step.
+- `pol_env/Tribes/py/combat_selfplay.py`: `SnapshotOpponent.temperature` (default 1.0), `.pick_rank` (default 0)
+  and `act_batch` (argmax only, used by `--two-ply`), so no change to existing play. Only the
+  search's sampled candidates set it. No observation, action or reward change, so no contract bump.
+
+## [Phase2-Kevinz_Champion_On_Polybots-112] - (2026-12-01)
+
+### Scope (combat only, opt-in; Phase 1, the Tribes default and every existing opponent are untouched)
+- New `tools/kevinz_bot/champion.py`: kevinz917's champion (raw policy, Apache-2.0, audited commit 03b8dd2) plays a
+  seat of a polybots-engine game (engine_fast, the game's rules 124) against any tribe. Before this it ran only on
+  their own engine (rules 123, Bardur only). In numpy, in the env worker's process (no JAX, no policy server):
+  - their observation (engine-rs `kernels.rs observe`, the fields observation version 1 reads), built from the
+    engine_fast view of the seat to move, the other seat's view (for `detect` only), the mover's progression row
+    (embassies, monuments) and city incomes (workshops of captured cities), and a per-game memory of the
+    champion's own moves and views (city rewards, temples, resources under improvements)
+  - their feature encoder (`rl/observation.encode_view`, 138 board channels, 397 globals)
+  - their network (normalized-v2, 2 x 64 residual blocks, 519,267 parameters; weights read at run time from their
+    clone or `KEVINZ_CHAMPION_WEIGHTS`, SHA-256 checked, never committed)
+  - their 17-family action catalog over engine_fast's move rows (family, then source, then target, each masked to
+    the legal entries), argmax by default
+  - the champion always plays Bardur; the learner can be any tribe
+- `pol_env/Tribes/py/polybots_env.py`:
+  - `POLYVISION_POLYBOTS_OPPONENT=champion_polybots[:sample]` (fixed opponent), and
+    `POLYVISION_COMBAT_LEAGUE_SCRIPTED=champion_polybots` with the league (a `_PROB` share of the games). Logged as
+    the kevinz bots are (`combat_end_raw_win_vs_kevinz`, `combat_league_opponent=champion_polybots`).
+  - `make_batch` also asks engine_fast for the `progression` and `city_work` outputs. They are read only by the
+    ported champion; no observation, action or reward of ours changes, so no contract bump.
+  - The env loads the champion when it starts, so missing weights fail at once.
+- `tools/evaluate_polybots.py`: `--opponents champion_polybots` (the champion's tribe is Bardur in those games).
+- `tools/kevinz_bot/validate_champion.py`: validation against their engine (below).
+- `cluster/cloud/recipes/champion_polybots.env`: league recipe for an Oumaji learner against the ported champion.
+- Docs: docs/kevinz-bot.md, "The champion on polybots-engine".
+
+### Validation (kevinz diagnostics / polybots diagnostics, not canonical)
+- Against their engine, 24,502 positions of 20 games (`outputs/kevinz_champion_port/validation_11x11.json`):
+  - the action catalog built from engine_fast-format rows equals their legal mask at every position
+  - numpy against their JAX network (their policy server's label op, 6,125 positions, 415,769 legal entries):
+    largest log-probability difference 2.9e-5, same argmax at every position
+  - observation fields: 35 of 40 identical everywhere; the rest differ only where engine_fast hides something
+    (see the docs)
+  - the champion's argmax move from the engine_fast-built view equals its move from their own view at 99.8% of
+    positions
+- On polybots-engine (`outputs/evaluations/polybots_diag_*_vs_champion_polybots_11`, 100 games each, 30 turns):
+  riders 8M wins 1, d332k_sp 3; on their engine they won 0 and 9.
+- The champion costs 0.6 ms a move on one Mac core. Their JAX server cost 2.0 ms a move here, plus a 300-400 MB
+  process per env worker.
+- `tools/tests/test_kevinz_champion.py` (13 tests; the ones needing their clone, their engine or engine_fast skip
+  without them).
 
 ## [Phase2-Kevinz_Distillation-109] - (2026-11-30)
 

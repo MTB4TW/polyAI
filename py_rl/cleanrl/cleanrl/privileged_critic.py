@@ -34,6 +34,35 @@ def privileged_critic_path(model_path: str) -> str:
     return f"{model_path}{PRIVILEGED_CRITIC_SUFFIX}"
 
 
+def _grow_inputs_by_layout(state: dict, own: dict, init_from: str) -> dict:
+    """Input layers of a saved critic whose observation is contained in the run's (unit status, a rules change),
+    remapped block by block with init_from's own code (new inputs at zero weight, new normaliser entries fresh).
+    Needs the checkpoint's sidecar for its layout; {} without it or when nothing differs."""
+    import json
+    import os
+
+    from pol_env.Tribes.py.environment_contract import observation_layout
+    from py_rl.cleanrl.cleanrl.init_from import _remap_input_layer, observation_index_map, observation_layout_for
+
+    keys = ("spatial_backbone.stem.0.weight", "scalar_backbone.0.weight", "obs_normalizer.mean", "obs_normalizer.var")
+    differ = [k for k in keys if k in state and k in own and tuple(state[k].shape) != tuple(own[k].shape)]
+    sidecar = init_from + ".action_interface.json"
+    if not differ or not os.path.isfile(sidecar):
+        return {}
+    with open(sidecar, encoding="utf-8") as fh:
+        src = observation_layout_for(json.load(fh))
+    tgt = observation_layout(BOARD_WIDTH, BOARD_HEIGHT)  # the run's: the critic sized itself from the same settings
+    index_map = observation_index_map(src, tgt) if src.expected_obs_dim != tgt.expected_obs_dim else None
+    if index_map is None:
+        return {}
+    out = {}
+    for key in differ:
+        tval = own[key].detach().clone()
+        if _remap_input_layer(key, state[key].detach().to(dtype=tval.dtype), tval, src, tgt, index_map):
+            out[key] = tval
+    return out
+
+
 def load_privileged_critic_for_init(critic: nn.Module, init_from: str, map_location="cpu") -> bool:
     """With --init-from X: load the critic saved next to X (X.privileged_critic.pt) into `critic`.
 
@@ -73,7 +102,14 @@ def load_privileged_critic_for_init(critic: nn.Module, init_from: str, map_locat
         state["value_head.4.weight"] = state["value_head.4.weight"] * std
         state["value_head.4.bias"] = state["value_head.4.bias"] * std + mean
         print(f"[PRIVILEGED_CRITIC] init: folded saved value-normalisation statistics into the output layer")
+    grown_inputs = _grow_inputs_by_layout(state, own, init_from)
+    if grown_inputs:
+        state = dict(state)
+        state.update(grown_inputs)
+        print(f"[PRIVILEGED_CRITIC] init: observation grown by layout (new inputs start at zero weight): "
+              f"{sorted(grown_inputs)}")
     stem = "spatial_backbone.stem.0.weight"
+    # Without the checkpoint's sidecar: new spatial channels are taken to come after the saved ones.
     if stem in state and stem in own and state[stem].dim() == 4 and tuple(state[stem].shape) != tuple(own[stem].shape) \
             and state[stem].shape[0] == own[stem].shape[0] and state[stem].shape[2:] == own[stem].shape[2:] \
             and state[stem].shape[1] < own[stem].shape[1]:

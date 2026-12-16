@@ -51,7 +51,7 @@ The environment version gains `+fog_memory_v1`. See CHANGELOG 076 for exactly wh
 
 ## Combat tribe inputs
 
-`POLYVISION_TRIBE_INPUTS=1` (combat only, off by default; CHANGELOG 113) appends 50 scalars at the very end of the
+`POLYVISION_TRIBE_INPUTS=1` (combat only, off by default; CHANGELOG 123) appends 50 scalars at the very end of the
 observation:
 
 | Values | Meaning |
