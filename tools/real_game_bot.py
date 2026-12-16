@@ -979,6 +979,15 @@ class RealGameBot:
         return self.batch.command(0, choice), index
 
 
+def pass_games(playing: list, urgent: Dict[str, float]) -> list:
+    """The games the client visits this pass: the most urgent first, and while any game is on a short clock only
+    those. decide holds every other game back then anyway, and the client would still download each one's state
+    first (~0.2 s a request, one move per game per pass: ~3 s a move with a dozen open games)."""
+    playing = sorted(playing, key=lambda gid: (gid not in urgent, urgent.get(gid, 0.0)))
+    focus = [gid for gid in playing if gid in urgent]
+    return focus or playing
+
+
 CLOCK_MARGIN_SECONDS = 3  # kept in hand at the end of a turn on the clock
 TRIP_SAMPLE_CAP = 15.0  # a measured round trip longer than this is clipped (a pass spent on other games)
 MOVE_ROUND_TRIP_SECONDS = 1.5  # a move without search through the client: think (~0.1 s), read, read again, send
@@ -2163,7 +2172,7 @@ def main(argv=None):
         try:
             bot.note_summaries(captured.get("rows"))
             urgent = bot.urgent()  # the games on a short clock first
-            playing = sorted(playing, key=lambda gid: (gid not in urgent, urgent.get(gid, 0.0)))
+            playing = pass_games(playing, urgent)
         except Exception:  # noqa: BLE001
             pass
         for gid in ended:
@@ -2203,7 +2212,20 @@ def main(argv=None):
         bot.decline_invitations(real_call, tribe)
         return out
 
-    client.accept_invitations = accept_invitations
+    def invitations_unless_urgent(a, tribe):
+        if bot.urgent():  # a game on a short clock: its pass makes no other request (the lobbies wait one pass)
+            return None
+        return accept_invitations(a, tribe)
+
+    client.accept_invitations = invitations_unless_urgent
+    friends_tick = client.accept_friends
+
+    def friends_unless_urgent(*a, **kw):
+        if bot.urgent():
+            return None
+        return friends_tick(*a, **kw)
+
+    client.accept_friends = friends_unless_urgent
 
     def decide(game_id, state):
         nonlocal player

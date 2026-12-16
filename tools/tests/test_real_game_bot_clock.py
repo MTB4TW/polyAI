@@ -46,3 +46,16 @@ def test_too_few_or_short_samples_keep_the_assumed_round_trip():
 def test_unknown_clock_never_forces_fast():
     rgb, bot = _bot()
     assert bot._clock_says_fast(_seat(rgb), 0, None) == (False, "")
+
+
+def test_pass_visits_only_games_on_a_short_clock():
+    rgb = pytest.importorskip("tools.real_game_bot")
+    assert rgb.pass_games(["a", "b", "c"], {"c": 20.0, "b": 40.0}) == ["c", "b"]
+    assert rgb.pass_games(["a", "b", "c"], {}) == ["a", "b", "c"]  # nothing urgent: every game, list order
+
+
+def test_friends_and_invitations_wait_while_a_game_is_urgent():
+    import inspect
+    src = inspect.getsource(pytest.importorskip("tools.real_game_bot").main)
+    assert "client.accept_friends = friends_unless_urgent" in src
+    assert "client.accept_invitations = invitations_unless_urgent" in src
