@@ -200,6 +200,9 @@ class RealGameBot:
         self.seen: set = set()      # games we played (this run, or earlier runs from the log): their end is reported
         self.reported: set = set()  # games whose end was logged
         self.claimed: set = set()   # games we won that were still open: EndMatch sent (said once per run)
+        self.their_clock: Dict[str, tuple] = {}  # game -> (the opponent's turn deadline as epoch seconds, their
+        #                                         time bank in seconds, the time limit), while the list shows one
+        self.timeouts: set = set()  # (game, command index) of timed-out opponent turns ended (said once)
         self._summarised: set = set()  # (game, ended): its game-list entry is logged when first seen and when it ends
         self.rating: Optional[int] = None  # the bot's multiplayer Elo, as the game list last showed it
         self.clock: Dict[str, tuple] = {}  # game -> (our turn's deadline as epoch seconds or None, our time bank
@@ -316,6 +319,9 @@ class RealGameBot:
                 continue
             facts = summary_facts(row, self.account_id)
             self.clock[gid] = summary_clock(row, self.account_id)
+            if not hasattr(self, "their_clock"):
+                self.their_clock = {}
+            self.their_clock[gid] = summary_their_clock(row, self.account_id)
             if not facts.get("ended"):
                 self._check_playable(gid, row, facts)
                 owner, deadline = summary_turn(row, self.account_id)
@@ -801,6 +807,35 @@ class RealGameBot:
             return None
         return end_match_command(int(self.ef.RULES), self.seat_id), self.commands
 
+    def timeout_move(self, game_id: str, state: bytes):
+        """The opponent's turn is over their deadline and time bank (by TIMEOUT_GRACE_SECONDS, from the game list):
+        end it as the server ends a timed-out turn (timed_out_command), or EndMatch if the game is in its final
+        turn. Said and logged once per state; the client's journal never sends the same command twice for one
+        state, and a command the backend refuses leaves the game as it was. None otherwise (or in a dry run)."""
+        game_id = str(game_id)
+        clock = (getattr(self, "their_clock", None) or {}).get(game_id)
+        if not clock or clock[0] is None:
+            return None
+        deadline, bank, _, holder = clock
+        over = time.time() - (deadline + float(bank or 0.0))
+        if over < TIMEOUT_GRACE_SECONDS:
+            return None
+        found = timed_out_command(state, holder, getattr(self, "account_id", None))
+        if found is None:
+            return None
+        command, index, what = found
+        if not hasattr(self, "timeouts"):
+            self.timeouts = set()
+        if (game_id, index) not in self.timeouts:
+            self.timeouts.add((game_id, index))
+            self.say(f"{self.tag(game_id)} the opponent ran out of time ({_duration(over)} past their deadline): "
+                     f"{what}" + ("  (dry run: not sent)" if self.dry_run else ""))
+            self.record(game_id, "opponent_timeout", action=what, index=index, overdue_seconds=round(over),
+                        dry_run=self.dry_run)
+        if self.dry_run:
+            return None
+        return command, index
+
     def _turn_summary(self, game_id: str, g: GameSeat, turn):
         from tools import arena_bot as ab
         from collections import Counter
@@ -942,7 +977,8 @@ class RealGameBot:
             self.note_turn(game_id, "ours" if index is not None else "theirs")  # the game list does not say
         if index is None:
             self.report_end(game_id)  # the opponent resigned or the game otherwise ended (said once)
-            return self.claim_win(game_id)  # None unless we won and the server still lists the game as open
+            # None unless we won and the server still lists the game as open, or the opponent ran out of time
+            return self.claim_win(game_id) or self.timeout_move(game_id, state)
         g = self.games.get(game_id)
         # polybots-client never calls again for a state it already answered (its journal), and after a dropped
         # ("stale") command the next state may hold the same command count: only a dry run, which answers
@@ -996,6 +1032,8 @@ LIVE_TURN_GUESS_SECONDS = 60.0  # a live turn's time left when the game list doe
 F3_FIRST_GUESS_SECONDS = 10.0  # a search decision's cost before the game has timed one
 END_MATCH_COMMAND = 22  # engine_fast's command kind for EndMatch (batch/src/lib.rs); the final turn's first move
 FINAL_TURN_PHASE = 3  # the game's current_state while it waits for EndMatch (4 once ended)
+END_TURN_COMMAND = 15  # engine_fast's command kind for EndTurn; the server ends a timed-out turn with it
+TIMEOUT_GRACE_SECONDS = 120  # past an opponent's deadline and time bank before the bot ends their turn
 
 
 def end_match_command(rules_version: int, seat: int) -> bytes:
@@ -1288,6 +1326,60 @@ def summary_clock(row, me: Optional[str]) -> tuple:
         if str(_field(p, "userId")) == me:
             return _epoch(_field(p, "dateCurrentTurnDeadline")), _seconds(_field(p, "timeBank")), _field(row, "timeLimit")
     return None, 0.0, _field(row, "timeLimit")
+
+
+def summary_their_clock(row, me: Optional[str]) -> Optional[tuple]:
+    """(the opponent's turn deadline as epoch seconds, their time bank in seconds, the time limit, their account id)
+    from a game-list entry while another player holds the turn's deadline, else None."""
+    me = me or BOT_ACCOUNT_ID
+    for p in _field(row, "participators") or []:
+        deadline = _epoch(_field(p, "dateCurrentTurnDeadline"))
+        if deadline is not None and str(_field(p, "userId")) != me:
+            return deadline, _seconds(_field(p, "timeBank")), _field(row, "timeLimit"), str(_field(p, "userId"))
+    return None
+
+
+def _account_key(text) -> str:
+    """An account id compared without case, dashes or braces."""
+    return "".join(ch for ch in str(text or "").lower() if ch not in "-{} ")
+
+
+def timed_out_command(state: bytes, holder: str, me: Optional[str] = None) -> Optional[tuple]:
+    """For a game whose player to move has run out of time: (the command that ends their turn, the index it is
+    sent with, what it does), or None. The command is the one the server itself writes when a live game's player
+    runs out of time (the logs of our games: EndTurn stamped with that player, three of them and the player is
+    kicked): EndTurn while the game goes on, EndMatch in its final turn (the game is decided and waits for it).
+    Every command carries the player to move, not the sender. The state is read with the game-state reader of
+    tools/human_games (no engine needed). Only when the player to move is the account `holder` whose deadline the
+    game list showed as passed: the list is fetched once a pass and the state later, so the turn may have moved on
+    to us or to another player meanwhile. None also for a state it cannot read to its end, a computer player or
+    Nature to move (the server plays those), us to move, or a status other than playing (2) or final turn (3)."""
+    from tools.human_games import binfmt
+    try:
+        blob = binfmt.read_blob(bytes(state), True)
+    except Exception:  # noqa: BLE001
+        return None
+    if not blob.exact:
+        return None
+    st = blob.state
+    try:
+        mover = st.players[int(st.current_player_index)]
+    except (IndexError, TypeError, ValueError):
+        return None
+    account = _account_key(getattr(mover, "account", ""))
+    if (mover.id == binfmt.NATURE or mover.auto_play or not account or account != _account_key(holder)
+            or account == _account_key(me or BOT_ACCOUNT_ID)):
+        return None
+    code = getattr(st, "status_code", -1)
+    if code == 2:
+        kind, what = END_TURN_COMMAND, "ending their turn"
+    elif code == 3:
+        kind, what = END_MATCH_COMMAND, "ending the game (EndMatch)"
+    else:
+        return None
+    import struct
+    version = struct.unpack("<i", bytes(state[:4]))[0]
+    return struct.pack("<iHB", version, kind, int(mover.id)), len(blob.commands), what
 
 
 def summary_turn(row, me: Optional[str]) -> tuple:
@@ -1951,6 +2043,10 @@ class ParallelPlayer:
                 if isinstance(e, ValueError):
                     raise
                 raise ValueError(f"{type(e).__name__}: {e}"[:300]) from e
+        timeout_move = getattr(self.bot, "timeout_move", None)  # the opponent ran out of time: no worker needed
+        timed_out = timeout_move(game_id, state) if timeout_move is not None else None
+        if timed_out is not None:
+            return timed_out
         self._check_hung()
         self._retire_idle()
         urgent = self.bot.urgent()
