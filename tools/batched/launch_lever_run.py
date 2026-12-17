@@ -107,6 +107,8 @@ def build(a) -> tuple:
         env.update({R + k: v for k, v in FOCUS[a.focus].items()})
     if a.devin:
         env.update({R + k: v for k, v in DEVIN[a.devin].items()})
+    if a.legal_truncate:  # CHANGELOG 183: keep max_legal of the legal actions instead of crashing on a rare position
+        env["POLYVISION_TRAIN_LEGAL_TRUNCATE"] = "1"
     if a.rules:  # play-time masks (econ_rules.py): the learner trains under them, its sidecar records them
         from pol_env.Tribes.py import econ_rules
         env[econ_rules.RULES_ENV_VAR] = econ_rules.rules_label(econ_rules.parse_rules(a.rules))
@@ -172,6 +174,8 @@ def main(argv=None):
                    "village bounces")
     p.add_argument("--devin", type=int, choices=sorted(DEVIN), help="Devin's Dec 17 reward preset (182): hanging "
                    "population, giants, monument placement, veteran threats")
+    p.add_argument("--legal-truncate", action="store_true", help="a position with more legal actions than "
+                   "--max-legal-actions keeps an evenly spaced subset (END_TURN always) instead of crashing (183)")
     p.add_argument("--rules", default=None, help="play-time masks (182): all, or a comma list of "
                    "explorer,no_suicide,attack_order,veteran")
     p.add_argument("--critic-actor-pbx", action="store_true", help="critic reads the actor's extra inputs (173)")

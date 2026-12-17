@@ -1137,6 +1137,11 @@ def use_rule_ids(engine_rules: Optional[str] = None) -> Dict[str, List[str]]:
 # evaluation only: 1 lets a position with more legal actions than the checkpoint's max_legal_actions widen its arrays
 # instead of raising (tools/evaluate_polybots.py sets it; training never does, its batches need the fixed width)
 LEGAL_OVERFLOW_ENV_VAR = "POLYVISION_EVAL_LEGAL_OVERFLOW"
+# training (opt-in, CHANGELOG 183): 1 keeps an evenly spaced max_legal of the sorted legal ids instead of raising.
+# Id 0 is END_TURN and always kept; the choice depends only on the id set, so every caller that recomputes the slots
+# from the same mapping gets the same ones. Off by default, so runs that never set it are unchanged.
+LEGAL_TRUNCATE_ENV_VAR = "POLYVISION_TRAIN_LEGAL_TRUNCATE"
+LEGAL_TRUNCATIONS = [0]  # positions truncated in this process (printed on the first and every 100th)
 
 def legal_slot_tensors(id_to_raw: dict, action_n: int, max_legal: int):
     """`TribesGymWrapper._build_legal_slot_tensors(mask)` from the mask's own source, the legal ids (`id_to_raw`
@@ -1144,11 +1149,16 @@ def legal_slot_tensors(id_to_raw: dict, action_n: int, max_legal: int):
     93,454-entry mask (tools/tests/test_polybots_speed.py checks they agree)."""
     legal_ids = np.array(sorted(g for g in map(int, id_to_raw) if 0 <= g < action_n), dtype=np.int32)
     if legal_ids.size > max_legal:
-        if os.environ.get(LEGAL_OVERFLOW_ENV_VAR, "") != "1":
+        if os.environ.get(LEGAL_OVERFLOW_ENV_VAR, "") != "1" and os.environ.get(LEGAL_TRUNCATE_ENV_VAR, "") == "1":
+            n = int(legal_ids.size)
+            legal_ids = legal_ids[np.round(np.linspace(0, n - 1, max_legal)).astype(np.int64)]
+            LEGAL_TRUNCATIONS[0] += 1
+            if LEGAL_TRUNCATIONS[0] % 100 == 1:
+                print(f"[LEGAL] kept {max_legal} of {n} legal actions (truncation {LEGAL_TRUNCATIONS[0]} here)", flush=True)
+        elif os.environ.get(LEGAL_OVERFLOW_ENV_VAR, "") != "1":
             raise RuntimeError(f"legal_action_count={int(legal_ids.size)} exceeded max_legal_actions={max_legal}")
-        # evaluation only (CHANGELOG 181): widen this position's arrays; the legal_features actor scores each
-        # candidate on its own, so the width does not change its choice among them
-        max_legal = int(legal_ids.size)
+        else:  # evaluation only (CHANGELOG 181): widen this position's arrays; the legal_features actor scores each
+            max_legal = int(legal_ids.size)  # candidate on its own, so the width does not change its choice among them
     padded = np.zeros((max_legal,), dtype=np.int32)
     valid = np.zeros((max_legal,), dtype=np.bool_)
     padded[:legal_ids.size] = legal_ids

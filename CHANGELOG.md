@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Train_Legal_Truncate-183] - (2026-12-17)
+
+Training could crash on a rare position with more legal actions than `--max-legal-actions` (512): econ13 (CHANGELOG
+182's rules) reached 519-582 legal actions about every 5-10 minutes, and its supervisor's 30 resumes ran out at 3.53M
+steps. The cap is part of a run's resume contract, so it cannot be raised mid-run. New opt-in
+`POLYVISION_TRAIN_LEGAL_TRUNCATE=1` (`launch_lever_run.py --legal-truncate`): `polybots_env.legal_slot_tensors` keeps an
+evenly spaced 512 of the position's sorted legal ids instead of raising (id 0, END_TURN, is always kept; the choice
+depends only on the id set, so every caller that recomputes the slots agrees) and prints the first and every 100th
+truncation. Evaluation's widening (181) takes precedence when both are set. Off by default: other runs are unchanged.
+Also: `wiring.seat_eligible` sends a seat with econ_rules masks to the legacy PolicySeat.move (which applies them)
+rather than the batched copy, and `POLICY_SEAT_MOVE_SHA256` is updated for 182's change to `PolicySeat._move`.
+Tests: `tools/tests/test_legal_overflow.py`.
+
 ## [Phase2-Econ_Rules-182] - (2026-12-17)
 
 Devin's Dec 17 econ/micro rules, in `pol_env/Tribes/py/econ_rules.py` (polybots only, everything off by default).

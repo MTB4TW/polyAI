@@ -705,7 +705,9 @@ class ObservePipeline:
 # --- PolicySeat as a coroutine with a batched observation -----------------------------------------------------
 
 # sha256 of inspect.getsource(polybots_env.PolicySeat._move), which _move_gen re-expresses (test_batched_wiring).
-POLICY_SEAT_MOVE_SHA256 = "cae43e7b868a705220095f6b59495a0b802dbd326dac2ee0f4933c2f2acd9ee6"
+# CHANGELOG 182 added the econ_rules filter to _move; _move_gen has none because seat_eligible sends masked seats to
+# the legacy move, so an unmasked seat runs the same lines as before.
+POLICY_SEAT_MOVE_SHA256 = "bca88a0d7cc918b3f7879e483d50d54b8ee17327cef5376f56ec2614b76b56c6"
 
 
 def policy_seat_move_hash() -> str:
@@ -718,7 +720,9 @@ def policy_seat_move_hash() -> str:
 def seat_eligible(seat) -> bool:
     from pol_env.Tribes.py import polybots_env as pe
 
-    return (not seat.unit_safety and seat.needs_extra and pe.encoder_reads_extra(seat.encoder)
+    # a seat with econ_rules masks (CHANGELOG 182) runs the legacy PolicySeat.move, which applies them
+    return (not seat.unit_safety and not getattr(seat, "econ_rules", None) and seat.needs_extra
+            and pe.encoder_reads_extra(seat.encoder)
             and wrapper_eligible(seat.encoder.wrapper))
 
 
