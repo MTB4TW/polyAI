@@ -241,6 +241,7 @@ def wrapper_eligible(w) -> bool:
     try:
         return (bool(getattr(w, "POLYBOTS_EXTRA", False)) and bool(getattr(w, "UNIT_STATUS", False))
                 and not bool(getattr(w, "FOG_MEMORY", False))
+                and not bool(getattr(w, "FULL_GAME", False))  # CHANGELOG 185: the full game takes the legacy path
                 and tuple(w.observation_space.shape) == (spec.obs_dim(bool(getattr(w, "TRIBE_INPUTS", False))),)
                 and int(w.ACTION_FEATURE_DIM) == spec.LEGAL_FEAT_DIM
                 and int(w._max_legal_actions) == spec.MAX_LEGAL)

@@ -43,6 +43,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from pol_env.Tribes.py.environment_contract import MAX_OWNED_CITIES, SUPPORTED_BUILDINGS  # noqa: E402
+from pol_env.Tribes.py.environment_contract import FULL_GAME_OBS_KEY  # noqa: E402
 
 ARENA_URL = "wss://polybot-arena.taild6d50c.ts.net/"
 ARENA_SIZES = (11, 14, 16, 18, 20, 30)  # polybots_arena.protocol.SIZES
@@ -360,8 +361,18 @@ def city_grid_mask(p: Planes) -> np.ndarray:
             & ((ruling < 0) | (ruling == tile_index_grid(p.size))))
 
 
+def full_game_enabled(environ=None) -> bool:
+    """POLYVISION_FULL_GAME=1 (environment_contract.resolve_full_game; CHANGELOG 185)."""
+    raw = str((os.environ if environ is None else environ).get("POLYVISION_FULL_GAME", "") or "").strip()
+    if raw in ("", "0"):
+        return False
+    from pol_env.Tribes.py.environment_contract import resolve_full_game
+
+    return resolve_full_game(environ)
+
+
 def translate(turn, turn_count: int = 0, with_moves: bool = True, monuments: bool | None = None,
-              diplomacy_tech: bool | None = None, game_tribes=None) -> Translation:
+              diplomacy_tech: bool | None = None, game_tribes=None, full_game: bool | None = None) -> Translation:
     """Rebuild our combat observation dict and legal actions from an arena `turn` (see the module docstring).
 
     Our tribe is always 0 and the opponent 1, as in our engine's observation of the learner. `with_moves=False`
@@ -373,6 +384,9 @@ def translate(turn, turn_count: int = 0, with_moves: bool = True, monuments: boo
     dicts are built in the same order as a tile-by-tile loop would build them."""
     p = planes(turn)
     size = p.size
+    full_game = full_game_enabled() if full_game is None else bool(full_game)
+    if full_game:  # the full game (CHANGELOG 185) translates the monuments and DIPLOMACY research always
+        monuments, diplomacy_tech = True, True
     buildings = building_table(monuments_enabled() if monuments is None else bool(monuments))
     me = int(_field(turn, "scalar_fields", turn.scalars, "viewer"))
     stars = int(_field(turn, "scalar_fields", turn.scalars, "stars"))
@@ -556,14 +570,29 @@ def translate(turn, turn_count: int = 0, with_moves: bool = True, monuments: boo
         if climate is not None:
             seen = np.asarray(climate)[explored]
             obs["climateSeen"] = [int((seen == t).sum()) for t in range(2, 18)]
+    n_own_cities = len(obs["tribes"]["0"]["citiesID"])
+    if full_game:
+        # Our cities beyond the slots keep their actions; their territory and home units go on the overflow planes.
+        from pol_env.Tribes.py import full_game as FG
+        before_grid = np.asarray(obs["board"]["cityID"], dtype=np.int64)
+        homes = {(u["x"], u["y"]): u["cityID"] for u in obs["unit"].values() if u["tribeId"] == 0}
     hidden = _cap_owned_cities(obs)
     if hidden:
         note("owned_city_over_cap", len(hidden))
+    if full_game:
+        hid = np.asarray(sorted(hidden), dtype=np.int64)
+        home_grid = np.zeros((size, size), dtype=bool)
+        for (x, y), cid in homes.items():
+            home_grid[x, y] = cid in hidden
+        obs[FULL_GAME_OBS_KEY] = FG.observation_block(
+            turn, p, me, overflow_territory=np.isin(before_grid, hid) if len(hid) else None,
+            overflow_home=home_grid, overflow_cities=len(hidden), own_cities=n_own_cities)
     if not with_moves:
         return Translation(obs=obs, legal=[], arena_index=[], unmapped={}, notes=notes)
     legal, arena_index, unmapped = translate_moves(
-        turn, p, obs, buildings, diplomacy_tech_enabled() if diplomacy_tech is None else bool(diplomacy_tech))
-    if hidden:  # the policy cannot see these cities, so it is not offered their actions
+        turn, p, obs, buildings, diplomacy_tech_enabled() if diplomacy_tech is None else bool(diplomacy_tech),
+        full_game=full_game, me=me)
+    if hidden and not full_game:  # the policy cannot see these cities, so it is not offered their actions
         keep = [i for i, a in enumerate(legal) if a.get("city_id") not in hidden]
         legal, arena_index = [legal[i] for i in keep], [arena_index[i] for i in keep]
         for i, a in enumerate(legal):
@@ -611,10 +640,12 @@ def _city_reward_names(turn, p: Planes, rows: list[int]) -> dict[int, str]:
 
 
 def translate_moves(turn, p: Planes, obs: dict, buildings: dict | None = None,
-                    diplomacy_tech: bool = False) -> tuple[list[dict], list[int], dict[str, int]]:
+                    diplomacy_tech: bool = False, full_game: bool = False,
+                    me: int | None = None) -> tuple[list[dict], list[int], dict[str, int]]:
     """Our legal-action dicts (Java PythonEnv format) for the arena moves we can express, and their move indices.
     `buildings`: the Build options offered as BUILD (default IMPROVEMENT_TO_BUILDING; `building_table(True)` adds the
-    monuments)."""
+    monuments). `full_game` (CHANGELOG 185): every move kind but Resign / EndMatch gets an action (full_game_move);
+    `me`: our seat (default: the view's viewer)."""
     buildings = IMPROVEMENT_TO_BUILDING if buildings is None else buildings
     size = p.size
     kinds = _kind_names(turn)
@@ -642,6 +673,11 @@ def translate_moves(turn, p: Planes, obs: dict, buildings: dict | None = None,
         return {"city_id": cid, "city_x": cx, "city_y": cy, "city_tile": cx * size + cy, "src_x": cx, "src_y": cy}
 
     rewards = _city_reward_names(turn, p, [i for i, m in enumerate(moves) if kinds.get(f(m, "kind")) == "CityReward"])
+    me_seat = int(_field(turn, "scalar_fields", turn.scalars, "viewer")) if me is None else int(me)
+    n_seats = 2
+    if full_game:
+        from pol_env.Tribes.py.full_game import seat_count
+        n_seats = seat_count(turn)
     for i, m in enumerate(moves):
         kind = kinds.get(f(m, "kind"), f"kind_{f(m, 'kind')}")
         src, dst, option, price = f(m, "source"), f(m, "target"), f(m, "option"), max(0, f(m, "price"))
@@ -668,6 +704,12 @@ def translate_moves(turn, p: Planes, obs: dict, buildings: dict | None = None,
                 ("HEAL_OTHERS", f"HEAL by unit {uid}")
             add(i, {"type": our, "repr": text, "unit_id": uid, "src_x": sx, "src_y": sy, "target_x": sx,
                     "target_y": sy})
+        elif full_game and (fg := full_game_move(kind, src, dst, option, f(m, "opponent"), price, p, me_seat,
+                                                  n_seats, size)) is not None:
+            if fg is _NO_FAMILY:
+                skip(kind)
+            else:
+                add(i, fg)
         elif kind == "BreakPeace":
             add(i, {"type": "BREAK_PEACE", "repr": "BREAK_PEACE by tribe 0 toward tribe 1", "tribe_id": 0,
                     "target_tribe_id": 1})
@@ -732,6 +774,83 @@ def translate_moves(turn, p: Planes, obs: dict, buildings: dict | None = None,
         else:
             skip(kind)
     return legal, index, unmapped
+
+
+_NO_FAMILY = object()  # full_game_move: a kind of the full game whose raw id no family carries (noted, left out)
+
+
+def full_game_move(kind: str, src: int, dst: int, option: int, opponent: int, price: int, p: Planes, me: int,
+                   n_seats: int, size: int):
+    """The full game's action dict for one engine move (CHANGELOG 185), None when an ordinary translate_moves branch
+    takes it (its family exists already), or _NO_FAMILY when its raw id is outside what the families carry. New
+    families carry the raw id in "game_id" and their tile in target_x / target_y (environment_contract
+    FULL_GAME_FAMILIES); per-seat diplomacy carries the seat offset from us in "target_tribe_id"."""
+    from pol_env.Tribes.py import environment_contract as EC
+    from pol_env.Tribes.py.full_game import seat_offset
+
+    def tile_of(*cands):
+        for t in cands:
+            if t >= 0:
+                return p.xy(t)
+        return None
+
+    def tile_action(family: str, xy, variant=None, star_cost=0, ruling=None):
+        if xy is None:
+            return _NO_FAMILY
+        if variant is not None:
+            ids = EC.FULL_GAME_FAMILIES[family][1]
+            if int(variant) not in ids:
+                return _NO_FAMILY
+        x, y = xy
+        a = {"type": family, "repr": f"{family} {'' if variant is None else int(variant)} at {x} : {y}",
+             "star_cost": max(0, int(star_cost)), "src_x": x, "src_y": y, "target_x": x, "target_y": y}
+        if variant is not None:
+            a["game_id"] = int(variant)
+        return a
+
+    def seat_action(family: str, extra=None):
+        k = seat_offset(me, opponent, n_seats) if opponent > 0 else -1
+        if not 1 <= k < EC.DIPLOMACY_MAX_TRIBES:
+            return _NO_FAMILY
+        return {"type": family, "repr": f"{family} by tribe 0 toward tribe {k}", "tribe_id": 0,
+                "target_tribe_id": int(k), **(extra or {})}
+
+    if kind == "BreakPeace":
+        return seat_action("BREAK_PEACE")
+    if kind == "PeaceTreaty":
+        return seat_action("OFFER_PEACE")
+    if kind == "PeaceRequestResponse":
+        return seat_action("ACCEPT_PEACE" if option == 1 else "DECLINE_PEACE")
+    if kind == "EstablishEmbassy":
+        return seat_action("BUILD_EMBASSY", {"star_cost": max(0, int(price))})
+    if kind == "Upgrade":
+        return tile_action("UPGRADE", tile_of(src, dst), option, price)
+    if kind in EC.FULL_GAME_KIND_FAMILIES:
+        return tile_action(EC.FULL_GAME_KIND_FAMILIES[kind], tile_of(src, dst), None, price)
+    if kind == "ClearTileEffect":
+        return tile_action("CLEAR_TILE_EFFECT", tile_of(src, dst), option, price)
+    if kind == "Train" and option not in EC.FULL_GAME_TRAINABLE_UNIT_IDS:
+        return tile_action("GAME_TRAIN", tile_of(dst, src), option, price)
+    if kind == "Research" and option not in TECH_TO_OURS and option > TECH_BASIC:
+        if option not in EC.GAME_RESEARCH_IDS:
+            return _NO_FAMILY
+        return {"type": "GAME_RESEARCH", "repr": f"GAME_RESEARCH by tribe 0 : {int(option)}", "tribe_id": 0,
+                "game_id": int(option), "star_cost": max(0, int(price))}
+    if kind == "Build" and dst >= 0 and option in (EC.FULL_GAME_CLEAR_FOREST_BUILD, EC.FULL_GAME_GROW_FOREST_BUILD):
+        # engine-checked (tools/tests/test_full_game.py): Build 10 turns forest into field, Build 14 field into forest
+        tx, ty = p.xy(dst)
+        our = "CLEAR_FOREST" if option == EC.FULL_GAME_CLEAR_FOREST_BUILD else "GROW_FOREST"
+        a = {"type": our, "repr": f"{our} at {tx} : {ty}", "star_cost": max(0, int(price)), "target_x": tx,
+             "target_y": ty, "target_tile": tx * size + ty}
+        ruling = int(p["ruling_city"][tx, ty])
+        if ruling >= 0:
+            cx, cy = p.xy(ruling)
+            a.update({"city_id": city_id_at(cx, cy, size), "city_x": cx, "city_y": cy, "city_tile": cx * size + cy,
+                      "src_x": cx, "src_y": cy, "repr": f"{our} by city {city_id_at(cx, cy, size)} at {tx} : {ty}"})
+        return a
+    if kind == "Build" and dst >= 0 and option not in EC.FULL_GAME_MAPPED_BUILD_IDS:
+        return tile_action("GAME_BUILD", p.xy(dst), option, price)
+    return None
 
 
 def heuristic_move(turn) -> int:

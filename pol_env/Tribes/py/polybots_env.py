@@ -264,6 +264,16 @@ def checkpoint_interface(meta: Optional[dict]) -> dict:
     (observation planes and attack-outcome features), tribe inputs, the optional wrapper rules it trained without,
     and its extra action families (environment_contract). Empty strings / "0" for a checkpoint with the default
     interface."""
+    from pol_env.Tribes.py.environment_contract import FULL_GAME_ENV_VAR, full_game_of_version
+
+    version = str((meta or {}).get("phase1_environment_version", "") or "")
+    out = _checkpoint_interface_base(version)
+    if full_game_of_version(version):  # CHANGELOG 185 (absent for every other checkpoint: its interface is unchanged)
+        out[FULL_GAME_ENV_VAR] = "1"
+    return out
+
+
+def _checkpoint_interface_base(version: str) -> dict:
     from pol_env.Tribes.py.environment_contract import (
         COMBAT_EXTRA_ACTIONS_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR, DIPLOMACY_TECH_ENV_VAR, MONUMENTS_ENV_VAR,
         POLYBOTS_EXTRA_ENV_VAR, TRIBE_INPUTS_ENV_VAR, UNIT_STATUS_ENV_VAR, diplomacy_tech_of_version,
@@ -271,7 +281,6 @@ def checkpoint_interface(meta: Optional[dict]) -> dict:
         tribe_inputs_of_version, unit_status_of_version,
     )
 
-    version = str((meta or {}).get("phase1_environment_version", "") or "")
     return {UNIT_STATUS_ENV_VAR: "1" if unit_status_of_version(version) else "0",
             TRIBE_INPUTS_ENV_VAR: "1" if tribe_inputs_of_version(version) else "0",
             POLYBOTS_EXTRA_ENV_VAR: "1" if polybots_extra_of_version(version) else "0",
@@ -289,6 +298,17 @@ def use_checkpoint_interface(meta: Optional[dict], environ=None, source: str = "
     the new inputs zero weight; evaluators and league snapshots pass none."""
     environ = os.environ if environ is None else environ
     wanted = checkpoint_interface(meta)
+    from pol_env.Tribes.py.environment_contract import FULL_GAME_ENV_VAR
+    if FULL_GAME_ENV_VAR not in wanted:
+        # the full game (CHANGELOG 185) changes the catalog and the observation: a checkpoint without it is refused,
+        # except by a warm start that lists it as growable (new inputs and families start at zero weight)
+        given = str(environ.get(FULL_GAME_ENV_VAR, "") or "").strip()
+        if given not in ("", "0"):
+            if FULL_GAME_ENV_VAR not in growable:
+                raise SystemExit(f"{FULL_GAME_ENV_VAR}={given!r} differs from the {source}'s interface (no full game); "
+                                 "unset it")
+            print(f"[POLYBOTS] {FULL_GAME_ENV_VAR}=1 added to the {source}'s interface (new inputs and action families "
+                  "start at zero weight)")
     for key, value in wanted.items():
         given = str(environ.get(key, "") or "").strip()
         same = given == value or (given in ("", "0", "none") and value in ("", "0"))
@@ -421,6 +441,8 @@ class EngineGame:
                 tiles=np.asarray(tiles[self.slot]), scalars=np.asarray(scalars[self.slot]),
                 players=np.asarray(players[self.slot]), tech=np.asarray(tech[self.slot]),
                 moves=np.asarray(moves[a:b]), previews=previews, names=self.names)
+            if len(self.seats) > 2:  # the seat count, for the full game's per-seat actions (CHANGELOG 185)
+                self._turn.n_seats = len(self.seats)
         return self._turn
 
     def other_turn(self) -> SimpleNamespace:
@@ -1213,6 +1235,8 @@ def _turn_key(turn, turns_ended: int) -> bytes:
     # and with POLYVISION_TRIBE_INPUTS (tools/arena_bot.translate adds the tribe fields); key unchanged without
     if os.environ.get("POLYVISION_TRIBE_INPUTS", "").strip() == "1":
         m.update(b"tribe_inputs;")
+    if ab.full_game_enabled():  # the full game's translation (CHANGELOG 185); key unchanged without
+        m.update(f"full_game;{getattr(turn, 'n_seats', 0)};".encode())
     for name in _TURN_FIELDS:
         v = getattr(turn, name, None)
         if v is None:

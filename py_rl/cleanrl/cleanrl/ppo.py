@@ -597,7 +597,8 @@ def _polybots_interface_from_init(args):
                                     growable=(UNIT_STATUS_ENV_VAR, POLYBOTS_EXTRA_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR,
                                               COMBAT_EXTRA_ACTIONS_ENV_VAR, MONUMENTS_ENV_VAR,  # CHANGELOG 155
                                               DIPLOMACY_TECH_ENV_VAR,  # CHANGELOG 157
-                                              TRIBE_INPUTS_ENV_VAR))  # CHANGELOG 182
+                                              TRIBE_INPUTS_ENV_VAR,  # CHANGELOG 182
+                                              "POLYVISION_FULL_GAME"))  # CHANGELOG 185
 
 
 def _configure_polybots_engine(args):

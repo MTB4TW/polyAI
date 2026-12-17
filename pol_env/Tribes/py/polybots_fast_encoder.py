@@ -77,7 +77,8 @@ def wrapper_supported(w) -> bool:
         return False
     # the extra polybots inputs (CHANGELOG 117: their planes, scalars and legal columns) and extra action families:
     # only with POLYVISION_FAST_ENCODER_EXTRA=1 (opt-in); otherwise an extras checkpoint takes the slow path
-    if (getattr(w, "POLYBOTS_EXTRA", False) or getattr(w, "EXTRA_ACTIONS", ())) and not fast_encoder_extra_enabled():
+    if (getattr(w, "POLYBOTS_EXTRA", False) or getattr(w, "EXTRA_ACTIONS", ()) or getattr(w, "FULL_GAME", False)) \
+            and not fast_encoder_extra_enabled():
         return False
     # the combat tribe inputs (CHANGELOG 123) are not written here either: a tribe-input checkpoint takes the slow path
     if getattr(w, "TRIBE_INPUTS", False):
@@ -239,7 +240,8 @@ def legal_mapping(w, legal, obs, board: Board):
     rules_off = getattr(w, "RULES_OFF", frozenset())
     allowed_types = w.ALLOWED_ACTION_TYPES
     wall_mask = "city_wall_mask" not in rules_off
-    fishing_mask = getattr(w, "_current_map_type", "DRYLANDS") == "DRYLANDS" and "fishing_mask" not in rules_off
+    fishing_mask = getattr(w, "_current_map_type", "DRYLANDS") == "DRYLANDS" and "fishing_mask" not in rules_off \
+        and not getattr(w, "FULL_GAME", False)  # the full game has no Fishing mask (CHANGELOG 185)
     rg_filter = bool(w._resource_gather_upgrade_filter_enabled)
     allowed, types = [], {}
     for idx, a in enumerate(legal):

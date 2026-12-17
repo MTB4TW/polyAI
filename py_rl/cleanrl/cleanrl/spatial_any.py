@@ -276,7 +276,9 @@ def type_vocabulary(n_actions: int, legal_int_columns: bool):
     raw = os.environ.get(COMBAT_EXTRA_ACTIONS_ENV_VAR, "").strip()
     names = set(COMBAT_EXTRA_ACTION_FAMILIES) if raw.lower() == "all" else {n.strip().upper() for n in raw.split(",") if n.strip()}
     extra = tuple(n for n in COMBAT_EXTRA_ACTION_FAMILIES if n in names) if raw.lower() != "none" else ()
-    return action_type_table(build_global_action_catalog(11, 11, True, None, extra))
+    from pol_env.Tribes.py.environment_contract import resolve_full_game
+    # the full game's families (CHANGELOG 185) follow every other type, so the econ11 rows keep their indices
+    return action_type_table(build_global_action_catalog(11, 11, True, None, extra, full_game=resolve_full_game()))
 
 
 class SpatialAnyAgent(nn.Module):

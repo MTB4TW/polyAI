@@ -71,8 +71,9 @@ NSEAT_VALUE_ARCH_SUFFIX = "+nseat_value"
 # Never copied into spatial_resnet_any: the per-size catalog block starts of the composed network (DESIGN section 1).
 _ACTION_TYPE_BUFFERS = ("action_type_starts", "action_type_has_tile")
 _LAYOUT_BLOCKS = ("terrain", "unit_types", "city_territory", "unit_home_city", "road", "buildings", "resource",
-                  "diplomacy_units", "fog_memory", "unit_status", "polybots_extra", "legacy_scalar", "economy_scalar",
-                  "tech_vector", "city_block", "diplomacy_scalar", "fog_scalar", "polybots_extra_scalar", "tribe_scalar")
+                  "diplomacy_units", "fog_memory", "unit_status", "polybots_extra", "full_game", "legacy_scalar",
+                  "economy_scalar", "tech_vector", "city_block", "diplomacy_scalar", "fog_scalar", "polybots_extra_scalar",
+                  "tribe_scalar", "full_game_scalar")
 _RULES_SUFFIX_RE = re.compile(r"\+rules_([a-z0-9_]+?)(?:_r\d+)?$")
 
 
@@ -89,15 +90,16 @@ def observation_layout_for(meta: dict):
     width = _int_or_none(meta.get("map_width")) or 11
     height = _int_or_none(meta.get("map_height")) or 11
     from pol_env.Tribes.py.environment_contract import (
-        any_size_of_version, fog_memory_of_version, polybots_extra_of_version, tribe_inputs_of_version,
-        unit_status_of_version,
+        any_size_of_version, fog_memory_of_version, full_game_of_version, polybots_extra_of_version,
+        tribe_inputs_of_version, unit_status_of_version,
     )
 
     version = meta.get("phase1_environment_version")
     layout = observation_layout(width, height, rules_of_version(version), fog_memory_of_version(version),
                                 unit_status_of_version(version), polybots_extra_of_version(version),
                                 tribe_inputs=tribe_inputs_of_version(version),
-                                any_size=any_size_of_version(version))  # CHANGELOG 184: padded to P, mask plane
+                                any_size=any_size_of_version(version),  # CHANGELOG 184: padded to P, mask plane
+                                full_game=full_game_of_version(version))  # CHANGELOG 185: the full game's block
     dim = _int_or_none(meta.get("observation_dim"))
     if dim is not None and dim != layout.expected_obs_dim:
         raise InitFromError(f"--init-from: observation_dim={dim} does not match the "
@@ -105,7 +107,7 @@ def observation_layout_for(meta: dict):
     return layout
 
 
-_SPATIAL_BLOCKS = frozenset(_LAYOUT_BLOCKS[:11])  # the per-tile blocks (planes); the rest are scalars
+_SPATIAL_BLOCKS = frozenset(_LAYOUT_BLOCKS[:12])  # the per-tile blocks (planes, full_game included); the rest scalars
 
 
 def observation_index_map(src, tgt) -> Optional[List[int]]:
@@ -239,8 +241,10 @@ def _reward_version(environment_version) -> str:
     # Tribe inputs add observation values only (the reward and game are the same), so gaining them keeps the critic.
     out = out.replace(TRIBE_INPUTS_VERSION_SUFFIX, "")
     # Any board size (CHANGELOG 184) pads the inputs and adds size scalars; the game and reward are the same.
-    from pol_env.Tribes.py.environment_contract import ANY_SIZE_VERSION_SUFFIX
+    from pol_env.Tribes.py.environment_contract import ANY_SIZE_VERSION_SUFFIX, FULL_GAME_VERSION_SUFFIX
     out = out.replace(ANY_SIZE_VERSION_SUFFIX, "")
+    # The full game (CHANGELOG 185) adds inputs and legal actions on the same game and reward.
+    out = out.replace(FULL_GAME_VERSION_SUFFIX, "")
     for prefix in (COMBAT_RULES_OFF_PREFIX, COMBAT_EXTRA_ACTIONS_PREFIX):
         out = re.sub(re.escape(prefix) + r"[a-z0-9_\-]+", "", out)
     return out
@@ -303,10 +307,12 @@ def extra_actions_of_meta(meta) -> tuple:
 
 
 def _type_row_pairs(source_n, source_meta, target_n, target_meta, width, height) -> List[Tuple[int, int]]:
-    """(source row, target row) of each action type present, by name, in both composed type tables."""
+    """(source row, target row) of each action type present, by name, in both composed type tables. Each table is
+    built at its own board size (an any-size target is padded to P; names do not depend on the size)."""
     from py_rl.cleanrl.cleanrl.action_types import action_type_table_for_action_space
 
-    src = action_type_table_for_action_space(int(source_n), width, height,
+    src = action_type_table_for_action_space(int(source_n), _int_or_none(source_meta.get("map_width")) or width,
+                                             _int_or_none(source_meta.get("map_height")) or height,
                                              rules_of_version(source_meta.get("phase1_environment_version")),
                                              extra_actions_of_meta(source_meta))
     tgt = action_type_table_for_action_space(int(target_n), width, height,
@@ -488,6 +494,8 @@ def apply_init_from(agent: torch.nn.Module, path: str, *, target_meta: dict, net
             elif (key.endswith(ACTION_TYPE_TABLE_SUFFIX) and grows and sval.dim() == 2
                   and sval.shape[1] == tval.shape[1]):
                 # Composed -> composed: match action types by name (a rules change can insert types mid-table).
+                if target_any:  # DESIGN invariant 2 (CHANGELOG 185): types new to the source start at zero
+                    tval.zero_()
                 for si, ti in _type_row_pairs(source_n, source_meta, target_n, target_meta, width, height):
                     if si < sval.shape[0] and ti < tval.shape[0]:
                         tval[ti].copy_(sval[si])

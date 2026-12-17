@@ -17,7 +17,9 @@ from typing import List, Tuple
 
 # Families whose IDs carry no tile, so there are no grid features to gather for them. The 2.15 rules
 # Diplomacy tribe actions (one ID per target tribe) carry none either.
-NON_SPATIAL_FAMILIES = ("END_TURN", "RESEARCH_TECH", "OFFER_PEACE", "ACCEPT_PEACE", "BREAK_PEACE", "BUILD_EMBASSY")
+NON_SPATIAL_FAMILIES = ("END_TURN", "RESEARCH_TECH", "OFFER_PEACE", "ACCEPT_PEACE", "BREAK_PEACE", "BUILD_EMBASSY",
+                        # the full game's tile-less families (CHANGELOG 185)
+                        "GAME_RESEARCH", "DECLINE_PEACE")
 
 # Must mirror the filters in TribesGymWrapper's catalog construction (register_env.py).
 _TRAIN_EXCLUDED_UNITS = ("BOAT", "SHIP", "BATTLESHIP", "SUPERUNIT", "DAGGER")
@@ -25,7 +27,7 @@ _CATALOG_RESOURCES = ("ANIMAL", "FISH", "WHALES", "FRUIT", "CROPS", "ORE")
 
 
 def build_global_action_catalog(width: int, height: int, enable_combat: bool, rules_version: str | None = None,
-                                 extra_actions=()):
+                                 extra_actions=(), full_game: bool = False):
     """Build the environment's GlobalActionCatalog without starting Java.
 
     The vocabulary is parsed from `Types.java` exactly as the environment does it, for the given rules
@@ -50,6 +52,7 @@ def build_global_action_catalog(width: int, height: int, enable_combat: bool, ru
         enable_combat=bool(enable_combat),
         enable_diplomacy=bool(enable_combat) and rules_have_diplomacy(rules_version),
         extra_actions=tuple(extra_actions or ()),
+        full_game=bool(full_game),
     )
 
 
@@ -97,6 +100,21 @@ def action_type_table(catalog) -> List[Tuple[str, int, bool]]:
             continue
         for i, name in enumerate(variants(names)):
             table.append((f"{family}/{name}", off[family] + i * size, has_tile))
+    # The full game's families (CHANGELOG 185), after everything else; variants named by raw game id.
+    from pol_env.Tribes.py.environment_contract import (DIPLOMACY_MAX_TRIBES, FULL_GAME_FAMILIES,
+                                                        full_game_variant_label)
+    for family in getattr(catalog, "full_game_families", ()):
+        kind, ids = FULL_GAME_FAMILIES[family]
+        has_tile = kind == "tile"
+        if kind == "tribe":
+            for j in range(DIPLOMACY_MAX_TRIBES):
+                table.append((f"{family}/T{j}", off[family] + j, False))
+        elif ids is None:
+            table.append((family, off[family], has_tile))
+        else:
+            per = n if has_tile else 1
+            for i, v in enumerate(ids):
+                table.append((f"{family}/{full_game_variant_label(family, v)}", off[family] + i * per, has_tile))
     starts = [s for _, s, _ in table]
     if starts != sorted(starts) or len(set(starts)) != len(starts):
         raise RuntimeError("Action type table is not strictly increasing; catalog layout changed")
@@ -104,7 +122,7 @@ def action_type_table(catalog) -> List[Tuple[str, int, bool]]:
 
 
 def action_type_table_for_action_space(n_actions: int, width: int, height: int, rules_version: str | None = None,
-                                       extra_actions=None) -> List[Tuple[str, int, bool]]:
+                                       extra_actions=None, full_game=None) -> List[Tuple[str, int, bool]]:
     """Find the catalog (Phase 1 or combat, active rules) whose size equals n_actions and return its type table.
 
     extra_actions: the optional extra families of the combat catalog (default: POLYVISION_COMBAT_EXTRA_ACTIONS)."""
@@ -115,8 +133,12 @@ def action_type_table_for_action_space(n_actions: int, width: int, height: int, 
         names = set(COMBAT_EXTRA_ACTION_FAMILIES) if raw.lower() == "all" else {n.strip().upper() for n in raw.split(",") if n.strip()}
         extra_actions = tuple(n for n in COMBAT_EXTRA_ACTION_FAMILIES if n in names) if raw.lower() != "none" else ()
     sizes = {}
-    for combat in (False, True):
-        catalog = build_global_action_catalog(width, height, combat, rules_version, extra_actions if combat else ())
+    # full_game (CHANGELOG 185): None tries the catalog without, then with, the full game's families
+    for combat, fg in ((False, False), (True, False), (True, True)):
+        if full_game is not None and fg != bool(full_game) and combat:
+            continue
+        catalog = build_global_action_catalog(width, height, combat, rules_version, extra_actions if combat else (),
+                                              full_game=fg)
         if int(catalog.total_size) == int(n_actions):
             return action_type_table(catalog)
         sizes[combat] = int(catalog.total_size)

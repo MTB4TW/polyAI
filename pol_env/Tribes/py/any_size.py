@@ -137,7 +137,8 @@ def sized_catalog(base_catalog, width: int, height: Optional[int] = None):
                                levelup_choices=list(base_catalog.levelup_choices),
                                enable_combat=bool(base_catalog.enable_combat),
                                enable_diplomacy=bool(getattr(base_catalog, "enable_diplomacy", False)),
-                               extra_actions=tuple(getattr(base_catalog, "extra_actions", ()) or ()))
+                               extra_actions=tuple(getattr(base_catalog, "extra_actions", ()) or ()),
+                               full_game=bool(getattr(base_catalog, "full_game", False)))
 
 
 class SizeSpec:
@@ -159,6 +160,9 @@ class SizeSpec:
         self.block = ends - self.starts
         # a has-tile block is a tile block (n ids) or a pair block (n * n ids: MOVE, CAPTURE/*, ATTACK, pair extras)
         self.pair = self.has_tile & (self.block == self.n_tiles * self.n_tiles)
+        fams = set(getattr(catalog, "full_game_families", ()) or ())
+        self.full_game_tile = np.array([t and n.split("/")[0] in fams for n, t in zip(self.type_names, self.has_tile)],
+                                       dtype=bool)
         bad = self.has_tile & ~self.pair & (self.block != self.n_tiles)
         if bad.any():
             raise RuntimeError(f"{self.width}x{self.height} catalog: tile types of unexpected size "
@@ -232,6 +236,22 @@ def legal_int_columns(spec: SizeSpec, ids, valid, feats) -> np.ndarray:
     return out
 
 
+def full_game_tiles(spec: SizeSpec, ids, valid, ints) -> None:
+    """The full game's tile families (CHANGELOG 185): their integer columns' src = tgt = the family's tile, decoded
+    from the global id (the wrapper's feature coordinates are 0 for types it does not know). In place."""
+    fg = spec.full_game_tile
+    if not fg.any():
+        return
+    ids = np.asarray(ids, dtype=np.int64).reshape(-1)
+    valid = np.asarray(valid, dtype=bool).reshape(-1)
+    t = spec.type_of(np.clip(ids, 0, None))
+    rows = valid & fg[np.clip(t, 0, len(fg) - 1)]
+    if rows.any():
+        tile = ids[rows] - spec.starts[t[rows]]
+        ints[rows, 1] = tile
+        ints[rows, 2] = tile
+
+
 # --- the sized wrapper (no JVM level) ---------------------------------------------------------------------------------
 
 def sized_wrapper(wrapper, width: int, height: Optional[int] = None):
@@ -268,13 +288,16 @@ def sized_wrapper(wrapper, width: int, height: Optional[int] = None):
 _FRESH_CACHES = frozenset({"_feature_static_row_cache", "_feature_action_meta_cache", "_current_legal_id_to_raw_index"})
 
 
-def wrapper_layout(wrapper, width: int, height: Optional[int] = None, any_size: bool = False):
-    """The observation layout the wrapper's own encoding writes at (width, height) (+ the any-size blocks)."""
+def wrapper_layout(wrapper, width: int, height: Optional[int] = None, any_size: bool = False,
+                   full_game: bool = False):
+    """The observation layout the wrapper's own encoding writes at (width, height) (+ the any-size blocks, + the full
+    game's block, CHANGELOG 185)."""
     height = int(width if height is None else height)
     return EC.observation_layout(int(width), height, getattr(wrapper, "RULES_VERSION", None),
                                  bool(getattr(wrapper, "FOG_MEMORY", False)), bool(getattr(wrapper, "UNIT_STATUS", False)),
                                  bool(getattr(wrapper, "POLYBOTS_EXTRA", False)),
-                                 tribe_inputs=bool(getattr(wrapper, "TRIBE_INPUTS", False)), any_size=any_size)
+                                 tribe_inputs=bool(getattr(wrapper, "TRIBE_INPUTS", False)), any_size=any_size,
+                                 full_game=bool(full_game))
 
 
 # --- observation finishing ----------------------------------------------------------------------------------------------
@@ -362,19 +385,28 @@ class AnySizeEncoder:
             raise ValueError(f"board {self.size} larger than the padded size {self.pad}")
         self.sizes = tuple(int(s) for s in (sizes or (self.size,)))
         self.context = context
+        # POLYVISION_FULL_GAME=1 (CHANGELOG 185): the full game's wrapper (its families in the catalog), its block
+        # inserted after the wrapper's planes and scalars before padding
+        self.full_game = bool(getattr(base.wrapper, "FULL_GAME", False)) or EC.resolve_full_game()
         if _inner is not None:
             self.inner = _inner
-        elif int(base.wrapper._catalog.width) == self.size and int(base.wrapper._catalog.height) == self.size:
-            self.inner = base
         else:
-            self.inner = WrapperEncoder(sized_wrapper(base.wrapper, self.size), turn_memo=None)
+            w0 = base.wrapper
+            if self.full_game and not getattr(w0, "FULL_GAME", False):
+                from pol_env.Tribes.py.full_game import as_full_game
+                w0 = as_full_game(w0)
+            if int(w0._catalog.width) == self.size and int(w0._catalog.height) == self.size:
+                self.inner = base if w0 is base.wrapper else WrapperEncoder(w0, turn_memo=None)
+            else:
+                self.inner = WrapperEncoder(sized_wrapper(w0, self.size), turn_memo=None)
         w = self.inner.wrapper
         self.spec = size_spec(w._catalog)
         self.src_layout = wrapper_layout(w, self.size, self.size)
+        self.fg_layout = wrapper_layout(w, self.size, self.size, full_game=True) if self.full_game else self.src_layout
         if int(self.inner.observation_space.shape[0]) != self.src_layout.expected_obs_dim:
             raise RuntimeError(f"the {self.size}x{self.size} wrapper's observation ({self.inner.observation_space.shape}) "
                                f"is not its layout's ({self.src_layout.expected_obs_dim})")
-        self.layout = wrapper_layout(w, self.pad, self.pad, any_size=True)
+        self.layout = wrapper_layout(w, self.pad, self.pad, any_size=True, full_game=self.full_game)
         self.pad_catalog = sized_catalog(w._catalog, self.pad, self.pad)
         self._pad_fingerprint = self.pad_catalog.fingerprint()
         self._observation_space = gym.spaces.Box(low=-np.inf, high=np.inf, shape=(self.layout.expected_obs_dim,),
@@ -416,13 +448,18 @@ class AnySizeEncoder:
                                 kills=float(tribe0.get("nKills", 0) or 0))
 
     def finish_vec(self, vec, obs: dict, turns_ended: int) -> np.ndarray:
-        return pad_observation(vec, self.src_layout, self.layout, self.scalars(obs, turns_ended))
+        if self.full_game:
+            from pol_env.Tribes.py.full_game import insert_block
+            vec = insert_block(vec, self.src_layout, self.fg_layout, obs)
+        return pad_observation(vec, self.fg_layout, self.layout, self.scalars(obs, turns_ended))
 
     def finish(self, obs: dict, enc, turns_ended: int):
         """An Encoded of this size's wrapper -> the any-size Encoded (padded vector, integer legal columns)."""
         from pol_env.Tribes.py.polybots_env import Encoded
 
         ints = legal_int_columns(self.spec, enc.ids, enc.valid, enc.feats)
+        if self.full_game:
+            full_game_tiles(self.spec, enc.ids, enc.valid, ints)
         feats = np.concatenate([np.asarray(enc.feats, dtype=np.float32), ints], axis=1)
         return Encoded(self.finish_vec(enc.vec, obs, turns_ended), enc.ids, enc.valid, feats, enc.id_to_raw,
                        enc.queued)

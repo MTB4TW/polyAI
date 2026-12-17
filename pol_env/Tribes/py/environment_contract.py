@@ -374,6 +374,144 @@ def any_size_of_version(environment_version) -> bool:
     return ANY_SIZE_VERSION_SUFFIX in str(environment_version or "")
 
 
+# The full game (CHANGELOG 185, docs/tribes-maps/DESIGN.md section 3; opt-in POLYVISION_FULL_GAME=1, combat on
+# polybots-engine with POLYVISION_ANY_SIZE=1 and the 2.15 rules). Everything the real game has that the econ line
+# could not see or do, carried by the game's own raw ids (no names are read from or invented for rule data):
+# - observation: FULL_GAME_PLANES after every other plane (before the any-size mask plane) and FULL_GAME_SCALARS after
+#   the tribe inputs (before the any-size scalars), computed by tools/arena_bot.translate into the obs dict
+#   (FULL_GAME_OBS_KEY) and inserted by pol_env/Tribes/py/full_game.py; the econ line's own planes are unchanged;
+# - city overflow: our cities beyond MAX_OWNED_CITIES stay hidden from the city slots and territory planes as before,
+#   but their actions stay legal and their territory / home units are drawn on two overflow planes;
+# - actions: FULL_GAME_FAMILIES appended after the extra families, each keyed by raw game id, plus moves mapped onto
+#   families that exist already (Build 10 / 14 -> CLEAR_FOREST / GROW_FOREST, an engine-checked terrain change;
+#   PeaceTreaty / PeaceRequestResponse / EstablishEmbassy -> OFFER_PEACE / ACCEPT_PEACE / BUILD_EMBASSY per seat
+#   offset; BreakPeace per the move's opponent seat); monuments and DIPLOMACY research are always translated;
+#   Resign and EndMatch stay excluded;
+# - the Fishing research mask is off (polybots maps are never "Drylands" to the wrapper; CHANGELOG 185).
+FULL_GAME_ENV_VAR = "POLYVISION_FULL_GAME"
+FULL_GAME_VERSION_SUFFIX = "+full_game_v1"
+FULL_GAME_OBS_KEY = "fullGame"
+FULL_GAME_MAX_ID = 64  # raw game ids 1 .. 63 are carried; anything else is noted and left out
+# The raw ids that already have a family (tools/arena_bot tables; tools/tests/test_full_game.py checks them).
+FULL_GAME_TRAINABLE_UNIT_IDS = (2, 3, 4, 5, 8, 9, 10, 11, 38)  # TRAIN/<name> in the 2.15 catalog
+FULL_GAME_MAPPED_UNIT_IDS = (2, 3, 4, 5, 8, 9, 10, 11, 12, 37, 38)  # arena_bot.UNIT_TO_OURS (drawn in the unit planes)
+FULL_GAME_MAPPED_TECH_IDS = tuple(range(1, 11)) + tuple(range(12, 25)) + (38,)  # arena_bot.TECH_TO_OURS
+# Build options with a family already: road 3, harvests 7 / 9 / 15, burn forest 11, clear / grow forest 10 / 14, the
+# buildings (arena_bot.IMPROVEMENT_TO_BUILDING) and the monuments 23-29 (arena_bot.MONUMENT_TO_BUILDING).
+FULL_GAME_MAPPED_BUILD_IDS = (3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+                              29, 50)
+FULL_GAME_CLEAR_FOREST_BUILD, FULL_GAME_GROW_FOREST_BUILD = 10, 14
+GAME_TRAIN_IDS = tuple(i for i in range(1, FULL_GAME_MAX_ID) if i not in FULL_GAME_TRAINABLE_UNIT_IDS)
+GAME_BUILD_IDS = tuple(i for i in range(4, FULL_GAME_MAX_ID) if i not in FULL_GAME_MAPPED_BUILD_IDS)
+GAME_RESEARCH_IDS = tuple(i for i in range(1, FULL_GAME_MAX_ID) if i not in FULL_GAME_MAPPED_TECH_IDS)
+UPGRADE_IDS = tuple(range(39, 47))   # the naval units (the engine offers 41, 42, 44)
+TILE_EFFECT_OPTIONS = tuple(range(8))  # ClearTileEffect options (the engine offers 1 flood, 4 algae)
+# family -> (kind, variant ids or None). Kinds: "tile" (one id per tile and variant: the unit's or the target's tile),
+# "none" (one id per variant), "tribe" (one id per seat offset < DIPLOMACY_MAX_TRIBES). Appended to the catalog in
+# this order, after every other block.
+FULL_GAME_FAMILIES = {
+    "GAME_TRAIN": ("tile", GAME_TRAIN_IDS),
+    "GAME_BUILD": ("tile", GAME_BUILD_IDS),
+    "GAME_RESEARCH": ("none", GAME_RESEARCH_IDS),
+    "UPGRADE": ("tile", UPGRADE_IDS),
+    "DISEMBARK": ("tile", None),
+    "FREEZE_AREA": ("tile", None),
+    "BREAK_ICE": ("tile", None),
+    "EXPLODE": ("tile", None),
+    "BOOST": ("tile", None),
+    "DECOMPOSE": ("tile", None),
+    "SWARM": ("tile", None),
+    "CLEAR_TILE_EFFECT": ("tile", TILE_EFFECT_OPTIONS),
+    "DECLINE_PEACE": ("tribe", None),
+}
+# engine move kind -> full-game family, for the kinds that are one family each (a tile from the move's source, else
+# its target)
+FULL_GAME_KIND_FAMILIES = {"Disembark": "DISEMBARK", "FreezeArea": "FREEZE_AREA", "BreakIce": "BREAK_ICE",
+                           "Explode": "EXPLODE", "Boost": "BOOST", "Decompose": "DECOMPOSE", "Swarm": "SWARM"}
+# The 2.15 Diplomacy families the full game makes legal, and the extra families it needs (the econ line's).
+FULL_GAME_REQUIRED_EXTRA_ACTIONS = ("BUILD_ROAD", "DISBAND", "BURN_FOREST", "DESTROY", "MAKE_VETERAN", "HEAL_OTHERS",
+                                    "CONVERT")
+
+
+def full_game_variant_label(family: str, variant) -> str:
+    """The action-type row name of one variant: GAME_TRAIN/U20, GAME_BUILD/B51, GAME_RESEARCH/T26, UPGRADE/U41,
+    CLEAR_TILE_EFFECT/E1, DECLINE_PEACE/T1 (raw ids, no names)."""
+    prefix = {"GAME_TRAIN": "U", "UPGRADE": "U", "GAME_BUILD": "B", "GAME_RESEARCH": "T", "CLEAR_TILE_EFFECT": "E",
+              "DECLINE_PEACE": "T"}[family]
+    return f"{prefix}{int(variant)}"
+
+
+def full_game_block_size(family: str, n_tiles: int) -> int:
+    kind, variants = FULL_GAME_FAMILIES[family]
+    per = int(n_tiles) if kind == "tile" else 1
+    if kind == "tribe":
+        return DIPLOMACY_MAX_TRIBES
+    return per * (len(variants) if variants is not None else 1)
+
+
+# Observation planes (one per name, x-major like every plane). Unit planes are +1 own, -1 enemy (explored tiles);
+# the others 0/1 unless noted.
+FULL_GAME_UNIT_IDS = (1, 13, 15) + tuple(range(17, 37)) + tuple(range(39, 63))  # unit kinds without a unit channel
+FULL_GAME_IMPROVEMENT_IDS = (30, 32, 33, 34, 35, 37, 38, 39, 41, 46, 47, 48, 49, 51, 52, 53)  # standing, unmapped
+FULL_GAME_TERRAIN_IDS = (6, 7, 8)        # ice, wetland, mangrove
+FULL_GAME_RESOURCE_IDS = (7, 8, 9)       # resources without a counterpart
+FULL_GAME_PASSENGER_IDS = FULL_GAME_MAPPED_UNIT_IDS  # an embarked unit's passenger kind (others: the "other" plane)
+FULL_GAME_EFFECT_BITS = 8
+FULL_GAME_PLANES = (tuple(f"fg_unit_{u}" for u in FULL_GAME_UNIT_IDS) + ("fg_unit_other",)
+                    + tuple(f"fg_terrain_{t}" for t in FULL_GAME_TERRAIN_IDS)
+                    + tuple(f"fg_climate_{t}" for t in GAME_TRIBE_IDS)
+                    + tuple(f"fg_resource_{r}" for r in FULL_GAME_RESOURCE_IDS)
+                    + tuple(f"fg_improvement_{i}" for i in FULL_GAME_IMPROVEMENT_IDS) + ("fg_improvement_other",)
+                    + tuple(f"fg_tile_effect_bit{b}" for b in range(FULL_GAME_EFFECT_BITS))
+                    + tuple(f"fg_unit_effect_bit{b}" for b in range(FULL_GAME_EFFECT_BITS))
+                    + ("fg_embarked",)
+                    + tuple(f"fg_passenger_{u}" for u in FULL_GAME_PASSENGER_IDS) + ("fg_passenger_other",)
+                    + ("fg_overflow_city_territory", "fg_overflow_city_home"))
+FULL_GAME_PLANE_DIM = len(FULL_GAME_PLANES)
+# Scalars: our cities beyond the slots / 10, all our cities / 20, the researched techs without a tech slot (in
+# GAME_RESEARCH_IDS order), and per seat offset 1..3: met, at peace.
+FULL_GAME_SEAT_OFFSETS = 3
+FULL_GAME_SCALARS = (("fg_overflow_cities", "fg_own_cities")
+                     + tuple(f"fg_tech_{t}" for t in GAME_RESEARCH_IDS)
+                     + tuple(f"fg_seat{k}_{f}" for k in range(1, FULL_GAME_SEAT_OFFSETS + 1) for f in ("met", "peace")))
+FULL_GAME_SCALAR_DIM = len(FULL_GAME_SCALARS)
+
+
+def resolve_full_game(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether POLYVISION_FULL_GAME=1 is set. It needs combat on polybots-engine and POLYVISION_ANY_SIZE=1 (the full
+    game's actions reach the network through the integer legal columns of spatial_resnet_any); otherwise an error."""
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(FULL_GAME_ENV_VAR, "") or "").strip().lower()
+    if raw in ("", "0", "false"):
+        return False
+    if raw not in ("1", "true"):
+        raise ValueError(f"{FULL_GAME_ENV_VAR}={raw!r}: expected 0 or 1")
+    combat = str(environ.get("POLYVISION_COMBAT_MODE", "")).strip() == "1" or \
+        str(environ.get("POLYVISION_PHASE", "")).strip() == "2"
+    if not combat:
+        raise ValueError(f"{FULL_GAME_ENV_VAR}=1 is combat-only (set POLYVISION_COMBAT_MODE=1 / POLYVISION_PHASE=2)")
+    if str(environ.get("POLYVISION_ENGINE", "polybots") or "polybots").strip().lower() != "polybots":
+        raise ValueError(f"{FULL_GAME_ENV_VAR}=1 needs POLYVISION_ENGINE=polybots (the Tribes engine is unchanged)")
+    if not resolve_any_size(environ):
+        raise ValueError(f"{FULL_GAME_ENV_VAR}=1 needs {ANY_SIZE_ENV_VAR}=1 (spatial_resnet_any reads each legal "
+                         "action's type and tiles from the integer legal columns)")
+    return True
+
+
+def full_game_of_version(environment_version) -> bool:
+    return FULL_GAME_VERSION_SUFFIX in str(environment_version or "")
+
+
+def full_game_version(version: str) -> str:
+    """An environment version with FULL_GAME_VERSION_SUFFIX, before the wrapper-rules-off part or "+rules_"."""
+    v = str(version)
+    if FULL_GAME_VERSION_SUFFIX in v:
+        return v
+    cut = [i for i in (v.find(COMBAT_RULES_OFF_PREFIX), v.find("+rules_")) if i >= 0]
+    i = min(cut) if cut else len(v)
+    return v[:i] + FULL_GAME_VERSION_SUFFIX + v[i:]
+
+
 def resolve_tribe_inputs(environ: Mapping[str, str] | None = None) -> bool:
     """Whether the combat tribe one-hots are on. Combat-only: asking for them outside combat is an error."""
     environ = os.environ if environ is None else environ
@@ -901,6 +1039,15 @@ class ObservationLayout:
     board_mask_end: int = 0
     any_size_scalar_start: int = 0
     any_size_scalar_end: int = 0
+    # The full game only (CHANGELOG 185); empty ranges when it is off.
+    full_game_start: int = 0
+    full_game_end: int = 0
+    full_game_scalar_start: int = 0
+    full_game_scalar_end: int = 0
+
+    @property
+    def full_game(self) -> bool:
+        return self.full_game_end > self.full_game_start
 
     @property
     def any_size(self) -> bool:
@@ -924,7 +1071,7 @@ class ObservationLayout:
 def observation_layout(width: int, height: int, rules_version: str | None = None,
                        fog_memory: bool | None = None, unit_status: bool | None = None,
                        polybots_extra: bool | None = None, tribe_inputs: bool | None = None,
-                       any_size: bool = False) -> ObservationLayout:
+                       any_size: bool = False, full_game: bool | None = None) -> ObservationLayout:
     """Observation layout for a board; ``rules_version`` defaults to the POLYVISION_RULES setting, ``fog_memory`` to
     POLYVISION_FOG_MEMORY, ``unit_status`` to POLYVISION_UNIT_STATUS, ``polybots_extra`` to POLYVISION_POLYBOTS_EXTRA
     and ``tribe_inputs`` to POLYVISION_TRIBE_INPUTS. With both of the last two, the tribe inputs come after the extra
@@ -932,7 +1079,13 @@ def observation_layout(width: int, height: int, rules_version: str | None = None
 
     ``any_size`` (explicit only, never read from the environment: the Tribes wrapper's own encoding never has it) adds
     the any-size board mask plane after every other plane and ANY_SIZE_SCALARS after every other scalar (CHANGELOG
-    184); width and height are then the padded size P."""
+    184); width and height are then the padded size P.
+
+    ``full_game`` (CHANGELOG 185) adds FULL_GAME_PLANES after the other planes (before the mask plane) and
+    FULL_GAME_SCALARS after the tribe inputs (before the any-size scalars). None: POLYVISION_FULL_GAME for an any-size
+    layout, off otherwise (the wrapper's own encoding never has it)."""
+    if full_game is None:
+        full_game = resolve_full_game() if any_size else False
     diplomacy = rules_have_diplomacy(rules_version)
     fog_memory = resolve_fog_memory() if fog_memory is None else bool(fog_memory)
     unit_status = resolve_unit_status() if unit_status is None else bool(unit_status)
@@ -993,6 +1146,11 @@ def observation_layout(width: int, height: int, rules_version: str | None = None
     cur += extra_planes * n_tiles
     polybots_extra_end = cur
 
+    full_game_start = cur
+    if full_game:
+        cur += FULL_GAME_PLANE_DIM * n_tiles
+    full_game_end = cur
+
     board_mask_start = cur
     if any_size:
         cur += n_tiles
@@ -1032,6 +1190,11 @@ def observation_layout(width: int, height: int, rules_version: str | None = None
     if tribe_inputs:
         cur += TRIBE_INPUTS_SCALAR_DIM
     tribe_scalar_end = cur
+
+    full_game_scalar_start = cur
+    if full_game:
+        cur += FULL_GAME_SCALAR_DIM
+    full_game_scalar_end = cur
 
     any_size_scalar_start = cur
     if any_size:
@@ -1089,6 +1252,10 @@ def observation_layout(width: int, height: int, rules_version: str | None = None
         board_mask_end=board_mask_end,
         any_size_scalar_start=any_size_scalar_start,
         any_size_scalar_end=any_size_scalar_end,
+        full_game_start=full_game_start,
+        full_game_end=full_game_end,
+        full_game_scalar_start=full_game_scalar_start,
+        full_game_scalar_end=full_game_scalar_end,
     )
 
 

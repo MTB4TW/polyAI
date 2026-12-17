@@ -2,6 +2,51 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Full_Game-185] - (2026-12-17)
+
+The full game on polybots-engine (docs/tribes-maps/DESIGN.md section 3, stage 4): every tribe, unit, terrain,
+improvement and action kind the engine offers, keyed by raw game id. Opt-in with `POLYVISION_FULL_GAME=1`; it needs
+combat, `POLYVISION_ENGINE=polybots`, `POLYVISION_ANY_SIZE=1`, the polytopia_2_15 rules and the seven econ extra
+families (BUILD_ROAD, DISBAND, BURN_FOREST, DESTROY, MAKE_VETERAN, HEAL_OTHERS, CONVERT). With the flag off nothing
+changes (every existing test passes unchanged). Contract suffix: environment `+full_game_v1`.
+
+### Observation (`environment_contract.py`, `full_game.py` new, `tools/arena_bot.py`)
+- 118 new planes after the polybots extra planes, before the board mask: unit kinds by raw id that the 11 mapped
+  kinds miss (naval, special-tribe and giant units), ice / wetland / mangrove terrain, the climate one-hot,
+  resources 7-9, unmapped improvements, 8 tile-effect and unit-effect bit planes, embarked units and passengers,
+  and two city overflow planes (territory and home tiles of own cities beyond the 9 city slots).
+- New scalars after the tribe block: overflow cities / 10, own cities / 20, researched techs outside the mapped
+  set, and met / at peace per seat offset 1-3.
+- Cities beyond 9 are no longer hidden: their actions stay legal (the overflow planes describe them).
+- Special tribes are identified by the existing tribe one-hots (tribe inputs, polybots extra inputs).
+
+### Actions (`register_env.py`, `action_types.py`, `any_size.py`)
+- New families, appended after the extra families so every existing global id and action-type row keeps its
+  index, named by raw game id: GAME_TRAIN/U<id>, GAME_BUILD/B<id>, GAME_RESEARCH/T<id>, UPGRADE/U<id> (39-46),
+  CLEAR_TILE_EFFECT/E<id>, tile families DISEMBARK, FREEZE_AREA, BREAK_ICE, EXPLODE, BOOST, DECOMPOSE, SWARM, and
+  DECLINE_PEACE per seat. Diplomacy reuses the 2.15 OFFER_PEACE / ACCEPT_PEACE / BREAK_PEACE / BUILD_EMBASSY per
+  seat families (seat offset from the engine's `opponent` field).
+- Build options 10 / 14 map to CLEAR_FOREST / GROW_FOREST (engine check: 10 turns forest into field, 14 the reverse).
+- The fishing mask is off under the flag (fast and slow encoders).
+- Translator (`full_game_move`) and canonicaliser branches for each family; the any-size integer columns carry the
+  true tile of every tile family (the float features use coordinate 0).
+
+### Warm start (`init_from.py`)
+- New planes, scalars and action-type rows start at zero, so econ11 warm-starts with equal value and logits on
+  positions where no new action is legal (only `actions.n_legal_log` differs elsewhere). `_type_row_pairs` builds
+  the source table at the source's own board size.
+- `checkpoint_interface` records `POLYVISION_FULL_GAME=1` for full-game checkpoints; the flag is growable.
+
+### Tests (`tools/tests/test_full_game.py`, new: 19 tests)
+- Catalog and layout, flag resolution, engine forest check, observation block on special tribes, translator
+  coverage on special-tribe water-map games (dev seeds 1-60: nothing dropped but Resign / EndMatch, canonicaliser
+  round trip, no collision), city overflow with 12 cities, fishing on a lakes map, econ11 warm start (zero rows,
+  equal value / logits, fast encoder equals slow).
+
+### Known gaps
+- The vectorised batched kernels fall back to the legacy path under the flag (slower).
+- DISEMBARK is a tile family (the engine gives only the source tile).
+
 ## [Phase2-Env_Any_Size-184] - (2026-12-17)
 
 Board sizes other than 11x11 on polybots-engine (docs/tribes-maps/DESIGN.md section 2, stage 3). Opt-in with

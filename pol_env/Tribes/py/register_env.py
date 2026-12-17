@@ -81,7 +81,7 @@ from .environment_contract import (
 class GlobalActionCatalog:
     """Deterministic flat global action-ID catalog for fixed map dimensions."""
 
-    def __init__(self, width, height, tech_types, train_unit_types, resource_types, building_types, levelup_choices, enable_combat=False, enable_diplomacy=False, extra_actions=()):
+    def __init__(self, width, height, tech_types, train_unit_types, resource_types, building_types, levelup_choices, enable_combat=False, enable_diplomacy=False, extra_actions=(), full_game=False):
         self.width = int(width)
         self.height = int(height)
         self.n_tiles = int(width * height)
@@ -159,6 +159,18 @@ class GlobalActionCatalog:
             self.offsets[family] = cur
             cur += extra_action_block_size(family, self.n_tiles)
 
+        # The full game's families (POLYVISION_FULL_GAME, CHANGELOG 185), keyed by raw game id, after everything else.
+        from pol_env.Tribes.py.environment_contract import FULL_GAME_FAMILIES, full_game_block_size
+        self.full_game = bool(full_game) and self.enable_combat
+        self.full_game_families = tuple(FULL_GAME_FAMILIES) if self.full_game else ()
+        self.full_game_variant_index = {}
+        for family in self.full_game_families:
+            self.offsets[family] = cur
+            variants = FULL_GAME_FAMILIES[family][1]
+            if variants is not None:
+                self.full_game_variant_index[family] = {int(v): i for i, v in enumerate(variants)}
+            cur += full_game_block_size(family, self.n_tiles)
+
         self.total_size = int(cur)
         self.end_turn_id = int(self.offsets["END_TURN"])
 
@@ -190,6 +202,32 @@ class GlobalActionCatalog:
         if stars is None or not 1 <= int(stars) <= SEND_STARS_MAX:
             return None
         return base + int(target_tribe) * SEND_STARS_MAX + int(stars) - 1
+
+    def id_full_game(self, action_type, variant=None, tile=None, target_tribe=None):
+        """Global id of a full-game family action (environment_contract.FULL_GAME_FAMILIES); None if absent: the
+        family is off, the raw variant id is not one the family carries, or the tile / seat is missing."""
+        from pol_env.Tribes.py.environment_contract import FULL_GAME_FAMILIES
+        a_type = str(action_type or "").upper()
+        if a_type not in self.full_game_families:
+            return None
+        kind, variants = FULL_GAME_FAMILIES[a_type]
+        base = int(self.offsets[a_type])
+        if kind == "tribe":
+            if target_tribe is None or not 0 <= int(target_tribe) < DIPLOMACY_MAX_TRIBES:
+                return None
+            return base + int(target_tribe)
+        v = 0
+        if variants is not None:
+            if variant is None:
+                return None
+            v = self.full_game_variant_index[a_type].get(int(variant))
+            if v is None:
+                return None
+        if kind == "none":
+            return base + v
+        if tile is None:
+            return None
+        return base + v * self.n_tiles + int(tile)
 
     def id_infiltrate(self, src_tile, city_tile):
         if src_tile is None or city_tile is None or "INFILTRATE" not in self.offsets:
@@ -525,6 +563,14 @@ class TribesGymWrapper(gym.Env):
         self._has_diplomacy = rules_have_diplomacy(self.RULES_VERSION)
         if self._is_combat_mode and self._has_diplomacy:
             self.ALLOWED_ACTION_TYPES = set(self.ALLOWED_ACTION_TYPES) | set(DIPLOMACY_ACTION_TYPES)
+        # The full game (POLYVISION_FULL_GAME=1, CHANGELOG 185): its families in the catalog and canonicalizer, the
+        # Fishing mask off, and a version suffix that keeps checkpoints without it out.
+        self.FULL_GAME = False
+        if self._is_combat_mode:
+            from pol_env.Tribes.py.environment_contract import resolve_full_game
+            if resolve_full_game():
+                from pol_env.Tribes.py.full_game import enable_full_game
+                enable_full_game(self)
         self.tribes_env = make_default_env()
         if self._is_combat_mode:
             self.tribes_env._env.setSoloNoOpponentMode(False)
@@ -679,6 +725,7 @@ class TribesGymWrapper(gym.Env):
                 enable_combat=bool(getattr(self, "_is_combat_mode", False)),
                 enable_diplomacy=bool(getattr(self, "_has_diplomacy", False)),
                 extra_actions=getattr(self, "EXTRA_ACTIONS", ()),
+                full_game=bool(getattr(self, "FULL_GAME", False)),
             )
             self._tech_name_to_obs_idx = {
                 str(name).upper(): int(i)
@@ -3669,8 +3716,9 @@ class TribesGymWrapper(gym.Env):
                 if levelup_choice == "CITY_WALL":
                     continue
             # Drylands-only Fishing research mask
+            # (off in the full game, CHANGELOG 185: a polybots map always resolves to the Drylands profile here)
             if (getattr(self, "_current_map_type", "DRYLANDS") == "DRYLANDS" and a_type == "RESEARCH_TECH"
-                    and "fishing_mask" not in rules_off):
+                    and "fishing_mask" not in rules_off and not getattr(self, "FULL_GAME", False)):
                 tech_type = self._resolve_action_tech_type(a)
                 if tech_type == "FISHING":
                     continue
@@ -4324,6 +4372,14 @@ class TribesGymWrapper(gym.Env):
             gid = self._catalog.id_extra(a_type, tile=tile, target_tile=target_tile,
                                          target_tribe=self._action_int(action, "target_tribe_id", None),
                                          stars=self._action_int(action, "num_stars", None))
+            return gid, f"missing_{a_type.lower()}_fields" if gid is None else None
+
+        if a_type in getattr(self._catalog, "full_game_families", ()):
+            # The full game (CHANGELOG 185): raw game id in "game_id", the family's tile in target_x / target_y.
+            tx, ty = self._action_int(action, "target_x", None), self._action_int(action, "target_y", None)
+            tile = self._catalog.tile_id(tx, ty) if None not in (tx, ty) else None
+            gid = self._catalog.id_full_game(a_type, variant=self._action_int(action, "game_id", None), tile=tile,
+                                             target_tribe=self._action_int(action, "target_tribe_id", None))
             return gid, f"missing_{a_type.lower()}_fields" if gid is None else None
 
         return None, f"unsupported_action_type:{a_type}"
