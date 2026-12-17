@@ -1648,6 +1648,14 @@ class PolybotsConfig:
             from pol_env.Tribes.py import n_players as NP
             c.seats = tuple(NP.seat_mix(e))
             c.seat_tribes = NP.seat_tribes(e)
+            if c.seat_tribes and c.seat_tribes[0]:
+                # opponent 1 (the next seat) is the env's existing opponent-tribe draw: its list is
+                # POLYVISION_POLYBOTS_OPPONENT_TRIBES, so the first SEAT_TRIBES list sets it (never silently ignored)
+                first = tuple(int(t) for t in c.seat_tribes[0])
+                if g("OPPONENT_TRIBES") is not None and tuple(c.opponent_tribes) != first:
+                    raise ValueError(f"{NP.EC.N_PLAYERS_SEAT_TRIBES_ENV_VAR}: opponent 1's list {first} differs from "
+                                     f"POLYVISION_POLYBOTS_OPPONENT_TRIBES {tuple(c.opponent_tribes)}; leave it empty")
+                c.opponent_tribes = first
         c.validate()
         return c
 

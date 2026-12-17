@@ -72,6 +72,16 @@ passes unchanged). Contract suffix: environment `+n_players_v1`.
   2-seat identity with the flag on and off; the set encoder sees 1/2/3 opponents and the seat head is used above
   two seats; econ11 warm-start equality; the batched scheduler finishes 3- and 4-seat games.
 
+### Review fixes
+- `polybots_extra/opponent.py`: before contact the opponent block's enemy seat fell back to `3 - me`, which names
+  seat 0 (no owner) for seat 3 and seat -1 for seat 4, so every unowned explored tile was read as enemy territory
+  (tech evidence from neutral improvements and roads). It now falls back to the next seat in turn order
+  (`me % n + 1`, `3 - me` in every 1v1 view). The vectorised pbx kernel keeps `3 - me`: it never runs under the flag.
+- `POLYVISION_POLYBOTS_SEAT_TRIBES`: the first list (opponent 1) was silently ignored (opponent 1 kept the
+  `POLYVISION_POLYBOTS_OPPONENT_TRIBES` draw). It now sets that list; a different explicit `OPPONENT_TRIBES` is an
+  error.
+- Tests: `OpponentBlockSeatTest` (2/3/4 seats, every seat before contact) and the config cases (17 -> 18 tests).
+
 ### Known gaps
 - `other_views` returns only the next seat: the reward's shaping state and the privileged critic see one opponent.
   When neither view is the learner's (it is out, or a seat further on stopped at the turn limit) the last state

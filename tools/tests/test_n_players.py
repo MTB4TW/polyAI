@@ -95,6 +95,18 @@ class ConfigTest(unittest.TestCase):
             c = pe.PolybotsConfig.from_environ()
             self.assertEqual(c.seats, ((3, 1.0), (4, 1.0)))
             self.assertEqual(c.seat_tribes, ((4,), (5,)))
+            # opponent 1's list is the existing opponent-tribe draw's (it used to be ignored silently)
+            self.assertEqual(c.opponent_tribes, (4,))
+        with _clean_env(dict(base, POLYVISION_ANY_SIZE="1", POLYVISION_N_PLAYERS="1",
+                             POLYVISION_POLYBOTS_SEAT_TRIBES=";5")):
+            self.assertEqual(pe.PolybotsConfig.from_environ().opponent_tribes, pe.PolybotsConfig.opponent_tribes)
+        with _clean_env(dict(base, POLYVISION_ANY_SIZE="1", POLYVISION_N_PLAYERS="1",
+                             POLYVISION_POLYBOTS_OPPONENT_TRIBES="4")):
+            self.assertEqual(pe.PolybotsConfig.from_environ().opponent_tribes, (4,))
+        with _clean_env(dict(base, POLYVISION_ANY_SIZE="1", POLYVISION_N_PLAYERS="1",
+                             POLYVISION_POLYBOTS_OPPONENT_TRIBES="7")):
+            with self.assertRaises(ValueError):
+                pe.PolybotsConfig.from_environ()
 
     def test_flag_requirements(self):
         from pol_env.Tribes.py import environment_contract as C
@@ -282,6 +294,42 @@ class EngineEliminationTest(unittest.TestCase):
             for k, s in enumerate(g.eliminated):
                 self.assertEqual(p[s], n - k)
         self.assertGreater(seen_elim, 6)
+
+
+class OpponentBlockSeatTest(unittest.TestCase):
+    """polybots_extra.opponent before contact reads the next seat in turn order, never seat 0 or -1 (the 1v1
+    fallback 3 - me named no seat for seats 3 and 4, so every unowned explored tile counted as the enemy's)."""
+
+    def test_unmet_enemy_is_the_next_seat(self):
+        from pol_env.Tribes.py import polybots_env as pe
+        from pol_env.Tribes.py.polybots_extra import Ctx
+        from pol_env.Tribes.py.polybots_extra import opponent as op
+        from tools import arena_bot as ab
+        ef = pe.import_engine()
+        batch = pe.make_batch(ef, 11)
+        sides = []
+        real = op.evidence_bits
+        for n in (2, 3, 4):
+            g = pe.EngineGame(batch, ef)
+            g.reset(7, [4, 7, 13, 10][:n], 1, pe.MODE_MIGHT, 6000)
+            rng = np.random.default_rng(7)
+            seen = set()
+            while g.playing() and len(seen) < n and g.decisions < 400:
+                me = g.mover()
+                turn = g.turn()
+                if me not in seen:
+                    seen.add(me)
+                    ctx = Ctx(turn=turn, tr=ab.translate(turn, g.turns_ended[me]), turns_ended=g.turns_ended[me],
+                              memory={})
+                    sides.clear()
+                    with patch.object(op, "evidence_bits",
+                                      lambda p, e, side, *a, **k: sides.append(side) or real(p, e, side, *a, **k)):
+                        op.compute(ctx)
+                    rows = [r for r in np.asarray(turn.players).tolist() if 0 < int(r[0]) != me]
+                    if not rows:  # unmet: the next seat (3 - me in a 1v1)
+                        self.assertEqual(sides, [me % n + 1], (n, me))
+                g.play(pe.end_turn_index(turn))
+            self.assertEqual(len(seen), n)
 
 
 # --- engine + JVM wrapper --------------------------------------------------------------------------------------------

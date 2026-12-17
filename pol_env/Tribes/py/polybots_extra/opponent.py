@@ -224,7 +224,12 @@ def compute(ctx):
     rows = np.asarray(t.players).tolist()
     own_row = next((r for r in rows if int(r[pf["seat"]]) == me), None)
     enemy_row = next((r for r in rows if int(r[pf["seat"]]) > 0 and int(r[pf["seat"]]) != me), None)
-    enemy_seat = int(enemy_row[pf["seat"]]) if enemy_row is not None else 3 - me
+    # Unmet: the next seat in turn order (3 - me in a 1v1). With more than two seats (N players, CHANGELOG 186) 3 - me
+    # would name seat 0 (no owner: every unowned tile read as the enemy's) or -1 for seats 3 and 4.
+    from pol_env.Tribes.py.full_game import seat_count  # 2 in every 1v1 view
+
+    n_seats = seat_count(t)
+    enemy_seat = int(enemy_row[pf["seat"]]) if enemy_row is not None else int(me) % max(2, n_seats) + 1
 
     explored = ctx.explored
     owner = p["owner"]
