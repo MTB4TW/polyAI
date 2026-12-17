@@ -1640,8 +1640,9 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
                                  f"or {KEVINZ_PREFIX}BOT")
             self.kevinz_spec = scripted
             scripted_prob = float(os.environ.get(LEAGUE_SCRIPTED_PROB_ENV_VAR, "0.25"))
-            if getattr(self.league, "mix", None) is not None:
-                # POLYVISION_COMBAT_LEAGUE_MIX: the champion is a PFSP member of the league (no fixed share);
+            if getattr(self.league, "mix", None) is not None or getattr(self.league, "role", None) is not None:
+                # POLYVISION_COMBAT_LEAGUE_MIX (or a league role, CHANGELOG 190): the champion is a PFSP member of
+                # the league (no fixed share);
                 # SCRIPTED_PROB 0 leaves it out.
                 if scripted_prob > 0.0:
                     from pol_env.Tribes.py.combat_selfplay import CHAMPION, CHAMPION_KEY
@@ -1657,6 +1658,11 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         self._rng = np.random.default_rng()
         self._episode = 0
         self.league_branch = None
+        # league roles (CHANGELOG 190): behaviour fingerprint fields in the end info (info only, never the
+        # observation); on with POLYVISION_LEAGUE_FINGERPRINT=1 or any POLYVISION_LEAGUE_ROLE
+        self.league_fingerprint = (str(os.environ.get("POLYVISION_LEAGUE_FINGERPRINT", "0")).strip() not in ("", "0")
+                                   or bool(str(os.environ.get("POLYVISION_LEAGUE_ROLE", "") or "").strip()))
+        self._fp = None
 
     # -- episode setup ----------------------------------------------------------------------------------------
 
@@ -1702,9 +1708,17 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         """Start one game and play the opponent up to the learner's first decision; False if it stopped first."""
         cfg = self.config
         map_preset = int(options.get("map", cfg.maps[int(self._rng.integers(0, len(cfg.maps)))]))
-        mine = int(options.get("learner_tribe", cfg.learner_tribes[int(self._rng.integers(0, len(cfg.learner_tribes)))]))
-        theirs = int(options.get("opponent_tribe",
-                                 cfg.opponent_tribes[int(self._rng.integers(0, len(cfg.opponent_tribes)))]))
+        pairing = getattr(self.league, "pairing", None) if self.league is not None else None
+        if pairing is not None and "learner_tribe" not in options and "opponent_tribe" not in options:
+            # POLYVISION_LEAGUE_PAIRING (CHANGELOG 190): toward the weak (main) or 20-60% (exploiters) cells; this
+            # env plays one size and 2 seats, so only the tribes are free here
+            pick = pairing.sample(cfg.learner_tribes, cfg.opponent_tribes, sizes=(cfg.size,), seats=(2,))
+            mine, theirs = int(pick["learner_tribe"]), int(pick["opponent_tribes"][0])
+        else:
+            mine = int(options.get("learner_tribe",
+                                   cfg.learner_tribes[int(self._rng.integers(0, len(cfg.learner_tribes)))]))
+            theirs = int(options.get("opponent_tribe",
+                                     cfg.opponent_tribes[int(self._rng.integers(0, len(cfg.opponent_tribes)))]))
         if self.kevinz_game and is_champion_spec(self.kevinz_spec) and "opponent_tribe" not in options:
             theirs = TRIBE_BARDUR  # the champion trained as Bardur only (their engine has no other tribe)
         tribes = [mine, theirs] if learner_seat == 1 else [theirs, mine]
@@ -1733,6 +1747,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         self.unmapped: Dict[str, int] = {}
         self.stop_reason = ""
         self._first_contact = -1
+        self._fp = {"trained": {}, "first_attack": -1, "tech_turn": {}, "tech_order": []} if self.league_fingerprint else None
         self._pbx_memory = {}  # the learner's memory of this game for the extra polybots inputs
         self._play_opponent()
         if not self.game.playing():  # refused at the start (a rule or setting outside the engine), or failed
@@ -1752,6 +1767,8 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         start_obs, legal = self._tr.obs, self._tr.legal
         view = self._turn  # the learner's own view at this decision (the reward's threat map reads only this)
         learner_turns = self.game.turns_ended[self.learner_seat]
+        if self._fp is not None:
+            self._fingerprint_action(chosen, learner_turns)
         if chosen["type"] == "END_TURN" and self._enc.queued:
             pending = set(self._enc.queued)
             while self.game.playing() and self.game.mover() == self.learner_seat:
@@ -1804,6 +1821,36 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         if terminated or truncated:
             info.update(self._end_info(outcome))
         return self._obs_vec, float(r["reward"]), bool(terminated), bool(truncated), info
+
+    def _fingerprint_action(self, chosen: dict, turn: int) -> None:
+        """League fingerprint (CHANGELOG 190): units trained by type, first attack turn, techs' first-research turns."""
+        fp, kind = self._fp, str(chosen.get("type"))
+        if kind == "SPAWN":
+            u = str(chosen.get("unit_type", "OTHER"))
+            fp["trained"][u] = fp["trained"].get(u, 0) + 1
+        elif kind == "ATTACK" and fp["first_attack"] < 0:
+            fp["first_attack"] = int(turn)
+        elif kind == "RESEARCH_TECH":
+            t = str(chosen.get("tech_type", "OTHER"))
+            if t not in fp["tech_turn"]:
+                fp["tech_turn"][t] = int(turn)
+                fp["tech_order"].append(t)
+
+    def _fingerprint_info(self, mine: list) -> dict:
+        """Info-only fields for league_roles.fingerprint: the full unit mix alive at the end, units trained, first
+        attack turn, each tech's first-research turn and the research order, the end turn."""
+        out = {}
+        for name in sorted({str(u["type"]) for u in mine}):
+            out[f"combat_end_raw_units_{name}_ours"] = float(sum(str(u["type"]) == name for u in mine))
+        fp = self._fp or {"trained": {}, "first_attack": -1, "tech_turn": {}, "tech_order": []}
+        for u, n in fp["trained"].items():
+            out[f"league_fp_trained_{u}"] = float(n)
+        out["league_fp_first_attack_turn"] = float(fp["first_attack"])
+        for t, turn in fp["tech_turn"].items():
+            out[f"league_fp_tech_turn_{t}"] = float(turn)
+        out["league_fp_tech_order"] = ",".join(fp["tech_order"])
+        out["league_fp_end_turn"] = float(self.game.turns_ended.get(self.learner_seat, 0))
+        return out
 
     def set_shaping_scale(self, scale: float) -> float:
         """ppo_batched --shaping-scale-schedule (CHANGELOG 159): the shaping part of every later step's reward is
@@ -1917,6 +1964,8 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         })
         for name in ("RIDER", "WARRIOR", "SWORDMAN"):
             info[f"combat_end_raw_units_{name}_ours"] = float(sum(u["type"] == name for u in mine))
+        if self.league_fingerprint:
+            info.update(self._fingerprint_info(mine))
         info.update(econ_end_stats(s, self.reward.last_view, self.reward.game_counts))
         for k, v in self.reward.components.items():
             info[f"combat_end_component_{k}"] = float(v)
@@ -1929,7 +1978,8 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             won = float(outcome == "win")
             seat = self.learner_seat - 1  # 0: moves first, as the Tribes league's learner_seat
             kind = "snapshot" if path else ("kevinz" if self.kevinz_game else "simple")
-            mixing = getattr(self.league, "mix", None) is not None
+            role = getattr(self.league, "role", None)
+            mixing = getattr(self.league, "mix", None) is not None or role is not None  # scores (CHANGELOG 190)
             # league mix: AlphaStar's payoff scores a draw 0.5; a game that ends without a winner (a timeout or
             # truncation) is our draw. Without a mix the league keeps its win/not-win bool (bit-identical).
             result = (1.0 if outcome == "win" else 0.0 if outcome == "loss" else 0.5) if mixing else outcome == "win"
@@ -1946,6 +1996,14 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
                          "combat_league_learner_won": won})
             if mixing:  # POLYVISION_COMBAT_LEAGUE_MIX: which branch picked the opponent
                 info["combat_league_branch"] = str(self.league_branch)
+            score = 1.0 if outcome == "win" else 0.0 if outcome == "loss" else 0.5
+            if role is not None:
+                info["combat_league_score"] = score
+            pairing = getattr(self.league, "pairing", None)
+            if pairing is not None:  # POLYVISION_LEAGUE_PAIRING: the pairing table this process samples from
+                mine_t, theirs_t = int(self.episode_info["polybots_learner_tribe"]), int(self.episode_info["polybots_opponent_tribe"])
+                pairing.table.record(mine_t, theirs_t, score, size=int(self.config.size), seats=2)
+                info.update({"league_pair_size": int(self.config.size), "league_pair_seats": 2})
         return info
 
     def close(self):

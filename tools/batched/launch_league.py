@@ -1,0 +1,167 @@
+#!/usr/bin/env python
+"""Launch a three-role league (DESIGN.md section 5, CHANGELOG 190): main, main exploiter and league exploiter, each a
+fast-trainer run (ppo_batched.py --scheduler ragged) sharing runs/league/<name>/ (py_rl/cleanrl/cleanrl/league_roles.py).
+
+    PYTHONPATH=<patched engine_fast>:. KEVINZ_BOT_SRC=... KEVINZ_CHAMPION_WEIGHTS=... \
+    .venv/bin/python tools/batched/launch_league.py --name l1 --init <econ11 .cleanrl_model> --steps 5000000 --dry-run
+
+Each role is tools/batched/launch_lever_run.build (coach league, every batched kernel, --async-update) with:
+- main (MPS): lever 3 (league mix 0.35/0.50/0.15, --league-latest-every), the pool as its GLOB, the econ / focus
+  presets, --lr-warmup-updates and --no-anneal-lr (a constant rate after the warmup), anchor-KL teacher if asked.
+- main exploiter (MPS): plays main/latest (falls back to variance PFSP over pool/main_* below 10%), outcome-only
+  rewards, no teacher, per-cycle LR (warmup, then decay to --exploiter-lr-floor), resets to main's latest weights.
+- league exploiter (CPU, smaller --exploiter-shape): squared PFSP over the pool plus the champion, outcome-only
+  rewards and the win-gated novelty bonus, resets with probability 0.25 after each publish.
+At most two learners use MPS on this Mac (a 4 GB AMD GPU); the league exploiter therefore runs on the CPU.
+Training seeds are 1,000,001 and up (one per role). --dry-run prints each command and its league settings and exits;
+otherwise each role starts in the background with its log in <root>/logs/<role>.log and its pid in <root>/pids.json.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+ROLES = ("main", "main_exploiter", "league_exploiter")
+DEVICES = {"main": "mps", "main_exploiter": "mps", "league_exploiter": "cpu"}
+SEED_BASE = 1_000_001  # training seeds (never the evaluation or held-out ranges)
+MAX_MPS_LEARNERS = 2
+
+
+def lever_ns(a, role: str, seed: int):
+    """The argparse namespace launch_lever_run.build expects, for one role."""
+    exploiter = role != "main"
+    return argparse.Namespace(
+        arm="C" if exploiter else "3", steps=a.steps, tag=f"{a.name}_{role}", prefix="league", base=a.init,
+        init=a.init, econ=None if exploiter else a.econ, elo_anchors=a.elo_anchors,
+        focus=None if exploiter else a.focus, critic_actor_pbx=a.critic_actor_pbx, boost_techs=None, boost_eps=0.1,
+        boost_families=None, boost_family_eps=0.15, teacher_from_init=bool(a.main_teacher and not exploiter),
+        teacher_decay_frac=a.main_teacher_decay_frac, save=a.save, resume=None,
+        shape=a.exploiter_shape if role == "league_exploiter" else a.shape, torch_threads=a.torch_threads, seed=seed,
+        no_track=a.no_track, no_mps_watermark=False, dry_run=True, extra=[])
+
+
+def role_command(a, role: str, root: Path, seed: int):
+    from py_rl.cleanrl.cleanrl import league_roles as LR
+    from tools.batched import launch_lever_run as L
+
+    argv, env = L.build(lever_ns(a, role, seed))
+    cfg = LR.RoleConfig(role=role, root=str(root))
+    env.update(cfg.league_environ())
+    pool = cfg.pool_glob("*")
+    env["POLYVISION_COMBAT_LEAGUE_GLOB"] = f"{pool}:{Path(a.init).resolve()}"
+    env["POLYVISION_SNAPSHOT_POOL_MAX"] = str(a.snapshot_pool_max)
+    env["POLYVISION_LEAGUE_PUBLISH_EVERY"] = str(a.publish_every)
+    env["POLYVISION_LEAGUE_CYCLE_STEPS"] = str(a.cycle_steps)
+    if a.learner_tribes:
+        env["POLYVISION_POLYBOTS_LEARNER_TRIBES"] = a.learner_tribes
+    if a.opponent_tribes:
+        env["POLYVISION_POLYBOTS_OPPONENT_TRIBES"] = a.opponent_tribes
+    flags = ["--lr-warmup-updates", str(a.lr_warmup_updates)]
+    if role == "main":
+        flags += ["--no-anneal-lr"]
+    else:
+        env.update(LR.OUTCOME_ONLY_REWARD_ENV)
+        env.pop("POLYVISION_COMBAT_LEAGUE_MIX", None)
+        env["POLYVISION_COMBAT_LEAGUE_SIMPLE_PROB"] = "0" if role == "main_exploiter" else env.get(
+            "POLYVISION_COMBAT_LEAGUE_SIMPLE_PROB", "0.35")
+        env["POLYVISION_LEAGUE_NOVELTY_BETA"] = str(a.novelty_beta)
+        for k in ("POLYVISION_ANCHOR_BOOST_TECHS", "POLYVISION_ANCHOR_BOOST_FAMILIES"):
+            env.pop(k, None)
+        flags += ["--lr-floor", str(a.exploiter_lr_floor)]
+        if "--teacher" in argv:
+            raise SystemExit("internal: an exploiter command carries --teacher")
+    if DEVICES[role] == "cpu":
+        argv = [x for x in argv if x != "--mps"] + ["--no-cuda"]
+        env.pop("PYTORCH_MPS_HIGH_WATERMARK_RATIO", None)
+        env.pop("PYTORCH_MPS_LOW_WATERMARK_RATIO", None)
+    i = argv.index("--total-timesteps")
+    argv = argv[:i] + flags + argv[i:]
+    return argv, env
+
+
+def build_all(a):
+    root = Path(a.root or (REPO / "runs" / "league" / a.name)).resolve()
+    roles = [r.strip() for r in a.roles.split(",") if r.strip()]
+    for r in roles:
+        if r not in ROLES:
+            raise SystemExit(f"--roles: {r!r} is not one of {ROLES}")
+    mps = [r for r in roles if DEVICES[r] == "mps"]
+    if len(mps) > MAX_MPS_LEARNERS:
+        raise SystemExit(f"at most {MAX_MPS_LEARNERS} MPS learners on this Mac (got {mps})")
+    out = []
+    for k, role in enumerate(ROLES):
+        if role in roles:
+            argv, env = role_command(a, role, root, a.seed + k)
+            out.append((role, argv, env))
+    return root, out
+
+
+def shown_env(env: dict) -> dict:
+    keep = ("POLYVISION_LEAGUE", "POLYVISION_COMBAT_LEAGUE", "POLYVISION_SNAPSHOT_POOL", "POLYVISION_POLYBOTS_LEARNER",
+            "POLYVISION_POLYBOTS_OPPONENT_TRIBES", "POLYVISION_COMBAT_REWARD_SHAPING_SCALE",
+            "POLYVISION_COMBAT_REWARD_TURN_PENALTY", "POLYVISION_COMBAT_REWARD_EARLY_WIN",
+            "POLYVISION_COMBAT_REWARD_TERMINAL_POTENTIAL")
+    return {k: v for k, v in sorted(env.items()) if k.startswith(keep)}
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--name", required=True, help="league name: runs/league/NAME")
+    p.add_argument("--init", required=True, help="warm start of every role (e.g. econ11) and the first pool member")
+    p.add_argument("--steps", type=int, required=True, help="total steps per role")
+    p.add_argument("--root", help="shared league folder (default runs/league/NAME)")
+    p.add_argument("--roles", default=",".join(ROLES))
+    p.add_argument("--econ", type=int, default=4, help="main's econ preset (launch_lever_run ECON)")
+    p.add_argument("--focus", type=int, help="main's focus preset")
+    p.add_argument("--main-teacher", action="store_true", help="main: anchor-KL teacher = --init")
+    p.add_argument("--main-teacher-decay-frac", type=float, default=0.5)
+    p.add_argument("--critic-actor-pbx", action="store_true")
+    p.add_argument("--elo-anchors", default="champion_polybots=1000")
+    p.add_argument("--publish-every", type=int, default=250_000, help="main: steps between frozen pool copies")
+    p.add_argument("--cycle-steps", type=int, default=1_000_000, help="exploiters: steps per cycle")
+    p.add_argument("--novelty-beta", type=float, default=0.1)
+    p.add_argument("--lr-warmup-updates", type=int, default=20)
+    p.add_argument("--exploiter-lr-floor", type=float, default=0.1)
+    p.add_argument("--snapshot-pool-max", type=int, default=24)
+    p.add_argument("--learner-tribes", help="POLYVISION_POLYBOTS_LEARNER_TRIBES (e.g. 4,7,10,13)")
+    p.add_argument("--opponent-tribes", help="POLYVISION_POLYBOTS_OPPONENT_TRIBES")
+    p.add_argument("--shape", default="4,512,4096", help="main / main exploiter: shards,slots,rows")
+    p.add_argument("--exploiter-shape", default="2,256,2048", help="league exploiter (CPU): shards,slots,rows")
+    p.add_argument("--save", type=int, default=25_000)
+    p.add_argument("--torch-threads", type=int, default=2)
+    p.add_argument("--seed", type=int, default=SEED_BASE)
+    p.add_argument("--no-track", action="store_true")
+    p.add_argument("--dry-run", action="store_true", help="print the three commands and exit")
+    a = p.parse_args(argv)
+    if a.seed < SEED_BASE:
+        raise SystemExit(f"--seed {a.seed}: training seeds start at {SEED_BASE}")
+    root, cmds = build_all(a)
+    for role, argv_, env in cmds:
+        print(f"[{role}] device={DEVICES[role]}", flush=True)
+        print(f"[{role}] ARGV {' '.join(argv_)}", flush=True)
+        print(f"[{role}] ENV+ {json.dumps(shown_env(env), sort_keys=True)}", flush=True)
+    if a.dry_run:
+        return 0
+    logs = root / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    pids = {}
+    for role, argv_, env in cmds:
+        with open(logs / f"{role}.log", "ab") as log:
+            proc = subprocess.Popen([sys.executable, "-W", "ignore", *argv_], cwd=str(REPO), env=env, stdout=log,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+        pids[role] = proc.pid
+        print(f"[{role}] started pid {proc.pid}, log {logs / (role + '.log')}", flush=True)
+    (root / "pids.json").write_text(json.dumps(pids, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

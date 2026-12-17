@@ -2,6 +2,49 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-League_Roles-190] - (2026-12-17)
+
+League engine (docs/tribes-maps/DESIGN.md section 5): three learners share `runs/league/<name>/` (`pool/`,
+`main/latest`, `fingerprints/`). Everything is opt-in; with no new variable or flag every run, info dict and random
+stream is as before. Contract: `+league_roles_v1`, recorded in the sidecar as `training_league_role` (informational:
+roles change rewards and info, never what a checkpoint sees, so it is not added to the environment version, which
+would refuse econ11 as a warm start and every pool snapshot without it).
+- `py_rl/cleanrl/cleanrl/league_roles.py`: `RoleConfig.from_env` (`POLYVISION_LEAGUE_ROLE` = main | main_exploiter |
+  league_exploiter, `POLYVISION_LEAGUE_ROOT`, cycle / publish / novelty settings), `publish` (sidecar first, each
+  file moved into place with `os.replace`), `ExploiterCycle` (rolling score against the target set: publish at >= 0.7
+  after `MIN_GAMES` or after `CYCLE_STEPS`; reset always for the main exploiter, with probability 0.25 for the league
+  exploiter; state kept in the resume bundle), `lr_at` / `cycle_lr`, behaviour `fingerprint` (econ end stats, units
+  trained and alive by type, techs' first-research turns and top-6 order, first attack / contact, end turn, cities,
+  kills), `NoveltyArchive` (kNN in the archive's standardised space), `novelty_bonus` (beta x min(distance, cap), only
+  for games scored >= the gate: wins for the main exploiter, wins and timeouts for the league exploiter) and
+  `apply_novelty_bonus` (on each finished game's last row, before GAE).
+- `combat_selfplay.py`: role branches. Main (needs the mix): its verification branch first checks the main
+  exploiters (`POLYVISION_COMBAT_LEAGUE_EXPLOITER_GLOB`, squared PFSP while the lowest win rate is < 0.3, branch
+  `verify_exploiter`). Main exploiter: plays `POLYVISION_COMBAT_LEAGUE_TARGET` (main/latest, branch `target`) while its
+  win rate there is > 0.1, else variance PFSP over `_TARGET_HISTORY_GLOB` (`target_history`, non-absorbing as the
+  mix's curriculum). League exploiter: squared PFSP over the GLOB pool plus the fixed bots (champion, simple). Role
+  results are scores (timeout 0.5). `POLYVISION_COMBAT_LEAGUE_SHARE=process` (and any role) lets the slot leagues of a
+  shard share one table without a mix. `PairingTable` (16 x 16 learner x opponent tribe, + size, + seats) and
+  `PairingSampler` (`POLYVISION_LEAGUE_PAIRING=1`: toward weak cells for main, toward 20-60% cells for exploiters,
+  unvisited cells weigh 1, 10% uniform); `LeagueStatsTracker` logs `league/pair_win_rate/<l>_v_<o>`,
+  `league/size_win_rate/*`, `league/seats_win_rate/*` for games that report a pairing.
+- `polybots_env.py`: info only, with `POLYVISION_LEAGUE_FINGERPRINT=1` or any role: the full unit mix alive at the end,
+  `league_fp_trained_<unit>`, `league_fp_first_attack_turn`, `league_fp_tech_turn_<tech>`, `league_fp_tech_order`,
+  `league_fp_end_turn`; with a role `combat_league_score`; with pairing `league_pair_size` / `league_pair_seats`, and
+  the sampler picks the tribes (this env still plays one size and two seats).
+- `ppo_ragged.py`: `--lr-warmup-updates`, `--lr-floor` (fraction of the rate), `--lr-scale`, `--lr-cycle-decay`
+  (`ppo_batched.py` flags, recorded only when not default; with none the rate is exactly the old anneal). Main:
+  writes `main/latest` beside the run's latest, a frozen `pool/main_<step>` every `PUBLISH_EVERY` steps and its games'
+  fingerprints. Exploiters: per-cycle warmup + linear decay to the floor; publish `pool/<mexp|lexp>_c<k>` (finishing
+  the update in flight), reset (main exploiter to main's latest weights, league exploiter to its start) with Adam's
+  state cleared and the acting copy replaced at once; novelty bonus before GAE; refused with shaped rewards, a teacher
+  or decoupled acting.
+- `SnapshotPool`: `POLYVISION_SNAPSHOT_POOL_MAX` caps the shared models (least recently used evicted; default
+  unlimited, as before).
+- `tools/batched/launch_league.py`: the three roles (MPS, MPS, CPU), training seeds from 1,000,001, `--dry-run`.
+Tests: `tools/tests/test_league_roles.py`. Smoke (diagnostic, CPU, 4-turn games, 1.6k steps per role from econ11):
+each role published and the exploiters reset and paid novelty.
+
 ## [Phase2-Eval_Legal_Overflow-181] - (2026-12-16)
 
 `tools/evaluate_polybots.py` no longer crashes on a position with more legal actions than the checkpoint's

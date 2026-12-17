@@ -73,6 +73,12 @@ Batched flags (all optional):
                             weights the next rollout acts with as <run dir>/latest.cleanrl_model (+ sidecar) before
                             the first rollout and every N rollouts; the shards' leagues play it in the mix's self-play
                             branch (reloaded when the file changes). Default: off
+  --lr-warmup-updates N     ragged: linear learning-rate warmup over the first N updates (exploiters: of each cycle)
+  --lr-floor F              ragged: with --anneal-lr (or an exploiter cycle) the rate never drops below F x lr
+  --lr-scale S              ragged: multiply the whole schedule by S (e.g. 0.5 on a --resume to halve by hand)
+  --lr-cycle-decay D        ragged, exploiter roles: cycle k peaks at lr x D^k (default 1)
+                            All four default to off: the schedule is exactly as before (CHANGELOG 190). Use
+                            --no-anneal-lr for a constant rate after the warmup (the main agent of a league).
   --kernels all=legacy      kernels/__init__.py flag syntax (batched/wiring.py): all=legacy runs the oracle's per-slot
                             code; all=vec runs every available vec kernel through the shard's observation pipeline
   --champion-batch exact    exact | batched | pairsafe (opponents/champion_slots.py; exact for evaluation and parity)
@@ -126,6 +132,10 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--actor-param-refresh-updates", type=int, default=None)
     p.add_argument("--actor-param-refresh-seconds", type=float, default=None)
     p.add_argument("--league-latest-every", type=int, default=None)
+    p.add_argument("--lr-warmup-updates", type=int, default=None)
+    p.add_argument("--lr-floor", type=float, default=None)
+    p.add_argument("--lr-scale", type=float, default=None)
+    p.add_argument("--lr-cycle-decay", type=float, default=None)
     p.add_argument("--vtrace", action="store_true")
     p.add_argument("--vtrace-rho-bar", type=float, default=None)
     p.add_argument("--vtrace-c-bar", type=float, default=None)
@@ -190,6 +200,9 @@ def prepare(argv):
     decoupled_flags = (ns.rollout_queue is not None or ns.actor_param_refresh_updates is not None
                        or ns.actor_param_refresh_seconds is not None or ns.vtrace or ns.vtrace_rho_bar is not None
                        or ns.vtrace_c_bar is not None or ns.vtrace_ratio is not None)
+    lr_flags = (ns.lr_warmup_updates, ns.lr_floor, ns.lr_scale, ns.lr_cycle_decay)
+    if not ragged and any(v is not None for v in lr_flags):
+        raise SystemExit("--lr-warmup-updates / --lr-floor / --lr-scale / --lr-cycle-decay need --scheduler ragged")
     if not ragged and ns.league_latest_every is not None:
         raise SystemExit("--league-latest-every needs --scheduler ragged (ppo.py's league mix is not ported here)")
     if not ragged and decoupled_flags:
@@ -267,6 +280,27 @@ def prepare(argv):
                 raise SystemExit("--league-latest-every must be >= 0")
             if int(ns.league_latest_every) > 0:
                 ropts["league_latest_every"] = int(ns.league_latest_every)
+        # learning-rate schedule (CHANGELOG 190): recorded only when it differs from the default (unchanged runs)
+        if ns.lr_warmup_updates is not None:
+            if int(ns.lr_warmup_updates) < 0:
+                raise SystemExit("--lr-warmup-updates must be >= 0")
+            if int(ns.lr_warmup_updates) > 0:
+                ropts["lr_warmup_updates"] = int(ns.lr_warmup_updates)
+        if ns.lr_floor is not None:
+            if not 0.0 <= float(ns.lr_floor) <= 1.0:
+                raise SystemExit("--lr-floor must be between 0 and 1 (a fraction of --learning-rate)")
+            if float(ns.lr_floor) > 0.0:
+                ropts["lr_floor"] = float(ns.lr_floor)
+        if ns.lr_scale is not None:
+            if not float(ns.lr_scale) > 0.0:
+                raise SystemExit("--lr-scale must be > 0")
+            if float(ns.lr_scale) != 1.0:
+                ropts["lr_scale"] = float(ns.lr_scale)
+        if ns.lr_cycle_decay is not None:
+            if not float(ns.lr_cycle_decay) > 0.0:
+                raise SystemExit("--lr-cycle-decay must be > 0")
+            if float(ns.lr_cycle_decay) != 1.0:
+                ropts["lr_cycle_decay"] = float(ns.lr_cycle_decay)
         if ns.vtrace:
             ropts["vtrace"] = True
             ropts["vtrace_rho_bar"] = float(1.0 if ns.vtrace_rho_bar is None else ns.vtrace_rho_bar)

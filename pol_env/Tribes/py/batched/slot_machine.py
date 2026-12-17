@@ -59,8 +59,9 @@ _CLASSES: Dict[str, type] = {}
 # Pinned against the oracle the L1 traces were recorded from; test_batched_slot_machine.py checks it.
 ORACLE_SOURCE_SHA256: Dict[str, str] = {
     "reset": "aeaa975d40f44d9b53f937419203b1fbca9fc3a9eb938937470e53260b0034cb",  # CHANGELOG 161 (league mix)
-    "_start_game": "d010142df6b7c067fc97a807456227cf1f02ece5b6ee0a46714f7c186907d2c5",
-    "step": "78d4087b147c2484238e922ae6bb2aceeb01265fb88f027b2e9792bb8ac2fb9d",  # CHANGELOG 158: post view
+    # CHANGELOG 190: league pairing (tribes) and fingerprint tracking, both off by default (unchanged streams)
+    "_start_game": "7898a32bfd8508aaf1191f4616a1857f385666385cb9ef63518261a4c3376323",
+    "step": "3a06f1025d8d18445ee10141fc4cc91fff3875a01075f6dede2aa7327a610b52",
     "_play_opponent": "c0276f5b4a8c69618cdaff0247b95b0c4c3488bf7aa33e25ff7bfa7d259020a9",
     # re-expressed by the kernel wiring (SlotEnv._observe_gen, SlotEnv._info; batched/wiring.py)
     "_observe": "dc8a31eba5bb1e3bee4a36ed28c54aab490ee9d82a96735e0431ae2cc00d6d1b",
@@ -265,10 +266,15 @@ def slot_env_class():
                 """PolybotsCombatEnv._start_game, line for line."""
                 cfg = self.config
                 map_preset = int(options.get("map", cfg.maps[int(self._rng.integers(0, len(cfg.maps)))]))
-                mine = int(options.get("learner_tribe",
-                                       cfg.learner_tribes[int(self._rng.integers(0, len(cfg.learner_tribes)))]))
-                theirs = int(options.get("opponent_tribe",
-                                         cfg.opponent_tribes[int(self._rng.integers(0, len(cfg.opponent_tribes)))]))
+                pairing = getattr(self.league, "pairing", None) if self.league is not None else None
+                if pairing is not None and "learner_tribe" not in options and "opponent_tribe" not in options:
+                    pick = pairing.sample(cfg.learner_tribes, cfg.opponent_tribes, sizes=(cfg.size,), seats=(2,))
+                    mine, theirs = int(pick["learner_tribe"]), int(pick["opponent_tribes"][0])
+                else:
+                    mine = int(options.get("learner_tribe",
+                                           cfg.learner_tribes[int(self._rng.integers(0, len(cfg.learner_tribes)))]))
+                    theirs = int(options.get("opponent_tribe",
+                                             cfg.opponent_tribes[int(self._rng.integers(0, len(cfg.opponent_tribes)))]))
                 if self.kevinz_game and pe.is_champion_spec(self.kevinz_spec) and "opponent_tribe" not in options:
                     theirs = pe.TRIBE_BARDUR
                 tribes = [mine, theirs] if learner_seat == 1 else [theirs, mine]
@@ -298,6 +304,8 @@ def slot_env_class():
                 self.unmapped = {}
                 self.stop_reason = ""
                 self._first_contact = -1
+                self._fp = ({"trained": {}, "first_attack": -1, "tech_turn": {}, "tech_order": []}
+                            if self.league_fingerprint else None)
                 self._pbx_memory = {}
                 yield from self._play_opponent_gen()
                 if not self.game.playing():
@@ -317,6 +325,8 @@ def slot_env_class():
                 start_obs, legal = self._tr.obs, self._tr.legal
                 view = self._turn
                 learner_turns = self.game.turns_ended[self.learner_seat]
+                if self._fp is not None:
+                    self._fingerprint_action(chosen, learner_turns)
                 if chosen["type"] == "END_TURN" and self._enc.queued:
                     pending = set(self._enc.queued)
                     while self.game.playing() and self.game.mover() == self.learner_seat:
@@ -704,7 +714,10 @@ def share_league_stats(slots, environ=None) -> int:
     slot keeps one table per slot. Without a mix nothing changes. Returns the number of leagues sharing a table."""
     e = os.environ if environ is None else environ
     leagues = [getattr(env, "league", None) for env in slots]
-    leagues = [lg for lg in leagues if lg is not None and getattr(lg, "mix", None) is not None]
+    # a mix, a league role or POLYVISION_COMBAT_LEAGUE_SHARE=process (the plain PFSP path, CHANGELOG 190)
+    leagues = [lg for lg in leagues if lg is not None and (getattr(lg, "mix", None) is not None
+                                                          or getattr(lg, "role", None) is not None
+                                                          or getattr(lg, "share_mode", "") == "process")]
     how = str(e.get(LEAGUE_SHARED_STATS_ENV_VAR, "shard") or "shard").strip().lower()
     if how not in ("shard", "slot"):
         raise ValueError(f"{LEAGUE_SHARED_STATS_ENV_VAR}={how!r}: expected shard or slot")
@@ -712,7 +725,8 @@ def share_league_stats(slots, environ=None) -> int:
         return 0
     for lg in leagues[1:]:
         lg.share_stats(leagues[0])
-    print(f"[LEAGUE] league mix: {len(leagues)} slot leagues share one PFSP win-rate table in this shard", flush=True)
+    what = "league mix" if getattr(leagues[0], "mix", None) is not None else "league"
+    print(f"[LEAGUE] {what}: {len(leagues)} slot leagues share one PFSP win-rate table in this shard", flush=True)
     return len(leagues)
 
 
