@@ -62,7 +62,14 @@ ACTION_TYPE_TABLE_SUFFIX = "action_type_embedding.weight"
 _COMBAT_ONLY_FAMILIES = ("ATTACK", "RECOVER")
 # Architecture changes allowed by name-matched copying: the composed network has the local network's trunk and
 # scorer shapes, and replaces only its per-id action embedding.
-ALLOWED_ARCH_CHANGES = {("spatial_resnet_local", "spatial_resnet_composed")}
+ALLOWED_ARCH_CHANGES = {("spatial_resnet_local", "spatial_resnet_composed"),
+                        # CHANGELOG 183: econ11's trunk, heads and scorer copy by name into spatial_resnet_any; its new
+                        # parameters start at zero where they feed an existing path (spatial_any.py)
+                        ("spatial_resnet_composed", "spatial_resnet_any")}
+ANY_ARCH = "spatial_resnet_any"
+NSEAT_VALUE_ARCH_SUFFIX = "+nseat_value"
+# Never copied into spatial_resnet_any: the per-size catalog block starts of the composed network (DESIGN section 1).
+_ACTION_TYPE_BUFFERS = ("action_type_starts", "action_type_has_tile")
 _LAYOUT_BLOCKS = ("terrain", "unit_types", "city_territory", "unit_home_city", "road", "buildings", "resource",
                   "diplomacy_units", "fog_memory", "unit_status", "polybots_extra", "legacy_scalar", "economy_scalar",
                   "tech_vector", "city_block", "diplomacy_scalar", "fog_scalar", "polybots_extra_scalar", "tribe_scalar")
@@ -305,6 +312,26 @@ def _type_embedding_from_ids(source_ids: torch.Tensor, source_n, source_meta, ta
     return rows
 
 
+def _grow_any_columns(key: str, sval: torch.Tensor, tval: torch.Tensor) -> bool:
+    """spatial_resnet_any's grown input layers (CHANGELOG 183), written into `tval` with the new columns at zero:
+    - spatial_backbone.head.0.weight (S, C) -> (S, 3C): the source reads the mean pool, the target reads
+      [mean | size-scaled mean | max]; the source weights go on the mean third;
+    - tribe_guess_head.0.weight (64, S+64+50) -> (64, S+64+50+32): CHANGELOG 182's head, the per-opponent phi
+      columns appended at zero.
+    Returns True if `key` was one of these and has been written."""
+    if sval.dim() != 2 or tval.dim() != 2 or sval.shape[0] != tval.shape[0] or sval.shape[1] >= tval.shape[1]:
+        return False
+    if key.endswith("spatial_backbone.head.0.weight") and tval.shape[1] == 3 * sval.shape[1]:
+        pass
+    elif key.endswith("tribe_guess_head.0.weight") and tval.shape[1] == sval.shape[1] + 32:
+        pass
+    else:
+        return False
+    tval.zero_()
+    tval[:, : sval.shape[1]] = sval
+    return True
+
+
 def apply_init_from(agent: torch.nn.Module, path: str, *, target_meta: dict, network_arch: str,
                     reset: str = "auto", fold_scalars: bool = True) -> dict:
     """Copy compatible weights from `path` into `agent` in place and return a report.
@@ -325,6 +352,14 @@ def apply_init_from(agent: torch.nn.Module, path: str, *, target_meta: dict, net
     if source_guess and not target_guess:
         raise InitFromError(f"--init-from: checkpoint network_arch={source_arch} has the opponent-tribe guess head; "
                             f"this run ({network_arch}) would drop it")
+    # spatial_resnet_any's "+nseat_value" head may be added (it is used only with more than two seats), never dropped
+    source_nseat, target_nseat = source_base.endswith(NSEAT_VALUE_ARCH_SUFFIX), target_base.endswith(NSEAT_VALUE_ARCH_SUFFIX)
+    if source_nseat and not target_nseat:
+        raise InitFromError(f"--init-from: checkpoint network_arch={source_arch} has the {NSEAT_VALUE_ARCH_SUFFIX} head; "
+                            f"this run ({network_arch}) would drop it")
+    source_base = source_base[: -len(NSEAT_VALUE_ARCH_SUFFIX)] if source_nseat else source_base
+    target_base = target_base[: -len(NSEAT_VALUE_ARCH_SUFFIX)] if target_nseat else target_base
+    target_any = target_base == ANY_ARCH
     if (source_base, target_base) not in ALLOWED_ARCH_CHANGES:
         check_equal("network_arch", source_base, target_base)
     for field in ("actor_mode", "map_width", "map_height"):
@@ -388,6 +423,8 @@ def apply_init_from(agent: torch.nn.Module, path: str, *, target_meta: dict, net
             if any(key.startswith(p) for p in reset_prefixes):
                 reset_keys.append(tkey)
                 continue
+            if target_any and key.split(".")[-1] in _ACTION_TYPE_BUFFERS:
+                continue  # never copy a size-specific catalog table into the size-free network
             sval = source.get(key)
             if sval is None:
                 kept_fresh.append(tkey)
@@ -408,6 +445,8 @@ def apply_init_from(agent: torch.nn.Module, path: str, *, target_meta: dict, net
             if tuple(sval.shape) == tuple(tval.shape):
                 tval.copy_(sval)
                 copied.append(tkey)
+            elif target_any and _grow_any_columns(key, sval, tval):
+                extended.append(tkey)
             elif index_map is not None and _remap_input_layer(key, sval, tval, src_layout, tgt_layout, index_map):
                 remapped.append(tkey)
             elif (feature_grows and key.endswith("action_feature_encoder.0.weight") and sval.dim() == 2
@@ -444,6 +483,15 @@ def apply_init_from(agent: torch.nn.Module, path: str, *, target_meta: dict, net
             if tkey in kept_fresh:
                 kept_fresh.remove(tkey)
             used_source.add("action_embedding.weight")
+    if target_any:
+        # DESIGN invariant 2: an input layer whose source exists must be copied, remapped or grown with zero columns,
+        # never left at its orthogonal fresh init (that would change what the warm start computes)
+        inputs = ("spatial_backbone.stem.0.weight", "scalar_backbone.0.weight", "action_feature_encoder.0.weight",
+                  "spatial_backbone.head.0.weight")
+        bad = [k for k in kept_fresh if _strip_wrapper(k) in inputs and _strip_wrapper(k) in source]
+        if bad:
+            raise InitFromError(f"--init-from into {ANY_ARCH}: input layer(s) {bad} could not be mapped from the "
+                                "checkpoint (observation or feature layout not contained in this run's)")
     agent.load_state_dict(target_state)
 
     with open(path, "rb") as fh:

@@ -316,6 +316,17 @@ TRIBE_OWN_OFFSET, TRIBE_OPPONENT_OFFSET, TRIBE_MET_OFFSET, TRIBE_SCORE_OFFSET, T
 # the head and older code refuses the checkpoint.
 TRIBE_GUESS_ARCH_SUFFIX = "+tribe_guess"
 
+# Opponent slot vectors o_k read by network_arch spatial_resnet_any's opponent set encoder (CHANGELOG 183, DESIGN
+# section 1). Constants only: no observation carries them yet (the N-player stage appends a block of
+# OPPONENT_SLOTS x OPPONENT_SLOT_DIM scalars; until then the network derives slot 0 from the tribe inputs above).
+# Field offsets inside one slot: tribe one-hot (16, zero until met), met flag, score / 1000 (zero until met), seen
+# cities / 10, relation (1 = peace), seat offset from us one-hot (3: next seat, the one after, the one after that),
+# alive flag, climate evidence (16, in GAME_TRIBE_IDS order). A slot is present when its seat one-hot is set.
+OPPONENT_SLOTS = 3
+OPP_TRIBE_OFFSET, OPP_MET_OFFSET, OPP_SCORE_OFFSET, OPP_CITIES_OFFSET, OPP_RELATION_OFFSET = 0, 16, 17, 18, 19
+OPP_SEAT_OFFSET, OPP_ALIVE_OFFSET, OPP_CLIMATE_OFFSET = 20, 23, 24
+OPPONENT_SLOT_DIM = 40
+
 
 def resolve_tribe_inputs(environ: Mapping[str, str] | None = None) -> bool:
     """Whether the combat tribe one-hots are on. Combat-only: asking for them outside combat is an error."""

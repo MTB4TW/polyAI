@@ -107,6 +107,8 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
+from py_rl.cleanrl.cleanrl.param_groups import set_learning_rate
+
 
 def build_args(ppo_argv):
     """ppo.py's Args from the remaining argv, with ppo.py's own preamble (interface from --init-from, polybots
@@ -128,7 +130,9 @@ def build_args(ppo_argv):
     if resolve_polybots_extra() and int(args.legal_action_feature_dim) <= int(W.ACTION_FEATURE_DIM) + 4:
         from pol_env.Tribes.py import polybots_extra
         args.legal_action_feature_dim = int(args.legal_action_feature_dim) + len(polybots_extra.legal_names())
-    os.environ["POLYVISION_MAX_LEGAL_ACTIONS"] = str(int(args.max_legal_actions))
+    any_legal_ceiling(args, ppo_argv)  # spatial_resnet_any only (CHANGELOG 183); nothing changes otherwise
+    os.environ["POLYVISION_MAX_LEGAL_ACTIONS"] = str(int(getattr(args, "env_max_legal_actions", None)
+                                                         or args.max_legal_actions))
     P._configure_polybots_engine(args)
     from py_rl.cleanrl.cleanrl.anchor_kl import anchor_path
     for flag, what in (("overlap_rollout", "--overlap-rollout"), ("teacher", "--teacher"),
@@ -144,6 +148,29 @@ def build_args(ppo_argv):
         # is run_ppo_update's. Off (0, the default): nothing here runs.
         P._configure_privileged_obs_and_tribe_guess(args, True)
     return args
+
+
+def any_legal_ceiling(args, ppo_argv=()) -> None:
+    """--network-arch spatial_resnet_any (CHANGELOG 183, DESIGN "no 512 cap"): --max-legal-actions becomes a safety
+    ceiling (default ANY_LEGAL_CEILING_DEFAULT = 16384 when not given) for the learner's ragged store, scheduler and
+    update densification, which trims every width to the batch's own maximum (--trim-legal-padding forced on). The env
+    keeps building each position's arrays at min(ceiling, 512), the vec kernels' width
+    (args.env_max_legal_actions -> POLYVISION_MAX_LEGAL_ACTIONS), and widens a position above it up to the ceiling
+    (polybots_env.LEGAL_CEILING_ENV_VAR); one above the ceiling raises. Other architectures: untouched."""
+    from py_rl.cleanrl.cleanrl.spatial_any import (ANY_LEGAL_CEILING_DEFAULT, ENV_LEGAL_BASE_WIDTH, parse_any_arch)
+
+    if not parse_any_arch(args.network_arch)[0]:
+        return
+    from pol_env.Tribes.py.polybots_env import LEGAL_CEILING_ENV_VAR
+
+    given = any(a == "--max-legal-actions" or a.startswith("--max-legal-actions=") for a in ppo_argv)
+    ceiling = int(args.max_legal_actions) if given else ANY_LEGAL_CEILING_DEFAULT
+    args.max_legal_actions = ceiling
+    args.env_max_legal_actions = min(ceiling, ENV_LEGAL_BASE_WIDTH)
+    args.trim_legal_padding = True
+    os.environ[LEGAL_CEILING_ENV_VAR] = str(ceiling)
+    print(f"[ANY] {args.network_arch}: legal-action safety ceiling {ceiling} (env arrays {args.env_max_legal_actions} "
+          f"wide, wider positions widened; batches trimmed to their own maximum)", flush=True)
 
 
 LEAGUE_LATEST_NAME = "latest.cleanrl_model"  # combat_selfplay.LATEST_NAME; never matches model_checkpoint_*
@@ -381,7 +408,9 @@ def csr_legal_host(store, order, cap: int, features: bool, pad_rows: int = 0, ow
         if feats_np is not None:
             feats_np = np.concatenate([feats_np, np.zeros((1, feats_np.shape[1]), dtype=feats_np.dtype)])
     if counts.size and int(counts.max()) > int(cap):
-        raise ValueError(f"a row has {int(counts.max())} legal actions > cap {int(cap)}")
+        row = int(np.argmax(counts))
+        raise ValueError(f"a row has {int(counts.max())} legal actions > cap {int(cap)} (batch row {row}, store row "
+                         f"{int(order[row]) if row < order.shape[0] else 'padding'})")
     return {"start": start, "counts": counts, "gid": gid_np, "feats": feats_np, "cap": int(cap)}
 
 
@@ -848,8 +877,11 @@ def main(ppo_argv, opts):
                                                              load_privileged_critic_for_init,
                                                              privileged_critic_source_meta, zero_actor_pbx_weights)
         from py_rl.cleanrl.cleanrl.spatial_agent import BOARD_HEIGHT, BOARD_WIDTH
+        from py_rl.cleanrl.cleanrl.spatial_any import parse_any_arch
+        any_trunk = parse_any_arch(args.network_arch)[0]  # CHANGELOG 183: the critic gets the policy's any-size trunk
         privileged_critic = PrivilegedCritic(int(np.prod(obs_space.shape)), norm_obs=bool(args.norm_obs),
-                                             value_norm=bool(args.privileged_critic_value_norm)).to(device)
+                                             value_norm=bool(args.privileged_critic_value_norm),
+                                             **({"trunk": "any"} if any_trunk else {})).to(device)
         guard = FlatCriticGuard(int(args.privileged_critic_flat_patience))
         actor_pbx_on = os.environ.get(ACTOR_PBX_ENV_VAR, "").strip() not in ("", "0")
         if args.init_from:
@@ -888,9 +920,28 @@ def main(ppo_argv, opts):
             print(line)
         meta["init_from"] = {k: v for k, v in rep.items() if k != "kept_fresh"}
         meta["init_from"]["kept_fresh_count"] = len(rep["kept_fresh"])
+    # --new-param-lr-mult / --new-param-lr-updates (CHANGELOG 183): a second Adam group for the parameters --init-from
+    # left fresh; the names are kept in the resume bundle so a resumed run rebuilds the same groups
+    new_param_names = list(((resume_state or {}).get("extras") or {}).get("new_param_names") or [])
+    lr_mult, lr_updates = float(opts.get("new_param_lr_mult", 1.0) or 1.0), int(opts.get("new_param_lr_updates", 0) or 0)
+    if lr_updates > 0 and args.init_from:
+        from py_rl.cleanrl.cleanrl.spatial_any import new_parameter_names
+        new_param_names = new_parameter_names(agent, rep)
+    if new_param_names:
+        from py_rl.cleanrl.cleanrl.param_groups import build_optimizer
+        optimizer = build_optimizer(agent, privileged_critic, args.learning_rate, new_param_names, lr_mult, lr_updates)
+        meta["training_new_param_lr"] = {"mult": lr_mult, "updates": lr_updates, "params": len(new_param_names)}
+        print(f"[NEW_PARAM_LR] {len(new_param_names)} parameter tensors new to --init-from at x{lr_mult:g} the "
+              f"learning rate for {lr_updates} update(s)", flush=True)
+    from py_rl.cleanrl.cleanrl.spatial_any import ANY_ARCH_VERSION, parse_any_arch as _parse_any
+    if _parse_any(args.network_arch)[0]:
+        meta["network_arch_version"] = ANY_ARCH_VERSION
+        meta["legal_ceiling"] = int(args.max_legal_actions)
     if privileged_critic is not None:
+        from py_rl.cleanrl.cleanrl.privileged_critic import ANY_TRUNK, ANY_TRUNK_SUFFIX
         meta["privileged_critic"] = PRIVILEGED_CRITIC_VERSION + (ACTOR_PBX_SUFFIX if getattr(
-            args, "critic_actor_pbx_ranges", None) else "")
+            args, "critic_actor_pbx_ranges", None) else "") + (
+            ANY_TRUNK_SUFFIX if getattr(privileged_critic, "trunk", "") == ANY_TRUNK else "")
         if args.init_from:
             meta["privileged_critic_init"] = "loaded" if pc_loaded else "fresh"
     if args.trim_legal_padding:
@@ -1148,6 +1199,8 @@ def main(ppo_argv, opts):
         out = {"batched": resume_lib.batched_resume_opts(opts),
                "scheduler": {"episode": [int(x) for x in sst["episode"]],
                              "decision": [int(x) for x in sst["decision"]]}}
+        if new_param_names:
+            out["new_param_names"] = list(new_param_names)
         if privileged_critic is not None:
             out["privileged_critic_flat_updates"] = int(guard.flat_updates if snap is None else snap["flat_updates"])
             out["privileged_critic_reinits"] = int(state.privileged_critic_reinits if snap is None
@@ -1306,7 +1359,7 @@ def main(ppo_argv, opts):
                 return None
             t0 = time.perf_counter()
             if lr_now is not None:
-                optimizer.param_groups[0]["lr"] = lr_now
+                set_learning_rate(optimizer, lr_now, it_k)
             start_digest = None
 
             def run():
@@ -1535,7 +1588,11 @@ def main(ppo_argv, opts):
             a.anneal_lr = False
             lr_now = (1.0 - global_step / float(args.total_timesteps)) * lr0
             if not async_update:
-                optimizer.param_groups[0]["lr"] = lr_now
+                set_learning_rate(optimizer, lr_now, it)
+        elif len(optimizer.param_groups) > 1:  # --new-param-lr-updates: the second group's window, at a constant lr
+            lr_now = lr0
+            if not async_update:
+                set_learning_rate(optimizer, lr_now, it)
         if learner_uploads:
             ub = DeferredUpdateBatch(host_in, args, it, rollout_step, agent, minibatch_indices=mb_fn,
                                      vtrace_host=vtrace_host, vtrace_cfg=vtrace_cfg, teacher_coef_now=coef_now)

@@ -1146,13 +1146,31 @@ def use_rule_ids(engine_rules: Optional[str] = None) -> Dict[str, List[str]]:
 # instead of raising (tools/evaluate_polybots.py sets it; training never does, its batches need the fixed width)
 LEGAL_OVERFLOW_ENV_VAR = "POLYVISION_EVAL_LEGAL_OVERFLOW"
 
+# spatial_resnet_any training (ppo_ragged, CHANGELOG 183): a position with more legal actions than max_legal widens its
+# arrays up to this safety ceiling instead of raising; unset or 0 (the default) keeps the max_legal error.
+LEGAL_CEILING_ENV_VAR = "POLYVISION_LEGAL_CEILING"
+
+
+def legal_ceiling(environ=None) -> int:
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(LEGAL_CEILING_ENV_VAR, "") or "").strip()
+    return int(raw) if raw else 0
+
+
 def legal_slot_tensors(id_to_raw: dict, action_n: int, max_legal: int):
     """`TribesGymWrapper._build_legal_slot_tensors(mask)` from the mask's own source, the legal ids (`id_to_raw`
     keys): the ids in ascending order, padded to `max_legal`, and the valid mask. Same arrays, without scanning the
     93,454-entry mask (tools/tests/test_polybots_speed.py checks they agree)."""
     legal_ids = np.array(sorted(g for g in map(int, id_to_raw) if 0 <= g < action_n), dtype=np.int32)
     if legal_ids.size > max_legal:
-        if os.environ.get(LEGAL_OVERFLOW_ENV_VAR, "") != "1":
+        ceiling = legal_ceiling()
+        if ceiling:
+            # spatial_resnet_any training (CHANGELOG 183): max_legal is only the arrays' usual width; a position above
+            # it widens up to the safety ceiling, and one above the ceiling is an error (a bug must not hide)
+            if legal_ids.size > ceiling:
+                raise RuntimeError(f"legal_action_count={int(legal_ids.size)} exceeded the safety ceiling "
+                                   f"{LEGAL_CEILING_ENV_VAR}={ceiling} (first ids {legal_ids[:8].tolist()})")
+        elif os.environ.get(LEGAL_OVERFLOW_ENV_VAR, "") != "1":
             raise RuntimeError(f"legal_action_count={int(legal_ids.size)} exceeded max_legal_actions={max_legal}")
         # evaluation only (CHANGELOG 181): widen this position's arrays; the legal_features actor scores each
         # candidate on its own, so the width does not change its choice among them

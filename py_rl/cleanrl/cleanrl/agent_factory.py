@@ -21,11 +21,17 @@ def make_agent(envs, *, network_arch="mlp", observation_normalization=None, **kw
 TRIBE_GUESS_ARCH_SUFFIX = "+tribe_guess"  # environment_contract.TRIBE_GUESS_ARCH_SUFFIX
 
 
+NSEAT_VALUE_ARCH_SUFFIX = "+nseat_value"  # spatial_any.NSEAT_VALUE_ARCH_SUFFIX (spatial_resnet_any only)
+
+
 def split_network_arch(network_arch: str):
-    """(base architecture, whether it has the opponent-tribe guess head)."""
+    """(base architecture, whether it has the opponent-tribe guess head). The base keeps any other suffix
+    (spatial_resnet_any's "+nseat_value"); "+tribe_guess" may stand anywhere among the suffixes."""
     arch = str(network_arch)
     if arch.endswith(TRIBE_GUESS_ARCH_SUFFIX):
         return arch[: -len(TRIBE_GUESS_ARCH_SUFFIX)], True
+    if TRIBE_GUESS_ARCH_SUFFIX + "+" in arch:
+        return arch.replace(TRIBE_GUESS_ARCH_SUFFIX + "+", "+", 1), True
     return arch, False
 
 
@@ -36,6 +42,15 @@ def unwrap_policy(agent):
 
 def _make_policy(envs, *, network_arch="mlp", **kwargs):
     network_arch, guess = split_network_arch(network_arch)
+    base = network_arch.split("+")[0]
+    if base == "spatial_resnet_any":  # CHANGELOG 183: any size, any number of opponents, size-free actions
+        suffixes = {"+" + p for p in network_arch.split("+")[1:]}
+        unknown = suffixes - {NSEAT_VALUE_ARCH_SUFFIX}
+        if unknown:
+            raise ValueError(f"Unknown spatial_resnet_any suffix(es) {sorted(unknown)} in {network_arch}")
+        from py_rl.cleanrl.cleanrl.spatial_any import SpatialAnyAgent
+        return SpatialAnyAgent(envs, opponent_tribe_guess=guess, nseat_value=NSEAT_VALUE_ARCH_SUFFIX in suffixes,
+                               **kwargs)
     if guess:
         if network_arch not in ("spatial_resnet_composed", "spatial_resnet_composed_wide"):
             raise ValueError(f"{TRIBE_GUESS_ARCH_SUFFIX} needs a composed spatial network, not {network_arch}")

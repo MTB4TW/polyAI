@@ -37,6 +37,12 @@ PRIVILEGED_CRITIC_SUFFIX = ".privileged_critic.pt"
 # there), and `zero_actor_pbx_weights` makes sure of that at --init-from, so V(s) is unchanged when it is switched on.
 ACTOR_PBX_ENV_VAR = "POLYVISION_PRIVILEGED_CRITIC_ACTOR_PBX"
 ACTOR_PBX_SUFFIX = "+actor_pbx_v1"
+# CHANGELOG 183: under network_arch spatial_resnet_any the critic gets the same trunk as the policy (masked stem and
+# blocks with global pooling biases, the shrink-and-grow level, the 3-way pool; spatial_any.AnySpatialTrunk), so it
+# runs at any board size too. Its version gains this suffix; a saved critic without it is grown at --init-from
+# (new trunk parameters at their zero init, the head's two new pool thirds at zero), so V(s) is unchanged.
+ANY_TRUNK = "any"
+ANY_TRUNK_SUFFIX = "+any_trunk_v1"
 
 
 def actor_pbx_ranges(layout) -> list:
@@ -142,6 +148,27 @@ def _grow_inputs_by_layout(state: dict, own: dict, init_from: str) -> dict:
     return out
 
 
+def _grow_any_trunk(state: dict, own: dict) -> dict:
+    """Tensors to add to a saved critic's state for the any-size trunk: every trunk key it lacks (global pooling
+    biases and the shrink-and-grow level, all of which leave V unchanged at their init: the GPB outputs and the U's last
+    conv are zero, and nothing else of the U reaches V), and its pool head grown from C to 3C columns (zeros on the
+    size-scaled mean and the max). {} for a critic that already has the any trunk."""
+    out = {}
+    head = "spatial_backbone.head.0.weight"
+    for key, tval in own.items():
+        if not key.startswith("spatial_backbone.") or key in state:
+            continue
+        out[key] = tval.detach().clone()
+    if head in state and head in own and state[head].dim() == 2 and own[head].dim() == 2 \
+            and state[head].shape[0] == own[head].shape[0] and 3 * state[head].shape[1] == own[head].shape[1]:
+        grown = torch.zeros_like(own[head])
+        grown[:, : state[head].shape[1]] = state[head].to(grown.dtype)
+        out[head] = grown
+    if out and head not in out and head in state and tuple(state[head].shape) != tuple(own[head].shape):
+        raise RuntimeError(f"[PRIVILEGED_CRITIC] cannot grow {head} {tuple(state[head].shape)} into the any trunk")
+    return out
+
+
 def load_privileged_critic_for_init(critic: nn.Module, init_from: str, map_location="cpu") -> bool:
     """With --init-from X: load the critic saved next to X (X.privileged_critic.pt) into `critic`.
 
@@ -181,6 +208,13 @@ def load_privileged_critic_for_init(critic: nn.Module, init_from: str, map_locat
         state["value_head.4.weight"] = state["value_head.4.weight"] * std
         state["value_head.4.bias"] = state["value_head.4.bias"] * std + mean
         print(f"[PRIVILEGED_CRITIC] init: folded saved value-normalisation statistics into the output layer")
+    if getattr(critic, "trunk", "resnet") == ANY_TRUNK:
+        grown_any = _grow_any_trunk(state, own)
+        if grown_any:
+            state = dict(state)
+            state.update(grown_any)
+            print(f"[PRIVILEGED_CRITIC] init: grown into the any-size trunk (new parameters start at zero): "
+                  f"{len(grown_any)} tensors")
     grown_inputs = _grow_inputs_by_layout(state, own, init_from)
     if grown_inputs:
         state = dict(state)
@@ -230,8 +264,11 @@ class PrivilegedCritic(nn.Module):
     shape, with its own encoder so the policy's encoder is trained by the policy loss alone)."""
 
     def __init__(self, obs_dim: int, *, norm_obs: bool = False, hidden_channels: int = 64, value_norm: bool = True,
-                 value_norm_beta: float = 0.1, value_norm_min_std: float = 1.0):
+                 value_norm_beta: float = 0.1, value_norm_min_std: float = 1.0, trunk: str = "resnet"):
         super().__init__()
+        if trunk not in ("resnet", ANY_TRUNK):
+            raise ValueError(f"privileged critic trunk {trunk!r}: resnet or {ANY_TRUNK}")
+        self.trunk = trunk
         channels, scalar_dim = observation_sizes()
         spatial_dim = channels * BOARD_WIDTH * BOARD_HEIGHT
         if int(obs_dim) != spatial_dim + scalar_dim:
@@ -253,7 +290,12 @@ class PrivilegedCritic(nn.Module):
             self.register_buffer("return_mean", torch.zeros((), dtype=torch.float32))
             self.register_buffer("return_sq_mean", torch.ones((), dtype=torch.float32))
             self.register_buffer("return_stats_initialised", torch.zeros((), dtype=torch.float32))
-        self.spatial_backbone = SpatialResNetBackbone(in_channels=channels, hidden_channels=hidden_channels, out_dim=128)
+        if trunk == ANY_TRUNK:
+            from py_rl.cleanrl.cleanrl.spatial_any import AnySpatialTrunk
+            self.spatial_backbone = AnySpatialTrunk(channels, hidden_channels, 128)
+        else:
+            self.spatial_backbone = SpatialResNetBackbone(in_channels=channels, hidden_channels=hidden_channels,
+                                                          out_dim=128)
         self.scalar_backbone = nn.Sequential(
             layer_init(nn.Linear(scalar_dim, 64)),
             nn.ReLU(inplace=True),
@@ -269,8 +311,11 @@ class PrivilegedCritic(nn.Module):
         )
 
     def extra_init_kwargs(self) -> dict:
-        return {"value_norm": self.value_norm, "value_norm_beta": self.value_norm_beta,
-                "value_norm_min_std": self.value_norm_min_std}
+        out = {"value_norm": self.value_norm, "value_norm_beta": self.value_norm_beta,
+               "value_norm_min_std": self.value_norm_min_std}
+        if self.trunk != "resnet":
+            out["trunk"] = self.trunk
+        return out
 
     @staticmethod
     def is_statistic_key(key: str) -> bool:

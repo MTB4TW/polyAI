@@ -73,6 +73,10 @@ Batched flags (all optional):
                             weights the next rollout acts with as <run dir>/latest.cleanrl_model (+ sidecar) before
                             the first rollout and every N rollouts; the shards' leagues play it in the mix's self-play
                             branch (reloaded when the file changes). Default: off
+  --new-param-lr-mult M (default 3) / --new-param-lr-updates N
+                            ragged, with --init-from: parameters the warm start left fresh (absent from the checkpoint,
+                            e.g. spatial_resnet_any's new blocks and heads) go in a second Adam group at M x the
+                            learning rate for the first N updates, then at the same rate. Default: off (CHANGELOG 183)
   --kernels all=legacy      kernels/__init__.py flag syntax (batched/wiring.py): all=legacy runs the oracle's per-slot
                             code; all=vec runs every available vec kernel through the shard's observation pipeline
   --champion-batch exact    exact | batched | pairsafe (opponents/champion_slots.py; exact for evaluation and parity)
@@ -126,6 +130,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--actor-param-refresh-updates", type=int, default=None)
     p.add_argument("--actor-param-refresh-seconds", type=float, default=None)
     p.add_argument("--league-latest-every", type=int, default=None)
+    p.add_argument("--new-param-lr-mult", type=float, default=None)
+    p.add_argument("--new-param-lr-updates", type=int, default=None)
     p.add_argument("--vtrace", action="store_true")
     p.add_argument("--vtrace-rho-bar", type=float, default=None)
     p.add_argument("--vtrace-c-bar", type=float, default=None)
@@ -192,6 +198,8 @@ def prepare(argv):
                        or ns.vtrace_c_bar is not None or ns.vtrace_ratio is not None)
     if not ragged and ns.league_latest_every is not None:
         raise SystemExit("--league-latest-every needs --scheduler ragged (ppo.py's league mix is not ported here)")
+    if not ragged and (ns.new_param_lr_mult is not None or ns.new_param_lr_updates is not None):
+        raise SystemExit("--new-param-lr-mult / --new-param-lr-updates need --scheduler ragged")
     if not ragged and decoupled_flags:
         raise SystemExit("--rollout-queue / --actor-param-refresh-* / --vtrace* need --scheduler ragged")
     if not ns.vtrace and (ns.vtrace_rho_bar is not None or ns.vtrace_c_bar is not None or ns.vtrace_ratio is not None):
@@ -267,6 +275,16 @@ def prepare(argv):
                 raise SystemExit("--league-latest-every must be >= 0")
             if int(ns.league_latest_every) > 0:
                 ropts["league_latest_every"] = int(ns.league_latest_every)
+        if ns.new_param_lr_updates is not None or ns.new_param_lr_mult is not None:
+            # CHANGELOG 183 (opt-in: the keys exist only when given): parameters new to --init-from in a second Adam
+            # group at mult x the learning rate for the first N updates
+            updates = int(ns.new_param_lr_updates or 0)
+            mult = 3.0 if ns.new_param_lr_mult is None else float(ns.new_param_lr_mult)
+            if updates < 0 or not mult > 0:
+                raise SystemExit("--new-param-lr-updates must be >= 0 and --new-param-lr-mult > 0")
+            if updates > 0:
+                ropts["new_param_lr_mult"] = mult
+                ropts["new_param_lr_updates"] = updates
         if ns.vtrace:
             ropts["vtrace"] = True
             ropts["vtrace_rho_bar"] = float(1.0 if ns.vtrace_rho_bar is None else ns.vtrace_rho_bar)

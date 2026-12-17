@@ -2,6 +2,63 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Network_Spatial_Resnet_Any-183] - (2026-12-17)
+
+New network `--network-arch spatial_resnet_any` (optional suffixes `+nseat_value`, `+tribe_guess`), built as
+docs/tribes-maps/DESIGN.md section 1 says (stage 2 of the any-tribe / any-size / N-player plan). Opt-in: nothing
+changes for any other architecture, checkpoint or flag.
+
+### Network (`py_rl/cleanrl/cleanrl/spatial_any.py`, `SpatialAnyAgent`)
+- Trunk `AnySpatialTrunk` (keys `spatial_backbone.stem/res{i}/head` as econ11):
+  - a board mask multiplies every conv output, so padding never reaches features, means or maxima;
+  - a KataGo global-pooling bias in every residual block (masked mean, size-scaled mean, max of the first 32
+    channels -> Linear -> per-channel bias between conv1 and conv2), output layer zero-initialised;
+  - one shrink-and-grow level (stride-2 conv 64->128, two 128-channel blocks with their own GPB, nearest x2, crop,
+    zero-initialised conv 128->64 added to the full-size features);
+  - final pool [masked mean | mean x (sqrt(area)-11)/10 | masked max] -> Linear(192 -> 128): econ11's head on the
+    mean third, zeros on the other two.
+- Opponent set encoder (DeepSets): the same MLP phi (40 -> 32 -> 32) on each of up to 3 opponent slot vectors, masked
+  mean + max, zero-initialised projection added to the scalar branch's first layer. Slot layout:
+  `environment_contract.OPPONENT_SLOT_*` (constants only). Until an observation carries the slots, slot 0 is derived
+  from the tribe inputs (CHANGELOG 182) and slots 1-2 are absent.
+- `+tribe_guess`: CHANGELOG 182's head per opponent slot, input [spatial, scalar, tribe block, phi(o_k)]; slot 0's
+  logits go to the existing auxiliary loss, and its detached softmax feeds back through the zero-initialised input.
+- `+nseat_value`: a 4-logit seat head; with more than two seats the baseline is 2 p(our seat) - 1, with two seats
+  econ11's critic unchanged. The seat count is read from an `n_seats / 4` scalar once the layout has one
+  (`n_seats_scalar`); today every row is 2 seats.
+- Scorer: [h | type embedding | feature encoder (first 161 columns) | grid at src | grid at tgt] -> econ11's scorer,
+  run over slots in chunks of 512. type_id/src/tgt are read from 3 integer columns after the features when the env
+  appends them (`POLYVISION_ANY_SIZE=1`, the next stage); until then `derive_legal_columns` (a pure function) computes
+  them from the 11x11 global id and feature columns 43:47, exactly econ11's scorer input. Its catalog table is a
+  non-persistent buffer: never saved, never copied.
+- `board_hw` ([B, 2]) gives each row's true board extent inside the padded planes (P x P, `board_size`).
+
+### Warm start, critic, trainer
+- `init_from`: (`spatial_resnet_composed` -> `spatial_resnet_any`) allowed; `+nseat_value` may be added, never
+  dropped; `action_type_starts` / `action_type_has_tile` are never copied into the new arch; `head.0` grows 64 -> 192
+  columns and a CHANGELOG 182 `tribe_guess_head.0` grows by the 32 phi columns, both with zeros; an input layer that
+  cannot be mapped is an error rather than an orthogonal fresh init.
+- Privileged critic: `PrivilegedCritic(trunk="any")` under the new arch (version suffix `+any_trunk_v1`);
+  `load_privileged_critic_for_init` grows a saved ResNet critic into it (new trunk tensors at their zero init, head
+  columns zero), so V is unchanged.
+- `ppo_ragged`, `--network-arch spatial_resnet_any`: `--max-legal-actions` is a safety ceiling, default 16384. The
+  env keeps 512-wide arrays (vec kernels unchanged) and widens a position above that up to the ceiling
+  (`POLYVISION_LEGAL_CEILING`, set by the trainer; `polybots_env.legal_slot_tensors` raises above it);
+  `--trim-legal-padding` is forced on so every batch is as wide as its own longest row. A row over the ceiling in
+  the update store raises naming its batch and store rows. Sidecar: `network_arch_version`, `legal_ceiling`.
+- `ppo_batched --new-param-lr-mult M (default 3) --new-param-lr-updates N` (ragged, with `--init-from`): the
+  parameters the warm start left fresh go in a second Adam group at M x the rate for the first N updates
+  (`param_groups.py`); the names are kept in the resume bundle. Off by default (one group, as before).
+
+### Validation (`tools/tests/test_spatial_any.py`)
+- econ11 warm-started into `spatial_resnet_any+nseat_value+tribe_guess` with the tribe inputs on: same logits and
+  value as econ11 to 1e-5 on real positions (dev seeds 5001-5006), row by row, in padded legal batches, and with the
+  board padded to 16x16 plus the integer legal columns; the any-trunk privileged critic grown from econ11's gives V.
+- Masked-pool invariance across padding 11/14/16/30 (float64, all zero-init parameters randomised); opponent
+  encoder permutation invariance with 1/2/3 opponents; chunked == unchunked; 3000 legal actions forward and
+  backward; init_from round trip composed -> any -> any; second-group learning rates; the legal ceiling.
+- Smoke (diagnostic): 4-iteration ragged runs from econ11 with legacy and vec kernels finish.
+
 ## [Phase2-Combat_Tribe_Inputs-182] - (2026-12-17)
 
 Ported from origin/main (PR #53, written there as CHANGELOG 123) onto the econ line; the text below is main's entry
