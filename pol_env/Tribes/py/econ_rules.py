@@ -1,0 +1,474 @@
+"""Devin's Dec 17 econ/micro rules (CHANGELOG 182): hard action masks for the exact cases, reward terms for the
+judgement calls, and the per-game stats that measure all six items. Polybots only (they read the learner's own engine
+view and the translated legal actions of tools/arena_bot). Everything is off by default: the masks need
+POLYVISION_ECON_RULES, the reward terms a nonzero weight (register_env.py COMBAT_REWARD_DEFAULTS), so existing runs,
+checkpoints and Phase 1 are unchanged.
+
+Masks (POLYVISION_ECON_RULES = "1"/"all" or a comma list of the names below; PolicySeat econ_rules= and
+tools/evaluate_polybots.py --econ-rules apply the same filter at play time):
+- explorer:     once the learner has explored all four map corners (each holds a lighthouse, improvement 47), the
+                city reward EXPLORER is illegal: its alternative at level 2 is the workshop (+1 star per turn).
+- no_suicide:   an ATTACK the engine's preview says kills the attacker by retaliation without killing the target is
+                illegal (it hands the enemy a kill, a step toward a veteran, for nothing).
+- attack_order: per target, if some legal attack kills it outright only the killing attacks on it stay legal; else
+                only the attacks that deal the most damage to it (the engine preview's number; higher health deals
+                more and takes less retaliation, and leaves the target weaker for the rest). A unit that is not
+                the strongest attacker of that target may still attack another target, move, or wait.
+The mask never removes END_TURN and never empties a position (then nothing is masked).
+
+Reward terms (POLYVISION_COMBAT_REWARD_<NAME>, all >= 0, the sign built in):
+- hanging_stuck:     at our END_TURN, penalty per population point of progress toward a level-up that has hung over
+                     the whole turn: own cities held at the turn's start, same level, progress > 0 at the turn's start
+                     and at its end. Reworks the older hanging_population (only pop gained this turn) into "progress
+                     that does not complete". Lighthouse population is not told apart.
+- giant_progress:    at our END_TURN, per population point our cities gained this turn beyond the level-4 threshold
+                     (total population 9; the first giant comes at 14, the second at 20).
+- giant_missed:      at our END_TURN, penalty when a city is close to a giant (level >= 4 and at most giant_near_pop
+                     population short of its next level) and a population action for that city is still legal (a
+                     farm, mine, lumber hut, windmill, sawmill, forge, port, monument, or a harvest), or a tech that
+                     unlocks one on an unused resource of its territory is offered.
+- monument_level3:   per monument built whose population takes its city to level 3.
+- monument_giant:    per level >= 5 (a giant each) a monument's population reaches in its city.
+- monument_waste:    penalty for a monument that levels its city up not at all.
+- kill_veteran_threat: per enemy unit killed that had 2+ kills and was not a veteran yet (3 kills make a veteran).
+Parameter: giant_near_pop (default 3).
+
+Stats (RuleStats; combat_end_raw_* on W&B, and the coaching fields of tools/coach_metrics.py in evaluations):
+explorers bought after all lighthouses, hanging-population city-turns, monuments by outcome, and attacks that gave
+the enemy a kill without killing (suicide attacks).
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Dict, Iterable, List, Optional, Tuple
+
+import numpy as np
+
+RULES_ENV_VAR = "POLYVISION_ECON_RULES"
+ALL_RULES = ("explorer", "no_suicide", "attack_order")
+LIGHTHOUSE_IMPROVEMENT = 47
+MONUMENT_IMPROVEMENTS = frozenset(range(23, 30))
+MONUMENT_NAMES = frozenset(("ALTAR_OF_PEACE", "TOWER_OF_WISDOM", "GRAND_BAZAR", "EMPERORS_TOMB", "GATE_OF_POWER",
+                            "PARK_OF_FORTUNE", "EYE_OF_GOD"))
+POP_BUILDINGS = frozenset(("FARM", "MINE", "LUMBER_HUT", "WINDMILL", "SAWMILL", "FORGE", "PORT")) | MONUMENT_NAMES
+# tech -> the resource (arena_bot RESOURCE_TO_OURS name) or terrain ("FOREST") whose population action it unlocks
+TECH_UNLOCKS = {"FARMING": "CROPS", "ORGANIZATION": "FRUIT", "HUNTING": "ANIMAL", "FISHING": "FISH",
+                "MINING": "ORE", "FORESTRY": "FOREST"}
+FOREST_TERRAIN = 5  # arena terrain
+LEVEL4_POPULATION = 9  # total population at which a city reaches level 4 (level L at (L - 1)(L + 2) / 2)
+
+TERMS = ("hanging_stuck", "giant_progress", "giant_missed", "monument_placement", "kill_veteran_threat")
+TERM_WEIGHTS = {"hanging_stuck": ("hanging_stuck",), "giant_progress": ("giant_progress",),
+                "giant_missed": ("giant_missed",),
+                "monument_placement": ("monument_level3", "monument_giant", "monument_waste"),
+                "kill_veteran_threat": ("kill_veteran_threat",)}
+DEFAULTS = {"hanging_stuck": 0.0, "giant_progress": 0.0, "giant_missed": 0.0, "monument_level3": 0.0,
+            "monument_giant": 0.0, "monument_waste": 0.0, "kill_veteran_threat": 0.0,
+            # parameter (not a weight)
+            "giant_near_pop": 3.0}
+PARAMETERS = ("giant_near_pop",)
+NON_NEGATIVE = tuple(DEFAULTS)
+
+
+# --- settings ----------------------------------------------------------------------------------------------------
+
+def parse_rules(raw) -> Tuple[str, ...]:
+    """"" / "0" / None: none; "1" / "all": every rule; else a comma list of ALL_RULES names."""
+    if raw is None or raw is False:
+        return ()
+    if raw is True:
+        return ALL_RULES
+    if isinstance(raw, (tuple, list, set, frozenset)):
+        names = [str(r).strip().lower() for r in raw]
+    else:
+        key = str(raw).strip().lower()
+        if key in ("", "0", "off", "none", "false"):
+            return ()
+        if key in ("1", "all", "on", "true"):
+            return ALL_RULES
+        names = [n.strip() for n in key.split(",") if n.strip()]
+    bad = [n for n in names if n not in ALL_RULES]
+    if bad:
+        raise ValueError(f"{RULES_ENV_VAR}: unknown rule(s) {bad}; expected {list(ALL_RULES)}")
+    return tuple(r for r in ALL_RULES if r in names)
+
+
+def rules_from_env(environ=None) -> Tuple[str, ...]:
+    environ = os.environ if environ is None else environ
+    return parse_rules(environ.get(RULES_ENV_VAR, ""))
+
+
+def rules_label(rules: Iterable[str]) -> str:
+    return ",".join(rules)
+
+
+def active(w) -> bool:
+    return any(w.get(k) for names in TERM_WEIGHTS.values() for k in names)
+
+
+# --- the view ----------------------------------------------------------------------------------------------------
+
+def _planes(view):
+    from tools import arena_bot as ab
+
+    return ab, ab.planes(view)
+
+
+def viewer(view) -> int:
+    from tools import arena_bot as ab
+
+    return int(ab._field(view, "scalar_fields", view.scalars, "viewer"))
+
+
+def lighthouses_found(view) -> int:
+    """How many of the four map corners (each holds a lighthouse) the viewer has explored."""
+    _, p = _planes(view)
+    s = p.size
+    return int(sum(int(p["explored"][x, y]) == 1 for x, y in ((0, 0), (0, s - 1), (s - 1, 0), (s - 1, s - 1))))
+
+
+def level_threshold(level: int) -> int:
+    """Total population at which a city reaches `level` (level 2 at 2, 3 at 5, 4 at 9, 5 at 14, 6 at 20)."""
+    level = max(1, int(level))
+    return (level - 1) * (level + 2) // 2
+
+
+def progress(city: dict) -> int:
+    """Population toward the next level (the engine's city_progress) from a combat-state city record."""
+    return max(0, int(city.get("population", 0)) - level_threshold(int(city.get("level", 1))))
+
+
+# --- masks -------------------------------------------------------------------------------------------------------
+
+def forbidden(view, legal: List[dict], rules: Iterable[str]) -> np.ndarray:
+    """Per translated legal action: True where a rule forbids it (see the module docstring). END_TURN never; if every
+    action would be forbidden, none is."""
+    rules = tuple(rules)
+    out = np.zeros(len(legal), dtype=bool)
+    if not rules or not legal:
+        return out
+    if "explorer" in rules and any(a.get("type") == "LEVEL_UP" and a.get("levelup_choice") == "EXPLORER"
+                                   for a in legal):
+        if view is not None and lighthouses_found(view) >= 4:
+            for i, a in enumerate(legal):
+                if a.get("type") == "LEVEL_UP" and a.get("levelup_choice") == "EXPLORER":
+                    out[i] = True
+    attacks = [i for i, a in enumerate(legal) if a.get("type") == "ATTACK"]
+    if attacks and "no_suicide" in rules:
+        for i in attacks:
+            a = legal[i]
+            if a.get("attack_attacker_dies") and not a.get("attack_kills"):
+                out[i] = True
+    if attacks and "attack_order" in rules:
+        by_target: Dict[tuple, List[int]] = {}
+        for i in attacks:
+            if out[i]:
+                continue
+            a = legal[i]
+            by_target.setdefault((a.get("target_x"), a.get("target_y")), []).append(i)
+        for rows in by_target.values():
+            if len(rows) < 2:
+                continue
+            kills = [i for i in rows if legal[i].get("attack_kills")]
+            if kills:
+                keep = set(kills)
+            else:
+                best = max(int(legal[i].get("attack_damage", 0) or 0) for i in rows)
+                keep = {i for i in rows if int(legal[i].get("attack_damage", 0) or 0) >= best}
+            for i in rows:
+                if i not in keep:
+                    out[i] = True
+    for i, a in enumerate(legal):
+        if a.get("type") == "END_TURN":
+            out[i] = False
+    if out.all():
+        out[:] = False
+    return out
+
+
+def forbidden_by_rule(view, legal: List[dict], rules: Iterable[str]) -> Dict[str, int]:
+    """How many legal actions each rule alone forbids here (stats)."""
+    return {r: int(forbidden(view, legal, (r,)).sum()) for r in rules}
+
+
+def filter_encoded(enc, legal: List[dict], forbid: np.ndarray):
+    """The polybots_env.Encoded with the forbidden actions' slots removed. The valid slots stay a prefix (the ragged
+    trainer requires it, batched/scheduler.slot_legal): allowed slots in their order, then zero padding."""
+    if forbid is None or not np.asarray(forbid).any():
+        return enc
+    ids, valid, feats = np.asarray(enc.ids), np.asarray(enc.valid, dtype=bool), np.asarray(enc.feats)
+    keep_slots = []
+    for slot in np.flatnonzero(valid):
+        raw = enc.id_to_raw.get(int(ids[slot]))
+        if raw is None or not forbid[int(raw)]:
+            keep_slots.append(int(slot))
+    if not keep_slots:
+        return enc
+    n, width = len(keep_slots), len(valid)
+    new_ids = np.zeros_like(ids)
+    new_valid = np.zeros_like(valid)
+    new_feats = np.zeros_like(feats)
+    new_ids[:n] = ids[keep_slots]
+    new_valid[:n] = True
+    if feats.ndim >= 1 and len(feats) == width:
+        new_feats[:n] = feats[keep_slots]
+    kept = {int(g) for g in new_ids[:n]}
+    id_to_raw = {g: r for g, r in enc.id_to_raw.items() if int(g) in kept}
+    return enc._replace(ids=new_ids, valid=new_valid, feats=new_feats, id_to_raw=id_to_raw)
+
+
+# --- exact attack arithmetic (the engine's battle formula, tools/unit_safety.attack_damage) -----------------------
+
+def kill_plan(attackers: List[Tuple[int, int, int]], def_kind: int, def_hp: int, def_max: int,
+              bonus: int) -> Optional[List[int]]:
+    """Which of `attackers` ((kind, hp, max_hp) each, one attack each) kill the defender this turn, in the order they
+    attack: the strongest hit first (the defender's health falls after each, which lowers its defence), and the
+    weakest attacker that finishes it once one can; as indices into `attackers`. None if all of them together
+    cannot. Exact: polybots-engine combat.rs
+    `battle` (tools/unit_safety.attack_damage); retaliation never changes the attacks after it."""
+    from tools.unit_safety import attack_damage
+
+    left = int(def_hp)
+    order: List[int] = []
+    pool = list(range(len(attackers)))
+    while pool and left > 0:
+        hits = [attack_damage(attackers[i][0], attackers[i][1], attackers[i][2], def_kind, left, def_max, bonus)
+                for i in pool]
+        # the hit that kills if one does (cheapest: the weakest such), else the strongest
+        killers = [j for j, h in enumerate(hits) if h >= left]
+        j = min(killers, key=lambda j: hits[j]) if killers else int(np.argmax(hits))
+        if hits[j] <= 0:
+            return None
+        left -= hits[j]
+        order.append(pool.pop(j))
+    return order if left <= 0 else None
+
+
+def own_city_state(view) -> dict:
+    """{"cities": [...]} of the viewer's own cities as combat-state records (id, tribe 0, x, y, level, population)."""
+    ab, p = _planes(view)
+    me = viewer(view)
+    out = []
+    for x, y in zip(*np.nonzero(ab.city_grid_mask(p) & (p["owner"] == me))):
+        x, y = int(x), int(y)
+        out.append({"id": ab.city_id_at(x, y, p.size), "tribe": 0, "x": x, "y": y,
+                    "level": max(1, int(p["improvement_level"][x, y])),
+                    "population": max(0, int(p["city_population"][x, y]))})
+    return {"cities": out}
+
+
+def raw_action(turn, index: int, kind: str) -> dict:
+    """The few translated-action fields RuleStats reads, from an arena move (tools/coach_metrics: no translation)."""
+    ab, p = _planes(turn)
+    mv = np.asarray(turn.moves)[int(index)]
+    cols = list(turn.names["move_fields"])
+    src, dst, option = int(mv[cols.index("source")]), int(mv[cols.index("target")]), int(mv[cols.index("option")])
+    if kind == "EndTurn":
+        return {"type": "END_TURN"}
+    if kind == "CityReward":
+        return {"type": "LEVEL_UP", "levelup_choice": ab.REWARD_TO_OURS.get(option)}
+    if kind == "Attack" and src >= 0 and dst >= 0:
+        sx, sy = p.xy(src)
+        if int(p["unit_kind"][sx, sy]) == ab.UNIT_MIND_BENDER:
+            return {"type": "CONVERT"}
+        prev = np.asarray(getattr(turn, "previews", ()))
+        flags = int(prev[int(index)][3]) if len(prev) > int(index) else 0
+        kills = bool(flags & ab.PREVIEW_KILLS)
+        dies = bool(flags & ab.PREVIEW_RETALIATION) and not kills and bool(flags & ab.PREVIEW_ATTACKER_DIES)
+        tx, ty = p.xy(dst)
+        return {"type": "ATTACK", "attack_kills": kills, "attack_attacker_dies": dies, "target_x": tx, "target_y": ty}
+    if kind == "Build" and dst >= 0 and option in MONUMENT_IMPROVEMENTS:
+        tx, ty = p.xy(dst)
+        r = int(p["ruling_city"][tx, ty])
+        cx, cy = p.xy(r) if r >= 0 else (tx, ty)
+        return {"type": "BUILD", "building_type": ab.MONUMENT_TO_BUILDING[option], "city_x": cx, "city_y": cy}
+    return {"type": kind}
+
+
+# --- reward terms ------------------------------------------------------------------------------------------------
+
+def _cities(state, me) -> Dict[int, dict]:
+    return {int(c["id"]): c for c in (state or {}).get("cities", []) if int(c["tribe"]) == int(me)}
+
+
+def hanging_stuck(turn_start, end_of_turn, me=0) -> float:
+    """Progress (population) of own cities that hung over the whole turn: same level, progress > 0 at both ends."""
+    start = _cities(turn_start, me)
+    total = 0
+    for cid, c in _cities(end_of_turn, me).items():
+        s = start.get(cid)
+        if s is None or int(s["level"]) != int(c["level"]):
+            continue
+        if progress(s) > 0 and progress(c) > 0:
+            total += progress(c)
+    return float(total)
+
+
+def hanging_cities(state, me=0) -> int:
+    """Own cities with progress toward a level-up (stats)."""
+    return int(sum(progress(c) > 0 for c in _cities(state, me).values()))
+
+
+def giant_population(city: dict) -> int:
+    return max(0, int(city.get("population", 0)) - LEVEL4_POPULATION)
+
+
+def giant_progress(turn_start, end_of_turn, me=0) -> float:
+    start = _cities(turn_start, me)
+    return float(sum(max(0, giant_population(c) - giant_population(start[cid]))
+                     for cid, c in _cities(end_of_turn, me).items() if cid in start))
+
+
+def near_giant_cities(state, near_pop: float, me=0) -> List[Tuple[int, int]]:
+    out = []
+    for c in _cities(state, me).values():
+        level = int(c["level"])
+        if level < 4:
+            continue
+        short = level_threshold(level + 1) - int(c["population"])
+        if short <= near_pop:
+            out.append((int(c["x"]), int(c["y"])))
+    return out
+
+
+def giant_action_left(state, legal, view, near_pop: float, owned_techs: Optional[set] = None, me=0) -> bool:
+    """A population action for a city close to a giant is still legal, or a tech that unlocks one on an unused
+    resource of its territory is offered."""
+    near = set(near_giant_cities(state, near_pop, me))
+    if not near:
+        return False
+    for a in legal or []:
+        t = a.get("type")
+        if t in ("BUILD", "RESOURCE_GATHERING") and (a.get("city_x"), a.get("city_y")) in near:
+            if t == "RESOURCE_GATHERING" or str(a.get("building_type")) in POP_BUILDINGS:
+                return True
+    offered = {str(a.get("tech_type")) for a in legal or [] if a.get("type") == "RESEARCH_TECH"}
+    offered &= set(TECH_UNLOCKS)
+    if not offered or view is None:
+        return False
+    ab, p = _planes(view)
+    ruling = p["ruling_city"]
+    names = {v: k for k, v in ab.RESOURCE_TO_OURS.items()}
+    for x, y in near:
+        territory = ruling == (y * p.size + x)
+        free = territory & (p["improvement"] <= 0)
+        for tech in offered:
+            what = TECH_UNLOCKS[tech]
+            if what == "FOREST":
+                hit = free & (p["terrain"] == FOREST_TERRAIN)
+            elif what in names:
+                hit = free & (p["resource"] == names[what])
+            else:
+                continue
+            if hit.any():
+                return True
+    return False
+
+
+def levels_reached(pre, post, x, y, me=0) -> List[int]:
+    """Levels the own city at (x, y) reached between two states."""
+    def find(state):
+        return next((c for c in (state or {}).get("cities", [])
+                     if int(c["tribe"]) == int(me) and int(c["x"]) == int(x) and int(c["y"]) == int(y)), None)
+    a, b = find(pre), find(post)
+    if a is None or b is None:
+        return []
+    return list(range(int(a["level"]) + 1, int(b["level"]) + 1))
+
+
+def monument_value(w, levels: List[int]) -> float:
+    if not levels:
+        return -w.get("monument_waste", 0.0)
+    return float(sum(w.get("monument_level3", 0.0) * (lv == 3) + w.get("monument_giant", 0.0) * (lv >= 5)
+                     for lv in levels))
+
+
+def is_monument(action) -> bool:
+    return action.get("type") == "BUILD" and str(action.get("building_type")) in MONUMENT_NAMES
+
+
+def veteran_threat(view, x, y) -> bool:
+    """The enemy unit at (x, y) has 2+ kills and is not a veteran yet."""
+    _, p = _planes(view)
+    return int(p["unit_kills"][x, y]) >= 2 and int(p["unit_veteran"][x, y]) != 1
+
+
+def event_rewards(w, pre, post, action, action_type, legal, view, turn_start_state, start_obs=None, me=0) -> dict:
+    """This module's reward terms for one learner step (only the terms that are on; 0.0 when on but not fired)."""
+    out = {t: 0.0 for t in TERMS if any(w.get(k) for k in TERM_WEIGHTS[t])}
+    if not out:
+        return out
+    end = action_type == "END_TURN"
+    if end and turn_start_state is not None and pre is not None:
+        if "hanging_stuck" in out:
+            out["hanging_stuck"] = -w["hanging_stuck"] * hanging_stuck(turn_start_state, pre, me)
+        if "giant_progress" in out:
+            out["giant_progress"] = w["giant_progress"] * giant_progress(turn_start_state, pre, me)
+    if end and "giant_missed" in out and pre is not None:
+        if giant_action_left(pre, legal, view, w.get("giant_near_pop", 3.0), me=me):
+            out["giant_missed"] = -w["giant_missed"]
+    if "monument_placement" in out and is_monument(action) and post is not None:
+        out["monument_placement"] = monument_value(
+            w, levels_reached(pre, post, action.get("city_x"), action.get("city_y"), me))
+    if "kill_veteran_threat" in out and action_type == "ATTACK" and action.get("attack_kills") and view is not None:
+        x, y = action.get("target_x"), action.get("target_y")
+        if x is not None and veteran_threat(view, int(x), int(y)):
+            out["kill_veteran_threat"] = w["kill_veteran_threat"]
+    return out
+
+
+# --- per-game stats ----------------------------------------------------------------------------------------------
+
+STAT_FIELDS = ("explorers_after_lighthouses", "explorers_taken", "hanging_city_turns", "hanging_stuck_turns",
+               "monuments_built", "monument_level3", "monument_giant", "monument_no_level", "suicide_attacks",
+               "veteran_threat_kills")
+
+
+class RuleStats:
+    """One game's per-item stats from the learner's decisions. Feed `on_action(view, action, pre, post,
+    turn_start)` with each learner decision (translated action, the decision-time view, the combat states before
+    and after, the state at our turn's start)."""
+
+    def __init__(self):
+        self.v = {k: 0 for k in STAT_FIELDS}
+        self.vetoes: Dict[str, int] = {}
+
+    def on_action(self, view, action: dict, pre=None, post=None, turn_start=None, me=0):
+        t = action.get("type")
+        if t == "LEVEL_UP" and action.get("levelup_choice") == "EXPLORER":
+            self.v["explorers_taken"] += 1
+            if view is not None and lighthouses_found(view) >= 4:
+                self.v["explorers_after_lighthouses"] += 1
+        elif t == "ATTACK":
+            if action.get("attack_attacker_dies") and not action.get("attack_kills"):
+                self.v["suicide_attacks"] += 1
+            if action.get("attack_kills") and view is not None and action.get("target_x") is not None \
+                    and veteran_threat(view, int(action["target_x"]), int(action["target_y"])):
+                self.v["veteran_threat_kills"] += 1
+        elif is_monument(action):
+            self.v["monuments_built"] += 1
+            if post is not None:
+                self.monument_result(levels_reached(pre, post, action.get("city_x"), action.get("city_y"), me))
+        elif t == "END_TURN" and pre is not None:
+            self.v["hanging_city_turns"] += hanging_cities(pre, me)
+            if turn_start is not None:
+                start = _cities(turn_start, me)
+                self.v["hanging_stuck_turns"] += int(sum(
+                    1 for cid, c in _cities(pre, me).items() if cid in start and int(start[cid]["level"]) ==
+                    int(c["level"]) and progress(start[cid]) > 0 and progress(c) > 0))
+
+    def monument_result(self, levels: List[int]):
+        """The levels a monument's city reached (its population)."""
+        self.v["monument_level3"] += int(3 in levels)
+        self.v["monument_giant"] += sum(1 for x in levels if x >= 5)
+        self.v["monument_no_level"] += int(not levels)
+
+    def add_vetoes(self, counts: Dict[str, int]):
+        for k, v in counts.items():
+            self.vetoes[k] = self.vetoes.get(k, 0) + int(v)
+
+    def end_info(self) -> dict:
+        out = {f"combat_end_raw_{k}": float(v) for k, v in self.v.items()}
+        out.update({f"combat_end_raw_rule_forbidden_{k}": float(v) for k, v in self.vetoes.items()})
+        return out

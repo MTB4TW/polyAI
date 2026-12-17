@@ -68,6 +68,16 @@ FOCUS = {
             VILLAGE_BOUNCE_RADIUS="3"),
 }
 
+# Devin's Dec 17 presets (CHANGELOG 182, pol_env/Tribes/py/econ_rules.py): progress toward a level-up that hangs over
+# a whole turn, population in cities close to a giant and the spend that gets them there, monuments valued by the
+# level their population reaches (the flat per-monument pay of BASE_REWARDS is turned off), and killing enemy units
+# about to become veterans. hanging_population (pop gained without a level-up) stays at the coach's 1.0.
+DEVIN = {
+    1: dict(HANGING_STUCK="0.3", GIANT_PROGRESS="0.5", GIANT_MISSED="1.0", GIANT_NEAR_POP="3",
+            MONUMENT_LEVEL3="2.0", MONUMENT_GIANT="6.0", MONUMENT_WASTE="2.0", MONUMENT="0", MONUMENT_CITY_LEVEL="0",
+            KILL_VETERAN_THREAT="1.0"),
+}
+
 
 def build(a) -> tuple:
     import tools.batched.bench_combined as bc
@@ -93,6 +103,11 @@ def build(a) -> tuple:
         env["POLYVISION_ELO_ANCHORS"] = a.elo_anchors
     if a.focus:
         env.update({R + k: v for k, v in FOCUS[a.focus].items()})
+    if a.devin:
+        env.update({R + k: v for k, v in DEVIN[a.devin].items()})
+    if a.rules:  # play-time masks (econ_rules.py): the learner trains under them, its sidecar records them
+        from pol_env.Tribes.py import econ_rules
+        env[econ_rules.RULES_ENV_VAR] = econ_rules.rules_label(econ_rules.parse_rules(a.rules))
     rec = list(bc.RECIPE)
     rec[rec.index("--init-from") + 1] = str(init)
     rec[rec.index("--torch-threads") + 1] = str(a.torch_threads)
@@ -153,6 +168,10 @@ def main(argv=None):
                    help="league opponents with fixed ladder ratings, opp=rating,... (179): logs elo/estimate")
     p.add_argument("--focus", type=int, choices=sorted(FOCUS), help="focus reward preset (177): ruins, city levels, "
                    "village bounces")
+    p.add_argument("--devin", type=int, choices=sorted(DEVIN), help="Devin's Dec 17 reward preset (182): hanging "
+                   "population, giants, monument placement, veteran threats")
+    p.add_argument("--rules", default=None, help="play-time masks (182): all, or a comma list of "
+                   "explorer,no_suicide,attack_order")
     p.add_argument("--critic-actor-pbx", action="store_true", help="critic reads the actor's extra inputs (173)")
     p.add_argument("--boost-techs", help="research boost techs, e.g. ROADS or ROADS,FARMING (171)")
     p.add_argument("--boost-eps", type=float, default=0.1)

@@ -38,6 +38,8 @@ CLOSE_TERMS = (
     # winter terms (CHANGELOG 158), classified by reading winter_rewards.py: monument reads the learner's view
     # after the step, giant_use reads post, unit_types is a potential
     "phi_unit_types", "monument", "giant_use",
+    # Devin's Dec 17 terms (CHANGELOG 182): monument placement compares the city before and after (post)
+    "monument_placement",
 )
 ACT_TERMS = (
     "regional_attack", "role_positioning", "hanging_population", "tech_order", "pop_tech", "unused_tech",
@@ -53,6 +55,8 @@ ACT_TERMS = (
     # focus terms (CHANGELOG 177): the action, the decision state / turn-start state, the learner's decision-time view
     # and the start observation's memory planes only
     "ruin_step", "ruin_examine", "city_level_focus", "focus_build", "village_bounce",
+    # Devin's Dec 17 terms (CHANGELOG 182): the turn-start and decision states, the legal list and the decision view
+    "hanging_stuck", "giant_progress", "giant_missed", "kill_veteran_threat",
 )
 STEP_ARGS = ("post", "action", "legal", "start_obs", "outcome", "terminated", "truncated", "turns_ended",
              "next_pre", "view")

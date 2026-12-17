@@ -47,6 +47,13 @@ FIELDS = ("units_lost", "units_lost_enemy_turn", "threatened_moves", "lost_after
           "lost_after_exposed_move", "exposed_end_turn", "end_turns_measured", "organization_turn",
           "cities_turn10", "cities_turn10_reached", "city_levels_turn15", "city_levels_turn15_reached",
           "giants_gained", "giants_max", "monuments")
+# Devin's Dec 17 per-item stats (pol_env/Tribes/py/econ_rules.RuleStats, CHANGELOG 182): explorers taken after
+# all four lighthouses (map corners) were explored, hanging-population city-turns (own cities with progress toward
+# a level at our END_TURN; "stuck": also at the turn's start, same level), monuments by what their population did to
+# the city, attacks that died to retaliation without killing (a kill handed to the enemy), kills of enemy units on
+# 2+ kills that were not veterans yet.
+from pol_env.Tribes.py.econ_rules import STAT_FIELDS as RULE_FIELDS  # noqa: E402
+FIELDS = FIELDS + RULE_FIELDS
 
 
 def _ids_named(table: Dict[int, str], name: str) -> frozenset:
@@ -100,10 +107,17 @@ class GameMetrics:
         self.v: Dict[str, Optional[int]] = {k: 0 for k in FIELDS}
         self.v.update(organization_turn=None, cities_turn10=None, city_levels_turn15=None)
         self._last_turns_ended: Optional[int] = None
+        self._last_turn_start_te: Optional[int] = None
         self._pending: List[dict] = []  # own units recorded at our last END_TURN, checked at our next turn
         self._giants = 0
         self._last = None  # (cities, levels) at the last decision
         self._moved_to: set = set()  # tiles our units moved to this turn (by a Move), followed through later moves
+        from pol_env.Tribes.py import econ_rules
+
+        self._rules = econ_rules.RuleStats()
+        self._cities = None       # own cities at the last decision (econ_rules.own_city_state)
+        self._turn_start = None   # and at the first decision of this turn
+        self._monument = None     # (city x, y, cities before) of a monument built at the last decision
 
     # -- hooks ---------------------------------------------------------------------------------------------
 
@@ -126,9 +140,34 @@ class GameMetrics:
         self.v["giants_max"] = max(self.v["giants_max"], giants)
         self._giants = giants
         self.v["monuments"] = max(self.v["monuments"], count_monuments(turn))
+        try:  # the econ_rules stats never stop a game (a view without city planes: no stats)
+            self._observe_rules(turn, te)
+        except (KeyError, ValueError, IndexError, AttributeError):
+            pass
+
+    def _observe_rules(self, turn, te: int) -> None:
+        from pol_env.Tribes.py import econ_rules
+
+        cities = econ_rules.own_city_state(turn)
+        if self._monument is not None:
+            x, y, before = self._monument
+            self._rules.monument_result(econ_rules.levels_reached(before, cities, x, y))
+            self._monument = None
+        if self._turn_start is None or self._last_turn_start_te != te:
+            self._turn_start, self._last_turn_start_te = cities, te
+        self._cities = cities
 
     def on_move(self, turn, index: int, kind: str) -> None:
         """The learner's chosen move, before it is played (same view as the last `observe`)."""
+        from pol_env.Tribes.py import econ_rules
+
+        try:  # the econ_rules stats never stop a game
+            action = econ_rules.raw_action(turn, index, kind)
+            self._rules.on_action(turn, action, pre=self._cities, post=None, turn_start=self._turn_start)
+            if econ_rules.is_monument(action):
+                self._monument = (action["city_x"], action["city_y"], self._cities)
+        except (KeyError, ValueError, IndexError, AttributeError):
+            pass
         if kind == "Move":
             mv = np.asarray(turn.moves)[int(index)]
             src, dst, size = int(mv[1]), int(mv[2]), int(turn.size)
@@ -144,6 +183,7 @@ class GameMetrics:
 
     def finish(self, outcome: str) -> dict:
         out = dict(self.v)
+        out.update(self._rules.v)
         cities, levels = self._last if self._last is not None else (0, 0)
         lost = outcome == "loss"
         if out["cities_turn10"] is None:
@@ -234,12 +274,13 @@ def summarize(rows: List[dict]) -> dict:
         "giants_per_game": mean("giants_gained"),
         "giants_max_mean": mean("giants_max"),
         "monuments_per_game": mean("monuments"),
+        **{f"{k}_per_game": mean(k) for k in RULE_FIELDS},
     }
 
 
 # Per-game fields compared game by game against a baseline evaluation (paired).
 PAIRED_FIELDS = ("units_lost", "lost_after_threatened_move", "lost_after_exposed_move", "exposed_end_turn",
-                 "cities_turn10", "city_levels_turn15", "giants_gained", "monuments")
+                 "cities_turn10", "city_levels_turn15", "giants_gained", "monuments") + RULE_FIELDS
 
 
 def paired(pairs) -> dict:

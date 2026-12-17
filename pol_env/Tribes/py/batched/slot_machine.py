@@ -63,7 +63,7 @@ ORACLE_SOURCE_SHA256: Dict[str, str] = {
     "step": "78d4087b147c2484238e922ae6bb2aceeb01265fb88f027b2e9792bb8ac2fb9d",  # CHANGELOG 158: post view
     "_play_opponent": "c0276f5b4a8c69618cdaff0247b95b0c4c3488bf7aa33e25ff7bfa7d259020a9",
     # re-expressed by the kernel wiring (SlotEnv._observe_gen, SlotEnv._info; batched/wiring.py)
-    "_observe": "dc8a31eba5bb1e3bee4a36ed28c54aab490ee9d82a96735e0431ae2cc00d6d1b",
+    "_observe": "d4c0fd119532b5d1ca2513ffcc5ceba44c21bf427feb2dbba53c77d0ea21ef24",  # CHANGELOG 182: econ_rules masks (a no-op while off)
     "_info": "2876d8be5ff5162f3eaa36f639d6054c8aa9d752556a60449bcb5bdf3a7f1473",
 }
 ORACLE_METHODS = ("reset", "_start_game", "step", "_play_opponent", "_observe", "_info")
@@ -186,6 +186,7 @@ def slot_env_class():
                 for k, v in self._tr.unmapped.items():
                     self.unmapped[k] = self.unmapped.get(k, 0) + v
                 self._enc = enc
+                self._apply_rules()
                 self._obs_vec = self._enc.vec
                 if self._first_contact < 0 and any(u["tribeId"] == 1 for u in self._tr.obs["unit"].values()):
                     self._first_contact = turns

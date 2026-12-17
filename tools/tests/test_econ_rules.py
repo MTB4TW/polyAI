@@ -1,0 +1,230 @@
+"""econ_rules (CHANGELOG 182): Devin's Dec 17 masks, reward terms and stats."""
+import unittest
+from types import SimpleNamespace
+
+import numpy as np
+
+from pol_env.Tribes.py import econ_rules as er
+from pol_env.Tribes.py.polybots_env import Encoded
+from tools import arena_bot as ab
+from tools.unit_safety import attack_damage
+
+PLANES = ["explored", "terrain", "resource", "improvement", "improvement_level", "owner", "ruling_city", "unit_kind",
+          "unit_owner", "unit_health", "unit_veteran", "unit_kills", "city_population"]
+SIZE = 7
+ME = 1
+WARRIOR, RIDER = 2, 3
+BONUS_NONE, BONUS_FORTIFIED = 10, 15
+
+
+def make_view(explored_all=False, **grids):
+    tiles = np.zeros((len(PLANES), SIZE * SIZE), dtype=np.int64)
+    tiles[PLANES.index("ruling_city")] = -1
+    tiles[PLANES.index("explored")] = 1 if explored_all else 0
+    for name, cells in grids.items():
+        for (x, y), v in cells.items():
+            tiles[PLANES.index(name), y * SIZE + x] = v
+    return SimpleNamespace(size=SIZE, tiles=tiles, scalars=np.array([ME]),
+                           names={"tile_planes": PLANES, "scalar_fields": ["viewer"]})
+
+
+def attack(src, dst, damage, kills=False, dies=False, retaliation=0):
+    return {"type": "ATTACK", "src_x": src[0], "src_y": src[1], "target_x": dst[0], "target_y": dst[1],
+            "attack_damage": damage, "attack_kills": kills, "attack_attacker_dies": dies,
+            "attack_retaliation": retaliation}
+
+
+END = {"type": "END_TURN"}
+
+
+class ExplorerRuleTest(unittest.TestCase):
+    def legal(self):
+        return [END, {"type": "LEVEL_UP", "levelup_choice": "EXPLORER"},
+                {"type": "LEVEL_UP", "levelup_choice": "WORKSHOP"}]
+
+    def test_masked_once_all_four_lighthouses_found(self):
+        view = make_view(explored_all=True)
+        self.assertEqual(er.lighthouses_found(view), 4)
+        self.assertEqual(er.forbidden(view, self.legal(), ("explorer",)).tolist(), [False, True, False])
+
+    def test_allowed_with_a_corner_unexplored(self):
+        corners = {(0, 0): 1, (0, SIZE - 1): 1, (SIZE - 1, 0): 1}  # three of four
+        view = make_view(explored=corners)
+        self.assertEqual(er.lighthouses_found(view), 3)
+        self.assertFalse(er.forbidden(view, self.legal(), ("explorer",)).any())
+
+    def test_rule_off_changes_nothing(self):
+        self.assertFalse(er.forbidden(make_view(explored_all=True), self.legal(), ()).any())
+
+
+class SuicideRuleTest(unittest.TestCase):
+    def test_attacker_dies_without_killing_is_masked(self):
+        legal = [END, attack((1, 1), (2, 2), 3, dies=True), attack((1, 1), (2, 1), 4, kills=True),
+                 attack((3, 3), (2, 2), 2)]
+        self.assertEqual(er.forbidden(None, legal, ("no_suicide",)).tolist(), [False, True, False, False])
+
+    def test_never_empties_the_position(self):
+        legal = [attack((1, 1), (2, 2), 3, dies=True)]  # no END_TURN listed: nothing is masked
+        self.assertFalse(er.forbidden(None, legal, er.ALL_RULES).any())
+
+
+class AttackOrderTest(unittest.TestCase):
+    def test_strongest_attacker_first(self):
+        # a 10-hp and a 4-hp warrior can both hit the same target: the 10-hp one (more damage) goes first
+        legal = [END, attack((1, 1), (2, 2), 4), attack((3, 3), (2, 2), 2), attack((3, 3), (4, 4), 1)]
+        out = er.forbidden(None, legal, ("attack_order",))
+        self.assertEqual(out.tolist(), [False, False, True, False])  # the weak unit may still hit another target
+
+    def test_kill_outright_when_possible(self):
+        legal = [END, attack((1, 1), (2, 2), 6), attack((3, 3), (2, 2), 3, kills=True)]
+        self.assertEqual(er.forbidden(None, legal, ("attack_order",)).tolist(), [False, True, False])
+
+    def test_ties_stay_legal(self):
+        legal = [END, attack((1, 1), (2, 2), 4), attack((3, 3), (2, 2), 4)]
+        self.assertFalse(er.forbidden(None, legal, ("attack_order",)).any())
+
+    def test_suicide_removed_before_ordering(self):
+        legal = [END, attack((1, 1), (2, 2), 5, dies=True), attack((3, 3), (2, 2), 3)]
+        self.assertEqual(er.forbidden(None, legal, ("no_suicide", "attack_order")).tolist(), [False, True, False])
+
+
+class KillPlanTest(unittest.TestCase):
+    """The engine's battle formula (tools/unit_safety.attack_damage, tested equal to the engine's previews in
+    test_unit_safety.py), applied attack after attack."""
+
+    def test_three_warriors_kill_a_defence_boosted_warrior(self):
+        hits, hp = [], 10
+        while hp > 0:
+            hits.append(attack_damage(WARRIOR, 10, 10, WARRIOR, hp, 10, BONUS_FORTIFIED))
+            hp -= hits[-1]
+        self.assertEqual(len(hits), 3)  # 4, 5, then the kill
+        self.assertEqual(sum(hits[:2]), 9)
+        self.assertEqual(er.kill_plan([(WARRIOR, 10, 10)] * 3, WARRIOR, 10, 10, BONUS_FORTIFIED), [0, 1, 2])
+        self.assertIsNone(er.kill_plan([(WARRIOR, 10, 10)] * 2, WARRIOR, 10, 10, BONUS_FORTIFIED))
+        self.assertEqual(er.kill_plan([(RIDER, 10, 10)] * 3, WARRIOR, 10, 10, BONUS_FORTIFIED), [0, 1, 2])
+
+    def test_unboosted_warrior_takes_two(self):
+        self.assertEqual(er.kill_plan([(WARRIOR, 10, 10)] * 3, WARRIOR, 10, 10, BONUS_NONE), [0, 1])
+
+    def test_higher_health_attacks_first(self):
+        plan = er.kill_plan([(WARRIOR, 4, 10), (WARRIOR, 10, 10), (WARRIOR, 7, 10)], WARRIOR, 10, 10, BONUS_FORTIFIED)
+        self.assertEqual(plan[0], 1)
+        self.assertEqual(plan[1], 2)
+
+
+class FilterEncodedTest(unittest.TestCase):
+    def test_valid_slots_stay_a_prefix(self):
+        legal = [END, attack((1, 1), (2, 2), 3, dies=True), attack((1, 1), (2, 1), 4)]
+        enc = Encoded(np.zeros(3, np.float32), np.array([10, 11, 12, 0]), np.array([True, True, True, False]),
+                      np.arange(8, dtype=np.float32).reshape(4, 2), {10: 0, 11: 1, 12: 2}, set())
+        out = er.filter_encoded(enc, legal, er.forbidden(None, legal, er.ALL_RULES))
+        self.assertEqual(out.ids.tolist(), [10, 12, 0, 0])
+        self.assertEqual(out.valid.tolist(), [True, True, False, False])
+        self.assertEqual(out.feats.tolist(), [[0, 1], [4, 5], [0, 0], [0, 0]])
+        self.assertEqual(out.id_to_raw, {10: 0, 12: 2})
+        self.assertIs(er.filter_encoded(enc, legal, np.zeros(3, bool)), enc)
+
+
+def cstate(*cities):
+    return {"cities": [{"id": i + 1, "tribe": 0, "x": i, "y": 0, "level": lv, "population": pop}
+                       for i, (lv, pop) in enumerate(cities)]}
+
+
+W = {"hanging_stuck": 0.3, "giant_progress": 0.5, "giant_missed": 1.0, "monument_level3": 2.0,
+     "monument_giant": 6.0, "monument_waste": 2.0, "kill_veteran_threat": 1.0, "giant_near_pop": 3.0}
+
+
+class HangingTest(unittest.TestCase):
+    def test_progress(self):
+        self.assertEqual([er.level_threshold(lv) for lv in (1, 2, 3, 4, 5, 6)], [0, 2, 5, 9, 14, 20])
+        self.assertEqual(er.progress({"level": 3, "population": 7}), 2)
+        self.assertEqual(er.progress({"level": 2, "population": 2}), 0)
+
+    def test_stuck_over_the_whole_turn(self):
+        start = cstate((3, 7), (2, 3), (2, 2))
+        end = cstate((3, 7), (2, 4), (2, 3))  # city 1 hung, city 2 grew but still hangs, city 3 started hanging
+        self.assertEqual(er.hanging_stuck(start, end), 2 + 2)
+        levelled = cstate((4, 9), (2, 4), (2, 3))
+        self.assertEqual(er.hanging_stuck(start, levelled), 2)
+        out = er.event_rewards(W, end, None, END, "END_TURN", [], None, start)
+        self.assertAlmostEqual(out["hanging_stuck"], -0.3 * 4)
+
+
+class GiantTest(unittest.TestCase):
+    def test_progress_beyond_level4(self):
+        self.assertEqual(er.giant_progress(cstate((3, 7), (4, 10)), cstate((4, 9), (4, 12))), 0 + 2)
+
+    def test_missed_when_a_pop_action_is_left(self):
+        pre = cstate((4, 12))  # level 4, 2 short of the giant at 14
+        farm = {"type": "BUILD", "building_type": "FARM", "city_x": 0, "city_y": 0}
+        temple = {"type": "BUILD", "building_type": "TEMPLE", "city_x": 0, "city_y": 0}
+        self.assertTrue(er.giant_action_left(pre, [END, farm], None, 3))
+        self.assertFalse(er.giant_action_left(pre, [END, temple], None, 3))
+        self.assertFalse(er.giant_action_left(cstate((4, 9)), [END, farm], None, 3))  # 5 short: not close
+        out = er.event_rewards(W, pre, None, END, "END_TURN", [END, farm], None, pre)
+        self.assertEqual(out["giant_missed"], -1.0)
+
+    def test_missed_when_an_unlocking_tech_is_offered(self):
+        crops = next(k for k, v in ab.RESOURCE_TO_OURS.items() if v == "CROPS")
+        view = make_view(explored_all=True, ruling_city={(1, 0): 0, (0, 0): 0}, resource={(1, 0): crops})
+        research = {"type": "RESEARCH_TECH", "tech_type": "FARMING"}
+        self.assertTrue(er.giant_action_left(cstate((4, 12)), [END, research], view, 3))
+        hunting = {"type": "RESEARCH_TECH", "tech_type": "HUNTING"}
+        self.assertFalse(er.giant_action_left(cstate((4, 12)), [END, hunting], view, 3))
+
+
+class MonumentTest(unittest.TestCase):
+    def build(self):
+        return {"type": "BUILD", "building_type": "EYE_OF_GOD", "city_x": 0, "city_y": 0}
+
+    def test_valued_by_the_level_reached(self):
+        to3 = er.event_rewards(W, cstate((2, 3)), cstate((3, 6)), self.build(), "BUILD", [], None, None)
+        giant = er.event_rewards(W, cstate((4, 12)), cstate((5, 15)), self.build(), "BUILD", [], None, None)
+        two = er.event_rewards(W, cstate((5, 18)), cstate((6, 21)), self.build(), "BUILD", [], None, None)
+        waste = er.event_rewards(W, cstate((3, 5)), cstate((3, 8)), self.build(), "BUILD", [], None, None)
+        self.assertEqual(to3["monument_placement"], 2.0)
+        self.assertEqual(giant["monument_placement"], 6.0)
+        self.assertEqual(two["monument_placement"], 6.0)
+        self.assertEqual(waste["monument_placement"], -2.0)
+        self.assertGreater(giant["monument_placement"], to3["monument_placement"])
+
+
+class VeteranThreatTest(unittest.TestCase):
+    def test_kill_of_a_unit_on_two_kills(self):
+        view = make_view(unit_kills={(2, 2): 2, (3, 3): 1, (4, 4): 2}, unit_veteran={(4, 4): 1})
+        hit = lambda x, y: er.event_rewards(W, {}, None, attack((1, 1), (x, y), 10, kills=True), "ATTACK", [], view,
+                                            None)
+        self.assertEqual(hit(2, 2)["kill_veteran_threat"], 1.0)
+        self.assertEqual(hit(3, 3)["kill_veteran_threat"], 0.0)
+        self.assertEqual(hit(4, 4)["kill_veteran_threat"], 0.0)  # already a veteran
+
+
+class StatsTest(unittest.TestCase):
+    def test_counts(self):
+        s = er.RuleStats()
+        view = make_view(explored_all=True)
+        s.on_action(view, {"type": "LEVEL_UP", "levelup_choice": "EXPLORER"})
+        s.on_action(make_view(), {"type": "LEVEL_UP", "levelup_choice": "EXPLORER"})
+        s.on_action(view, attack((1, 1), (2, 2), 3, dies=True))
+        s.on_action(view, attack((1, 1), (2, 2), 3, kills=True, dies=False))
+        s.on_action(view, {"type": "BUILD", "building_type": "EYE_OF_GOD", "city_x": 0, "city_y": 0},
+                    cstate((2, 3)), cstate((3, 6)))
+        s.on_action(view, END, cstate((3, 7), (2, 2)), None, cstate((3, 6), (2, 2)))
+        v = s.v
+        self.assertEqual((v["explorers_taken"], v["explorers_after_lighthouses"]), (2, 1))
+        self.assertEqual(v["suicide_attacks"], 1)
+        self.assertEqual((v["monuments_built"], v["monument_level3"], v["monument_no_level"]), (1, 1, 0))
+        self.assertEqual((v["hanging_city_turns"], v["hanging_stuck_turns"]), (1, 1))
+        info = s.end_info()
+        self.assertEqual(info["combat_end_raw_suicide_attacks"], 1.0)
+
+    def test_parse_rules(self):
+        self.assertEqual(er.parse_rules("1"), er.ALL_RULES)
+        self.assertEqual(er.parse_rules(""), ())
+        self.assertEqual(er.parse_rules("attack_order,explorer"), ("explorer", "attack_order"))
+        with self.assertRaises(ValueError):
+            er.parse_rules("nope")
+
+
+if __name__ == "__main__":
+    unittest.main()

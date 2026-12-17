@@ -2,6 +2,33 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Econ_Rules-182] - (2026-12-17)
+
+Devin's Dec 17 econ/micro rules, in `pol_env/Tribes/py/econ_rules.py` (polybots only, everything off by default).
+Hard masks for the exact cases (`POLYVISION_ECON_RULES=all` or a comma list; `launch_lever_run.py --rules`):
+`explorer` (the city reward EXPLORER is illegal once all four map corners, each holding a lighthouse, are explored:
+the workshop's +1 star per turn is the alternative), `no_suicide` (an attack the engine's preview says kills the
+attacker by retaliation without killing the target is illegal: it hands the enemy a kill toward a veteran), and
+`attack_order` (per target, only the killing attacks if one kills outright, else only the attacks dealing the most
+damage, from the engine preview: higher health first). The mask removes the forbidden slots from the learner's legal
+rows (valid slots stay a prefix, as the ragged trainer requires), never removes END_TURN and never empties a
+position. The training env applies it to the learner only (league snapshots and the champion play unmasked);
+`PolicySeat(econ_rules=...)` applies it at play time, and `ppo_ragged.py` records the rules in the checkpoint sidecar
+(`econ_rules`), which `evaluate_polybots.py` follows by default (`--econ-rules` overrides). `kill_plan` gives the
+exact attack sequence that kills a target, with the engine's battle formula (`tools/unit_safety.attack_damage`):
+three full-health warriors kill a defence-boosted warrior (hits 4, 5, kill), two do not.
+Reward terms (weights default 0; `launch_lever_run.py --devin 1`): `hanging_stuck` (progress toward a level-up that
+hung over the whole turn; reworks hanging_population, which stays on), `giant_progress` (population beyond level 4),
+`giant_missed` (END_TURN with a population action or its unlocking tech still available for a city close to a
+giant), `monument_level3` / `monument_giant` / `monument_waste` (monuments valued by the level their population
+reaches; the preset turns the flat per-monument pay off), `kill_veteran_threat` (killing an enemy unit on 2+ kills
+that is not a veteran yet). Per-game stats for all six items (explorers after all lighthouses, hanging-population
+city-turns, monuments by outcome, attacks that died without killing, veteran-threat kills, and how many actions
+each mask removed) go to W&B as `combat_end_raw_*` and into every polybots evaluation's coaching metrics.
+The observation and the action catalog are unchanged, so no contract version moves; the masks are a play-time
+filter like unit safety. `slot_machine.ORACLE_SOURCE_SHA256["_observe"]` is updated (the mask is a no-op while
+off, so the L1 traces stand). Tests: `tools/tests/test_econ_rules.py`.
+
 ## [Phase2-Eval_Legal_Overflow-181] - (2026-12-16)
 
 `tools/evaluate_polybots.py` no longer crashes on a position with more legal actions than the checkpoint's

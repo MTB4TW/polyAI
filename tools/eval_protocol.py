@@ -103,11 +103,12 @@ def git_commit() -> str | None:
 
 
 def shard_command(python: str, model: Path, opponents, seeds: range, eval_id: str, out_root: Path,
-                  unit_safety: str) -> list[str]:
+                  unit_safety: str, econ_rules: str | None = None) -> list[str]:
+    extra = ["--econ-rules", econ_rules] if econ_rules is not None else []  # default: the checkpoint's sidecar
     return [python, str(REPO_ROOT / "tools/evaluate_polybots.py"), "--model-path", str(model),
             "--opponents", *opponents, "--seed-start", str(seeds.start), "--seeds", str(len(seeds)),
             "--seats", *map(str, SEATS), "--learner-tribe", LEARNER_TRIBE, "--policy", "argmax",
-            "--unit-safety", unit_safety, "--eval-id", eval_id, "--output-root", str(out_root)]
+            "--unit-safety", unit_safety, "--eval-id", eval_id, "--output-root", str(out_root), *extra]
 
 
 def child_env(threads: int) -> dict:
@@ -256,6 +257,9 @@ def parse_args(argv=None):
     p.add_argument("--unit-safety", choices=["off", "basic", "strict"], default="off",
                    help="the learner's play-time filter; the protocol is off (pinned so the environment cannot "
                         "turn it on)")
+    p.add_argument("--econ-rules", default=None,
+                   help="the learner's econ_rules masks (CHANGELOG 182): all, off or a list; default: what the "
+                        "checkpoint's sidecar records")
     p.add_argument("--python", default=sys.executable, help="the interpreter for the workers")
     p.add_argument("--dry-run", action="store_true", help="print the commands and exit")
     args = p.parse_args(argv)
@@ -304,7 +308,7 @@ def main(argv=None) -> list[dict]:
             jobs.append({"model": m, "out_id": out_id, "shard_dir": work / shard_id, "label": shard_id,
                          "log_path": work / "logs" / f"{shard_id}.log",
                          "cmd": shard_command(args.python, m, args.opponents, block, shard_id, work,
-                                              args.unit_safety)})
+                                              args.unit_safety, args.econ_rules)})
     games = len(models) * len(seeds) * len(SEATS) * len(args.opponents)
     print(f"{protocol_name(args.n_seeds)}: {len(models)} checkpoint(s) x {len(args.opponents)} opponent(s) x "
           f"{len(seeds)} seeds x {len(SEATS)} seats = {games} games, {len(jobs)} processes, {args.workers} at a time, "

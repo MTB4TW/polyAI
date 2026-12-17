@@ -620,8 +620,14 @@ class PolicySeat:
     is played as before, so the filter changes nothing until it vetoes. END_TURN and non-MOVE rows are never
     flagged, so a safe choice always remains."""
 
-    def __init__(self, encoder, act: Callable, needs_extra: bool = True, unit_safety=None):
+    def __init__(self, encoder, act: Callable, needs_extra: bool = True, unit_safety=None, econ_rules=None):
+        from pol_env.Tribes.py import econ_rules as er
+
         self.encoder, self.act = encoder, act
+        # Devin's Dec 17 masks (econ_rules.py, CHANGELOG 182): off unless given (a checkpoint trained with them
+        # names them in its sidecar, `econ_rules`)
+        self.econ_rules = er.parse_rules(econ_rules)
+        self.rule_counts: Dict[str, int] = {}
         self.needs_extra = bool(needs_extra)  # False: the snapshot drops the extra inputs, so they are not computed
         self.pending: Optional[set] = None
         self.counts = {"policy": 0, "deferred_capture": 0, "heuristic": 0}
@@ -659,6 +665,14 @@ class PolicySeat:
             return ab.heuristic_move(turn), "heuristic"
         if not enc.valid.any():
             return ab.heuristic_move(turn), "heuristic"
+        if self.econ_rules:
+            from pol_env.Tribes.py import econ_rules as er
+
+            forbid = er.forbidden(turn, tr.legal, self.econ_rules)
+            if forbid.any():
+                enc = er.filter_encoded(enc, tr.legal, forbid)  # a new Encoded: the memo's stays untouched
+                self.rule_counts["econ_rule_vetoed_decisions"] = self.rule_counts.get(
+                    "econ_rule_vetoed_decisions", 0) + 1
         gid = int(self.act(enc.vec, enc.ids, enc.valid, enc.feats))
         raw = enc.id_to_raw.get(gid)
         if raw is None:
@@ -900,11 +914,14 @@ class CombatReward:
         self.shaping_scale = 1.0
         self.game_counts: Dict[str, int] = {"ruins_examined": 0}  # econ_end_stats (CHANGELOG 178)
         self.last_view = None
+        from pol_env.Tribes.py import econ_rules
+        self.rule_stats = econ_rules.RuleStats()  # Devin's Dec 17 per-item stats (CHANGELOG 182)
 
     def reset(self, state: dict):
         h = self.host
         self.game_counts = {"ruins_examined": 0}
         self.last_view = None
+        self.rule_stats = type(self.rule_stats)()
         h._turn_count = 0
         h._combat_ep_research_turn = {}
         h._winter_paid = set()
@@ -944,6 +961,10 @@ class CombatReward:
         shaping_terms = {k: tp * v - self.prev_terms.get(k, 0.0) for k, v in terms.items()}
         action_type = str(action.get("type"))
         events = h._combat_event_rewards(self.prev_state, post, action, action_type, legal, start_obs)
+        try:  # a stat must never end a game
+            self.rule_stats.on_action(view, action, self.prev_state, post, h._combat_turn_start_state)
+        except Exception:
+            pass
         self.prev_terms, self.prev_state = terms, (next_pre if next_pre is not None else post)
         if action_type == "END_TURN":
             h._combat_turn_start_state = self.prev_state
@@ -1855,9 +1876,25 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         for k, v in self._tr.unmapped.items():
             self.unmapped[k] = self.unmapped.get(k, 0) + v
         self._enc = self.encoder.encode(self._tr.obs, self._tr.legal, turns)
+        self._apply_rules()
         self._obs_vec = self._enc.vec
         if self._first_contact < 0 and any(u["tribeId"] == 1 for u in self._tr.obs["unit"].values()):
             self._first_contact = turns
+
+    def _apply_rules(self):
+        """POLYVISION_ECON_RULES (econ_rules.py, CHANGELOG 182): remove the learner's forbidden actions from this
+        observation's legal slots (the valid slots stay a prefix). Off: nothing."""
+        from pol_env.Tribes.py import econ_rules
+
+        rules = self.__dict__.get("econ_rules")
+        if rules is None:
+            rules = self.econ_rules = econ_rules.rules_from_env()
+        if not rules or self._enc is None or not self._tr.legal:
+            return
+        forbid = econ_rules.forbidden(self._turn, self._tr.legal, rules)
+        if forbid.any():
+            self._enc = econ_rules.filter_encoded(self._enc, self._tr.legal, forbid)
+            self.reward.rule_stats.add_vetoes(econ_rules.forbidden_by_rule(self._turn, self._tr.legal, rules))
 
     def _combat_state(self) -> dict:
         """From the mover's view and the other seat's (with two seats, one of them is the learner's)."""
@@ -1918,6 +1955,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         for name in ("RIDER", "WARRIOR", "SWORDMAN"):
             info[f"combat_end_raw_units_{name}_ours"] = float(sum(u["type"] == name for u in mine))
         info.update(econ_end_stats(s, self.reward.last_view, self.reward.game_counts))
+        info.update(self.reward.rule_stats.end_info())
         for k, v in self.reward.components.items():
             info[f"combat_end_component_{k}"] = float(v)
         if self.kevinz_game:

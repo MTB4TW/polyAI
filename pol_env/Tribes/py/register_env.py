@@ -13,6 +13,7 @@ from . import combat_shaping
 from . import winter_rewards
 from . import econ_rewards
 from . import focus_rewards
+from . import econ_rules
 from . import search_teacher
 from .environment_contract import (
     MapGeometryError,
@@ -765,7 +766,8 @@ class TribesGymWrapper(gym.Env):
             self._combat_ep_components.update({f"phi_{k}": 0.0 for k in self._combat_prev_terms})
             self._combat_ep_components.update({k: 0.0 for k in self.COMBAT_EVENT_TERMS if w.get(k)
                                                or any(w.get(n) for n in winter_rewards.TERM_WEIGHTS.get(k, ()))
-                                               or any(w.get(n) for n in econ_rewards.TERM_WEIGHTS.get(k, ()))})
+                                               or any(w.get(n) for n in econ_rewards.TERM_WEIGHTS.get(k, ()))
+                                               or any(w.get(n) for n in econ_rules.TERM_WEIGHTS.get(k, ()))})
             self._combat_ep_research_turn = {}
             self._winter_paid = set()  # winter_rewards: monument kinds / unit types already paid this game
             self._econ_state = {}  # econ_rewards: what was paid this game, last road gaps (CHANGELOG 167)
@@ -5717,6 +5719,9 @@ class TribesGymWrapper(gym.Env):
         # Focus terms (pol_env/Tribes/py/focus_rewards.py, CHANGELOG 177): ruins, high-level cities, village
         # bounces; the view-based ones are polybots only.
         **focus_rewards.DEFAULTS,
+        # Devin's Dec 17 rules (pol_env/Tribes/py/econ_rules.py, CHANGELOG 182): hanging population that does not
+        # complete, getting cities to giants, monument placement, killing units about to become veterans.
+        **econ_rules.DEFAULTS,
     }
 
     # Outcome terms: what the game result and its timing pay. Everything else is shaping ("who is ahead" potential
@@ -5725,7 +5730,7 @@ class TribesGymWrapper(gym.Env):
     COMBAT_OUTCOME_TERMS = ("win", "loss", "timeout", "early_win", "terminal_potential", "turn_penalty")
     # Parameters read from POLYVISION_COMBAT_REWARD_<NAME> that are not reward weights (never scaled).
     COMBAT_REWARD_PARAMETERS = ("star_hoard_threshold", "train_rider_turns", "explorer_waste_threshold") + \
-        econ_rewards.PARAMETERS + focus_rewards.PARAMETERS
+        econ_rewards.PARAMETERS + focus_rewards.PARAMETERS + econ_rules.PARAMETERS
 
     @classmethod
     def _load_combat_reward_weights(cls, environ=None):
@@ -5748,7 +5753,8 @@ class TribesGymWrapper(gym.Env):
         if weights["star_hoard"] < 0 or weights["star_hoard_threshold"] < 0:
             raise ValueError("POLYVISION_COMBAT_REWARD_STAR_HOARD and _STAR_HOARD_THRESHOLD must be >= 0")
         for name in ("unit_exposed", "exposed_loss", "organization_first", "train_rider_turns") + \
-                winter_rewards.NON_NEGATIVE + econ_rewards.NON_NEGATIVE + focus_rewards.NON_NEGATIVE:
+                winter_rewards.NON_NEGATIVE + econ_rewards.NON_NEGATIVE + focus_rewards.NON_NEGATIVE + \
+                econ_rules.NON_NEGATIVE:
             if weights[name] < 0:
                 raise ValueError(f"POLYVISION_COMBAT_REWARD_{name.upper()} must be >= 0 (the sign is built in)")
         raw_scale = environ.get("POLYVISION_COMBAT_REWARD_SHAPING_SCALE")
@@ -5840,7 +5846,7 @@ class TribesGymWrapper(gym.Env):
                           "avoid_whaling", "riding_tech", "roads_tech", "capital_hold", "capital_region_kill", "train_rider", "train_infantry",
                           "rider_attack", "embassy", "turn_penalty", "star_hoard", "unit_exposed", "exposed_loss",
                           "organization_first", "level_up") + winter_rewards.EVENT_TERMS + econ_rewards.TERMS + \
-        focus_rewards.TERMS
+        focus_rewards.TERMS + econ_rules.TERMS
 
     def _combat_reset_turn_trackers(self):
         self._combat_turn_research = []      # (tech, tier) researched this turn
@@ -5973,6 +5979,10 @@ class TribesGymWrapper(gym.Env):
             out.update(focus_rewards.event_rewards(
                 w, pre, action, action_type, getattr(self, "_combat_learner_view", None), start_obs,
                 getattr(self, "_combat_turn_start_state", None), self.__dict__.setdefault("_focus_paid", set()), me))
+        if econ_rules.active(w):
+            out.update(econ_rules.event_rewards(
+                w, pre, post, action, action_type, legal_actions, getattr(self, "_combat_learner_view", None),
+                getattr(self, "_combat_turn_start_state", None), start_obs, me))
         return out
 
     def _combat_end_techs(self, obs, me="0"):

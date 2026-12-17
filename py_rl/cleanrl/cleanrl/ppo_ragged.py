@@ -259,6 +259,10 @@ def interface_meta(args, infos, obs_space, act_space) -> dict:
     }
     if args.norm_obs:
         meta["observation_normalization"] = OBS_NORMALIZATION_VERSION
+    from pol_env.Tribes.py import econ_rules  # play-time masks the policy trained under (CHANGELOG 182)
+
+    if econ_rules.rules_from_env():
+        meta["econ_rules"] = econ_rules.rules_label(econ_rules.rules_from_env())
     # The values exactly as ppo.py reads them: per-env infos batched by gymnasium's VectorEnv._add_info (numbers
     # become numpy scalars, which the sidecar writer stores with default=str), then ppo._extract_vector_field.
     from py_rl.cleanrl.cleanrl.ppo import _extract_vector_field
