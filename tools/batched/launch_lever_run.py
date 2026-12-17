@@ -79,6 +79,9 @@ DEVIN = {
             KILL_VETERAN_THREAT="1.0", SAFE_HEAL="0.25", KILL_PROMOTES="1.5",
             MINDBENDER_REACH="1.0"),
 }
+# 2 (CHANGELOG 184): preset 1 with safe_heal 4x stronger. At 0.25 per HP econ13 (5M) still left no unit to heal and
+# gave up a safe heal about 16-17 times per game; 1.0 per HP makes a 4-HP heal worth +4 at END_TURN and moving off it -4.
+DEVIN[2] = dict(DEVIN[1], SAFE_HEAL="1.0")
 
 
 def build(a) -> tuple:

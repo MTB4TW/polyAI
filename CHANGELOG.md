@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Devin_Preset2_Safe_Heal-184] - (2026-12-17)
+
+New reward preset `launch_lever_run.py --devin 2`: preset 1 (182) with `safe_heal` 1.0 per HP instead of 0.25. At 0.25
+econ13 at 5M (diagnostic S0) still left no damaged unit to heal and moved one off a safe healing tile about 16-17 times
+per game against both opponents. At 1.0 a unit that would heal 4 HP is worth +4 at END_TURN if left, and moving it off
+costs -4 (183's move-time charge), so keeping it still is 8 better than moving it; the largest other per-event terms
+are monument_giant 6 and kill_promotes 1.5. Devin asked for a strong reward rather than a hard mask. Preset 1 is
+unchanged; reward only (no contract bump). econ13 switches to preset 2 at about 7.9M steps.
+
 ## [Phase2-Train_Legal_Truncate-183] - (2026-12-17)
 
 Training could crash on a rare position with more legal actions than `--max-legal-actions` (512): econ13 (CHANGELOG
