@@ -194,14 +194,36 @@ The same per-opponent summaries feed the tribe-guess head, so the guesses are pe
 | training win rate (all opponents) | 41% → 13% | **Not a strength measure.** The opponent mix shifts from easy (simple bot, early pool) toward self-play against itself and PFSP-hard opponents. The learner now plays 11 tribes it has never played. Timeouts rose from 15% to 33% |
 | win rate vs frozen econ11 | 40% → 23% | Same caveat: as the learner, it is mostly playing non-Oumaji tribes, which econ11 never learned |
 
-**Then it crashed** at update 161 (step about 364k) with `ValueError: legal action type id outside the network's 101 types`. This came from the old-logprob recompute in `ppo_update.py`.
-- What I ruled out:
-  - MPS `bucketize` (fuzzed against CPU on every id and on large batches: identical);
-  - the behaviour-net copy pool (deep copies keep the buffers);
-  - the CSR padding.
-- By construction, the lookup can only return 0..100 for any id. Without `ANY_SIZE` the type depends only on the global id and the network's own `legacy_type_starts` buffer, and every int64 id, garbage included, maps into range (checked on CPU and MPS). So a corrupted feature or id row cannot explain it. What remains: the behaviour copy's non-persistent `legacy_type_starts` buffer not matching its embedding (a different length, or altered), or bucketize/memory misbehaving on MPS in the async learner thread (`--async-update`, `--learner-uploads`), which was not covered by the single-threaded fuzz.
-- I added a report that names the offending ids and saves the tensors (`POLYVISION_DEBUG_DUMP_DIR`), and resumed the run from its 300k checkpoint.
-- If it recurs, the dump will say exactly what reached the scorer. **Status at 08:05 PST:** the resumed run was at step 346k (update 152), past the 300k checkpoint, with no recurrence yet. The crash came at update 161, but the rollouts are different after a resume, so it may not come back at the same point.
+**Then it crashed: a GPU/driver fault on this Mac, not a bug in the new network.** Update (09:30 PST)
+after six resumes:
+
+- **The symptoms.**
+  - Out-of-range action types: once 409,212 slots at once, with type ids near −1.1e12 while the global ids were ordinary.
+  - Old-logprob mismatches from 0.1 to 10.6.
+  - A Metal assertion inside the resize op.
+  - The crashes came at 334k-450k steps, in async and in single-threaded runs alike.
+- **The decisive test.** I dumped the exact chunk the live recompute got wrong and replayed it offline with the same
+  weights and inputs. It is correct on CPU **and on MPS** (errors of 3-5e-6). In the live process the same forward
+  was wrong on 173 of 285 rows. So the inputs and weights were fine, and the GPU computed garbage transiently.
+- **The cause.** This is the fault already diagnosed on Dec 15
+  (`scratchpad/levers/mps_diagnosis.md`), which hit econ11's composed network in the levers runs (`n1_crashed`,
+  `keep_v7`, econ8) and winterD.
+  - This Mac's discrete GPU (AMD Radeon Pro 5500M, 4 GB) silently drops Metal work, and PyTorch MPS never checks
+    the command-buffer status. Stale buffers then read as indices or activations.
+  - The memory cap (`PYTORCH_MPS_HIGH_WATERMARK_RATIO=1.0`) is already set by the launcher, and today's kernel log
+    shows no allocation failures.
+  - But the GPU power-cycles about every 21 s while training (220 power-up events in 2h50m).
+- **What changed in code along the way.** Two changes, both bit-identical, kept as harmless hardening:
+  - the U level's upsample no longer uses the MPS resize op (CHANGELOG 193);
+  - id→type is a CPU-built gather table instead of MPS `bucketize` (CHANGELOG 194).
+
+  A failed old-logprob check now dumps the failing chunk and weights when `POLYVISION_DEBUG_DUMP_DIR` is set.
+- **What it means.** Long training of any network on this Mac's GPU is unreliable. The old-logprob check is the canary,
+  and it stops an update before it is applied. Options:
+  - train on the CPU;
+  - turn off automatic graphics switching, which keeps the discrete GPU powered (a system setting Kevin would change);
+  - train on a cloud GPU;
+  - keep resuming from frequent checkpoints.
 
 The 100k/200k/300k checkpoints are in `runs/PolybotsCombat-v0__league_tribes12_main_v1_main_3__1000001__1797518084/` (local only, not uploaded).
 
@@ -209,7 +231,7 @@ The 100k/200k/300k checkpoints are in `runs/PolybotsCombat-v0__league_tribes12_m
 
 ## A5. What I'd do next, in order
 
-1. **Find and fix the type-id crash** from the dump, before any long run.
+1. **Pick where to train.** This Mac's GPU silently drops work (§A4), so use the CPU, turn off automatic graphics switching, or use a cloud GPU. Then continue the run from its 400k checkpoint.
 2. **Port the 12-tribe evaluator** from `exp/kevin-allfeat-f3`, teach it `ANY_SIZE` from the checkpoint sidecar, and run the same 12 × 400-game sweep on the 300k+ checkpoint. That is the real test of whether tribe inputs help the non-Oumaji tribes (econ11: 2.2% pooled).
 3. **Cheap gaps:** scale the episode caps with area × seats; remove the 9-city cap outside the full game (behind a version bump); hand the pairing table back with snapshots; reset the critic on exploiter reset.
 4. **Then a real league:** main + main exploiter on MPS (max 2) + league exploiter on CPU, 11×11 only, for a few million steps. Add 14/16 only after (2) shows the tribe work pays off, because non-11 sizes take the slow path until the vec kernels are generalised.

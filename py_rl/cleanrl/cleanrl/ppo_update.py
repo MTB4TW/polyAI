@@ -416,12 +416,21 @@ def _dump_logprob_mismatch(recomputed, stored, b_obs, legal_batch_fn, selected, 
         diff = (recomputed.float() - stored.float()).abs()
         rows = torch.argsort(diff, descending=True)[:16].cpu().numpy()
         ids, valid, feats = legal_batch_fn(rows)
+        # the whole recompute chunk holding the worst row (the forward that went wrong, in its own batch)
+        step = max(1, int(args.minibatch_size))
+        lo = (int(rows[0]) // step) * step
+        chunk = np.arange(lo, min(lo + step, int(b_obs.shape[0])))
+        c_ids, c_valid, c_feats = legal_batch_fn(chunk)
+        chunk_dump = {"chunk_rows": chunk, "chunk_obs": b_obs[chunk].cpu(), "chunk_ids": c_ids.cpu(),
+                      "chunk_valid": c_valid.cpu(), "chunk_feats": None if c_feats is None else c_feats.cpu(),
+                      "chunk_selected": selected[chunk].cpu(), "chunk_recomputed": recomputed[chunk].cpu(),
+                      "chunk_stored": stored[chunk].cpu()}
         path = os.path.join(out, f"logprob_mismatch_{os.getpid()}.pt")
         torch.save({"rows": rows, "diff": diff[rows].cpu(), "recomputed": recomputed[rows].cpu(),
                     "stored": stored[rows].cpu(), "obs": b_obs[rows].cpu(), "ids": ids.cpu(), "valid": valid.cpu(),
                     "feats": None if feats is None else feats.cpu(), "selected": selected[rows].cpu(),
                     "state_dict": {k: v.detach().cpu() for k, v in net.state_dict().items()},
-                    "n_over_tol": int((diff > float(args.old_logprob_recompute_tol)).sum())}, path)
+                    "n_over_tol": int((diff > float(args.old_logprob_recompute_tol)).sum()), **chunk_dump}, path)
         print(f"[DEBUG] old-logprob mismatch dump: {path}", flush=True)
     except Exception as e:  # diagnostics must never mask the real error
         print(f"[DEBUG] old-logprob mismatch dump failed: {e!r}", flush=True)
