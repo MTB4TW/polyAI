@@ -59,6 +59,23 @@ changes for any other architecture, checkpoint or flag.
   backward; init_from round trip composed -> any -> any; second-group learning rates; the legal ceiling.
 - Smoke (diagnostic): 4-iteration ragged runs from econ11 with legacy and vec kernels finish.
 
+### Stage review fixes (Dec 17)
+- Batched pipeline (`batched/wiring.py`): every slot was packed into `spec.MAX_LEGAL` (512) rows, so a position the
+  legacy catalog widened up to the safety ceiling crashed there (numpy broadcast error) under `--kernels all=vec`.
+  `padded_slot_arrays` now packs such a slot exactly as wide as `legal_slot_tensors` widens it (512 otherwise, so
+  nothing changes without the ceiling). Diagnostic check: a ragged run with the env base width shrunk to 32 trains
+  through widened positions (widths 64/96) with the same statistics as the 512-wide run.
+- `--new-param-lr-updates N` gave N - 1 boosted updates: ppo_ragged's iteration counter is 1-based and
+  `set_learning_rate` takes a 0-based index; the trainer now passes `it - 1`.
+- The trunk masks its input planes too, not only every conv output: values stored on the padding (for example
+  `--norm-obs` turning padded zeros into -mean/std) no longer reach the board's edge tiles through the stem's 3x3
+  window. Unpadded rows are unchanged (x * 1 == x), so the econ11 equality holds as before.
+- `POLYVISION_POLICY_TRIM=1` (approximate, opt-in) took any composed legal_features policy and called
+  SpatialResNetAgent-only methods: it now leaves `spatial_resnet_any` on its own chunked forward.
+- `[INIT_FROM]` labels the any-arch grown input columns as such (they were printed as "action ids ... first rows").
+- Regression tests in `tools/tests/test_spatial_any.py` (`ReviewRegressionTest`, and the padding-junk test now asserts
+  exact equality).
+
 ## [Phase2-Combat_Tribe_Inputs-182] - (2026-12-17)
 
 Ported from origin/main (PR #53, written there as CHANGELOG 123) onto the econ line; the text below is main's entry

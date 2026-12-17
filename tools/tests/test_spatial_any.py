@@ -115,16 +115,17 @@ class SyntheticAnyTest(unittest.TestCase):
         x = _pad_obs(torch.rand(B, 52 * 121 + ag.scalar_dim), C, 11, 16)
         hw = torch.tensor([[11, 11]] * B)
         planes = x[:, : ag.spatial_dim].view(B, C, 16, 16).clone()
-        planes[:, :, 11:, :] = torch.rand_like(planes[:, :, 11:, :])  # junk on padding: the stem's input is not masked,
-        planes[:, :, :, 11:] = torch.rand_like(planes[:, :, :, 11:])  # but every conv output is
+        planes[:, :, 11:, :] = torch.rand_like(planes[:, :, 11:, :])  # junk on padding: the stem's input and every
+        planes[:, :, :, 11:] = torch.rand_like(planes[:, :, :, 11:])  # conv output are masked
         noisy = torch.cat([planes.flatten(1), x[:, ag.spatial_dim:]], dim=1)
         with torch.no_grad():
             a = ag.encode_state(x, board_hw=hw)[1]
             b = ag.encode_state(noisy, board_hw=hw)[1]
             full = ag.encode_state(x)[1]  # no mask: a 16x16 board, a different position
-        # junk next to the board reaches edge tiles through the stem's 3x3 window (the env stores zeros there)
+        # junk on the padding never reaches the board (review fix: the stem's input is masked too) ...
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
+        # ... and the mask matters: without it the 16x16 grid is a different (bigger) board
         self.assertGreater(float((a - full).abs().max()), 1e-4)
-        self.assertTrue(torch.isfinite(b).all())
 
     def test_opponent_encoder_permutation_invariant_for_1_2_3_opponents(self):
         from pol_env.Tribes.py import environment_contract as EC
@@ -439,6 +440,46 @@ class LegalCeilingTest(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             csr_legal_host(store, np.array([1, 0]), 512, features=False)
         self.assertIn("batch row 1, store row 0", str(cm.exception))
+
+
+class ReviewRegressionTest(unittest.TestCase):
+    """Adversarial review of stage 2 (CHANGELOG 183 review fixes)."""
+
+    def test_batched_wiring_packs_a_widened_slot(self):
+        # the vec pipeline packed every slot into spec.MAX_LEGAL (512) rows: a position the legacy catalog widened up
+        # to the safety ceiling crashed there (numpy broadcast error) instead of reaching the policy
+        from pol_env.Tribes.py.batched import spec
+        from pol_env.Tribes.py.batched.wiring import padded_slot_arrays
+        for n in (0, 7, spec.MAX_LEGAL, 3000):
+            gid = np.arange(n, dtype=np.int32) * 3
+            feats = np.random.default_rng(n).random((n, spec.LEGAL_FEAT_DIM)).astype(np.float32)
+            ids, valid, f = padded_slot_arrays(gid, feats)
+            width = max(spec.MAX_LEGAL, n)
+            self.assertEqual((ids.shape, valid.shape, f.shape), ((width,), (width,), (width, spec.LEGAL_FEAT_DIM)))
+            self.assertEqual(int(valid.sum()), n)
+            np.testing.assert_array_equal(ids[:n], gid)
+            np.testing.assert_array_equal(f[:n], feats)
+            self.assertFalse(f[n:].any() or ids[n:].any())
+
+    def test_policy_trim_leaves_spatial_resnet_any_alone(self):
+        # POLYVISION_POLICY_TRIM=1 took any composed legal_features policy and called SpatialResNetAgent-only methods
+        # (action_types, action_type_has_tile): AttributeError on spatial_resnet_any
+        from pol_env.Tribes.py.polybots_trim_policy import TrimDistribution, _parts
+        with _clean_env(BASE_ENV):
+            ag = _any_agent(11, int_cols=False, feat=47)
+            self.assertIsNone(_parts(ag))
+            self.assertFalse(TrimDistribution(ag, ag.get_action_distribution).ok)
+
+    def test_new_param_window_counts_from_the_first_update(self):
+        # ppo_ragged's iteration counter is 1-based; set_learning_rate takes a 0-based update index, so N updates at
+        # the boosted rate need it - 1 (it was N - 1 updates)
+        import inspect
+        from py_rl.cleanrl.cleanrl import ppo_ragged
+        src = inspect.getsource(ppo_ragged.main)
+        calls = [line.strip() for line in src.splitlines() if "set_learning_rate(optimizer" in line]
+        self.assertEqual(len(calls), 3, calls)
+        for line in calls:
+            self.assertTrue("lr_now, it - 1)" in line or "lr_now, it_k - 1)" in line, line)
 
 
 def _have_engine():

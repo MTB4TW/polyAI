@@ -508,6 +508,7 @@ def apply_init_from(agent: torch.nn.Module, path: str, *, target_meta: dict, net
         "scalar_conversion": list(conversion) if conversion else None,
         "copied": len(copied),
         "extended": extended,
+        "target_any": bool(target_any),
         "reset": reset_keys,
         "kept_fresh": kept_fresh,
         "folded": folded,
@@ -526,7 +527,11 @@ def format_report(report: dict) -> Iterable[str]:
            f"reset={len(report['reset'])} kept_fresh={len(report['kept_fresh'])} "
            f"unused_source={len(report['unused_source_keys'])}")
     features = [k for k in report["extended"] if k.endswith("action_feature_encoder.0.weight")]
-    ids = [k for k in report["extended"] if k not in features]
+    grown = [k for k in report["extended"] if k.endswith(("spatial_backbone.head.0.weight", "tribe_guess_head.0.weight"))
+             and report.get("target_any")]
+    ids = [k for k in report["extended"] if k not in features and k not in grown]
+    if grown:
+        yield f"[INIT_FROM] {ANY_ARCH}: input columns grown (new ones start at zero weight): {grown}"
     if ids:
         yield (f"[INIT_FROM] action ids {report['source_action_space_n']} -> {report['target_action_space_n']}: "
                f"first rows copied for {ids}")

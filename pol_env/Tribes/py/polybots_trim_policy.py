@@ -32,7 +32,10 @@ def _parts(agent):
         return None
     if not (getattr(policy, "composed_actions", False) and getattr(policy, "actor_mode", None) == "legal_features"
             and getattr(policy, "action_feature_encoder", None) is not None
-            and getattr(policy, "action_scorer", None) is not None):
+            and getattr(policy, "action_scorer", None) is not None
+            # SpatialResNetAgent's id-decoding scorer only: spatial_resnet_any (CHANGELOG 183) is composed too but
+            # reads (type, src, tgt) columns and a masked trunk, so it keeps its own (chunked) forward
+            and getattr(policy, "action_type_starts", None) is not None and hasattr(policy, "action_types")):
         return None
     norm = agent.normalize if policy is not agent else None
     return norm, policy

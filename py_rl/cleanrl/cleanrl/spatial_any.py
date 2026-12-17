@@ -201,7 +201,9 @@ class AnySpatialTrunk(nn.Module):
             mask = x.new_ones(x.shape[0], 1, x.shape[2], x.shape[3])
         mask = mask.to(x.dtype)
         scale = size_scale(mask.sum(dim=(1, 2, 3)))
-        out = self.stem(x) * mask
+        # the input is masked too, so nothing stored on padding reaches the board's edge tiles through the stem's 3x3
+        # window (x * 1 == x exactly: unpadded rows are unchanged)
+        out = self.stem(x * mask) * mask
         for i in range(1, self.blocks + 1):
             out = getattr(self, f"res{i}")(out, mask, scale)
         if self.u_net:
