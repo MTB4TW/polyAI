@@ -1541,7 +1541,11 @@ def load_snapshot(path: str, encoder: WrapperEncoder, memo: bool = True):
     checkpoint_origin(meta, base)
     view = copy.copy(encoder.wrapper)  # metadata only: SnapshotOpponent validates against the checkpoint's version
     view.PHASE1_ENVIRONMENT_VERSION = str(meta["phase1_environment_version"])
-    snapshot = SnapshotOpponent(path, view)
+    # POLYVISION_ANY_SIZE=1 (CHANGELOG 191): an any-size snapshot is checked and built against the run's any-size
+    # interface (the plain wrapper view is 11x11 without the integer legal columns)
+    any_enc = encoder if getattr(encoder, "is_any_size", False) else None
+    snapshot = SnapshotOpponent(path, view, any_size_encoder=any_enc) if any_enc is not None else \
+        SnapshotOpponent(path, view)
     if hide_monuments:
         hide_monument_builds(snapshot, encoder.wrapper)
     if hide_diplomacy:
@@ -1815,8 +1819,9 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
                                  f"or {KEVINZ_PREFIX}BOT")
             self.kevinz_spec = scripted
             scripted_prob = float(os.environ.get(LEAGUE_SCRIPTED_PROB_ENV_VAR, "0.25"))
-            if getattr(self.league, "mix", None) is not None:
-                # POLYVISION_COMBAT_LEAGUE_MIX: the champion is a PFSP member of the league (no fixed share);
+            if getattr(self.league, "mix", None) is not None or getattr(self.league, "role", None) is not None:
+                # POLYVISION_COMBAT_LEAGUE_MIX (or a league role, CHANGELOG 190): the champion is a PFSP member of
+                # the league (no fixed share);
                 # SCRIPTED_PROB 0 leaves it out.
                 if scripted_prob > 0.0:
                     from pol_env.Tribes.py.combat_selfplay import CHAMPION, CHAMPION_KEY
@@ -1835,6 +1840,11 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         self._rng = np.random.default_rng()
         self._episode = 0
         self.league_branch = None
+        # league roles (CHANGELOG 190): behaviour fingerprint fields in the end info (info only, never the
+        # observation); on with POLYVISION_LEAGUE_FINGERPRINT=1 or any POLYVISION_LEAGUE_ROLE
+        self.league_fingerprint = (str(os.environ.get("POLYVISION_LEAGUE_FINGERPRINT", "0")).strip() not in ("", "0")
+                                   or bool(str(os.environ.get("POLYVISION_LEAGUE_ROLE", "") or "").strip()))
+        self._fp = None
 
     def any_size_context(self):
         """(seats in this game, map preset) for the any-size scalars (AnySizeEncoder; CHANGELOG 184)."""
@@ -1885,9 +1895,14 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         """Start one game and play the opponent up to the learner's first decision; False if it stopped first."""
         cfg = self.config
         map_preset = int(options.get("map", cfg.maps[int(self._rng.integers(0, len(cfg.maps)))]))
-        mine = int(options.get("learner_tribe", cfg.learner_tribes[int(self._rng.integers(0, len(cfg.learner_tribes)))]))
-        theirs = int(options.get("opponent_tribe",
-                                 cfg.opponent_tribes[int(self._rng.integers(0, len(cfg.opponent_tribes)))]))
+        pick = self._pairing_pick(options)
+        if pick is not None:  # POLYVISION_LEAGUE_PAIRING (CHANGELOG 190, 191): tribes and seat count
+            mine, theirs, options = pick
+        else:
+            mine = int(options.get("learner_tribe",
+                                   cfg.learner_tribes[int(self._rng.integers(0, len(cfg.learner_tribes)))]))
+            theirs = int(options.get("opponent_tribe",
+                                     cfg.opponent_tribes[int(self._rng.integers(0, len(cfg.opponent_tribes)))]))
         if self.kevinz_game and is_champion_spec(self.kevinz_spec) and "opponent_tribe" not in options:
             theirs = TRIBE_BARDUR  # the champion trained as Bardur only (their engine has no other tribe)
         tribes = self._setup_seats(learner_seat, mine, theirs, map_seed, options)  # sets learner_seat, opponent_seat
@@ -1916,6 +1931,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         self.unmapped: Dict[str, int] = {}
         self.stop_reason = ""
         self._first_contact = -1
+        self._fp = {"trained": {}, "first_attack": -1, "tech_turn": {}, "tech_order": []} if self.league_fingerprint else None
         self._pbx_memory = {}  # the learner's memory of this game for the extra polybots inputs
         self._play_opponent()
         if not self.game.playing():  # refused at the start (a rule or setting outside the engine), or failed
@@ -1935,6 +1951,8 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         start_obs, legal = self._tr.obs, self._tr.legal
         view = self._turn  # the learner's own view at this decision (the reward's threat map reads only this)
         learner_turns = self.game.turns_ended[self.learner_seat]
+        if self._fp is not None:
+            self._fingerprint_action(chosen, learner_turns)
         if chosen["type"] == "END_TURN" and self._enc.queued:
             pending = set(self._enc.queued)
             while self.game.playing() and self.game.mover() == self.learner_seat:
@@ -1987,6 +2005,64 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         if terminated or truncated:
             info.update(self._end_info(outcome))
         return self._obs_vec, float(r["reward"]), bool(terminated), bool(truncated), info
+
+    def _pairing_pick(self, options: dict):
+        """POLYVISION_LEAGUE_PAIRING (CHANGELOG 190, 191): (learner tribe, first opponent tribe, options) from the
+        league's pairing sampler, or None (no sampler, or the caller fixed a tribe). The sampler leans toward the weak
+        (main) or 20-60% (exploiters) cells of the 16 x 16 tribe table and, with POLYVISION_N_PLAYERS, also picks the
+        seat count (from the configured mix's counts) and every extra opponent's tribe (its own SEAT_TRIBES list),
+        which reach _setup_seats as options n_seats / seat_tribes. The board size is the shard's (one engine Batch
+        holds one size), so the sampler is conditioned on it. Without a sampler nothing here runs."""
+        pairing = getattr(self.league, "pairing", None) if self.league is not None else None
+        if pairing is None or "learner_tribe" in options or "opponent_tribe" in options:
+            return None
+        cfg = self.config
+        seats, lists = (2,), None
+        if getattr(self, "n_players", False) and not self.kevinz_game and "n_seats" not in options \
+                and "seat_tribes" not in options:
+            from pol_env.Tribes.py import n_players as NP
+            seats = tuple(sorted({int(n) for n, w in cfg.seats if float(w) > 0})) or (2,)
+            # opponent k >= 2's list (opponent 1 draws from opponent_tribes, as in _setup_seats)
+            lists = NP.opponent_tribe_lists(max(seats), 0, cfg.seat_tribes, cfg.opponent_tribes)[1:]
+        pick = pairing.sample(cfg.learner_tribes, cfg.opponent_tribes, sizes=(int(cfg.size),), seats=seats,
+                              seat_lists=lists)
+        mine, opp = int(pick["learner_tribe"]), [int(t) for t in pick["opponent_tribes"]]
+        options = dict(options)
+        if lists is not None:
+            options["n_seats"] = int(pick["seats"])
+            if int(pick["seats"]) > 2:
+                options["seat_tribes"] = opp
+        return mine, opp[0], options
+
+    def _fingerprint_action(self, chosen: dict, turn: int) -> None:
+        """League fingerprint (CHANGELOG 190): units trained by type, first attack turn, techs' first-research turns."""
+        fp, kind = self._fp, str(chosen.get("type"))
+        if kind == "SPAWN":
+            u = str(chosen.get("unit_type", "OTHER"))
+            fp["trained"][u] = fp["trained"].get(u, 0) + 1
+        elif kind == "ATTACK" and fp["first_attack"] < 0:
+            fp["first_attack"] = int(turn)
+        elif kind == "RESEARCH_TECH":
+            t = str(chosen.get("tech_type", "OTHER"))
+            if t not in fp["tech_turn"]:
+                fp["tech_turn"][t] = int(turn)
+                fp["tech_order"].append(t)
+
+    def _fingerprint_info(self, mine: list) -> dict:
+        """Info-only fields for league_roles.fingerprint: the full unit mix alive at the end, units trained, first
+        attack turn, each tech's first-research turn and the research order, the end turn."""
+        out = {}
+        for name in sorted({str(u["type"]) for u in mine}):
+            out[f"combat_end_raw_units_{name}_ours"] = float(sum(str(u["type"]) == name for u in mine))
+        fp = self._fp or {"trained": {}, "first_attack": -1, "tech_turn": {}, "tech_order": []}
+        for u, n in fp["trained"].items():
+            out[f"league_fp_trained_{u}"] = float(n)
+        out["league_fp_first_attack_turn"] = float(fp["first_attack"])
+        for t, turn in fp["tech_turn"].items():
+            out[f"league_fp_tech_turn_{t}"] = float(turn)
+        out["league_fp_tech_order"] = ",".join(fp["tech_order"])
+        out["league_fp_end_turn"] = float(self.game.turns_ended.get(self.learner_seat, 0))
+        return out
 
     def set_shaping_scale(self, scale: float) -> float:
         """ppo_batched --shaping-scale-schedule (CHANGELOG 159): the shaping part of every later step's reward is
@@ -2213,6 +2289,8 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         })
         for name in ("RIDER", "WARRIOR", "SWORDMAN"):
             info[f"combat_end_raw_units_{name}_ours"] = float(sum(u["type"] == name for u in mine))
+        if self.league_fingerprint:
+            info.update(self._fingerprint_info(mine))
         info.update(econ_end_stats(s, self.reward.last_view, self.reward.game_counts))
         for k, v in self.reward.components.items():
             info[f"combat_end_component_{k}"] = float(v)
@@ -2227,7 +2305,8 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             won = float(outcome == "win")
             seat = self.learner_seat - 1  # 0: moves first, as the Tribes league's learner_seat
             kind = "snapshot" if path else ("kevinz" if self.kevinz_game else "simple")
-            mixing = getattr(self.league, "mix", None) is not None
+            role = getattr(self.league, "role", None)
+            mixing = getattr(self.league, "mix", None) is not None or role is not None  # scores (CHANGELOG 190)
             # league mix: AlphaStar's payoff scores a draw 0.5; a game that ends without a winner (a timeout or
             # truncation) is our draw. Without a mix the league keeps its win/not-win bool (bit-identical).
             result = (1.0 if outcome == "win" else 0.0 if outcome == "loss" else 0.5) if mixing else outcome == "win"
@@ -2250,6 +2329,23 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
                          "combat_league_learner_won": won})
             if mixing:  # POLYVISION_COMBAT_LEAGUE_MIX: which branch picked the opponent
                 info["combat_league_branch"] = str(self.league_branch)
+            score = 1.0 if outcome == "win" else 0.0 if outcome == "loss" else 0.5
+            if role is not None:
+                info["combat_league_score"] = score
+            pairing = getattr(self.league, "pairing", None)
+            if pairing is not None:  # POLYVISION_LEAGUE_PAIRING: the pairing table this process samples from
+                mine_t, theirs_t = int(self.episode_info["polybots_learner_tribe"]), int(self.episode_info["polybots_opponent_tribe"])
+                n_seats, opps, pair_score = 2, [theirs_t], score
+                if self._multi_seat() and self.placements is not None:  # N players (CHANGELOG 191): by place
+                    n_seats = len(self.game.seats)
+                    opps = [int(self.game.tribes[s_]) for s_ in self.game.seats if s_ != self.learner_seat]
+                    place = float(self.placements[self.learner_seat])
+                    pair_score = (n_seats - place) / float(n_seats - 1)  # 1st 1.0, last 0.0
+                pairing.table.record(mine_t, opps, pair_score, size=int(self.config.size), seats=n_seats)
+                info.update({"league_pair_size": int(self.config.size), "league_pair_seats": n_seats})
+                if n_seats > 2:
+                    info.update({"league_pair_score": float(pair_score),
+                                 "league_pair_opponent_tribes": ",".join(str(t) for t in opps)})
         return info
 
     def _n_players_end_info(self, outcome: str) -> dict:

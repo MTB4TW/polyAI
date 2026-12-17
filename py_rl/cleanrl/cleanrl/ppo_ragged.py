@@ -172,6 +172,19 @@ def build_args(ppo_argv):
     return args
 
 
+def _ancestor_playable(path: str, env) -> bool:
+    """Whether --init-from can be a league opponent (CHANGELOG 191): always without POLYVISION_ANY_SIZE; under it only
+    an any-size checkpoint (an 11x11 warm start such as econ11 would be rejected by every slot)."""
+    from pol_env.Tribes.py.environment_contract import any_size_of_version, read_checkpoint_metadata, resolve_any_size
+
+    if not resolve_any_size(env):
+        return True
+    try:
+        return bool(any_size_of_version(read_checkpoint_metadata(path).get("phase1_environment_version")))
+    except Exception:  # unreadable sidecar: leave it to the league (it rejects what it cannot load)
+        return True
+
+
 def any_legal_ceiling(args, ppo_argv=()) -> None:
     """--network-arch spatial_resnet_any (CHANGELOG 183, DESIGN "no 512 cap"): --max-legal-actions becomes a safety
     ceiling (default ANY_LEGAL_CEILING_DEFAULT = 16384 when not given) for the learner's ragged store, scheduler and
@@ -223,8 +236,11 @@ def league_mix_setup(args, opts, run_dir, environ=None):
         env["POLYVISION_COMBAT_LEAGUE_SELF_DIR"] = os.path.abspath(run_dir)
     self_dir = os.path.abspath(env["POLYVISION_COMBAT_LEAGUE_SELF_DIR"])
     if not str(env.get(LEAGUE_ANCESTOR_ENV_VAR, "") or "").strip():
-        if args.init_from:
+        if args.init_from and _ancestor_playable(args.init_from, env):
             env[LEAGUE_ANCESTOR_ENV_VAR] = os.path.abspath(args.init_from)
+        elif args.init_from:
+            print(f"[LEAGUE] --init-from {args.init_from} is not an any-size checkpoint: not the league's ancestor "
+                  "under POLYVISION_ANY_SIZE=1 (an any-size league holds any-size checkpoints only)", flush=True)
         else:
             print(f"[LEAGUE] warning: {LEAGUE_ANCESTOR_ENV_VAR} is not set (and no --init-from, e.g. on --resume): "
                   "the verification branch has only this run's own checkpoints", flush=True)
@@ -261,6 +277,53 @@ def remove_latest_weights(run_dir, name=LEAGUE_LATEST_NAME):
             os.remove(p)
         except OSError:
             pass
+
+
+def league_role_setup(args, opts, league_mix, environ=None):
+    """POLYVISION_LEAGUE_ROLE (DESIGN 5, CHANGELOG 190): the learner's role, or None (nothing changes). Checks the
+    role's requirements before any shard is built: main needs the league mix and --league-latest-every (its
+    main/latest is the main exploiter's target); exploiters need outcome-only rewards (league_roles.
+    OUTCOME_ONLY_REWARD_ENV, unless POLYVISION_LEAGUE_ALLOW_SHAPING=1), no --teacher and no decoupled acting
+    (--rollout-queue / --actor-param-refresh-*: a reset must reach the acting copy at once)."""
+    from py_rl.cleanrl.cleanrl import league_roles as LR
+    from py_rl.cleanrl.cleanrl.anchor_kl import anchor_path
+
+    env = os.environ if environ is None else environ
+    try:
+        cfg = LR.RoleConfig.from_env(env)
+    except ValueError as e:
+        raise SystemExit(str(e))
+    if cfg is None:
+        if any(k in opts for k in ("lr_cycle_decay",)):
+            raise SystemExit("--lr-cycle-decay needs an exploiter role (POLYVISION_LEAGUE_ROLE)")
+        return None
+    if str(env.get("POLYVISION_COMBAT_LEAGUE", "0")).strip() not in ("1", "true"):
+        raise SystemExit(f"{LR.ROLE_ENV_VAR}={cfg.role} needs the combat league (POLYVISION_COMBAT_LEAGUE=1)")
+    if cfg.role == "main":
+        if league_mix is None or not int(opts.get("league_latest_every", 0) or 0):
+            raise SystemExit(f"{LR.ROLE_ENV_VAR}=main needs POLYVISION_COMBAT_LEAGUE_MIX and --league-latest-every")
+    else:
+        if anchor_path(getattr(args, "teacher", None)) is not None:
+            raise SystemExit(f"{LR.ROLE_ENV_VAR}={cfg.role}: exploiters train without a teacher (drop --teacher)")
+        if int(opts.get("rollout_queue", 1) or 1) > 1 or int(opts.get("refresh_updates", 1) or 1) > 1 \
+                or float(opts.get("refresh_seconds", 0.0) or 0.0) > 0:
+            raise SystemExit(f"{LR.ROLE_ENV_VAR}={cfg.role}: decoupled acting is not supported (a reset must reach "
+                             "the acting copy at once)")
+        if str(env.get("POLYVISION_LEAGUE_ALLOW_SHAPING", "0")).strip() in ("", "0"):
+            bad = [f"{k}={env.get(k)!r}" for k, v in LR.OUTCOME_ONLY_REWARD_ENV.items()
+                   if str(env.get(k, "")).strip() not in ("0", "0.0")]
+            if bad:
+                raise SystemExit(f"{LR.ROLE_ENV_VAR}={cfg.role}: exploiters train on win / loss only; set "
+                                 + ", ".join(f"{k}=0" for k in LR.OUTCOME_ONLY_REWARD_ENV)
+                                 + f" (now {', '.join(bad)}) or POLYVISION_LEAGUE_ALLOW_SHAPING=1")
+    cfg.ensure_dirs()
+    print(f"[LEAGUE] role {cfg.role} in {cfg.root}: " + (
+        f"publishes a frozen copy every {cfg.publish_every:,} steps and main/latest with the run's latest weights"
+        if cfg.role == "main" else
+        f"cycle {cfg.cycle_steps:,} steps, publish at >= {cfg.win_threshold:g} after {cfg.min_games} games, reset "
+        f"probability {cfg.reset_prob:g}, novelty beta {cfg.novelty_beta:g} (cap {cfg.novelty_cap:g}, k "
+        f"{cfg.novelty_k}, gate score >= {cfg.novelty_gate:g})"), flush=True)
+    return cfg
 
 
 class LeagueMixLog:
@@ -830,7 +893,8 @@ def main(ppo_argv, opts):
         args.old_logprob_from_recompute = True
     legal_trim = int(args.trim_legal_padding_multiple) if args.trim_legal_padding else 0
     run_name = f"{args.env_id}__{args.exp_name}__{args.seed}__{int(time.time())}"
-    run_dir = os.path.join("runs", run_name)
+    # POLYVISION_RUNS_DIR (CHANGELOG 191, opt-in): the parent of the run folder (default runs/, as before)
+    run_dir = os.path.join(os.environ.get("POLYVISION_RUNS_DIR", "").strip() or "runs", run_name)
     resume_checkpoint, resume_state = None, None
     if args.resume:
         if args.init_from:
@@ -887,6 +951,13 @@ def main(ppo_argv, opts):
     league_on = league_mix is not None or os.environ.get("POLYVISION_COMBAT_LEAGUE", "").strip().lower() in ("1", "true")
     league_log = LeagueMixLog() if league_on else None
     league_latest_every = int(opts.get("league_latest_every", 0) or 0)
+    # POLYVISION_LEAGUE_ROLE (CHANGELOG 190): None without a role (everything below unchanged)
+    role_cfg = league_role_setup(args, opts, league_mix)
+    lr_warmup = int(opts.get("lr_warmup_updates", 0) or 0)
+    lr_floor = float(opts.get("lr_floor", 0.0) or 0.0)
+    lr_scale = float(opts.get("lr_scale", 1.0) or 1.0)
+    lr_decay = float(opts.get("lr_cycle_decay", 1.0) or 1.0)
+    lr_custom = lr_warmup > 0 or lr_floor > 0.0 or lr_scale != 1.0
 
     t0 = time.perf_counter()
     sched, encoder = build_scheduler(args, opts, legal_trim)
@@ -1114,6 +1185,20 @@ def main(ppo_argv, opts):
               f"steps: scale {scale_at(shaping_points, start_step, int(args.total_timesteps)):g} at step "
               f"{start_step:,}" + (f" (multiplies the static POLYVISION_COMBAT_REWARD_SHAPING_SCALE={static})"
                                    if static not in (None, "", "1", "1.0") else ""), flush=True)
+    role_cycle = None
+    if role_cfg is not None:
+        from py_rl.cleanrl.cleanrl import league_roles as LR
+        # informational (CHANGELOG 190): roles change rewards and info, not what a checkpoint sees
+        meta["training_league_role"] = dict(role_cfg.meta(), suffix=LR.LEAGUE_ROLES_VERSION_SUFFIX)
+        if role_cfg.exploiter:
+            role_cycle = LR.ExploiterCycle(role_cfg, start_step=start_step, rng=np.random.default_rng(args.seed + 17))
+            if resume_state is not None and (resume_state.get("extras") or {}).get("league_role"):
+                role_cycle.load_state(resume_state["extras"]["league_role"])
+            meta["training_league_role"].update({"cycle_steps": role_cfg.cycle_steps, "reward": "outcome_only"})
+    if lr_custom or role_cycle is not None:
+        meta["training_lr_schedule"] = {"warmup_updates": lr_warmup, "floor": lr_floor, "scale": lr_scale,
+                                        "anneal": bool(args.anneal_lr), "cycle_decay": lr_decay,
+                                        "per_cycle": role_cycle is not None}
     if resume_state is not None:
         meta["resumed_from"] = {"checkpoint": os.path.basename(resume_checkpoint), "global_step": start_step}
     # metadata records (CHANGELOG 163): reward weights + hash, run config + hash; loaders ignore them
@@ -1191,6 +1276,36 @@ def main(ppo_argv, opts):
             state.privileged_critic_reinits = int(extras.get("privileged_critic_reinits", 0))
         resume_lib.restore_rng(resume_state["rng"])
 
+    # league roles (CHANGELOG 190): the exploiter's reset weights (its start: --init-from's result, kept in the run
+    # folder so a --resume resets to the same weights) and the novelty archive
+    role_reset_path = role_archive = role_fp_main = None
+    role_novelty = {"paid": 0, "total": 0.0}
+    if role_cfg is not None:
+        from py_rl.cleanrl.cleanrl import league_roles as LR
+        if role_cycle is not None:
+            role_reset_path = os.path.join(run_dir, LR.RESET_STATE_NAME)
+            if not os.path.isfile(role_reset_path):
+                torch.save({k: v.detach().to("cpu") for k, v in agent.state_dict().items()}, role_reset_path)
+            role_archive = LR.NoveltyArchive(role_cfg.novelty_k, role_cfg.archive_max)
+        else:
+            role_fp_main = os.path.join(role_cfg.fingerprints_dir, "main.jsonl")
+
+    def role_fp_path():
+        return os.path.join(role_cfg.fingerprints_dir, f"{role_cfg.prefix}_c{role_cycle.cycle}.jsonl")
+
+    def role_reset_weights():
+        """An exploiter's reset: the main agent's latest weights (main exploiter, when present) or the start."""
+        src = role_reset_path
+        if role_cfg.role == "main_exploiter" and os.path.isfile(role_cfg.main_latest + ".action_interface.json") \
+                and os.path.isfile(role_cfg.main_latest):
+            src = role_cfg.main_latest
+        try:
+            sd = torch.load(src, map_location="cpu", weights_only=True)
+        except Exception as exc:  # a race with main's writer: fall back to the start
+            print(f"[LEAGUE] reset source {src} unreadable ({exc!r}); resetting to the start", flush=True)
+            src, sd = role_reset_path, torch.load(role_reset_path, map_location="cpu", weights_only=True)
+        return src, sd
+
     # --async-update (as ppo.py): the rollout acts with policy_net, a copy refreshed from the learner's agent after
     # each update; behaviour_net holds the parameters that collected the rollout being updated (old-logprob check).
     # The main thread never touches agent, the optimizer or the critic while an update is in flight.
@@ -1247,6 +1362,8 @@ def main(ppo_argv, opts):
                              "decision": [int(x) for x in sst["decision"]]}}
         if new_param_names:
             out["new_param_names"] = list(new_param_names)
+        if role_cycle is not None:
+            out["league_role"] = role_cycle.state()
         if privileged_critic is not None:
             out["privileged_critic_flat_updates"] = int(guard.flat_updates if snap is None else snap["flat_updates"])
             out["privileged_critic_reinits"] = int(state.privileged_critic_reinits if snap is None
@@ -1564,6 +1681,56 @@ def main(ppo_argv, opts):
     shaping_sent = None  # --shaping-scale-schedule: the scale the slots hold (every slot starts at 1.0, unsent)
     while next_save <= global_step:
         next_save += int(args.save_frequency)
+    role_next_publish = [((start_step // role_cfg.publish_every) + 1) * role_cfg.publish_every
+                         if role_cfg is not None else None]
+
+    def role_step(it_k, step_k):
+        """League roles after a rollout (CHANGELOG 190). Main: a frozen copy in the pool every publish_every steps
+        (the acting weights). Exploiters: the cycle's rolling score; at >= win_threshold or after cycle_steps, every
+        update in flight is finished, the weights are published as <prefix>_c<cycle>, and (always for the main
+        exploiter, with reset_prob for the league exploiter) the weights reset, Adam's state is cleared and the acting
+        copy takes the reset weights at once."""
+        if role_cycle is None:
+            if step_k >= role_next_publish[0]:
+                with on_device():
+                    p_ = LR.publish(policy_net.state_dict(), dict(meta, league_published={"step": int(step_k)}),
+                                    role_cfg.pool_dir, role_cfg.name_for(step_k, 0))
+                print(f"[LEAGUE] main published {p_}", flush=True)
+                while role_next_publish[0] <= step_k:
+                    role_next_publish[0] += role_cfg.publish_every
+            return
+        role_cycle.observe(batch.final_infos)
+        writer.add_scalar("league_role/cycle", role_cycle.cycle, step_k)
+        writer.add_scalar("league_role/cycle_win_rate", role_cycle.win_rate(), step_k)
+        writer.add_scalar("league_role/cycle_games", len(role_cycle.scores), step_k)
+        writer.add_scalar("league_role/novelty_games_paid", role_novelty["paid"], step_k)
+        writer.add_scalar("league_role/novelty_bonus_sum", role_novelty["total"], step_k)
+        writer.add_scalar("league_role/archive_size", len(role_archive), step_k)
+        reason = role_cycle.should_publish(step_k)
+        if reason is None:
+            return
+        if async_update:
+            finish_through(it_k)  # the agent is stable and nothing is in flight
+        name = role_cycle.name()
+        rate, games = role_cycle.win_rate(), len(role_cycle.scores)
+        with on_device():
+            p_ = LR.publish(agent.state_dict(), dict(meta, league_published={"step": int(step_k), "cycle": name,
+                                                                             "reason": reason, "win_rate": rate}),
+                            role_cfg.pool_dir, name)
+        reset = role_cycle.after_publish(step_k, it_k, p_)
+        msg = f"[LEAGUE] {role_cfg.role} published {p_} ({reason}: score {rate:.3f} over {games} games)"
+        if reset:
+            src, sd = role_reset_weights()
+            with on_device():
+                agent.load_state_dict(sd)
+                LR.reset_optimizer_state(optimizer)
+                if policy_net is not agent:
+                    policy_net.load_state_dict(agent.state_dict())  # the acting copy (and this version's behaviour)
+            msg += f"; reset to {src}, Adam state cleared"
+        print(msg + f"; cycle {role_cycle.cycle} starts", flush=True)
+        writer.add_scalar("league_role/published", 1.0, step_k)
+        writer.add_scalar("league_role/reset", float(reset), step_k)
+
     while global_step < int(args.total_timesteps):
         it += 1
         if rng_mark is not None:
@@ -1575,6 +1742,8 @@ def main(ppo_argv, opts):
             try:
                 with on_device():
                     lp = write_latest_weights(league_latest_dir, policy_net.state_dict(), meta)
+                    if role_cfg is not None:  # main: the main exploiter's target (CHANGELOG 190)
+                        write_latest_weights(role_cfg.main_dir, policy_net.state_dict(), meta)
                 print(f"[LEAGUE] latest weights written before rollout {it} (version {acting_v}): {lp}", flush=True)
             except Exception as e:
                 print(f"[LEAGUE] warning: could not write the league's latest weights: {e}", flush=True)
@@ -1595,6 +1764,21 @@ def main(ppo_argv, opts):
                 shaping_sent = shaping_now
         cpu0 = time.thread_time()
         batch = sched.collect(policy, B_target)
+        if role_cfg is not None and batch.final_infos:
+            if role_cycle is None:  # main: its games' fingerprints, the exploiters' novelty archive
+                LR.append_fingerprints(role_fp_main, batch.final_infos)
+            else:
+                if (it - start_it - 1) % max(1, role_cfg.archive_reload) == 0 or not len(role_archive):
+                    role_archive.clear()
+                    role_archive.extend(LR.load_fingerprints(LR.archive_paths(role_cfg, role_fp_path()),
+                                                             role_cfg.archive_max))
+                # the novelty bonus on each finished game's last row, before GAE (gated by the game's score)
+                paid, total = LR.apply_novelty_bonus(
+                    batch.store, batch.final_infos,
+                    lambda info: LR.novelty_bonus(info, role_archive, role_cfg.novelty_beta, role_cfg.novelty_cap,
+                                                  role_cfg.novelty_gate))
+                role_novelty["paid"], role_novelty["total"] = paid, total
+                LR.append_fingerprints(role_fp_path(), batch.final_infos)
         t_roll = time.perf_counter() - t_it
         cpu_roll = time.thread_time() - cpu0  # the main thread's own CPU (the games run in the shard processes)
         n_legal = batch.store.legal_counts()
@@ -1630,9 +1814,16 @@ def main(ppo_argv, opts):
             coef_now = teacher_coef_at_step(global_step, int(args.total_timesteps), float(args.teacher_coef),
                                             float(args.teacher_decay_frac))
         lr_now = None
-        if args.anneal_lr:  # by step (ppo.py's schedule when every rollout has B_target rows)
+        if role_cycle is not None:  # exploiter: warmup + decay to the floor inside each cycle (CHANGELOG 190)
             a.anneal_lr = False
-            lr_now = (1.0 - global_step / float(args.total_timesteps)) * lr0
+            lr_now = role_cycle.lr(lr0, global_step, it, lr_warmup, lr_floor, lr_decay, lr_scale)
+        elif args.anneal_lr or lr_custom:  # by step (ppo.py's schedule when every rollout has B_target rows)
+            a.anneal_lr = False
+            from py_rl.cleanrl.cleanrl.league_roles import lr_at
+            # warmup 0, floor 0, scale 1: exactly (1 - step / total) * lr0 as before
+            lr_now = lr_at(lr0, it, global_step, int(args.total_timesteps), bool(args.anneal_lr), lr_warmup,
+                           lr_floor, lr_scale)
+        if lr_now is not None:
             if not async_update:
                 set_learning_rate(optimizer, lr_now, it - 1)  # it is 1-based
         elif len(optimizer.param_groups) > 1:  # --new-param-lr-updates: the second group's window, at a constant lr
@@ -1764,6 +1955,8 @@ def main(ppo_argv, opts):
                 last_saved = global_step
             while next_save <= global_step:
                 next_save += int(args.save_frequency)
+        if role_cfg is not None:  # last: a publish may finish the updates in flight (CHANGELOG 190)
+            role_step(it, global_step)
         stop_reason = stop_requests.requested()
         if stop_reason is not None and global_step < int(args.total_timesteps):
             if async_update:

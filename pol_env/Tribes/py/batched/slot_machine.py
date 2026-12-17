@@ -59,8 +59,10 @@ _CLASSES: Dict[str, type] = {}
 # Pinned against the oracle the L1 traces were recorded from; test_batched_slot_machine.py checks it.
 ORACLE_SOURCE_SHA256: Dict[str, str] = {
     "reset": "aeaa975d40f44d9b53f937419203b1fbca9fc3a9eb938937470e53260b0034cb",  # CHANGELOG 161 (league mix)
-    "_start_game": "a0afdb3ef6eae3584499fc3e3024111e7321eb3efa1b45642e6d90f3002b9097",  # CHANGELOG 186: seat hooks
-    "step": "b2d65a69ab1cffa93077f84f1e702b958376b089e86938df27b93c86db652f7f",  # CHANGELOG 186: learner out
+    # CHANGELOG 186 (seat hooks, learner out) + 190 (league pairing, fingerprints) + 191 (pairing picks the seat
+    # count): every addition is off by default (unchanged streams)
+    "_start_game": "7c0f9d729a2b8c7fdbe476ce09d05239bfc6fbf588713ff4f0766d403ed8dd65",
+    "step": "87c85e40f4538684c31224e3fe073e7e07dca6ae406f8f2961eb2118782f4d4c",
     "_play_opponent": "dc8f83586c074fdb94c812711221a67728c788be202b371aec1ad546bdf18524",  # CHANGELOG 186: per seat
     # re-expressed by the kernel wiring (SlotEnv._observe_gen, SlotEnv._info; batched/wiring.py)
     "_observe": "a06882950cbc593ff793e0de078e45d99789d86930a0f2613752b7187714d9f6",  # CHANGELOG 182: game_tribes
@@ -275,10 +277,14 @@ def slot_env_class():
                 """PolybotsCombatEnv._start_game, line for line."""
                 cfg = self.config
                 map_preset = int(options.get("map", cfg.maps[int(self._rng.integers(0, len(cfg.maps)))]))
-                mine = int(options.get("learner_tribe",
-                                       cfg.learner_tribes[int(self._rng.integers(0, len(cfg.learner_tribes)))]))
-                theirs = int(options.get("opponent_tribe",
-                                         cfg.opponent_tribes[int(self._rng.integers(0, len(cfg.opponent_tribes)))]))
+                pick = self._pairing_pick(options)
+                if pick is not None:
+                    mine, theirs, options = pick
+                else:
+                    mine = int(options.get("learner_tribe",
+                                           cfg.learner_tribes[int(self._rng.integers(0, len(cfg.learner_tribes)))]))
+                    theirs = int(options.get("opponent_tribe",
+                                             cfg.opponent_tribes[int(self._rng.integers(0, len(cfg.opponent_tribes)))]))
                 if self.kevinz_game and pe.is_champion_spec(self.kevinz_spec) and "opponent_tribe" not in options:
                     theirs = pe.TRIBE_BARDUR
                 tribes = self._setup_seats(learner_seat, mine, theirs, map_seed, options)
@@ -308,6 +314,8 @@ def slot_env_class():
                 self.unmapped = {}
                 self.stop_reason = ""
                 self._first_contact = -1
+                self._fp = ({"trained": {}, "first_attack": -1, "tech_turn": {}, "tech_order": []}
+                            if self.league_fingerprint else None)
                 self._pbx_memory = {}
                 yield from self._play_opponent_gen()
                 if not self.game.playing():
@@ -327,6 +335,8 @@ def slot_env_class():
                 start_obs, legal = self._tr.obs, self._tr.legal
                 view = self._turn
                 learner_turns = self.game.turns_ended[self.learner_seat]
+                if self._fp is not None:
+                    self._fingerprint_action(chosen, learner_turns)
                 if chosen["type"] == "END_TURN" and self._enc.queued:
                     pending = set(self._enc.queued)
                     while self.game.playing() and self.game.mover() == self.learner_seat:
@@ -699,7 +709,11 @@ def build_shard(G: int, workers: int = 1, encoder=None, leagues=None, privileged
     pool = None
     if snapshot_pool:  # one model per checkpoint for every slot, a Generator per slot (opponents/snapshot_pool.py)
         from pol_env.Tribes.py.batched.opponents.snapshot_pool import SnapshotPool
-        pool = SnapshotPool(encoder)
+        pool_encoder = encoder
+        if board_size is not None:  # POLYVISION_ANY_SIZE=1 (CHANGELOG 191): snapshots checked as any-size
+            from pol_env.Tribes.py import any_size as AS
+            pool_encoder = AS.wrap_encoder(encoder.copy(), int(board_size))
+        pool = SnapshotPool(pool_encoder)
     shared = encoder.copy() if share_encoder else None  # one learner encoder for every slot (interleaving test)
     slots = []
     for i in range(G):
@@ -728,7 +742,10 @@ def share_league_stats(slots, environ=None) -> int:
     slot keeps one table per slot. Without a mix nothing changes. Returns the number of leagues sharing a table."""
     e = os.environ if environ is None else environ
     leagues = [getattr(env, "league", None) for env in slots]
-    leagues = [lg for lg in leagues if lg is not None and getattr(lg, "mix", None) is not None]
+    # a mix, a league role or POLYVISION_COMBAT_LEAGUE_SHARE=process (the plain PFSP path, CHANGELOG 190)
+    leagues = [lg for lg in leagues if lg is not None and (getattr(lg, "mix", None) is not None
+                                                          or getattr(lg, "role", None) is not None
+                                                          or getattr(lg, "share_mode", "") == "process")]
     how = str(e.get(LEAGUE_SHARED_STATS_ENV_VAR, "shard") or "shard").strip().lower()
     if how not in ("shard", "slot"):
         raise ValueError(f"{LEAGUE_SHARED_STATS_ENV_VAR}={how!r}: expected shard or slot")
@@ -736,7 +753,8 @@ def share_league_stats(slots, environ=None) -> int:
         return 0
     for lg in leagues[1:]:
         lg.share_stats(leagues[0])
-    print(f"[LEAGUE] league mix: {len(leagues)} slot leagues share one PFSP win-rate table in this shard", flush=True)
+    what = "league mix" if getattr(leagues[0], "mix", None) is not None else "league"
+    print(f"[LEAGUE] {what}: {len(leagues)} slot leagues share one PFSP win-rate table in this shard", flush=True)
     return len(leagues)
 
 

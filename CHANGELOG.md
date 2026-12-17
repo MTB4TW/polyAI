@@ -2,6 +2,90 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-League_New_Model-191] - (2026-12-17)
+
+Merge of `exp/kevin-league-roles` (CHANGELOG 190) into `exp/kevin-econ-12tribes` (182-186), and the league roles on
+the new model (spatial_resnet_any, `POLYVISION_ANY_SIZE`, `POLYVISION_FULL_GAME`, `POLYVISION_N_PLAYERS`). Everything
+is opt-in; with no new flag every stream, info dict and command is as before. No contract change (`+league_roles_v1`
+stays informational: roles change rewards and info, never what a checkpoint sees).
+- Merge: `ppo_ragged` keeps both the second Adam group for new parameters (183) and the role LR schedules (190):
+  every schedule rate goes through `param_groups.set_learning_rate`, so the new-parameter multiplier applies to the
+  warmup / floor / per-cycle rate too (its window counts global updates, it does not restart with an exploiter
+  cycle); the resume bundle keeps both `new_param_names` and `league_role`. `ppo_batched` has both flag sets. The
+  SlotEnv oracle pins are re-derived for the merged `_start_game` / `step` (seat hooks 186 + pairing and
+  fingerprints 190 + the seat count below); the generators were checked line for line against the oracle.
+- Pairing sampler drives the seat count: `PolybotsCombatEnv._pairing_pick` (new, not pinned; the oracle and its
+  generator both call it). With `POLYVISION_N_PLAYERS=1` the sampler picks the seat count from the configured mix's
+  counts and each extra opponent from its own `SEAT_TRIBES` list (`PairingSampler.sample(seat_lists=...)`), passed
+  to the seat setup as `n_seats` / `seat_tribes`; kevinz917's bots stay 1v1. The board size is the shard's (an
+  engine Batch holds one size), so the sampler is conditioned on it and records it. N-seat games are recorded by
+  place (1st 1.0, last 0.0) against every opponent tribe (`league_pair_score`, `league_pair_opponent_tribes` in the
+  end info, read by `LeagueStatsTracker`).
+- Tribe table and labels cover all 16 tribes (`TRIBE_LABELS` from `GAME_TRIBE_NAMES`, lower case without hyphens;
+  the old four keep their keys, other tribes change from `tribe<id>` to their names in W&B keys).
+- Any-size league snapshots: `load_snapshot` with an `AnySizeEncoder` checks and builds the snapshot against the
+  any-size interface (`SnapshotOpponent(any_size_encoder=...)`); before, every any-size checkpoint (main/latest, the
+  pool) was refused by the 11x11 wrapper's legal-feature width, so an any-size league played only the fixed bots.
+  The batched `SnapshotPool` of an any-size shard gets its size's encoder. `ppo_ragged` no longer makes an 11x11
+  `--init-from` the league ancestor under any-size (every slot would reject it).
+- `POLYVISION_RUNS_DIR` (opt-in): parent folder of the run folder (default `runs/`).
+- `tools/batched/launch_league.py`: `--arch`, `--sizes` (any-size; pool-only GLOB, no ancestor, `--snapshot-batch
+  batch1`, needs shards >= sizes), `--full-game` (with monuments), `--seats` (needs `--sizes`), `--tribe-inputs`,
+  `--runs-dir`, `--cpu`, trainer flags after `--`.
+- `test_league_roles.py` / `test_league_new_model.py` set combat mode for their own module only (restored after
+  import and in `tearDownModule`).
+Tests: `tools/tests/test_league_new_model.py` (new, 13: sampler seat lists and weak seat counts, 16 labels,
+`_pairing_pick`, N-seat tracker rows, launcher overlay and refusals, runs dir and ancestor rule; engine: an any-size
+checkpoint loads and acts as a snapshot at 11 and 14, and the sharded scheduler plays a league-exploiter role with
+pairing on 2-4 seat games at sizes 11 and 14 against it). Full suites: the same failures as the pre-merge branch
+(48368f8d) and nothing new. Smoke (diagnostic, CPU, main role, spatial_resnet_any from econ11, 2 shards x 8 slots,
+256 rows, sizes 11 + 14, full game + tribe inputs, learner tribes the 12 standard ones, 4 minutes): about 50 steps/s,
+31 updates, every loss finite, a checkpoint every 1050 steps, pool copies published, `self/latest` played 28 times
+with no snapshot rejected.
+
+## [Phase2-League_Roles-190] - (2026-12-17)
+
+League engine (docs/tribes-maps/DESIGN.md section 5): three learners share `runs/league/<name>/` (`pool/`,
+`main/latest`, `fingerprints/`). Everything is opt-in; with no new variable or flag every run, info dict and random
+stream is as before. Contract: `+league_roles_v1`, recorded in the sidecar as `training_league_role` (informational:
+roles change rewards and info, never what a checkpoint sees, so it is not added to the environment version, which
+would refuse econ11 as a warm start and every pool snapshot without it).
+- `py_rl/cleanrl/cleanrl/league_roles.py`: `RoleConfig.from_env` (`POLYVISION_LEAGUE_ROLE` = main | main_exploiter |
+  league_exploiter, `POLYVISION_LEAGUE_ROOT`, cycle / publish / novelty settings), `publish` (sidecar first, each
+  file moved into place with `os.replace`), `ExploiterCycle` (rolling score against the target set: publish at >= 0.7
+  after `MIN_GAMES` or after `CYCLE_STEPS`; reset always for the main exploiter, with probability 0.25 for the league
+  exploiter; state kept in the resume bundle), `lr_at` / `cycle_lr`, behaviour `fingerprint` (econ end stats, units
+  trained and alive by type, techs' first-research turns and top-6 order, first attack / contact, end turn, cities,
+  kills), `NoveltyArchive` (kNN in the archive's standardised space), `novelty_bonus` (beta x min(distance, cap), only
+  for games scored >= the gate: wins for the main exploiter, wins and timeouts for the league exploiter) and
+  `apply_novelty_bonus` (on each finished game's last row, before GAE).
+- `combat_selfplay.py`: role branches. Main (needs the mix): its verification branch first checks the main
+  exploiters (`POLYVISION_COMBAT_LEAGUE_EXPLOITER_GLOB`, squared PFSP while the lowest win rate is < 0.3, branch
+  `verify_exploiter`). Main exploiter: plays `POLYVISION_COMBAT_LEAGUE_TARGET` (main/latest, branch `target`) while its
+  win rate there is > 0.1, else variance PFSP over `_TARGET_HISTORY_GLOB` (`target_history`, non-absorbing as the
+  mix's curriculum). League exploiter: squared PFSP over the GLOB pool plus the fixed bots (champion, simple). Role
+  results are scores (timeout 0.5). `POLYVISION_COMBAT_LEAGUE_SHARE=process` (and any role) lets the slot leagues of a
+  shard share one table without a mix. `PairingTable` (16 x 16 learner x opponent tribe, + size, + seats) and
+  `PairingSampler` (`POLYVISION_LEAGUE_PAIRING=1`: toward weak cells for main, toward 20-60% cells for exploiters,
+  unvisited cells weigh 1, 10% uniform); `LeagueStatsTracker` logs `league/pair_win_rate/<l>_v_<o>`,
+  `league/size_win_rate/*`, `league/seats_win_rate/*` for games that report a pairing.
+- `polybots_env.py`: info only, with `POLYVISION_LEAGUE_FINGERPRINT=1` or any role: the full unit mix alive at the end,
+  `league_fp_trained_<unit>`, `league_fp_first_attack_turn`, `league_fp_tech_turn_<tech>`, `league_fp_tech_order`,
+  `league_fp_end_turn`; with a role `combat_league_score`; with pairing `league_pair_size` / `league_pair_seats`, and
+  the sampler picks the tribes (this env still plays one size and two seats).
+- `ppo_ragged.py`: `--lr-warmup-updates`, `--lr-floor` (fraction of the rate), `--lr-scale`, `--lr-cycle-decay`
+  (`ppo_batched.py` flags, recorded only when not default; with none the rate is exactly the old anneal). Main:
+  writes `main/latest` beside the run's latest, a frozen `pool/main_<step>` every `PUBLISH_EVERY` steps and its games'
+  fingerprints. Exploiters: per-cycle warmup + linear decay to the floor; publish `pool/<mexp|lexp>_c<k>` (finishing
+  the update in flight), reset (main exploiter to main's latest weights, league exploiter to its start) with Adam's
+  state cleared and the acting copy replaced at once; novelty bonus before GAE; refused with shaped rewards, a teacher
+  or decoupled acting.
+- `SnapshotPool`: `POLYVISION_SNAPSHOT_POOL_MAX` caps the shared models (least recently used evicted; default
+  unlimited, as before).
+- `tools/batched/launch_league.py`: the three roles (MPS, MPS, CPU), training seeds from 1,000,001, `--dry-run`.
+Tests: `tools/tests/test_league_roles.py`. Smoke (diagnostic, CPU, 4-turn games, 1.6k steps per role from econ11):
+each role published and the exploiters reset and paid novelty.
+
 ## [Phase2-N_Players-186] - (2026-12-17)
 
 Games of 2, 3 or 4 seats on polybots-engine (docs/tribes-maps/DESIGN.md section 4, stage 5). Opt-in with

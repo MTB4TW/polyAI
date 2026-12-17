@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import copy
 import os
+from collections import OrderedDict
 from typing import Callable, Dict, List, Literal, Optional, Sequence
 
 import numpy as np
@@ -43,9 +44,15 @@ GROUPED_STATS = {"decisions": 0, "forwards": 0, "checked": 0, "agree": 0, "max_a
 class SnapshotPool:
     """Shared snapshot models; `loader(path, wrapper)` for a slot's CombatLeague returns that slot's own copy."""
 
-    def __init__(self, encoder):
+    def __init__(self, encoder, max_base: Optional[int] = None):
         self.encoder = encoder
-        self.base: Dict[str, object] = {}
+        # POLYVISION_SNAPSHOT_POOL_MAX (CHANGELOG 190): at most this many shared models, least recently used evicted
+        # (slots playing an evicted model keep their own reference to it); 0 / unset: never evicted (as before)
+        if max_base is None:
+            max_base = int(os.environ.get("POLYVISION_SNAPSHOT_POOL_MAX", "0") or 0)
+        self.max_base = max(0, int(max_base))
+        self.base: "OrderedDict[str, object]" = OrderedDict()
+        self.evicted = 0
         self.latest: Dict[str, tuple] = {}  # latest.cleanrl_model path -> ((mtime_ns, size), model); league mix only
         self.latest_loads = 0
 
@@ -55,6 +62,11 @@ class SnapshotPool:
         if path not in self.base:
             from pol_env.Tribes.py import polybots_env as pe
             self.base[path] = pe.load_snapshot(path, self.encoder, memo=False)
+            while self.max_base and len(self.base) > self.max_base:
+                self.base.popitem(last=False)
+                self.evicted += 1
+        elif self.max_base:
+            self.base.move_to_end(path)
         return self.base[path]
 
     def _shared_latest(self, path: str):
@@ -112,7 +124,7 @@ class SnapshotPool:
                 continue
             groups.setdefault(snap_ids[j], []).append(j)
         for key, js in groups.items():
-            first = snapshots[js[0]] if snapshots is not None else self.base[key]
+            first = snapshots[js[0]] if snapshots is not None else (self.base[key] if key in self.base else self.shared(key))
             model = getattr(first, "_pool_base", first)
             if mode == "stacked":  # M5h, exact: snapshot_exact.ExactForward (selftested, first decisions verified)
                 probs = stacked_probs(model, [obs[j] for j in js], [ids[j] for j in js], [valid[j] for j in js],

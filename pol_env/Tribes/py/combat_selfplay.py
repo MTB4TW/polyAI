@@ -38,6 +38,18 @@ Settings (environment variables, read by the wrapper in combat mode):
                                               historical snapshot (verification and curriculum; also a PFSP member)
   POLYVISION_COMBAT_LEAGUE_CACHE              with a mix: loaded snapshots kept per worker, least recently used
                                               evicted (default 8)
+  POLYVISION_LEAGUE_ROLE                      league roles (CHANGELOG 190, py_rl/cleanrl/cleanrl/league_roles.py):
+                                              main (needs a mix; its verification branch checks the main exploiters
+                                              first), main_exploiter (plays POLYVISION_COMBAT_LEAGUE_TARGET, falls
+                                              back to variance PFSP over _TARGET_HISTORY_GLOB when its win rate
+                                              there is <= 0.1) or league_exploiter (squared PFSP over the GLOB pool
+                                              plus the fixed bots). Unset (default): nothing changes.
+  POLYVISION_COMBAT_LEAGUE_EXPLOITER_GLOB     main: the main exploiters' snapshots (verification, AlphaStar)
+  POLYVISION_COMBAT_LEAGUE_SHARE              "process": slot leagues of a shard share one win-rate table also
+                                              without a mix (slot_machine.share_league_stats); roles always share
+  POLYVISION_LEAGUE_PAIRING                   1: a PairingSampler picks the tribes (and size / seat count) of each
+                                              game toward weak cells of a 16x16 learner x opponent tribe table
+                                              (main) or toward cells at 20-60% (exploiters); default off
 
 League mix (POLYVISION_COMBAT_LEAGUE_MIX="SELF,PFSP,VERIFY"; AlphaStar's main agent, one draw u ~ U(0,1) per game):
 - u < PFSP: PFSP branch. "All historical players" = every own checkpoint in SELF_DIR (not capped by MAX_SELF or
@@ -165,6 +177,159 @@ class FixedBot:
 
 CHAMPION = FixedBot("champion", is_champion=True)
 
+LEAGUE_ROLE_ENV_VAR = "POLYVISION_LEAGUE_ROLE"
+LEAGUE_ROLES = ("main", "main_exploiter", "league_exploiter")
+LEAGUE_EXPLOITER_ROLES = ("main_exploiter", "league_exploiter")
+LEAGUE_PAIRING_ENV_VAR = "POLYVISION_LEAGUE_PAIRING"
+TARGET_FALLBACK_THRESHOLD = 0.1  # AlphaStar MainExploiter: play the main agent while the win rate is > 0.1
+EXPLOITER_VERIFY_THRESHOLD = 0.3  # AlphaStar MainPlayer._verification_branch: exploiters while min rate < 0.3
+_POOL_STEP = re.compile(r"_c?(\d+)\.cleanrl_model$")
+
+
+def league_role(environ=None) -> Optional[str]:
+    """POLYVISION_LEAGUE_ROLE (None when unset); raises on an unknown role."""
+    environ = os.environ if environ is None else environ
+    role = str(environ.get(LEAGUE_ROLE_ENV_VAR, "") or "").strip().lower()
+    if not role:
+        return None
+    if role not in LEAGUE_ROLES:
+        raise ValueError(f"{LEAGUE_ROLE_ENV_VAR}={role!r}: expected one of {LEAGUE_ROLES}")
+    return role
+
+
+# --- tribe pairings (DESIGN 5: 16 x 16 learner tribe x opponent tribe, plus size and seat count) --------------
+
+TRIBE_IDS = tuple(range(2, 18))  # the game's tribe ids (polybots_env validates 2..17)
+
+
+def _tribe_index(t) -> int:
+    t = int(t)
+    if t not in TRIBE_IDS:
+        raise ValueError(f"tribe id {t}: expected 2..17")
+    return t - TRIBE_IDS[0]
+
+
+class PairingTable:
+    """Learner scores by (learner tribe, opponent tribe) on a 16 x 16 grid, by board size and by seat count.
+    Scores are 1 win, 0.5 timeout, 0 loss; rates are smoothed (score + 1) / (games + 2)."""
+
+    def __init__(self):
+        n = len(TRIBE_IDS)
+        self.games = np.zeros((n, n), dtype=np.float64)
+        self.score = np.zeros((n, n), dtype=np.float64)
+        self.size: Dict[int, List[float]] = {}
+        self.seats: Dict[int, List[float]] = {}
+
+    def record(self, learner: int, opponents, score: float, size: Optional[int] = None,
+               seats: Optional[int] = None) -> None:
+        score = min(1.0, max(0.0, float(score)))
+        opponents = [opponents] if isinstance(opponents, (int, np.integer)) else list(opponents)
+        i = _tribe_index(learner)
+        for o in opponents:
+            j = _tribe_index(o)
+            self.games[i, j] += 1.0
+            self.score[i, j] += score
+        if size is not None:
+            c = self.size.setdefault(int(size), [0.0, 0.0])
+            c[0] += 1.0
+            c[1] += score
+        if seats is not None:
+            c = self.seats.setdefault(int(seats), [0.0, 0.0])
+            c[0] += 1.0
+            c[1] += score
+
+    def rate(self, learner: int, opponent: int) -> float:
+        i, j = _tribe_index(learner), _tribe_index(opponent)
+        return (self.score[i, j] + 1.0) / (self.games[i, j] + 2.0)
+
+    def cell_games(self, learner: int, opponent: int) -> float:
+        return float(self.games[_tribe_index(learner), _tribe_index(opponent)])
+
+    @staticmethod
+    def _rate(cell) -> float:
+        g, s = cell if cell is not None else (0.0, 0.0)
+        return (s + 1.0) / (g + 2.0)
+
+    def size_rate(self, size: int) -> float:
+        return self._rate(self.size.get(int(size)))
+
+    def seats_rate(self, seats: int) -> float:
+        return self._rate(self.seats.get(int(seats)))
+
+
+class PairingSampler:
+    """Chooses each game's learner tribe, opponent tribes, board size and seat count from the allowed lists.
+    mode 'weak' (main): cell weight (1 - x)^power, x the learner's smoothed score in that cell, so the weakest
+    pairings are played most; mode 'band' (exploiters): weight 1 for cells in [band_lo, band_hi] (where an exploiter
+    learns fastest), out_weight otherwise. Cells with fewer than min_games games weigh 1 (the floor for unvisited
+    cells), and a share eps of the probability is spread uniformly. Size and seats are chosen the same way from
+    their own marginal rates."""
+
+    def __init__(self, table: Optional[PairingTable] = None, mode: str = "weak", power: float = 2.0, eps: float = 0.1,
+                 min_games: int = 5, band=(0.2, 0.6), out_weight: float = 0.2,
+                 rng: Optional[np.random.Generator] = None):
+        if mode not in ("weak", "band"):
+            raise ValueError(f"pairing mode {mode!r}: expected weak or band")
+        self.table = table if table is not None else PairingTable()
+        self.mode, self.power, self.eps = mode, float(power), float(eps)
+        self.min_games, self.band, self.out_weight = int(min_games), tuple(band), float(out_weight)
+        self.rng = rng if rng is not None else np.random.default_rng()
+
+    @classmethod
+    def from_env(cls, environ=None, rng=None, role: Optional[str] = None) -> Optional["PairingSampler"]:
+        environ = os.environ if environ is None else environ
+        if str(environ.get(LEAGUE_PAIRING_ENV_VAR, "0") or "0").strip() in ("", "0"):
+            return None
+        mode = str(environ.get("POLYVISION_LEAGUE_PAIRING_MODE", "") or "").strip().lower()
+        if not mode:
+            mode = "band" if role in LEAGUE_EXPLOITER_ROLES else "weak"
+        return cls(mode=mode, eps=float(environ.get("POLYVISION_LEAGUE_PAIRING_EPS", "0.1")),
+                   min_games=int(environ.get("POLYVISION_LEAGUE_PAIRING_MIN_GAMES", "5")), rng=rng)
+
+    def weight(self, rate: float, games: float) -> float:
+        if games < self.min_games:
+            return 1.0
+        if self.mode == "weak":
+            return (1.0 - rate) ** self.power
+        return 1.0 if self.band[0] <= rate <= self.band[1] else self.out_weight
+
+    def probs(self, weights) -> np.ndarray:
+        w = np.asarray(weights, dtype=np.float64)
+        n = len(w)
+        w = w / w.sum() if w.sum() > 1e-12 else np.full(n, 1.0 / n)
+        return (1.0 - self.eps) * w + self.eps / n
+
+    def cell_probs(self, learner_tribes, opponent_tribes) -> np.ndarray:
+        """Probabilities over (learner, opponent) cells, row-major over the two lists."""
+        t = self.table
+        w = [self.weight(t.rate(a, b), t.cell_games(a, b)) for a in learner_tribes for b in opponent_tribes]
+        return self.probs(w)
+
+    def _pick(self, values, rate_fn, games_fn):
+        values = list(values)
+        if len(values) == 1:
+            return values[0]
+        p = self.probs([self.weight(rate_fn(v), games_fn(v)) for v in values])
+        return values[int(self.rng.choice(len(values), p=p))]
+
+    def sample(self, learner_tribes, opponent_tribes, sizes=(11,), seats=(2,), seat_lists=None) -> dict:
+        """seat_lists (N players, CHANGELOG 191): the tribe list of each extra opponent k = 2, 3 (default:
+        opponent_tribes for every one)."""
+        learner_tribes, opponent_tribes = [int(x) for x in learner_tribes], [int(x) for x in opponent_tribes]
+        t = self.table
+        n_seats = int(self._pick(seats, t.seats_rate, lambda s: t.seats.get(int(s), [0.0])[0]))
+        size = int(self._pick(sizes, t.size_rate, lambda s: t.size.get(int(s), [0.0])[0]))
+        p = self.cell_probs(learner_tribes, opponent_tribes)
+        k = int(self.rng.choice(len(p), p=p))
+        mine = learner_tribes[k // len(opponent_tribes)]
+        theirs = [opponent_tribes[k % len(opponent_tribes)]]
+        for k in range(n_seats - 2):  # further opponents: by the same weights, given our tribe
+            lst = [int(x) for x in seat_lists[k]] if seat_lists is not None and k < len(seat_lists) and \
+                len(seat_lists[k]) else opponent_tribes
+            row = self.probs([self.weight(t.rate(mine, b), t.cell_games(mine, b)) for b in lst])
+            theirs.append(lst[int(self.rng.choice(len(row), p=row))])
+        return {"learner_tribe": mine, "opponent_tribes": theirs, "size": size, "seats": n_seats}
+
 
 class ScriptedOpponent:
     """A fixed Java opponent picked by the league (no snapshot): PythonEnv.setOpponentAgent(name) plays it."""
@@ -279,7 +444,11 @@ class OpponentView:
 class SnapshotOpponent:
     """A frozen checkpoint that samples its actions (CPU)."""
 
-    def __init__(self, path: str, wrapper):
+    def __init__(self, path: str, wrapper, any_size_encoder=None):
+        """any_size_encoder (POLYVISION_ANY_SIZE=1, CHANGELOG 191): the run's AnySizeEncoder; the snapshot is checked
+        against its any-size interface (padded observation, integer legal columns, geometry exempt) and built with
+        its spaces. Older-contract conversions (unit status, tribe inputs, fewer families) are not offered there: an
+        any-size league holds any-size checkpoints only. None (default): unchanged."""
         import torch
 
         from pol_env.Tribes.py.environment_contract import (
@@ -294,18 +463,23 @@ class SnapshotOpponent:
                                                       max_legal_actions=meta["max_legal_actions"])
         observation_space = wrapper.observation_space
         self.strip = None  # (unit-status slice of the observation, number of base action features)
-        old_contract = without_unit_status(wrapper, meta, env_meta)
-        if old_contract is not None:
-            env_meta, observation_space, self.strip = old_contract
         self.strip_tribes = None  # the tribe-input slice of the run's observation, for a snapshot without them
-        old_contract = without_tribe_inputs(wrapper, meta, env_meta)
-        if old_contract is not None:
-            env_meta, observation_space, self.strip_tribes = old_contract
-        action_space = wrapper.action_space
         self.id_map = None  # run global id -> this snapshot's id (fewer extra action families), CHANGELOG 090
-        fewer = fewer_extra_actions(wrapper, meta, env_meta)
-        if fewer is not None:
-            env_meta, action_space, self.id_map = fewer
+        if any_size_encoder is not None:
+            env_meta = any_size_encoder.metadata(actor_mode=meta["actor_mode"],
+                                                 max_legal_actions=meta["max_legal_actions"])
+            observation_space, action_space = any_size_encoder.observation_space, any_size_encoder.action_space
+        else:
+            old_contract = without_unit_status(wrapper, meta, env_meta)
+            if old_contract is not None:
+                env_meta, observation_space, self.strip = old_contract
+            old_contract = without_tribe_inputs(wrapper, meta, env_meta)
+            if old_contract is not None:
+                env_meta, observation_space, self.strip_tribes = old_contract
+            action_space = wrapper.action_space
+            fewer = fewer_extra_actions(wrapper, meta, env_meta)
+            if fewer is not None:
+                env_meta, action_space, self.id_map = fewer
         # Optional wrapper rules (CHANGELOG 090) change what is legal, not what a snapshot sees: a snapshot trained
         # with other rules switched off still plays here, under this run's rules (or its own: choose_rules).
         from pol_env.Tribes.py.environment_contract import rules_off_of_version, with_rules_off
@@ -643,12 +817,35 @@ class CombatLeague:
         self._latest = None          # (stat signature, loaded opponent) of SELF_DIR/latest.cleanrl_model
         self._latest_failed = None   # signature that failed to load (not retried until the file changes)
         self._announced = False
-        if self.mix is not None:
+        # --- league roles (POLYVISION_LEAGUE_ROLE, CHANGELOG 190); all None / empty without a role ---
+        self.role = league_role(environ)
+        target = str(environ.get("POLYVISION_COMBAT_LEAGUE_TARGET", "") or "").strip()
+        self.target = os.path.abspath(target) if target else None
+        self.target_history_glob = str(environ.get("POLYVISION_COMBAT_LEAGUE_TARGET_HISTORY_GLOB", "") or "")
+        self.exploiter_glob = str(environ.get("POLYVISION_COMBAT_LEAGUE_EXPLOITER_GLOB", "") or "")
+        self.target_results = deque(maxlen=LATEST_WINDOW)  # main exploiter: scores against the target
+        self.share_mode = str(environ.get("POLYVISION_COMBAT_LEAGUE_SHARE", "") or "").strip().lower()
+        if self.share_mode not in ("", "process"):
+            raise ValueError(f"POLYVISION_COMBAT_LEAGUE_SHARE={self.share_mode!r}: expected process (or unset)")
+        self.pairing = PairingSampler.from_env(environ, rng=self.rng, role=self.role)
+        if self.role == "main" and self.mix is None:
+            raise ValueError(f"{LEAGUE_ROLE_ENV_VAR}=main needs {LEAGUE_MIX_ENV_VAR} (the main agent's SELF,PFSP,VERIFY)")
+        if self.role in LEAGUE_EXPLOITER_ROLES and self.mix is not None:
+            raise ValueError(f"{LEAGUE_ROLE_ENV_VAR}={self.role} has its own matchmaking: unset {LEAGUE_MIX_ENV_VAR}")
+        if self.role == "main_exploiter" and self.target is None:
+            raise ValueError(f"{LEAGUE_ROLE_ENV_VAR}=main_exploiter needs POLYVISION_COMBAT_LEAGUE_TARGET "
+                             "(the main agent's latest weights)")
+        if self.mix is not None or self.role is not None:
             if self.scripted is not None:
-                raise ValueError(f"{LEAGUE_MIX_ENV_VAR} does not support POLYVISION_COMBAT_LEAGUE_SCRIPTED="
-                                 f"{scripted!r} (a Tribes Java opponent)")
+                raise ValueError(f"{LEAGUE_MIX_ENV_VAR} / {LEAGUE_ROLE_ENV_VAR} do not support "
+                                 f"POLYVISION_COMBAT_LEAGUE_SCRIPTED={scripted!r} (a Tribes Java opponent)")
             if self.simple_prob > 0.0:
                 self.fixed_bots[SIMPLE_KEY] = None
+
+    @property
+    def scoring(self) -> bool:
+        """Results are scores (win 1, timeout 0.5, loss 0) and fixed bots are PFSP members: a mix or a role."""
+        return self.mix is not None or self.role is not None
 
     def _usable(self, paths) -> List[str]:
         return sorted({p for p in paths if os.path.isfile(p + ".action_interface.json") and p not in self.rejected},
@@ -658,10 +855,14 @@ class CombatLeague:
         """With a mix, batched path (slot_machine.build_shard): use `other`'s win-rate table and its window of results
         against 'latest', so every slot league of a shard samples PFSP from one table (one per shard process, as the
         legacy trainer keeps one per env worker) instead of one per slot (a slot plays few games)."""
-        if self.mix is None:
-            raise ValueError(f"shared league statistics need {LEAGUE_MIX_ENV_VAR}")
+        if self.mix is None and self.role is None and self.share_mode != "process":
+            raise ValueError(f"shared league statistics need {LEAGUE_MIX_ENV_VAR}, a {LEAGUE_ROLE_ENV_VAR} or "
+                             "POLYVISION_COMBAT_LEAGUE_SHARE=process")
         self.stats = other.stats
         self.latest_results = other.latest_results
+        self.target_results = other.target_results
+        if self.pairing is not None and other.pairing is not None:
+            self.pairing.table = other.pairing.table
 
     def own_checkpoints(self) -> List[str]:
         """The learner's own usable checkpoints in self_dir, oldest first."""
@@ -670,7 +871,7 @@ class CombatLeague:
         return self._usable(glob.glob(os.path.join(self.self_dir, "model_checkpoint_*.cleanrl_model")))
 
     def candidates(self) -> List[str]:
-        if self.mix is not None:
+        if self.mix is not None or self.role is not None:
             return self.mix_candidates()
         usable = self._usable
         own = self.own_checkpoints()
@@ -689,8 +890,8 @@ class CombatLeague:
 
     def add_fixed_bot(self, key: str, opponent) -> None:
         """With a mix: a fixed bot (e.g. CHAMPION_KEY -> CHAMPION, played by the polybots env) joins the PFSP pool."""
-        if self.mix is None:
-            raise ValueError(f"fixed bots join the PFSP pool only with {LEAGUE_MIX_ENV_VAR}")
+        if not self.scoring:
+            raise ValueError(f"fixed bots join the PFSP pool only with {LEAGUE_MIX_ENV_VAR} or {LEAGUE_ROLE_ENV_VAR}")
         self.fixed_bots[str(key)] = opponent
         self._games_since_refresh = 10**9  # in the pool from the next pick
 
@@ -790,11 +991,56 @@ class CombatLeague:
         return None
 
     def _verification_branch(self, wrapper):
+        if self.role == "main" and self.exploiter_glob:  # AlphaStar: exploitation first (stage A2, CHANGELOG 190)
+            opponent = self._exploiter_verification_branch(wrapper)
+            if opponent is not None:
+                return opponent
         history = self.own_history()
         rates, history = remove_monotonic_suffix([self.win_rate(p) for p in history], history)
         if history and min(rates) < VERIFY_THRESHOLD:
             return self._pick_history(wrapper, history, rates, "squared", "verify")
         return None
+
+    def _glob_sorted(self, pattern: str) -> List[str]:
+        """Usable snapshots matching pattern, ordered by the step / cycle number in the name, then the name."""
+        out = []
+        for p in glob.glob(pattern):
+            p = os.path.abspath(p)
+            if self._sidecar_ok(p):
+                m = _POOL_STEP.search(os.path.basename(p))
+                out.append((int(m.group(1)) if m else -1, p))
+        return [p for _, p in sorted(out)]
+
+    def _exploiter_verification_branch(self, wrapper):
+        """MainPlayer._verification_branch, exploitation check: the main exploiters' snapshots, if the lowest win
+        rate against them is below 0.3, by 'squared' PFSP."""
+        exploiters = self._glob_sorted(self.exploiter_glob)
+        rates = [self.win_rate(p) for p in exploiters]
+        if exploiters and min(rates) < EXPLOITER_VERIFY_THRESHOLD:
+            return self._pick_history(wrapper, exploiters, rates, "squared", "verify_exploiter")
+        return None
+
+    def target_win_rate(self) -> float:
+        return (sum(self.target_results) + 1.0) / (len(self.target_results) + 2.0)
+
+    def _choose_role(self, wrapper):
+        """Exploiter matchmaking (AlphaStar MainExploiter / LeagueExploiter.get_match)."""
+        if self.role == "league_exploiter":
+            return self._pfsp_branch(wrapper)  # squared PFSP over the pool (GLOB) plus the fixed bots
+        # main exploiter: the main agent's latest weights while we win > 0.1 of the games against it; otherwise
+        # variance PFSP over its past snapshots (non-absorbing: each fallback game forgets the oldest result)
+        if len(self.target_results) >= MIN_LATEST_GAMES and self.target_win_rate() <= TARGET_FALLBACK_THRESHOLD:
+            history = self._glob_sorted(self.target_history_glob) if self.target_history_glob else []
+            opponent = self._pick_history(wrapper, history, [self.win_rate(p) for p in history], "variance",
+                                          "target_history")
+            if opponent is not None:
+                self.target_results.popleft()
+                return opponent
+        opponent = self._load_latest(wrapper, self.target)
+        if opponent is not None:
+            self.last_branch = "target"
+            return opponent
+        return self._pfsp_branch(wrapper, branch="target_fallback_pfsp")
 
     def _selfplay_branch(self, wrapper):
         if len(self.latest_results) >= MIN_LATEST_GAMES and self.latest_win_rate() <= SELFPLAY_THRESHOLD:
@@ -816,10 +1062,11 @@ class CombatLeague:
                 return opponent
         return self._pfsp_branch(wrapper, branch="self_fallback_pfsp")
 
-    def _load_latest(self, wrapper):
-        """SELF_DIR/latest.cleanrl_model, reloaded when its mtime or size changes; None if absent. A load failure
-        (e.g. a race with the writer) keeps the previous load, if any, and is not retried until the file changes."""
-        path = self.latest_path()
+    def _load_latest(self, wrapper, path: Optional[str] = None):
+        """SELF_DIR/latest.cleanrl_model (or `path`: the main exploiter's target), reloaded when its mtime or size
+        changes; None if absent. A load failure (e.g. a race with the writer) keeps the previous load, if any, and
+        is not retried until the file changes."""
+        path = path or self.latest_path()
         if path is None:
             return None
         try:
@@ -876,6 +1123,8 @@ class CombatLeague:
         if self._games_since_refresh >= self.refresh_every:
             self.refresh()
         self._games_since_refresh += 1
+        if self.role in LEAGUE_EXPLOITER_ROLES:
+            return self._choose_role(wrapper)
         if self.mix is not None:
             self._announce()
             return self._choose_alphastar(wrapper)
@@ -955,12 +1204,15 @@ class CombatLeague:
         taken as a bool; with a mix None is the simple opponent (SIMPLE_KEY), CHAMPION_KEY the champion, 'latest'
         goes to its rolling window, and learner_won is a score in [0, 1] (AlphaStar's payoff: a draw, here a
         timeout, counts 0.5; polybots_env passes 0.5 for a game that ended without a winner)."""
-        if self.mix is not None:
+        if self.scoring:
             result = min(1.0, max(0.0, float(learner_won)))
             if path is None:
                 if SIMPLE_KEY not in self.fixed_bots:  # simple configured out (SIMPLE_PROB 0), only an 'empty' fallback
                     return
                 path = SIMPLE_KEY
+            elif self.target is not None and os.path.abspath(str(path)) == self.target:
+                self.target_results.append(result)
+                return
             elif self._is_latest(path):
                 self.latest_results.append(result)
                 return
@@ -978,7 +1230,15 @@ class CombatLeague:
 # --- league statistics across env workers (trainer side) ------------------------------------------------------
 
 # polybots game tribe ids (polybots_env TRIBE_*) -> names for the W&B keys (CHANGELOG 168, from the winter branch's 126)
-TRIBE_LABELS = {4: "bardur", 7: "imperius", 13: "xinxi", 10: "oumaji"}
+# all 16 game tribes (CHANGELOG 191; environment_contract.GAME_TRIBE_NAMES, lower case without hyphens: the first
+# four keep their old keys bardur, imperius, xinxi, oumaji)
+def _tribe_labels() -> Dict[int, str]:
+    from pol_env.Tribes.py.environment_contract import GAME_TRIBE_NAMES
+
+    return {int(t): str(n).lower().replace("-", "") for t, n in GAME_TRIBE_NAMES.items()}
+
+
+TRIBE_LABELS = _tribe_labels()
 
 
 class LeagueStatsTracker:
@@ -996,6 +1256,10 @@ class LeagueStatsTracker:
         self.recent = deque(maxlen=int(window))      # (label, seat, won, outcome, opponent tribe)
         self.recent_branches = deque(maxlen=int(window))  # combat_league_branch of games that report one (league mix)
         self.power = float(power)
+        # tribe pairings (CHANGELOG 190): cumulative 16 x 16 table (+ size, + seats) and a recent window of
+        # (learner tribe, opponent tribe, size or None, seats, score) for games that report both tribes
+        self.pairs = PairingTable()
+        self.recent_pairs = deque(maxlen=int(window))
 
     def add(self, row: dict) -> bool:
         if not isinstance(row, dict) or "combat_league_opponent" not in row:
@@ -1015,7 +1279,68 @@ class LeagueStatsTracker:
         self.recent.append((label, seat, won, outcome, tribe))
         if row.get("combat_league_branch"):
             self.recent_branches.append(str(row["combat_league_branch"]))
+        self._add_pair(row, won, outcome)
         return True
+
+    def _add_pair(self, row: dict, won: int, outcome: str) -> None:
+        lt, ot = row.get("polybots_learner_tribe"), row.get("polybots_opponent_tribe")
+        if lt is None or ot is None or "league_pair_seats" not in row:  # only games of a role / pairing run
+            return
+        try:
+            lt, ot = int(lt), int(ot)
+            if lt not in TRIBE_IDS or ot not in TRIBE_IDS:
+                return
+        except (TypeError, ValueError):
+            return
+        score = float(row["combat_league_score"]) if "combat_league_score" in row else (
+            1.0 if outcome == "win" else 0.0 if outcome == "loss" else 0.5)
+        size = row.get("league_pair_size")
+        size = int(size) if size is not None else None
+        seats = int(row.get("league_pair_seats", 2) or 2)
+        opps = [ot]
+        if seats > 2:  # N players (CHANGELOG 191): the placement score against every opponent tribe
+            score = float(row.get("league_pair_score", score))
+            raw = str(row.get("league_pair_opponent_tribes", "") or "")
+            try:
+                opps = [int(x) for x in raw.split(",") if x.strip()] or [ot]
+            except ValueError:
+                opps = [ot]
+            opps = [o for o in opps if o in TRIBE_IDS] or [ot]
+        self.pairs.record(lt, opps, score, size=size, seats=seats)
+        for o in opps:
+            self.recent_pairs.append((lt, o, size, seats, score))
+
+    @staticmethod
+    def tribe_label(t: int) -> str:
+        return TRIBE_LABELS.get(int(t), f"tribe{int(t)}")
+
+    def pair_scalars(self) -> Dict[str, float]:
+        """league/pair_win_rate/<learner>_v_<opponent> (mean score over the recent window, visited cells only),
+        league/pair_games/..., league/size_win_rate/<size>, league/seats_win_rate/<n>, cells visited, weakest cell."""
+        out: Dict[str, float] = {}
+        if not self.recent_pairs:
+            return out
+        cells: Dict[tuple, List[float]] = {}
+        sizes: Dict[int, List[float]] = {}
+        seats: Dict[int, List[float]] = {}
+        for lt, ot, size, n, score in self.recent_pairs:
+            for d, k in ((cells, (lt, ot)), (sizes, size), (seats, n)):
+                if k is None:
+                    continue
+                c = d.setdefault(k, [0.0, 0.0])
+                c[0] += 1.0
+                c[1] += score
+        for (lt, ot), (g, sc) in cells.items():
+            key = f"{self.tribe_label(lt)}_v_{self.tribe_label(ot)}"
+            out[f"league/pair_win_rate/{key}"] = sc / g
+            out[f"league/pair_games/{key}"] = g
+        for size, (g, sc) in sizes.items():
+            out[f"league/size_win_rate/{size}"] = sc / g
+        for n, (g, sc) in seats.items():
+            out[f"league/seats_win_rate/{n}"] = sc / g
+        out["league/pair_cells_visited"] = float(int((self.pairs.games > 0).sum()))
+        out["league/pair_min_win_rate"] = min(sc / g for g, sc in cells.values())
+        return out
 
     def scalars(self) -> Dict[str, float]:
         """W&B scalars: league/pick_share/<opp> and league/win_rate/<opp> over the recent window, league/games/<opp>
@@ -1070,6 +1395,7 @@ class LeagueStatsTracker:
             for k in ("win", "loss", "timeout"):
                 out[f"league/tribe_{k}_rate/{tribe}"] = t[k] / t["games"]
         out["league/opponents_seen"] = float(len(self.total))
+        out.update(self.pair_scalars())
         # POLYVISION_COMBAT_LEAGUE_MIX: share of games by the league branch that picked the opponent
         if self.recent_branches:
             nb = len(self.recent_branches)
