@@ -393,6 +393,31 @@ class GuessHeadTests(_Combat215):
         self.assertEqual(got["tribe_guess/steps_postcontact"], 1.0)
         self.assertAlmostEqual(precontact_accuracy(aux.scalars()), 0.75)
 
+    def test_aux_reads_the_any_size_layout(self):
+        """CHANGELOG 192: under POLYVISION_ANY_SIZE the tribe block moves (planes padded to P, mask plane); the aux loss
+        must find it from the observation's size and refuse a size no layout has."""
+        from py_rl.cleanrl.cleanrl.tribe_guess import TribeGuessAux
+
+        env = {"POLYVISION_TRIBE_INPUTS": "1", "POLYVISION_ANY_SIZE": "1", "POLYVISION_FULL_GAME": "0",
+               "POLYVISION_N_PLAYERS": "0"}
+        with patch.dict(os.environ, env):
+            layout = C.observation_layout(16, 16, any_size=True)
+            plain = C.observation_layout(11, 11)
+            self.assertNotEqual(layout.tribe_scalar_start, plain.tribe_scalar_start)
+            b_obs = torch.zeros(2, layout.expected_obs_dim)
+            b_priv = torch.zeros(2, layout.expected_obs_dim)
+            t0 = layout.tribe_scalar_start
+            b_priv[0, t0 + 16 + 5] = 1.0
+            b_priv[1, t0 + 16 + 12] = 1.0
+            b_obs[1, t0 + C.TRIBE_MET_OFFSET] = 1.0
+            b_obs[:, layout.economy_scalar_start + 2] = 4 / 20.0
+            aux = TribeGuessAux(b_obs, b_priv, max_turns=20)
+            self.assertEqual(aux.label.tolist(), [5, 12])
+            self.assertEqual(aux.met.tolist(), [False, True])
+            self.assertEqual(aux.turn.tolist(), [4, 4])
+            with self.assertRaises(RuntimeError):
+                TribeGuessAux(torch.zeros(2, layout.expected_obs_dim + 1), b_priv, max_turns=20)
+
 
 @unittest.skipUnless(RUN_JAVA, "requires local Java gateway (POLYVISION_RUN_JAVA_TESTS=1)")
 class TribesEngineTests(unittest.TestCase):

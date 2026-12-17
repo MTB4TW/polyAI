@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Tribe_Guess_Any_Size-192] - (2026-12-17)
+
+Bug fix found while writing docs/tribes-maps/REPORT.md. `TribeGuessAux` (`py_rl/cleanrl/cleanrl/tribe_guess.py`,
+`--opponent-tribe-aux-coef`) always located the tribe block with the plain 11x11 layout. Under
+`POLYVISION_ANY_SIZE=1` the planes are padded to P and gain a mask plane, so the label, the met bit and the turn were
+read from unrelated values. It now picks the layout whose size matches the observation (`layout_for_dim`: the plain
+layout, or under any-size the padded layout for P = 8..30), separately for the policy and the privileged observation,
+and raises if none matches. Runs without any-size read the same columns as before. No contract change: the loss is
+training-only and checkpoints are unaffected. Test: `test_aux_reads_the_any_size_layout` in
+`tools/tests/test_combat_tribe_inputs.py`.
+
 ## [Phase2-League_New_Model-191] - (2026-12-17)
 
 Merge of `exp/kevin-league-roles` (CHANGELOG 190) into `exp/kevin-econ-12tribes` (182-186), and the league roles on

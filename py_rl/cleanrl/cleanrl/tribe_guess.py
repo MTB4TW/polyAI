@@ -23,15 +23,33 @@ from pol_env.Tribes.py.environment_contract import (
 TURN_FRACTION_OFFSET = 2
 
 
+def layout_for_dim(dim: int, width: int = 11, height: int = 11):
+    """The observation layout whose size is `dim`: the plain width x height layout, or under POLYVISION_ANY_SIZE=1 the
+    any-size layout padded to P (8..30), whose tribe block and turn scalar sit elsewhere (CHANGELOG 192). Raises when
+    nothing matches, so the aux loss can never read unrelated columns."""
+    from pol_env.Tribes.py.environment_contract import resolve_any_size
+
+    candidates = [observation_layout(width, height)]
+    if resolve_any_size():
+        candidates = [observation_layout(p, p, any_size=True) for p in range(8, 31)] + candidates
+    for layout in candidates:
+        if int(layout.expected_obs_dim) == int(dim):
+            return layout
+    raise RuntimeError(f"opponent-tribe guess: no observation layout has {dim} values "
+                       f"(any_size={resolve_any_size()}); cannot locate the tribe block")
+
+
 class TribeGuessAux:
     """Labels and contact state of one rollout batch; `loss` per minibatch, `scalars` once per update."""
 
     def __init__(self, b_obs: torch.Tensor, b_priv_obs: torch.Tensor, max_turns: int = 20, width: int = 11,
                  height: int = 11):
-        layout = observation_layout(width, height)
-        if layout.tribe_scalar_end <= layout.tribe_scalar_start:
+        layout = layout_for_dim(int(b_obs.shape[1]), width, height)
+        priv_layout = layout_for_dim(int(b_priv_obs.shape[1]), width, height)
+        if layout.tribe_scalar_end <= layout.tribe_scalar_start or \
+                priv_layout.tribe_scalar_end <= priv_layout.tribe_scalar_start:
             raise RuntimeError("the opponent-tribe guess needs POLYVISION_TRIBE_INPUTS=1")
-        start = layout.tribe_scalar_start + TRIBE_OPPONENT_OFFSET
+        start = priv_layout.tribe_scalar_start + TRIBE_OPPONENT_OFFSET
         onehot = b_priv_obs[:, start:start + N_GAME_TRIBES].float()
         self.labelled = onehot.sum(dim=1) > 0.5          # a known opponent tribe
         self.label = onehot.argmax(dim=1)
