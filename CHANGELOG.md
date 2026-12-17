@@ -11,6 +11,10 @@ costs -4 (183's move-time charge), so keeping it still is 8 better than moving i
 are monument_giant 6 and kill_promotes 1.5. Devin asked for a strong reward rather than a hard mask. Preset 1 is
 unchanged; reward only (no contract bump). econ13 switches to preset 2 at about 7.9M steps.
 
+Also `tools/wandb_run_bundle.py` (move a run to another computer through one W&B artifact: league snapshots, the
+newest resume bundle, run id, Elo window and extra checkpoints, restored to the same repo paths with SHA-256 checks)
+and `tools/batched/resume_econ13.sh` (portable econ13 resume with its settings and the learning rate raised).
+
 ## [Phase2-Train_Legal_Truncate-183] - (2026-12-17)
 
 Training could crash on a rare position with more legal actions than `--max-legal-actions` (512): econ13 (CHANGELOG
