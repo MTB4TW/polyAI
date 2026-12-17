@@ -1359,7 +1359,7 @@ def main(ppo_argv, opts):
                 return None
             t0 = time.perf_counter()
             if lr_now is not None:
-                set_learning_rate(optimizer, lr_now, it_k)
+                set_learning_rate(optimizer, lr_now, it_k - 1)  # it_k is 1-based
             start_digest = None
 
             def run():
@@ -1588,11 +1588,11 @@ def main(ppo_argv, opts):
             a.anneal_lr = False
             lr_now = (1.0 - global_step / float(args.total_timesteps)) * lr0
             if not async_update:
-                set_learning_rate(optimizer, lr_now, it)
+                set_learning_rate(optimizer, lr_now, it - 1)  # it is 1-based
         elif len(optimizer.param_groups) > 1:  # --new-param-lr-updates: the second group's window, at a constant lr
             lr_now = lr0
             if not async_update:
-                set_learning_rate(optimizer, lr_now, it)
+                set_learning_rate(optimizer, lr_now, it - 1)  # it is 1-based
         if learner_uploads:
             ub = DeferredUpdateBatch(host_in, args, it, rollout_step, agent, minibatch_indices=mb_fn,
                                      vtrace_host=vtrace_host, vtrace_cfg=vtrace_cfg, teacher_coef_now=coef_now)
