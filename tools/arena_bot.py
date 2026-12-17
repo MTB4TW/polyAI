@@ -43,7 +43,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from pol_env.Tribes.py.environment_contract import MAX_OWNED_CITIES, SUPPORTED_BUILDINGS  # noqa: E402
-from pol_env.Tribes.py.environment_contract import FULL_GAME_OBS_KEY  # noqa: E402
+from pol_env.Tribes.py.environment_contract import FULL_GAME_OBS_KEY, N_PLAYERS_OBS_KEY  # noqa: E402
 
 ARENA_URL = "wss://polybot-arena.taild6d50c.ts.net/"
 ARENA_SIZES = (11, 14, 16, 18, 20, 30)  # polybots_arena.protocol.SIZES
@@ -371,8 +371,19 @@ def full_game_enabled(environ=None) -> bool:
     return resolve_full_game(environ)
 
 
+def n_players_enabled(environ=None) -> bool:
+    """POLYVISION_N_PLAYERS=1 (environment_contract.resolve_n_players; CHANGELOG 186)."""
+    raw = str((os.environ if environ is None else environ).get("POLYVISION_N_PLAYERS", "") or "").strip()
+    if raw in ("", "0"):
+        return False
+    from pol_env.Tribes.py.environment_contract import resolve_n_players
+
+    return resolve_n_players(environ)
+
+
 def translate(turn, turn_count: int = 0, with_moves: bool = True, monuments: bool | None = None,
-              diplomacy_tech: bool | None = None, game_tribes=None, full_game: bool | None = None) -> Translation:
+              diplomacy_tech: bool | None = None, game_tribes=None, full_game: bool | None = None,
+              n_players: bool | None = None) -> Translation:
     """Rebuild our combat observation dict and legal actions from an arena `turn` (see the module docstring).
 
     Our tribe is always 0 and the opponent 1, as in our engine's observation of the learner. `with_moves=False`
@@ -385,6 +396,7 @@ def translate(turn, turn_count: int = 0, with_moves: bool = True, monuments: boo
     p = planes(turn)
     size = p.size
     full_game = full_game_enabled() if full_game is None else bool(full_game)
+    n_players = n_players_enabled() if n_players is None else bool(n_players)
     if full_game:  # the full game (CHANGELOG 185) translates the monuments and DIPLOMACY research always
         monuments, diplomacy_tech = True, True
     buildings = building_table(monuments_enabled() if monuments is None else bool(monuments))
@@ -587,11 +599,25 @@ def translate(turn, turn_count: int = 0, with_moves: bool = True, monuments: boo
         obs[FULL_GAME_OBS_KEY] = FG.observation_block(
             turn, p, me, overflow_territory=np.isin(before_grid, hid) if len(hid) else None,
             overflow_home=home_grid, overflow_cities=len(hidden), own_cities=n_own_cities)
+    if n_players:
+        # N players (CHANGELOG 186): the per-opponent planes and slot vectors, and each unit's / city's owner as its
+        # seat offset from ours (0 = us, 1..3 = the next seats in turn order). tribeID / tribeId stay 0 / 1 (econ11's
+        # encoder reads every other seat as the enemy).
+        from pol_env.Tribes.py import n_players as NP
+        from pol_env.Tribes.py.full_game import seat_count
+        n_seats_np = seat_count(turn)
+        uowner, cowner = p["unit_owner"], p["owner"]
+        for u in obs["unit"].values():
+            u["seatOffset"] = NP.offset_of(me, int(uowner[u["x"], u["y"]]), n_seats_np)
+        for c in obs["city"].values():
+            c["seatOffset"] = NP.offset_of(me, int(cowner[c["x"], c["y"]]), n_seats_np)
+        obs[N_PLAYERS_OBS_KEY] = NP.observation_block(turn, p, me, n_seats_np, getattr(turn, "eliminated", ()) or (),
+                                                      city_mask=city_mask)
     if not with_moves:
         return Translation(obs=obs, legal=[], arena_index=[], unmapped={}, notes=notes)
     legal, arena_index, unmapped = translate_moves(
         turn, p, obs, buildings, diplomacy_tech_enabled() if diplomacy_tech is None else bool(diplomacy_tech),
-        full_game=full_game, me=me)
+        full_game=full_game, me=me, n_players=n_players)
     if hidden and not full_game:  # the policy cannot see these cities, so it is not offered their actions
         keep = [i for i, a in enumerate(legal) if a.get("city_id") not in hidden]
         legal, arena_index = [legal[i] for i in keep], [arena_index[i] for i in keep]
@@ -641,7 +667,7 @@ def _city_reward_names(turn, p: Planes, rows: list[int]) -> dict[int, str]:
 
 def translate_moves(turn, p: Planes, obs: dict, buildings: dict | None = None,
                     diplomacy_tech: bool = False, full_game: bool = False,
-                    me: int | None = None) -> tuple[list[dict], list[int], dict[str, int]]:
+                    me: int | None = None, n_players: bool = False) -> tuple[list[dict], list[int], dict[str, int]]:
     """Our legal-action dicts (Java PythonEnv format) for the arena moves we can express, and their move indices.
     `buildings`: the Build options offered as BUILD (default IMPROVEMENT_TO_BUILDING; `building_table(True)` adds the
     monuments). `full_game` (CHANGELOG 185): every move kind but Resign / EndMatch gets an action (full_game_move);
@@ -675,7 +701,7 @@ def translate_moves(turn, p: Planes, obs: dict, buildings: dict | None = None,
     rewards = _city_reward_names(turn, p, [i for i, m in enumerate(moves) if kinds.get(f(m, "kind")) == "CityReward"])
     me_seat = int(_field(turn, "scalar_fields", turn.scalars, "viewer")) if me is None else int(me)
     n_seats = 2
-    if full_game:
+    if full_game or n_players:
         from pol_env.Tribes.py.full_game import seat_count
         n_seats = seat_count(turn)
     for i, m in enumerate(moves):
@@ -710,6 +736,12 @@ def translate_moves(turn, p: Planes, obs: dict, buildings: dict | None = None,
                 skip(kind)
             else:
                 add(i, fg)
+        elif kind == "BreakPeace" and n_players:
+            # N players (CHANGELOG 186): toward the move's seat, as its offset from ours (1 in a 1v1)
+            opp = f(m, "opponent") if "opponent" in cols else -1
+            k = (opp - me_seat) % max(2, n_seats) if opp > 0 else 1
+            add(i, {"type": "BREAK_PEACE", "repr": f"BREAK_PEACE by tribe 0 toward tribe {k}", "tribe_id": 0,
+                    "target_tribe_id": int(k)})
         elif kind == "BreakPeace":
             add(i, {"type": "BREAK_PEACE", "repr": "BREAK_PEACE by tribe 0 toward tribe 1", "tribe_id": 0,
                     "target_tribe_id": 1})

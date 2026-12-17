@@ -289,15 +289,15 @@ _FRESH_CACHES = frozenset({"_feature_static_row_cache", "_feature_action_meta_ca
 
 
 def wrapper_layout(wrapper, width: int, height: Optional[int] = None, any_size: bool = False,
-                   full_game: bool = False):
+                   full_game: bool = False, n_players: bool = False):
     """The observation layout the wrapper's own encoding writes at (width, height) (+ the any-size blocks, + the full
-    game's block, CHANGELOG 185)."""
+    game's block, CHANGELOG 185, + the N-player block, CHANGELOG 186)."""
     height = int(width if height is None else height)
     return EC.observation_layout(int(width), height, getattr(wrapper, "RULES_VERSION", None),
                                  bool(getattr(wrapper, "FOG_MEMORY", False)), bool(getattr(wrapper, "UNIT_STATUS", False)),
                                  bool(getattr(wrapper, "POLYBOTS_EXTRA", False)),
                                  tribe_inputs=bool(getattr(wrapper, "TRIBE_INPUTS", False)), any_size=any_size,
-                                 full_game=bool(full_game))
+                                 full_game=bool(full_game), n_players=bool(n_players))
 
 
 # --- observation finishing ----------------------------------------------------------------------------------------------
@@ -388,6 +388,9 @@ class AnySizeEncoder:
         # POLYVISION_FULL_GAME=1 (CHANGELOG 185): the full game's wrapper (its families in the catalog), its block
         # inserted after the wrapper's planes and scalars before padding
         self.full_game = bool(getattr(base.wrapper, "FULL_GAME", False)) or EC.resolve_full_game()
+        # POLYVISION_N_PLAYERS=1 (CHANGELOG 186): the N-player block inserted after the (full game's) planes and
+        # scalars before padding
+        self.n_players = EC.resolve_n_players()
         if _inner is not None:
             self.inner = _inner
         else:
@@ -403,10 +406,13 @@ class AnySizeEncoder:
         self.spec = size_spec(w._catalog)
         self.src_layout = wrapper_layout(w, self.size, self.size)
         self.fg_layout = wrapper_layout(w, self.size, self.size, full_game=True) if self.full_game else self.src_layout
+        self.np_layout = wrapper_layout(w, self.size, self.size, full_game=self.full_game, n_players=True) \
+            if self.n_players else self.fg_layout
         if int(self.inner.observation_space.shape[0]) != self.src_layout.expected_obs_dim:
             raise RuntimeError(f"the {self.size}x{self.size} wrapper's observation ({self.inner.observation_space.shape}) "
                                f"is not its layout's ({self.src_layout.expected_obs_dim})")
-        self.layout = wrapper_layout(w, self.pad, self.pad, any_size=True, full_game=self.full_game)
+        self.layout = wrapper_layout(w, self.pad, self.pad, any_size=True, full_game=self.full_game,
+                                     n_players=self.n_players)
         self.pad_catalog = sized_catalog(w._catalog, self.pad, self.pad)
         self._pad_fingerprint = self.pad_catalog.fingerprint()
         self._observation_space = gym.spaces.Box(low=-np.inf, high=np.inf, shape=(self.layout.expected_obs_dim,),
@@ -451,7 +457,10 @@ class AnySizeEncoder:
         if self.full_game:
             from pol_env.Tribes.py.full_game import insert_block
             vec = insert_block(vec, self.src_layout, self.fg_layout, obs)
-        return pad_observation(vec, self.fg_layout, self.layout, self.scalars(obs, turns_ended))
+        if self.n_players:
+            from pol_env.Tribes.py import n_players as NP
+            vec = NP.insert_block(vec, self.fg_layout, self.np_layout, obs)
+        return pad_observation(vec, self.np_layout, self.layout, self.scalars(obs, turns_ended))
 
     def finish(self, obs: dict, enc, turns_ended: int):
         """An Encoded of this size's wrapper -> the any-size Encoded (padded vector, integer legal columns)."""
@@ -487,6 +496,8 @@ class AnySizeEncoder:
     def _geometry(self, meta: dict) -> dict:
         meta = dict(meta)
         meta["phase1_environment_version"] = any_size_version(meta["phase1_environment_version"])
+        if self.n_players:  # CHANGELOG 186
+            meta["phase1_environment_version"] = EC.n_players_version(meta["phase1_environment_version"])
         meta.update({"map_width": self.pad, "map_height": self.pad,
                      "observation_dim": int(self.layout.expected_obs_dim),
                      "action_space_n": int(self.pad_catalog.total_size),

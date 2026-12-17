@@ -598,7 +598,8 @@ def _polybots_interface_from_init(args):
                                               COMBAT_EXTRA_ACTIONS_ENV_VAR, MONUMENTS_ENV_VAR,  # CHANGELOG 155
                                               DIPLOMACY_TECH_ENV_VAR,  # CHANGELOG 157
                                               TRIBE_INPUTS_ENV_VAR,  # CHANGELOG 182
-                                              "POLYVISION_FULL_GAME"))  # CHANGELOG 185
+                                              "POLYVISION_FULL_GAME",  # CHANGELOG 185
+                                              "POLYVISION_N_PLAYERS"))  # CHANGELOG 186
 
 
 def _configure_polybots_engine(args):

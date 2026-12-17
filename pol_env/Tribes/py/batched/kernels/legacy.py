@@ -179,8 +179,9 @@ class OpponentRowKernel(_Legacy):
                 row = pe.SCRIPTED["rush"](turn, env._opp_rng)
             elif self.name == "champion":
                 row = env.opponent_seat_policy.move_game(g)
-            else:
-                row = env.opponent_seat_policy.move(turn, g.turns_ended.get(g.mover(), 0))
+            else:  # N players (CHANGELOG 186): the mover's own policy
+                policy = env._seat_policy(g.mover()) if hasattr(env, "_seat_policy") else env.opponent_seat_policy
+                row = policy.move(turn, g.turns_ended.get(g.mover(), 0))
             rows[out.row_of_slot[int(slot)]] = int(row)
         return np.ones(len(sel), dtype=bool)
 

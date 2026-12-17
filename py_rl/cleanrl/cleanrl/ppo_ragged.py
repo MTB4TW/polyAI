@@ -144,6 +144,14 @@ def build_args(ppo_argv):
                              "board-size scalars must reach the network unnormalised)")
         if not any(a == "--legal-action-feature-dim" or a.startswith("--legal-action-feature-dim=") for a in ppo_argv):
             args.legal_action_feature_dim = int(args.legal_action_feature_dim) + len(ANY_SIZE_LEGAL_INT_COLUMNS)
+        from pol_env.Tribes.py.environment_contract import resolve_n_players
+        if resolve_n_players():
+            # POLYVISION_N_PLAYERS=1 (CHANGELOG 186): games of more than two seats want the per-seat value head
+            from pol_env.Tribes.py import n_players as NP
+            from py_rl.cleanrl.cleanrl.init_from import NSEAT_VALUE_ARCH_SUFFIX
+            if max(n for n, _ in NP.seat_mix()) > 2 and NSEAT_VALUE_ARCH_SUFFIX not in str(args.network_arch):
+                print(f"[N_PLAYERS] WARNING: games of more than two seats without {NSEAT_VALUE_ARCH_SUFFIX}: the "
+                      "2-seat critic estimates their value")
     any_legal_ceiling(args, ppo_argv)  # spatial_resnet_any only (CHANGELOG 183); nothing changes otherwise
     os.environ["POLYVISION_MAX_LEGAL_ACTIONS"] = str(int(getattr(args, "env_max_legal_actions", None)
                                                          or args.max_legal_actions))

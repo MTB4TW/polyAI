@@ -512,6 +512,62 @@ def full_game_version(version: str) -> str:
     return v[:i] + FULL_GAME_VERSION_SUFFIX + v[i:]
 
 
+# N players (CHANGELOG 186, docs/tribes-maps/DESIGN.md section 4; opt-in POLYVISION_N_PLAYERS=1, combat on
+# polybots-engine with POLYVISION_ANY_SIZE=1). Games of 2, 3 or 4 seats (POLYVISION_POLYBOTS_SEATS="2,3:2,4"), one
+# opponent policy per non-learner seat, a placement reward, and per-opponent inputs:
+# - observation: N_PLAYERS_PLANES after every other plane (after the full game's, before the any-size mask plane):
+#   per opponent slot k (the seat k places after ours in turn order) its units and its territory on explored tiles;
+#   OPPONENT_SLOTS x OPPONENT_SLOT_DIM opponent slot scalars (layout `opponent_slot_scalar_*`, read by
+#   spatial_resnet_any's opponent set encoder) after the full game's scalars, before the any-size scalars. Computed
+#   by tools/arena_bot.translate into obs[N_PLAYERS_OBS_KEY] and inserted by pol_env/Tribes/py/n_players.py.
+# - the econ line's aggregate enemy planes are unchanged (every other seat stays "enemy", tribe 1).
+N_PLAYERS_ENV_VAR = "POLYVISION_N_PLAYERS"
+N_PLAYERS_VERSION_SUFFIX = "+n_players_v1"
+N_PLAYERS_OBS_KEY = "nPlayers"
+N_PLAYERS_SEATS_ENV_VAR = "POLYVISION_POLYBOTS_SEATS"
+N_PLAYERS_SEAT_TRIBES_ENV_VAR = "POLYVISION_POLYBOTS_SEAT_TRIBES"
+N_PLAYERS_MAX_SEATS = 4
+N_PLAYERS_PLANES = tuple(f"np_opp{k}_{f}" for k in range(1, OPPONENT_SLOTS + 1) for f in ("units", "territory"))
+N_PLAYERS_PLANE_DIM = len(N_PLAYERS_PLANES)  # 6
+N_PLAYERS_SCALAR_DIM = OPPONENT_SLOTS * OPPONENT_SLOT_DIM  # 120
+OPP_CITIES_SCALE = 10.0
+
+
+def resolve_n_players(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether POLYVISION_N_PLAYERS=1 is set. It needs combat on polybots-engine and POLYVISION_ANY_SIZE=1 (the
+    seat count reaches the network through the any-size n_seats scalar); otherwise an error."""
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(N_PLAYERS_ENV_VAR, "") or "").strip().lower()
+    if raw in ("", "0", "false"):
+        return False
+    if raw not in ("1", "true"):
+        raise ValueError(f"{N_PLAYERS_ENV_VAR}={raw!r}: expected 0 or 1")
+    combat = str(environ.get("POLYVISION_COMBAT_MODE", "")).strip() == "1" or \
+        str(environ.get("POLYVISION_PHASE", "")).strip() == "2"
+    if not combat:
+        raise ValueError(f"{N_PLAYERS_ENV_VAR}=1 is combat-only (set POLYVISION_COMBAT_MODE=1 / POLYVISION_PHASE=2)")
+    if str(environ.get("POLYVISION_ENGINE", "polybots") or "polybots").strip().lower() != "polybots":
+        raise ValueError(f"{N_PLAYERS_ENV_VAR}=1 needs POLYVISION_ENGINE=polybots (the Tribes engine is unchanged)")
+    if not resolve_any_size(environ):
+        raise ValueError(f"{N_PLAYERS_ENV_VAR}=1 needs {ANY_SIZE_ENV_VAR}=1 (the seat count is the any-size n_seats "
+                         "scalar; spatial_resnet_any reads the opponent slots)")
+    return True
+
+
+def n_players_of_version(environment_version) -> bool:
+    return N_PLAYERS_VERSION_SUFFIX in str(environment_version or "")
+
+
+def n_players_version(version: str) -> str:
+    """An environment version with N_PLAYERS_VERSION_SUFFIX, before the wrapper-rules-off part or "+rules_"."""
+    v = str(version)
+    if N_PLAYERS_VERSION_SUFFIX in v:
+        return v
+    cut = [i for i in (v.find(COMBAT_RULES_OFF_PREFIX), v.find("+rules_")) if i >= 0]
+    i = min(cut) if cut else len(v)
+    return v[:i] + N_PLAYERS_VERSION_SUFFIX + v[i:]
+
+
 def resolve_tribe_inputs(environ: Mapping[str, str] | None = None) -> bool:
     """Whether the combat tribe one-hots are on. Combat-only: asking for them outside combat is an error."""
     environ = os.environ if environ is None else environ
@@ -1044,6 +1100,15 @@ class ObservationLayout:
     full_game_end: int = 0
     full_game_scalar_start: int = 0
     full_game_scalar_end: int = 0
+    # N players only (CHANGELOG 186); empty ranges when it is off.
+    n_players_start: int = 0
+    n_players_end: int = 0
+    opponent_slot_scalar_start: int = 0
+    opponent_slot_scalar_end: int = 0
+
+    @property
+    def n_players(self) -> bool:
+        return self.n_players_end > self.n_players_start
 
     @property
     def full_game(self) -> bool:
@@ -1071,7 +1136,8 @@ class ObservationLayout:
 def observation_layout(width: int, height: int, rules_version: str | None = None,
                        fog_memory: bool | None = None, unit_status: bool | None = None,
                        polybots_extra: bool | None = None, tribe_inputs: bool | None = None,
-                       any_size: bool = False, full_game: bool | None = None) -> ObservationLayout:
+                       any_size: bool = False, full_game: bool | None = None,
+                       n_players: bool | None = None) -> ObservationLayout:
     """Observation layout for a board; ``rules_version`` defaults to the POLYVISION_RULES setting, ``fog_memory`` to
     POLYVISION_FOG_MEMORY, ``unit_status`` to POLYVISION_UNIT_STATUS, ``polybots_extra`` to POLYVISION_POLYBOTS_EXTRA
     and ``tribe_inputs`` to POLYVISION_TRIBE_INPUTS. With both of the last two, the tribe inputs come after the extra
@@ -1083,9 +1149,15 @@ def observation_layout(width: int, height: int, rules_version: str | None = None
 
     ``full_game`` (CHANGELOG 185) adds FULL_GAME_PLANES after the other planes (before the mask plane) and
     FULL_GAME_SCALARS after the tribe inputs (before the any-size scalars). None: POLYVISION_FULL_GAME for an any-size
-    layout, off otherwise (the wrapper's own encoding never has it)."""
+    layout, off otherwise (the wrapper's own encoding never has it).
+
+    ``n_players`` (CHANGELOG 186) adds N_PLAYERS_PLANES after the full game's planes (before the mask plane) and the
+    opponent slot scalars after the full game's scalars (before the any-size scalars). None: POLYVISION_N_PLAYERS for
+    an any-size layout, off otherwise."""
     if full_game is None:
         full_game = resolve_full_game() if any_size else False
+    if n_players is None:
+        n_players = resolve_n_players() if any_size else False
     diplomacy = rules_have_diplomacy(rules_version)
     fog_memory = resolve_fog_memory() if fog_memory is None else bool(fog_memory)
     unit_status = resolve_unit_status() if unit_status is None else bool(unit_status)
@@ -1151,6 +1223,11 @@ def observation_layout(width: int, height: int, rules_version: str | None = None
         cur += FULL_GAME_PLANE_DIM * n_tiles
     full_game_end = cur
 
+    n_players_start = cur
+    if n_players:
+        cur += N_PLAYERS_PLANE_DIM * n_tiles
+    n_players_end = cur
+
     board_mask_start = cur
     if any_size:
         cur += n_tiles
@@ -1195,6 +1272,11 @@ def observation_layout(width: int, height: int, rules_version: str | None = None
     if full_game:
         cur += FULL_GAME_SCALAR_DIM
     full_game_scalar_end = cur
+
+    opponent_slot_scalar_start = cur
+    if n_players:
+        cur += N_PLAYERS_SCALAR_DIM
+    opponent_slot_scalar_end = cur
 
     any_size_scalar_start = cur
     if any_size:
@@ -1256,6 +1338,10 @@ def observation_layout(width: int, height: int, rules_version: str | None = None
         full_game_end=full_game_end,
         full_game_scalar_start=full_game_scalar_start,
         full_game_scalar_end=full_game_scalar_end,
+        n_players_start=n_players_start,
+        n_players_end=n_players_end,
+        opponent_slot_scalar_start=opponent_slot_scalar_start,
+        opponent_slot_scalar_end=opponent_slot_scalar_end,
     )
 
 

@@ -2,6 +2,84 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-N_Players-186] - (2026-12-17)
+
+Games of 2, 3 or 4 seats on polybots-engine (docs/tribes-maps/DESIGN.md section 4, stage 5). Opt-in with
+`POLYVISION_N_PLAYERS=1`; it needs combat, `POLYVISION_ENGINE=polybots` and `POLYVISION_ANY_SIZE=1` (the seat count
+reaches the network through the any-size `n_seats` scalar). With the flag off nothing changes (every existing test
+passes unchanged). Contract suffix: environment `+n_players_v1`.
+
+### Seats (`pol_env/Tribes/py/n_players.py` new, `polybots_env.py`)
+- `POLYVISION_POLYBOTS_SEATS="2,3:2,4"`: seat-count mix with optional weights (default 2).
+  `POLYVISION_POLYBOTS_SEAT_TRIBES="4,7;10,13;2"`: one tribe list per opponent in turn order after the learner
+  (a missing list falls back to `POLYVISION_POLYBOTS_OPPONENT_TRIBES`; opponent 1 keeps the existing opponent-tribe
+  draw). `PolybotsConfig.seats` / `seat_tribes`; reset options `n_seats`, `learner_seat`, `seat_tribes`.
+- The seat count, the learner's seat (uniform when the env would swap seats: a league or `swap_prob` > 0) and the
+  extra tribes come from a generator derived from the map seed (`n_players.seat_rng`), never from the env's own
+  stream: a 2-seat game drawn from any mix is the game the flag-off env plays (same rewards, legal sets and
+  observation once the N-player block is removed; tested).
+- `opponent = 3 - me` replaced: `_setup_seats` sets `opponent_seat` to the next seat in turn order;
+  `_setup_seat_policies` gives every other seat its own policy (the next seat keeps the env's pick; each further seat
+  draws its own league snapshot, else plays the scripted opponent); `_play_opponent` asks `_seat_policy(seat)`.
+  kevinz917's bots (champion) are 1v1 only: a game that picks one is played with 2 seats.
+  `EngineGame.tribe_pair` names the next seat as "the opponent" above two seats (opponent slot 0).
+- Elimination: polybots-engine skips an eliminated seat's turns, so `EngineGame.note_turn_passed` records the seats
+  the turn passes over (`eliminated`, `eliminated_turns`; checked against the engine on 3- and 4-seat games). When the
+  learner is eliminated its episode ends (terminated, outcome "loss") while the others would play on.
+
+### Reward and info
+- Placement reward at the end of a game of more than two seats: `n_players.placements` (k-th eliminated places n - k,
+  the winner first, the others share the mean of the places left, so a timeout ranks the survivors equal) and
+  `placement_reward` (+1 first, -1 last, linear). `CombatReward.step` pays it as `v * win` for v >= 0, `-v * loss`
+  below (plus `timeout` on a timeout) through `reward.pending_placement`, set by the env's `_outcome`. Two seats: the
+  existing win / loss / timeout, bit for bit.
+- End info (flag on): `polybots_n_seats`, `polybots_eliminated_seats`, `polybots_eliminated_turns`,
+  `combat_end_eliminated_count`, `combat_end_learner_eliminated`, `combat_end_placement`,
+  `combat_end_placement_reward`; reset info `polybots_n_seats`, `polybots_seat_tribes` (more than two seats).
+- League (more than two seats): one result per seat's snapshot, by place (ahead 1, behind 0, tie 0.5 with a mix).
+
+### Observation (`environment_contract.py`, `tools/arena_bot.py`, `any_size.py`)
+- `N_PLAYERS_PLANES` (6) after every other plane, before the any-size mask plane: per opponent slot k (the seat k
+  places after ours) its units and its territory on explored tiles. The econ line's aggregate enemy planes are kept.
+- The opponent slot vectors o_k (`OPPONENT_SLOTS` x `OPPONENT_SLOT_DIM` = 120 scalars, layout
+  `opponent_slot_scalar_*`) after the full game's scalars, before the any-size scalars: tribe one-hot and score once
+  met, met, cities seen / 10, at peace, seat-offset one-hot, alive, climate evidence (climates of the slot's
+  territory). spatial_resnet_any's opponent set encoder reads them instead of deriving slot 0 from the tribe inputs,
+  so 1, 2 or 3 opponents use the same network (tested on real observations).
+- Translator (flag on): each unit and city carries `seatOffset` (0 = us, 1..3); `tribeID` / `tribeId` stay 0 / 1
+  (econ11's encoder reads every other seat as the enemy). BreakPeace targets the move's seat offset (1 in a 1v1).
+- The batched vec kernels fall back to the legacy path under the flag (`wiring.wrapper_eligible`).
+
+### Network, warm start, checkpoints
+- `init_from`: the N-player blocks, the any-size mask plane and scalars are layout blocks (an any-size source
+  without the blocks now maps into a target with them); `+n_players_v1` keeps the critic ("auto"): a 2-seat game's
+  reward is unchanged and more seats use `+nseat_value`. econ11 warm-started into
+  `spatial_resnet_any+nseat_value+tribe_guess` with the flag on gives econ11's value and logits on 2-seat 11x11
+  positions padded to 16x16, within 1e-5 (tested).
+- `checkpoint_interface` records `POLYVISION_N_PLAYERS=1`; a checkpoint without it refuses the flag unless a warm start
+  lists it as growable (`ppo.py --init-from` does).
+- `ppo_ragged` warns when the seat mix has more than two seats and the arch lacks `+nseat_value`.
+- `spatial_any` reads the opponent slots only when the layout's slot range is non-empty (the new layout fields are
+  present, empty, on every other layout).
+- Slot machine: `_start_game`, `step`, `_play_opponent` re-derived (pins updated); the L1 replays give the same
+  result as before this change (3 pre-existing fixture mismatches, unchanged in number).
+
+### Tests (`tools/tests/test_n_players.py`, new: 16 tests)
+- Pure: seat mix / tribe lists, elimination by skipped turns, placements, layout off / on, flag requirements,
+  version and interface, block round trip and init_from map, CombatReward's placement payout.
+- Engine: 12 scripted 3- / 4-seat games to the end (eliminations recorded once, in order, never moving again).
+- Engine + JVM: 3- and 4-seat envs with rush / heuristic / random seats finish with consistent placements; options;
+  2-seat identity with the flag on and off; the set encoder sees 1/2/3 opponents and the seat head is used above
+  two seats; econ11 warm-start equality; the batched scheduler finishes 3- and 4-seat games.
+
+### Known gaps
+- `other_views` returns only the next seat: the reward's shaping state and the privileged critic see one opponent.
+  When neither view is the learner's (it is out, or a seat further on stopped at the turn limit) the last state
+  stands.
+- The tribe-input block's single "opponent" is the next seat; its met flag is any met seat (the slot vectors are
+  per seat).
+- `tools/evaluate_polybots.py` still evaluates 1v1 only.
+
 ## [Phase2-Full_Game-185] - (2026-12-17)
 
 The full game on polybots-engine (docs/tribes-maps/DESIGN.md section 3, stage 4): every tribe, unit, terrain,

@@ -71,9 +71,10 @@ NSEAT_VALUE_ARCH_SUFFIX = "+nseat_value"
 # Never copied into spatial_resnet_any: the per-size catalog block starts of the composed network (DESIGN section 1).
 _ACTION_TYPE_BUFFERS = ("action_type_starts", "action_type_has_tile")
 _LAYOUT_BLOCKS = ("terrain", "unit_types", "city_territory", "unit_home_city", "road", "buildings", "resource",
-                  "diplomacy_units", "fog_memory", "unit_status", "polybots_extra", "full_game", "legacy_scalar",
-                  "economy_scalar", "tech_vector", "city_block", "diplomacy_scalar", "fog_scalar", "polybots_extra_scalar",
-                  "tribe_scalar", "full_game_scalar")
+                  "diplomacy_units", "fog_memory", "unit_status", "polybots_extra", "full_game", "n_players",
+                  "board_mask", "legacy_scalar", "economy_scalar", "tech_vector", "city_block", "diplomacy_scalar",
+                  "fog_scalar", "polybots_extra_scalar", "tribe_scalar", "full_game_scalar", "opponent_slot_scalar",
+                  "any_size_scalar")
 _RULES_SUFFIX_RE = re.compile(r"\+rules_([a-z0-9_]+?)(?:_r\d+)?$")
 
 
@@ -90,7 +91,8 @@ def observation_layout_for(meta: dict):
     width = _int_or_none(meta.get("map_width")) or 11
     height = _int_or_none(meta.get("map_height")) or 11
     from pol_env.Tribes.py.environment_contract import (
-        any_size_of_version, fog_memory_of_version, full_game_of_version, polybots_extra_of_version,
+        any_size_of_version, fog_memory_of_version, full_game_of_version, n_players_of_version,
+        polybots_extra_of_version,
         tribe_inputs_of_version, unit_status_of_version,
     )
 
@@ -99,7 +101,8 @@ def observation_layout_for(meta: dict):
                                 unit_status_of_version(version), polybots_extra_of_version(version),
                                 tribe_inputs=tribe_inputs_of_version(version),
                                 any_size=any_size_of_version(version),  # CHANGELOG 184: padded to P, mask plane
-                                full_game=full_game_of_version(version))  # CHANGELOG 185: the full game's block
+                                full_game=full_game_of_version(version),  # CHANGELOG 185: the full game's block
+                                n_players=n_players_of_version(version))  # CHANGELOG 186: opponent slots
     dim = _int_or_none(meta.get("observation_dim"))
     if dim is not None and dim != layout.expected_obs_dim:
         raise InitFromError(f"--init-from: observation_dim={dim} does not match the "
@@ -107,7 +110,8 @@ def observation_layout_for(meta: dict):
     return layout
 
 
-_SPATIAL_BLOCKS = frozenset(_LAYOUT_BLOCKS[:12])  # the per-tile blocks (planes, full_game included); the rest scalars
+# the per-tile blocks (planes, full_game / n_players / the any-size mask plane included); the rest scalars
+_SPATIAL_BLOCKS = frozenset(_LAYOUT_BLOCKS[:14])
 
 
 def observation_index_map(src, tgt) -> Optional[List[int]]:
@@ -245,6 +249,10 @@ def _reward_version(environment_version) -> str:
     out = out.replace(ANY_SIZE_VERSION_SUFFIX, "")
     # The full game (CHANGELOG 185) adds inputs and legal actions on the same game and reward.
     out = out.replace(FULL_GAME_VERSION_SUFFIX, "")
+    # N players (CHANGELOG 186): a 2-seat game keeps its game and reward (the placement reward of 2 seats is the win /
+    # loss); games of more seats are valued by the +nseat_value head, so the 2-seat critic is kept (DESIGN invariant 2).
+    from pol_env.Tribes.py.environment_contract import N_PLAYERS_VERSION_SUFFIX
+    out = out.replace(N_PLAYERS_VERSION_SUFFIX, "")
     for prefix in (COMBAT_RULES_OFF_PREFIX, COMBAT_EXTRA_ACTIONS_PREFIX):
         out = re.sub(re.escape(prefix) + r"[a-z0-9_\-]+", "", out)
     return out

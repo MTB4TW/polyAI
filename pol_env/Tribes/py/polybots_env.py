@@ -270,12 +270,16 @@ def checkpoint_interface(meta: Optional[dict]) -> dict:
     (observation planes and attack-outcome features), tribe inputs, the optional wrapper rules it trained without,
     and its extra action families (environment_contract). Empty strings / "0" for a checkpoint with the default
     interface."""
-    from pol_env.Tribes.py.environment_contract import FULL_GAME_ENV_VAR, full_game_of_version
+    from pol_env.Tribes.py.environment_contract import (
+        FULL_GAME_ENV_VAR, N_PLAYERS_ENV_VAR, full_game_of_version, n_players_of_version,
+    )
 
     version = str((meta or {}).get("phase1_environment_version", "") or "")
     out = _checkpoint_interface_base(version)
     if full_game_of_version(version):  # CHANGELOG 185 (absent for every other checkpoint: its interface is unchanged)
         out[FULL_GAME_ENV_VAR] = "1"
+    if n_players_of_version(version):  # CHANGELOG 186 (likewise)
+        out[N_PLAYERS_ENV_VAR] = "1"
     return out
 
 
@@ -304,17 +308,18 @@ def use_checkpoint_interface(meta: Optional[dict], environ=None, source: str = "
     the new inputs zero weight; evaluators and league snapshots pass none."""
     environ = os.environ if environ is None else environ
     wanted = checkpoint_interface(meta)
-    from pol_env.Tribes.py.environment_contract import FULL_GAME_ENV_VAR
-    if FULL_GAME_ENV_VAR not in wanted:
-        # the full game (CHANGELOG 185) changes the catalog and the observation: a checkpoint without it is refused,
-        # except by a warm start that lists it as growable (new inputs and families start at zero weight)
-        given = str(environ.get(FULL_GAME_ENV_VAR, "") or "").strip()
+    from pol_env.Tribes.py.environment_contract import FULL_GAME_ENV_VAR, N_PLAYERS_ENV_VAR
+    # the full game (CHANGELOG 185) changes the catalog and the observation, N players (CHANGELOG 186) the
+    # observation: a checkpoint without them is refused, except by a warm start that lists them as growable (new
+    # inputs and families start at zero weight)
+    for flag, what in ((FULL_GAME_ENV_VAR, "no full game"), (N_PLAYERS_ENV_VAR, "no N players")):
+        if flag in wanted:
+            continue
+        given = str(environ.get(flag, "") or "").strip()
         if given not in ("", "0"):
-            if FULL_GAME_ENV_VAR not in growable:
-                raise SystemExit(f"{FULL_GAME_ENV_VAR}={given!r} differs from the {source}'s interface (no full game); "
-                                 "unset it")
-            print(f"[POLYBOTS] {FULL_GAME_ENV_VAR}=1 added to the {source}'s interface (new inputs and action families "
-                  "start at zero weight)")
+            if flag not in growable:
+                raise SystemExit(f"{flag}={given!r} differs from the {source}'s interface ({what}); unset it")
+            print(f"[POLYBOTS] {flag}=1 added to the {source}'s interface (new inputs start at zero weight)")
     for key, value in wanted.items():
         given = str(environ.get(key, "") or "").strip()
         same = given == value or (given in ("", "0", "none") and value in ("", "0"))
@@ -384,6 +389,8 @@ class EngineGame:
         self._other = None
         self._ids: Dict[int, int] = {}   # tile -> id of the unit there, where it differs from the tile's own id
         self._fresh = 0
+        self.eliminated: List[int] = []  # seats in elimination order (N players, CHANGELOG 186)
+        self.eliminated_turns: Dict[int, int] = {}
 
     def reset(self, seed: int, tribes: Sequence[int], map_preset: int = 1, mode: int = MODE_MIGHT,
               action_limit: int = 3000):
@@ -395,13 +402,34 @@ class EngineGame:
         self.turns_ended = {s: 0 for s in self.seats}
         self.decisions = 0
         self._turn = self._other = None
+        self.eliminated = []
+        self.eliminated_turns = {}
         self.snapshot_ids()
 
     def tribe_pair(self, seat: int):
-        """(game tribe of `seat`, of the other seat) from the game's setup (1v1), for the tribe inputs."""
+        """(game tribe of `seat`, of the other seat) from the game's setup, for the tribe inputs. With more than two
+        seats the other seat is the next one in turn order (opponent slot 0 of the N-player inputs, CHANGELOG 186)."""
         tribes = getattr(self, "tribes", None) or {}
-        other = next((s for s in tribes if s != seat), None)
+        if len(tribes) > 2 and seat in tribes:
+            order = list(tribes)
+            other = order[(order.index(seat) + 1) % len(order)]
+        else:
+            other = next((s for s in tribes if s != seat), None)
         return (tribes.get(seat), tribes.get(other) if other is not None else None)
+
+    def note_turn_passed(self, mover: int):
+        """After `mover` ended its turn (N players, CHANGELOG 186): the seats the turn passed over are eliminated
+        (polybots-engine skips an eliminated seat's turns). Two seats: nothing to do (the game ends instead)."""
+        if len(self.seats) <= 2 or not self.playing():
+            return
+        from pol_env.Tribes.py.n_players import skipped_seats
+
+        for s in skipped_seats(int(mover), self.mover(), self.seats, self.eliminated):
+            self.eliminated.append(int(s))
+            self.eliminated_turns[int(s)] = int(self.turns_ended.get(int(s), 0))
+
+    def alive_seats(self) -> List[int]:
+        return [s for s in self.seats if s not in self.eliminated]
 
     # Unit identity. The view has no unit ids, so a unit's id is its tile's (as in tools/arena_bot, whose legal
     # actions name units by tile). Between two snapshots the game follows each unit through the moves played (a Move,
@@ -449,6 +477,7 @@ class EngineGame:
                 moves=np.asarray(moves[a:b]), previews=previews, names=self.names)
             if len(self.seats) > 2:  # the seat count, for the full game's per-seat actions (CHANGELOG 185)
                 self._turn.n_seats = len(self.seats)
+                self._turn.eliminated = self.eliminated  # N players: the alive flags (CHANGELOG 186), a live list
         return self._turn
 
     def other_turn(self) -> SimpleNamespace:
@@ -495,6 +524,8 @@ class EngineGame:
             sx, sy, dx, dy = src % self.size, src // self.size, dst % self.size, dst // self.size
             if int(p["unit_owner"][dx, dy]) == mover and int(p["unit_owner"][sx, sy]) != mover:
                 self._carry_id(src, dst)
+        if kind == "EndTurn" and len(self.seats) > 2:
+            self.note_turn_passed(mover)
         return kind
 
 
@@ -957,6 +988,10 @@ class CombatReward:
         self.shaping_scale = 1.0
         self.game_counts: Dict[str, int] = {"ruins_examined": 0}  # econ_end_stats (CHANGELOG 178)
         self.last_view = None
+        # N players (CHANGELOG 186): the env's _outcome sets the learner's placement reward (+1 first .. -1 last) for
+        # the step that ends a game of more than two seats; the next step() pays it instead of win / loss. None: the
+        # existing outcome terms, bit for bit.
+        self.pending_placement: Optional[float] = None
 
     def reset(self, state: dict):
         h = self.host
@@ -987,7 +1022,14 @@ class CombatReward:
             self.last_view = view
         if str(action.get("type")) == "EXAMINE":
             self.game_counts["ruins_examined"] = self.game_counts.get("ruins_examined", 0) + 1
-        if outcome == "win":
+        placement, self.pending_placement = self.pending_placement, None
+        if placement is not None:
+            # 1st: the win weight, last: the loss weight, linear in between (a timeout adds the timeout weight)
+            v = float(placement)
+            outcome_reward = v * w["win"] if v >= 0 else -v * w["loss"]
+            if truncated and not terminated:
+                outcome_reward += w["timeout"]
+        elif outcome == "win":
             outcome_reward = w["win"]
         elif outcome == "loss":
             outcome_reward = w["loss"]
@@ -1573,6 +1615,10 @@ class PolybotsConfig:
     max_decisions_per_turn: int = ab.MAX_DECISIONS_PER_TURN
     ids: str = "rules"
     rules_path: Optional[str] = None
+    # N players (POLYVISION_N_PLAYERS=1, CHANGELOG 186): the seat-count mix [(seats, weight)] and one tribe list per
+    # opponent in turn order after the learner (empty: opponent_tribes). Unused without the flag.
+    seats: tuple = ((2, 1.0),)
+    seat_tribes: tuple = ()
 
     @classmethod
     def from_environ(cls, environ=None) -> "PolybotsConfig":
@@ -1597,6 +1643,11 @@ class PolybotsConfig:
         if any_size:  # the per-turn decision cap follows the board (tools/arena_bot.turn_cap; CHANGELOG 184)
             from pol_env.Tribes.py import any_size as AS
             c.max_decisions_per_turn = AS.decisions_per_turn(c.size)
+        from pol_env.Tribes.py.environment_contract import resolve_n_players
+        if resolve_n_players(e):  # CHANGELOG 186
+            from pol_env.Tribes.py import n_players as NP
+            c.seats = tuple(NP.seat_mix(e))
+            c.seat_tribes = NP.seat_tribes(e)
         c.validate()
         return c
 
@@ -1617,6 +1668,8 @@ class PolybotsConfig:
             raise ValueError("POLYVISION_POLYBOTS_IDS must be rules or adapter")
         if self.max_turns <= 0 or self.max_decisions <= 0:
             raise ValueError("POLYVISION_MAX_TURNS and POLYVISION_POLYBOTS_MAX_DECISIONS must be positive")
+        if any(int(n) not in (2, 3, 4) for n, _ in self.seats):
+            raise ValueError(f"seat counts {self.seats}: the engine plays 2 to 4 seats")
 
 
 # --- kevinz917's bots as opponents (tools/kevinz_bot) -------------------------------------------------------------
@@ -1703,6 +1756,13 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         from pol_env.Tribes.py.environment_contract import resolve_any_size
 
         self.any_size = bool(resolve_any_size()) and not getattr(self.ef, "FAKE_ENGINE", False)
+        from pol_env.Tribes.py.environment_contract import resolve_n_players
+
+        # POLYVISION_N_PLAYERS=1 (CHANGELOG 186): games of 2-4 seats, one opponent policy per seat, placement reward
+        self.n_players = bool(resolve_n_players()) and self.any_size
+        self.seat_policies = None   # {seat: policy or None (scripted)} in games of more than two seats
+        self.seat_snapshots = None  # {seat: league snapshot or None}
+        self.placements = None      # {seat: place} once a game of more than two seats is over
         if self.any_size:
             # POLYVISION_ANY_SIZE=1 (CHANGELOG 184): this env's board size (its engine Batch's) encoded by the shared
             # wrapper's catalog rebuilt at that size (no JVM level), padded to the run's largest size P
@@ -1822,10 +1882,9 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
                                  cfg.opponent_tribes[int(self._rng.integers(0, len(cfg.opponent_tribes)))]))
         if self.kevinz_game and is_champion_spec(self.kevinz_spec) and "opponent_tribe" not in options:
             theirs = TRIBE_BARDUR  # the champion trained as Bardur only (their engine has no other tribe)
-        tribes = [mine, theirs] if learner_seat == 1 else [theirs, mine]
-        self.learner_seat, self.opponent_seat = learner_seat, 3 - learner_seat
+        tribes = self._setup_seats(learner_seat, mine, theirs, map_seed, options)  # sets learner_seat, opponent_seat
         self.episode_info = {"polybots_map_seed": map_seed, "polybots_map": map_preset, "polybots_learner_tribe": mine,
-                             "polybots_opponent_tribe": theirs, "polybots_learner_seat": learner_seat}
+                             "polybots_opponent_tribe": theirs, "polybots_learner_seat": self.learner_seat}
         self.game.reset(map_seed, tribes, map_preset, cfg.mode, cfg.action_limit)
         if self.snapshot is not None:
             self.snapshot.reseed(map_seed * 31 + 7)
@@ -1839,6 +1898,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             self.opponent_seat_policy = self._kevinz
         else:
             self.opponent_seat_policy = None
+        self._setup_seat_policies(map_seed)  # N players: one policy per other seat (no-op otherwise)
         if self.kevinz_game:  # only then: every other game's info stays as it was (tools/tests polybots golden traces)
             self.episode_info["polybots_opponent"] = self.kevinz_spec
         self._opp_rng = np.random.default_rng(map_seed)
@@ -1895,7 +1955,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             self._play_opponent()
 
         status = self.game.status
-        terminated = status == STATUS_ENDED
+        terminated = status == STATUS_ENDED or self._learner_out()
         truncated = not terminated and (status != STATUS_PLAYING or self._turn_limit_reached()
                                         or self.decisions >= self.config.max_decisions)
         if status in (STATUS_REFUSED, STATUS_FAILED):
@@ -1931,10 +1991,114 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
 
     # -- internals -------------------------------------------------------------------------------------------
 
+    # -- N players (CHANGELOG 186) --------------------------------------------------------------------------------
+
+    def _setup_seats(self, learner_seat: int, mine: int, theirs: int, map_seed: int, options: dict) -> list:
+        """The tribe of every seat, and self.learner_seat / self.opponent_seat (the next seat in turn order). Without
+        POLYVISION_N_PLAYERS, or in a 2-seat game, exactly the 1v1 setup. With more seats the seat count, the
+        learner's seat (uniform when the env would swap seats: a league or swap_prob > 0) and the extra opponents'
+        tribes come from n_players.seat_rng(map_seed), never from the env's own stream. options: n_seats,
+        learner_seat, seat_tribes (the opponents' tribes in turn order after the learner)."""
+        n = 2
+        if self.n_players:
+            from pol_env.Tribes.py import n_players as NP
+            rng = NP.seat_rng(map_seed)
+            n = int(options.get("n_seats", NP.draw_seat_count(self.config.seats, rng)))
+            if self.kevinz_game:
+                n = 2  # kevinz917's bots play 1v1 only
+        if n <= 2:
+            self.learner_seat, self.opponent_seat = learner_seat, 3 - learner_seat
+            return [mine, theirs] if learner_seat == 1 else [theirs, mine]
+        if not 2 < n <= 4:
+            raise ValueError(f"{n} seats: the engine plays 2 to 4")
+        if "learner_seat" in options:
+            seat = int(options["learner_seat"])
+        elif self.league is not None or self.config.swap_prob > 0:
+            seat = 1 + int(rng.integers(0, n))
+        else:
+            seat = 1
+        if not 1 <= seat <= n:
+            raise ValueError(f"learner seat {seat} in a {n}-seat game")
+        if "seat_tribes" in options:
+            opp = [int(t) for t in options["seat_tribes"]]
+            if len(opp) != n - 1:
+                raise ValueError(f"seat_tribes {opp}: {n - 1} opponent tribes needed")
+        else:
+            lists = NP.opponent_tribe_lists(n, theirs, self.config.seat_tribes, self.config.opponent_tribes)
+            opp = [int(theirs)] + [int(lst[int(rng.integers(0, len(lst)))]) for lst in lists[1:]]
+        order = NP.seat_order(seat, n)
+        tribes = [0] * n
+        tribes[seat - 1] = int(mine)
+        for s, t in zip(order, opp):
+            tribes[s - 1] = int(t)
+        self.learner_seat, self.opponent_seat = seat, order[0]
+        return tribes
+
+    def _setup_seat_policies(self, map_seed: int):
+        """N players: a policy for every other seat. The next seat keeps the opponent the env picked (league
+        snapshot, champion or scripted); each further seat draws its own from the league (a champion pick plays the
+        scripted opponent: kevinz917's bots are 1v1 only), else plays the scripted opponent."""
+        self.seat_policies = self.seat_snapshots = self.placements = None
+        if not self.n_players:
+            return
+        seats = list(self.game.seats)
+        self.episode_info["polybots_n_seats"] = len(seats)
+        if len(seats) <= 2:
+            return
+        from pol_env.Tribes.py import n_players as NP
+
+        self.episode_info["polybots_seat_tribes"] = ",".join(str(self.game.tribes[s]) for s in seats)
+        order = NP.seat_order(self.learner_seat, len(seats))
+        policies = {order[0]: self.opponent_seat_policy}
+        snaps = {order[0]: self.snapshot}
+        for k, seat in enumerate(order[1:], start=2):
+            snap = None
+            if self.league is not None:
+                pick = self.league.choose(getattr(self.encoder, "wrapper", None))
+                snap = None if getattr(pick, "is_champion", False) else pick
+            if snap is not None:
+                snap.reseed(map_seed * 31 + 7 + 1009 * k)
+                policies[seat] = PolicySeat(self.opponent_encoder, snap.act, needs_extra=snapshot_reads_extra(snap))
+            else:
+                policies[seat] = None
+            snaps[seat] = snap
+        self.seat_policies, self.seat_snapshots = policies, snaps
+
+    def _seat_policy(self, seat: int):
+        """The policy of a non-learner seat: the opponent's (1v1), or that seat's (N players)."""
+        policies = self.seat_policies
+        return self.opponent_seat_policy if policies is None else policies.get(int(seat))
+
+    def _learner_out(self) -> bool:
+        """N players: the learner's seat was eliminated while the game goes on (its episode ends there)."""
+        return self.learner_seat in self.game.eliminated if self.seat_policies is not None else False
+
+    def _multi_seat(self) -> bool:
+        return self.seat_policies is not None
+
+    def _game_over_placement(self, terminated: bool):
+        """N players, more than two seats: when the learner's game is over, every seat's place (self.placements) and
+        the learner's placement reward for CombatReward.step (reward.pending_placement)."""
+        from pol_env.Tribes.py import n_players as NP
+
+        status = self.game.status
+        truncated = not terminated and (status != STATUS_PLAYING or self._turn_limit_reached()
+                                        or self.decisions >= self.config.max_decisions)
+        if not (terminated or truncated):
+            self.reward.pending_placement = None
+            return
+        winner = self.game.winner() if status == STATUS_ENDED else 0
+        self.placements = NP.placements(self.game.seats, self.game.eliminated, winner)
+        self.reward.pending_placement = NP.placement_reward(self.placements[self.learner_seat], len(self.game.seats))
+
     def _turn_limit_reached(self) -> bool:
         return self.game.turns_ended.get(self.learner_seat, 0) >= self.config.max_turns
 
     def _outcome(self, terminated: bool) -> str:
+        if self._multi_seat():  # N players (CHANGELOG 186): the placement reward, and a loss when we are out
+            self._game_over_placement(terminated)
+            if terminated and self._learner_out():
+                return "loss"
         if not terminated:
             return "ongoing"
         w = self.game.winner()
@@ -1944,18 +2108,18 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         """Every decision of the other seat until the learner is to move, the game stops, or both sides have played
         their turns."""
         decisions_this_turn = 0
-        while self.game.playing() and self.game.mover() != self.learner_seat:
+        while self.game.playing() and self.game.mover() != self.learner_seat and not self._learner_out():
             seat = self.game.mover()
             if self.game.turns_ended.get(seat, 0) >= self.config.max_turns:
                 return  # each side plays at most max_turns turns; the learner's turn limit ends the game
             turn = self.game.turn()
+            policy = self._seat_policy(seat)  # the opponent's policy; N players: this seat's
             if decisions_this_turn >= self.config.max_decisions_per_turn:
                 index = end_turn_index(turn)
-            elif hasattr(self.opponent_seat_policy, "move_game"):  # kevinz917's bot: plays the engine's own actions
-                index = self.opponent_seat_policy.move_game(self.game)
-            elif self.opponent_seat_policy is not None:
-                index = seat_move(self.opponent_seat_policy, turn, self.game.turns_ended.get(seat, 0),
-                                  self.game.tribe_pair(seat))
+            elif hasattr(policy, "move_game"):  # kevinz917's bot: plays the engine's own actions
+                index = policy.move_game(self.game)
+            elif policy is not None:
+                index = seat_move(policy, turn, self.game.turns_ended.get(seat, 0), self.game.tribe_pair(seat))
             else:
                 index = SCRIPTED[self.config.opponent](turn, self._opp_rng)
             kind = self.game.play(index)
@@ -1982,6 +2146,12 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
     def _combat_states(self, *unit_ids) -> List[dict]:
         """`_combat_state` for each unit-id function (None: tile ids), reading the two views once."""
         mover, other = self.game.turn(), self.game.other_turn()
+        if self._multi_seat() and self.learner_seat not in (self.game.mover(), int(other.seat)):
+            # N players: neither view is the learner's (it is out, or a seat further on stopped at the turn limit);
+            # the views give only the mover and the next seat, so the last state stands
+            prev = getattr(self, "_state", None)
+            if prev is not None:
+                return [prev for _ in unit_ids]
         mine, theirs = (mover, other) if self.game.mover() == self.learner_seat else (other, mover)
         return combat_states_from_views(mine, theirs, self.game.kills, self.game.turns_ended[self.learner_seat],
                                         unit_ids=unit_ids)
@@ -2038,6 +2208,8 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         info.update(econ_end_stats(s, self.reward.last_view, self.reward.game_counts))
         for k, v in self.reward.components.items():
             info[f"combat_end_component_{k}"] = float(v)
+        if self.n_players:  # CHANGELOG 186: seats, eliminations and the learner's place
+            info.update(self._n_players_end_info(outcome))
         if self.kevinz_game:
             info["combat_end_raw_win_vs_kevinz"] = float(outcome == "win")
             info.update({f"kevinz_{k}": int(v) for k, v in self._kevinz.counts.items()})
@@ -2051,7 +2223,13 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             # league mix: AlphaStar's payoff scores a draw 0.5; a game that ends without a winner (a timeout or
             # truncation) is our draw. Without a mix the league keeps its win/not-win bool (bit-identical).
             result = (1.0 if outcome == "win" else 0.0 if outcome == "loss" else 0.5) if mixing else outcome == "win"
-            if not self.kevinz_game:
+            if self._multi_seat():  # N players: a result against every seat's snapshot, by place
+                mine_place = self.placements[self.learner_seat]
+                for seat, snap in (self.seat_snapshots or {}).items():
+                    theirs_place = self.placements[seat]
+                    r = 1.0 if mine_place < theirs_place else 0.0 if mine_place > theirs_place else 0.5
+                    self.league.record(snap.path if snap is not None else None, r if mixing else r == 1.0)
+            elif not self.kevinz_game:
                 self.league.record(path, result)
             elif mixing:  # league mix: PFSP needs the results against the champion
                 from pol_env.Tribes.py.combat_selfplay import CHAMPION_KEY
@@ -2065,6 +2243,23 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             if mixing:  # POLYVISION_COMBAT_LEAGUE_MIX: which branch picked the opponent
                 info["combat_league_branch"] = str(self.league_branch)
         return info
+
+    def _n_players_end_info(self, outcome: str) -> dict:
+        from pol_env.Tribes.py import n_players as NP
+
+        seats = list(self.game.seats)
+        n = len(seats)
+        if self._multi_seat() and self.placements is not None:
+            place = float(self.placements[self.learner_seat])
+        else:
+            place = 1.0 if outcome == "win" else float(n) if outcome == "loss" else (1.0 + n) / 2.0
+        return {"polybots_n_seats": n,
+                "polybots_eliminated_seats": ",".join(str(s) for s in self.game.eliminated),
+                "polybots_eliminated_turns": ",".join(str(self.game.eliminated_turns.get(s, -1))
+                                                      for s in self.game.eliminated),
+                "combat_end_eliminated_count": float(len(self.game.eliminated)),
+                "combat_end_learner_eliminated": float(self.learner_seat in self.game.eliminated),
+                "combat_end_placement": place, "combat_end_placement_reward": NP.placement_reward(place, n)}
 
     def close(self):
         if getattr(self, "_kevinz", None) is not None:

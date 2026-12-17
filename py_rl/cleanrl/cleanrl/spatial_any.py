@@ -339,7 +339,10 @@ class SpatialAnyAgent(nn.Module):
         s0 = layout.legacy_scalar_start
         self.tribe_slice = (layout.tribe_scalar_start - s0, layout.tribe_scalar_end - s0) \
             if layout.tribe_scalar_end > layout.tribe_scalar_start else None
-        opp_start = int(getattr(layout, "opponent_slot_scalar_start", 0) or 0)
+        # the N-player observation's opponent slots (CHANGELOG 186), when the layout has them (end > start)
+        opp_start = int(getattr(layout, "opponent_slot_scalar_start", 0) or 0) \
+            if int(getattr(layout, "opponent_slot_scalar_end", 0) or 0) > int(
+                getattr(layout, "opponent_slot_scalar_start", 0) or 0) else 0
         self.opponent_slice = (opp_start - s0, opp_start - s0 + EC.OPPONENT_SLOTS * EC.OPPONENT_SLOT_DIM) \
             if opp_start else None
         seats = getattr(layout, "n_seats_scalar", None)  # absolute index of n_seats / 4 (the any-size stage)

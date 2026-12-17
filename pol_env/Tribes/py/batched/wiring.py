@@ -236,12 +236,18 @@ def padded_slot_arrays(gid, feats):
     return ids, valid, out
 
 
+def _n_players_on() -> bool:
+    from pol_env.Tribes.py.environment_contract import resolve_n_players
+    return bool(resolve_n_players())
+
+
 def wrapper_eligible(w) -> bool:
     """The coach-v1 layout the vec kernels were certified on (plus, opt-in, the 50 tribe inputs after it)."""
     try:
         return (bool(getattr(w, "POLYBOTS_EXTRA", False)) and bool(getattr(w, "UNIT_STATUS", False))
                 and not bool(getattr(w, "FOG_MEMORY", False))
                 and not bool(getattr(w, "FULL_GAME", False))  # CHANGELOG 185: the full game takes the legacy path
+                and not _n_players_on()  # CHANGELOG 186: N players take the legacy path
                 and tuple(w.observation_space.shape) == (spec.obs_dim(bool(getattr(w, "TRIBE_INPUTS", False))),)
                 and int(w.ACTION_FEATURE_DIM) == spec.LEGAL_FEAT_DIM
                 and int(w._max_legal_actions) == spec.MAX_LEGAL)
