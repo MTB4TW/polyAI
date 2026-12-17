@@ -103,19 +103,37 @@ def test_skip_timed_out_calls_skip_turn_once_per_state(monkeypatch):
     bot = _bot(rgb, overdue=86400)
     bot.unplayable = {}
     calls = []
-    account = SimpleNamespace(call=lambda name, args: calls.append((name, args)))
+    monkeypatch.setattr(rgb, "skip_turn_call", lambda hub, args: calls.append(("SkipTurn", args)))
+    account = SimpleNamespace(hub=None)
     bot.skip_timed_out(account, ["g"], lambda gid: state)
     bot.skip_timed_out(account, ["g"], lambda gid: state)
     assert calls == [("SkipTurn", [{"GameId": "g", "TurnNumber": 9, "IsAutoSkip": False}])]
     assert "skipped their turn 9" in bot.said[0]
 
-    def refuse(name, args):
-        raise RuntimeError("backend operation rejected")
+    def refuse(hub, args):
+        raise RuntimeError("backend refused")
+    monkeypatch.setattr(rgb, "skip_turn_call", refuse)
     late = _bot(rgb, overdue=86400)
     late.unplayable = {}
-    late.skip_timed_out(SimpleNamespace(call=refuse), ["g"], lambda gid: state)  # caught: no reconnect
+    late.skip_timed_out(account, ["g"], lambda gid: state)  # caught: no reconnect
+    monkeypatch.setattr(rgb, "skip_turn_call", lambda hub, args: calls.append(("SkipTurn", args)))
     assert "refused" in late.said[0]
     early = _bot(rgb, overdue=10)
     early.unplayable = {}
     early.skip_timed_out(account, ["g"], lambda gid: state)
     assert len(calls) == 1  # not yet past deadline, bank and grace
+
+
+def test_skip_turn_call_frames_the_invocation_like_the_client():
+    rgb = pytest.importorskip("tools.real_game_bot")
+    sent = []
+    replies = [{"type": 1}, {"type": 3, "invocationId": "8", "result": {"Success": True, "Data": None}}]
+    hub = SimpleNamespace(sequence=7, send=sent.append, receive=lambda deadline: replies.pop(0), activity_pending=False)
+    rgb.skip_turn_call(hub, [{"GameId": "g", "TurnNumber": 9, "IsAutoSkip": False}])
+    assert sent == [{"type": 1, "invocationId": "8", "target": "SkipTurn",
+                     "arguments": [{"GameId": "g", "TurnNumber": 9, "IsAutoSkip": False}]}]
+    assert hub.activity_pending
+    hub = SimpleNamespace(sequence=0, send=sent.append, activity_pending=False,
+                          receive=lambda deadline: {"type": 3, "invocationId": "1", "result": {"Success": False}})
+    with pytest.raises(RuntimeError):
+        rgb.skip_turn_call(hub, [])

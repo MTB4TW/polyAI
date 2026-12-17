@@ -860,8 +860,16 @@ class RealGameBot:
             return
         import hashlib
         tried = self.__dict__.setdefault("_skips_tried", set())
+        only = None  # skip_games.txt beside the log (game id prefixes, one per line): only those games
+        if getattr(self, "log_path", None) is not None:
+            try:
+                only = [k.strip() for k in Path(self.log_path).with_name("skip_games.txt").read_text().split() if k.strip()]
+            except OSError:
+                only = None
         for gid in list(playing):
             gid = str(gid)
+            if only is not None and not any(gid.startswith(k) for k in only):
+                continue
             clock = (getattr(self, "their_clock", None) or {}).get(gid)
             if not clock or clock[0] is None or gid in self.unplayable:
                 continue
@@ -883,7 +891,7 @@ class RealGameBot:
             from tools.human_games import binfmt
             turn = int(binfmt.read_blob(bytes(state), True).state.current_turn)
             try:
-                account.call("SkipTurn", [{"GameId": gid, "TurnNumber": turn, "IsAutoSkip": False}])
+                skip_turn_call(account.hub, [{"GameId": gid, "TurnNumber": turn, "IsAutoSkip": False}])
             except Exception as e:  # noqa: BLE001
                 self.say(f"{self.tag(gid)} the opponent ran out of time ({_duration(over)} past their deadline): "
                          f"Skip turn refused ({type(e).__name__}: {str(e)[:60]})")
@@ -1384,6 +1392,31 @@ def summary_clock(row, me: Optional[str]) -> tuple:
         if str(_field(p, "userId")) == me:
             return _epoch(_field(p, "dateCurrentTurnDeadline")), _seconds(_field(p, "timeBank")), _field(row, "timeLimit")
     return None, 0.0, _field(row, "timeLimit")
+
+
+def skip_turn_call(hub, arguments: list):
+    """The backend's SkipTurn (what the app's Skip turn button sends) through the client's hub connection.
+    polybots-client's invoke allows only the calls the client makes itself, so this one (approved by Kevin, Dec 16)
+    is framed and awaited as that invoke does (same message, same 20 s reply wait). Raises RuntimeError when the
+    backend refuses it."""
+    hub.sequence += 1
+    invocation = str(hub.sequence)
+    hub.send({"type": 1, "invocationId": invocation, "target": "SkipTurn", "arguments": arguments})
+    deadline = time.monotonic() + 20
+    while True:
+        msg = hub.receive(deadline)
+        if msg.get("type") == 3 and msg.get("invocationId") == invocation:
+            if "error" in msg:
+                raise RuntimeError(f"hub error: {str(msg.get('error'))[:120]}")
+            result = msg.get("result")
+            ok = next((v for k, v in result.items() if k.lower() == "success"), None) if isinstance(result, dict) else None
+            if ok is not True:
+                raise RuntimeError(f"backend refused: {json.dumps(result)[:160]}")
+            return result
+        if msg.get("type") == 7:
+            raise RuntimeError("server closed the hub connection")
+        if msg.get("type") == 1:
+            hub.activity_pending = True
 
 
 def summary_their_clock(row, me: Optional[str]) -> Optional[tuple]:
