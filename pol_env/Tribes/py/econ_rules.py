@@ -46,7 +46,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 import numpy as np
 
 RULES_ENV_VAR = "POLYVISION_ECON_RULES"
-ALL_RULES = ("explorer", "no_suicide", "attack_order")
+ALL_RULES = ("explorer", "no_suicide", "attack_order", "veteran")
 LIGHTHOUSE_IMPROVEMENT = 47
 MONUMENT_IMPROVEMENTS = frozenset(range(23, 30))
 MONUMENT_NAMES = frozenset(("ALTAR_OF_PEACE", "TOWER_OF_WISDOM", "GRAND_BAZAR", "EMPERORS_TOMB", "GATE_OF_POWER",
@@ -58,13 +58,16 @@ TECH_UNLOCKS = {"FARMING": "CROPS", "ORGANIZATION": "FRUIT", "HUNTING": "ANIMAL"
 FOREST_TERRAIN = 5  # arena terrain
 LEVEL4_POPULATION = 9  # total population at which a city reaches level 4 (level L at (L - 1)(L + 2) / 2)
 
-TERMS = ("hanging_stuck", "giant_progress", "giant_missed", "monument_placement", "kill_veteran_threat")
+TERMS = ("hanging_stuck", "giant_progress", "giant_missed", "monument_placement", "kill_veteran_threat", "safe_heal",
+         "kill_promotes")
 TERM_WEIGHTS = {"hanging_stuck": ("hanging_stuck",), "giant_progress": ("giant_progress",),
                 "giant_missed": ("giant_missed",),
                 "monument_placement": ("monument_level3", "monument_giant", "monument_waste"),
-                "kill_veteran_threat": ("kill_veteran_threat",)}
+                "kill_veteran_threat": ("kill_veteran_threat",), "safe_heal": ("safe_heal",),
+                "kill_promotes": ("kill_promotes",)}
 DEFAULTS = {"hanging_stuck": 0.0, "giant_progress": 0.0, "giant_missed": 0.0, "monument_level3": 0.0,
-            "monument_giant": 0.0, "monument_waste": 0.0, "kill_veteran_threat": 0.0,
+            "monument_giant": 0.0, "monument_waste": 0.0, "kill_veteran_threat": 0.0, "safe_heal": 0.0,
+            "kill_promotes": 0.0,
             # parameter (not a weight)
             "giant_near_pop": 3.0}
 PARAMETERS = ("giant_near_pop",)
@@ -160,6 +163,9 @@ def forbidden(view, legal: List[dict], rules: Iterable[str]) -> np.ndarray:
             a = legal[i]
             if a.get("attack_attacker_dies") and not a.get("attack_kills"):
                 out[i] = True
+    decided: set = set()
+    if attacks and "veteran" in rules and view is not None:
+        decided = _veteran_order(view, legal, attacks, out)
     if attacks and "attack_order" in rules:
         by_target: Dict[tuple, List[int]] = {}
         for i in attacks:
@@ -167,7 +173,9 @@ def forbidden(view, legal: List[dict], rules: Iterable[str]) -> np.ndarray:
                 continue
             a = legal[i]
             by_target.setdefault((a.get("target_x"), a.get("target_y")), []).append(i)
-        for rows in by_target.values():
+        for target, rows in by_target.items():
+            if target in decided:
+                continue
             if len(rows) < 2:
                 continue
             kills = [i for i in rows if legal[i].get("attack_kills")]
@@ -185,6 +193,85 @@ def forbidden(view, legal: List[dict], rules: Iterable[str]) -> np.ndarray:
     if out.all():
         out[:] = False
     return out
+
+
+BONUSES = (10, 15, 40)  # defence bonus in tenths: none, terrain / city, walls (tools/unit_safety)
+NO_VETERAN_KINDS = frozenset((12,))  # the giant never becomes a veteran
+
+
+def near_veteran(view, x, y) -> bool:
+    """Our unit at (x, y) is one kill from a veteran: 2 kills (3 make a veteran), not a veteran yet, a kind that can become one."""
+    _, p = _planes(view)
+    return (int(p["unit_kills"][x, y]) == 2 and int(p["unit_veteran"][x, y]) != 1
+            and int(p["unit_kind"][x, y]) not in NO_VETERAN_KINDS)
+
+
+def _unit(view, x, y):
+    from tools import arena_bot as ab
+    _, p = _planes(view)
+    return int(p["unit_kind"][x, y]), int(p["unit_health"][x, y]), ab.max_health(view, p, x, y)
+
+
+def defence_bonus(view, attack_action) -> Optional[int]:
+    """The target's defence bonus, recovered from the engine's preview of one non-killing attack on it: the bonus
+    for which the battle formula gives the preview's damage (None if no bonus or more than one fits)."""
+    from tools.unit_safety import attack_damage
+
+    if attack_action.get("attack_kills"):
+        return None
+    ak, ahp, amax = _unit(view, int(attack_action["src_x"]), int(attack_action["src_y"]))
+    dk, dhp, dmax = _unit(view, int(attack_action["target_x"]), int(attack_action["target_y"]))
+    fits = [b for b in BONUSES if attack_damage(ak, ahp, amax, dk, dhp, dmax, b) == int(attack_action.get(
+        "attack_damage", -1))]
+    return fits[0] if len(fits) == 1 else None
+
+
+def _veteran_order(view, legal, attacks, out):
+    """Item 8: the kill goes to a unit one kill from a veteran. Per target: if a near-veteran attack kills it, only
+    those stay legal. Else, if some other attack leaves the target where a near-veteran's next hit kills it (the
+    engine's preview damage, then the battle formula at the lowered health, the bonus recovered from a preview),
+    only the strongest such softening attacks stay legal: the near-veteran attacks after them. Returns the targets it
+    decided (attack_order leaves them alone)."""
+    from tools.unit_safety import attack_damage
+
+    decided = set()
+    by_target: Dict[tuple, List[int]] = {}
+    for i in attacks:
+        if not out[i]:
+            a = legal[i]
+            by_target.setdefault((a.get("target_x"), a.get("target_y")), []).append(i)
+    for (tx, ty), rows in by_target.items():
+        vets = [i for i in rows if near_veteran(view, int(legal[i]["src_x"]), int(legal[i]["src_y"]))]
+        if not vets or len(rows) < 2:
+            continue
+        vet_kills = [i for i in vets if legal[i].get("attack_kills")]
+        if vet_kills:
+            for i in rows:
+                out[i] = i not in vet_kills
+            decided.add((tx, ty))
+            continue
+        bonus = next((b for b in (defence_bonus(view, legal[i]) for i in rows) if b is not None), None)
+        if bonus is None:
+            continue
+        dk, dhp, dmax = _unit(view, int(tx), int(ty))
+        soften = []
+        for i in rows:
+            if i in vets or legal[i].get("attack_kills"):
+                continue
+            left = dhp - int(legal[i].get("attack_damage", 0) or 0)
+            if left <= 0:
+                continue
+            if any(attack_damage(*_unit(view, int(legal[v]["src_x"]), int(legal[v]["src_y"])), dk, left, dmax,
+                                 bonus) >= left for v in vets):
+                soften.append(i)
+        if not soften:
+            continue
+        best = max(int(legal[i].get("attack_damage", 0) or 0) for i in soften)
+        keep = {i for i in soften if int(legal[i].get("attack_damage", 0) or 0) >= best}
+        for i in rows:
+            out[i] = i not in keep
+        decided.add((tx, ty))
+    return decided
 
 
 def forbidden_by_rule(view, legal: List[dict], rules: Iterable[str]) -> Dict[str, int]:
@@ -277,7 +364,11 @@ def raw_action(turn, index: int, kind: str) -> dict:
         kills = bool(flags & ab.PREVIEW_KILLS)
         dies = bool(flags & ab.PREVIEW_RETALIATION) and not kills and bool(flags & ab.PREVIEW_ATTACKER_DIES)
         tx, ty = p.xy(dst)
-        return {"type": "ATTACK", "attack_kills": kills, "attack_attacker_dies": dies, "target_x": tx, "target_y": ty}
+        return {"type": "ATTACK", "attack_kills": kills, "attack_attacker_dies": dies, "target_x": tx, "target_y": ty,
+                "src_x": sx, "src_y": sy}
+    if kind == "Promote" and src >= 0:
+        sx, sy = p.xy(src)
+        return {"type": "MAKE_VETERAN", "src_x": sx, "src_y": sy}
     if kind == "Build" and dst >= 0 and option in MONUMENT_IMPROVEMENTS:
         tx, ty = p.xy(dst)
         r = int(p["ruling_city"][tx, ty])
@@ -394,6 +485,33 @@ def veteran_threat(view, x, y) -> bool:
     return int(p["unit_kills"][x, y]) >= 2 and int(p["unit_veteran"][x, y]) != 1
 
 
+HEAL_OWN, HEAL_OTHER = 4, 2  # engine_fast, measured: a unit that neither moves nor attacks heals at its turn's end
+
+
+def safe_healers(view) -> List[Tuple[int, int, int]]:
+    """Item 7: (x, y, health it will heal) of our damaged units that have neither moved nor attacked this turn and that
+    no visible enemy can reach next turn (tools/unit_safety threat map): they heal at the turn's end, 4 in our
+    territory, 2 elsewhere (engine_fast, measured on dev seeds 5001-5040; the Recover action heals the same)."""
+    from tools import arena_bot as ab
+    from tools import unit_safety
+
+    _, p = _planes(view)
+    me = viewer(view)
+    hurt = [(int(x), int(y)) for x, y in np.argwhere((p["unit_kind"] > 0) & (p["unit_owner"] == me))
+            if int(p["unit_health"][x, y]) < ab.max_health(view, p, int(x), int(y))
+            and int(p["unit_moved"][x, y]) != 1 and int(p["unit_attacked"][x, y]) != 1]
+    if not hurt:
+        return []
+    threat = unit_safety.threat_map(view)
+    out = []
+    for x, y in hurt:
+        if threat.threatened(x, y):
+            continue
+        heal = HEAL_OWN if int(p["owner"][x, y]) == me else HEAL_OTHER
+        out.append((x, y, min(heal, ab.max_health(view, p, x, y) - int(p["unit_health"][x, y]))))
+    return out
+
+
 def event_rewards(w, pre, post, action, action_type, legal, view, turn_start_state, start_obs=None, me=0) -> dict:
     """This module's reward terms for one learner step (only the terms that are on; 0.0 when on but not fired)."""
     out = {t: 0.0 for t in TERMS if any(w.get(k) for k in TERM_WEIGHTS[t])}
@@ -415,6 +533,11 @@ def event_rewards(w, pre, post, action, action_type, legal, view, turn_start_sta
         x, y = action.get("target_x"), action.get("target_y")
         if x is not None and veteran_threat(view, int(x), int(y)):
             out["kill_veteran_threat"] = w["kill_veteran_threat"]
+    if "safe_heal" in out and end and view is not None:
+        out["safe_heal"] = w["safe_heal"] * float(sum(h for _, _, h in safe_healers(view)))
+    if "kill_promotes" in out and action_type == "ATTACK" and action.get("attack_kills") and view is not None \
+            and action.get("src_x") is not None and near_veteran(view, int(action["src_x"]), int(action["src_y"])):
+        out["kill_promotes"] = w["kill_promotes"]
     return out
 
 
@@ -422,7 +545,8 @@ def event_rewards(w, pre, post, action, action_type, legal, view, turn_start_sta
 
 STAT_FIELDS = ("explorers_after_lighthouses", "explorers_taken", "hanging_city_turns", "hanging_stuck_turns",
                "monuments_built", "monument_level3", "monument_giant", "monument_no_level", "suicide_attacks",
-               "veteran_threat_kills")
+               "veteran_threat_kills", "idle_heal_units", "promoting_kills", "promotions",
+               "promotions_RIDER", "promotions_WARRIOR", "promotions_other")
 
 
 class RuleStats:
@@ -446,11 +570,23 @@ class RuleStats:
             if action.get("attack_kills") and view is not None and action.get("target_x") is not None \
                     and veteran_threat(view, int(action["target_x"]), int(action["target_y"])):
                 self.v["veteran_threat_kills"] += 1
+            if action.get("attack_kills") and view is not None and action.get("src_x") is not None \
+                    and near_veteran(view, int(action["src_x"]), int(action["src_y"])):
+                self.v["promoting_kills"] += 1
+        elif t == "MAKE_VETERAN":
+            self.v["promotions"] += 1
+            kind = None
+            if view is not None and action.get("src_x") is not None:
+                from tools import arena_bot as ab
+                kind = ab.UNIT_TO_OURS.get(_unit(view, int(action["src_x"]), int(action["src_y"]))[0])
+            self.v["promotions_" + (kind if kind in ("RIDER", "WARRIOR") else "other")] += 1
         elif is_monument(action):
             self.v["monuments_built"] += 1
             if post is not None:
                 self.monument_result(levels_reached(pre, post, action.get("city_x"), action.get("city_y"), me))
         elif t == "END_TURN" and pre is not None:
+            if view is not None:
+                self.v["idle_heal_units"] += len(safe_healers(view))
             self.v["hanging_city_turns"] += hanging_cities(pre, me)
             if turn_start is not None:
                 start = _cities(turn_start, me)

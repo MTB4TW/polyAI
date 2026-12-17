@@ -12,7 +12,11 @@ attacker by retaliation without killing the target is illegal: it hands the enem
 `attack_order` (per target, only the killing attacks if one kills outright, else only the attacks dealing the most
 damage, from the engine preview: higher health first). The mask removes the forbidden slots from the learner's legal
 rows (valid slots stay a prefix, as the ragged trainer requires), never removes END_TURN and never empties a
-position. The training env applies it to the learner only (league snapshots and the champion play unmasked);
+position. `veteran` (Devin's item 8): on a target, a kill goes to our unit on 2 kills (3 make a veteran: +5
+max health and a full heal); if no such kill is legal yet but another attack leaves the target where the
+near-veteran's next hit kills it (the preview's damage, then the battle formula at the lowered health, the
+defence bonus recovered by matching a preview against the formula), only the strongest such softening attacks stay
+legal. The training env applies it to the learner only (league snapshots and the champion play unmasked);
 `PolicySeat(econ_rules=...)` applies it at play time, and `ppo_ragged.py` records the rules in the checkpoint sidecar
 (`econ_rules`), which `evaluate_polybots.py` follows by default (`--econ-rules` overrides). `kill_plan` gives the
 exact attack sequence that kills a target, with the engine's battle formula (`tools/unit_safety.attack_damage`):
@@ -22,9 +26,13 @@ hung over the whole turn; reworks hanging_population, which stays on), `giant_pr
 `giant_missed` (END_TURN with a population action or its unlocking tech still available for a city close to a
 giant), `monument_level3` / `monument_giant` / `monument_waste` (monuments valued by the level their population
 reaches; the preset turns the flat per-monument pay off), `kill_veteran_threat` (killing an enemy unit on 2+ kills
-that is not a veteran yet). Per-game stats for all six items (explorers after all lighthouses, hanging-population
-city-turns, monuments by outcome, attacks that died without killing, veteran-threat kills, and how many actions
-each mask removed) go to W&B as `combat_end_raw_*` and into every polybots evaluation's coaching metrics.
+that is not a veteran yet), `safe_heal` (item 7: at END_TURN, per HP our damaged units that neither moved nor
+attacked and that no visible enemy can reach will heal: engine_fast heals such a unit at its turn's end by 4 in
+our territory and 2 elsewhere, measured on dev seeds 5001-5040, the same as the Recover action), `kill_promotes`
+(a kill by a unit on 2 kills). No existing term penalises an idle unit (role_positioning and capital_proximity
+score positions, so a unit healing in place keeps its score), so none needed an exemption. Per-game stats for all six items (explorers after all lighthouses, hanging-population
+city-turns, monuments by outcome, attacks that died without killing, veteran-threat kills, safe idle-heal units at END_TURN,
+promoting kills, promotions by unit type, and how many actions each mask removed) go to W&B as `combat_end_raw_*` and into every polybots evaluation's coaching metrics.
 The observation and the action catalog are unchanged, so no contract version moves; the masks are a play-time
 filter like unit safety. `slot_machine.ORACLE_SOURCE_SHA256["_observe"]` is updated (the mask is a no-op while
 off, so the L1 traces stand). Tests: `tools/tests/test_econ_rules.py`.

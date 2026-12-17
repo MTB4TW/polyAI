@@ -10,7 +10,7 @@ from tools import arena_bot as ab
 from tools.unit_safety import attack_damage
 
 PLANES = ["explored", "terrain", "resource", "improvement", "improvement_level", "owner", "ruling_city", "unit_kind",
-          "unit_owner", "unit_health", "unit_veteran", "unit_kills", "city_population"]
+          "unit_owner", "unit_health", "unit_veteran", "unit_kills", "city_population", "unit_moved", "unit_attacked"]
 SIZE = 7
 ME = 1
 WARRIOR, RIDER = 2, 3
@@ -224,6 +224,90 @@ class StatsTest(unittest.TestCase):
         self.assertEqual(er.parse_rules("attack_order,explorer"), ("explorer", "attack_order"))
         with self.assertRaises(ValueError):
             er.parse_rules("nope")
+
+
+def battle_view(units):
+    """units: {(x, y): (owner, kind, hp, kills)}."""
+    g = {"unit_owner": {}, "unit_kind": {}, "unit_health": {}, "unit_kills": {}}
+    for xy, (owner, kind, hp, kills) in units.items():
+        g["unit_owner"][xy], g["unit_kind"][xy], g["unit_health"][xy], g["unit_kills"][xy] = owner, kind, hp, kills
+    return make_view(explored_all=True, **g)
+
+
+def real_attack(view, src, dst, bonus):
+    """An ATTACK row whose preview numbers are the battle formula's (as the engine's preview gives them)."""
+    p = ab.planes(view)
+    k, hp = int(p["unit_kind"][src]), int(p["unit_health"][src])
+    dk, dhp = int(p["unit_kind"][dst]), int(p["unit_health"][dst])
+    d = attack_damage(k, hp, 10, dk, dhp, 10, bonus)
+    return attack(src, dst, d, kills=d >= dhp)
+
+
+class VeteranRuleTest(unittest.TestCase):
+    ENEMY = 2
+
+    def test_near_veteran_takes_the_kill(self):
+        # target warrior on 3 hp: both of ours kill it; the one on 2 kills must take it
+        view = battle_view({(1, 1): (ME, RIDER, 10, 0), (1, 3): (ME, RIDER, 10, 2), (2, 2): (self.ENEMY, WARRIOR, 3, 0)})
+        legal = [END, real_attack(view, (1, 1), (2, 2), BONUS_NONE), real_attack(view, (1, 3), (2, 2), BONUS_NONE)]
+        self.assertTrue(legal[1]["attack_kills"] and legal[2]["attack_kills"])
+        out = er.forbidden(view, legal, er.ALL_RULES)
+        self.assertEqual(out.tolist(), [False, True, False])
+        self.assertFalse(er.forbidden(view, legal, ("attack_order",)).any())  # without the rule both may
+
+    def test_higher_health_softens_then_the_near_veteran_finishes(self):
+        # a defence-boosted warrior on 7 hp: neither rider kills it alone; the 0-kill rider's hit leaves it where the
+        # 2-kill rider's hit (battle formula at the lowered health) kills it
+        view = battle_view({(1, 1): (ME, RIDER, 10, 0), (1, 3): (ME, RIDER, 10, 2), (2, 2): (self.ENEMY, WARRIOR, 7, 0)})
+        legal = [END, real_attack(view, (1, 1), (2, 2), BONUS_FORTIFIED),
+                 real_attack(view, (1, 3), (2, 2), BONUS_FORTIFIED)]
+        self.assertFalse(legal[1]["attack_kills"] or legal[2]["attack_kills"])
+        first = legal[1]["attack_damage"]
+        follow = attack_damage(RIDER, 10, 10, WARRIOR, 7 - first, 10, BONUS_FORTIFIED)
+        self.assertGreaterEqual(follow, 7 - first)  # the softened target dies to the near-veteran's hit
+        self.assertEqual(er.defence_bonus(view, legal[1]), BONUS_FORTIFIED)
+        out = er.forbidden(view, legal, er.ALL_RULES)
+        self.assertEqual(out.tolist(), [False, False, True])  # the 0-kill rider goes first, the veteran waits
+
+    def test_no_softening_plan_falls_back_to_attack_order(self):
+        view = battle_view({(1, 1): (ME, WARRIOR, 4, 0), (1, 3): (ME, WARRIOR, 10, 2), (2, 2): (self.ENEMY, WARRIOR, 10, 0)})
+        legal = [END, real_attack(view, (1, 1), (2, 2), BONUS_FORTIFIED),
+                 real_attack(view, (1, 3), (2, 2), BONUS_FORTIFIED)]
+        out = er.forbidden(view, legal, er.ALL_RULES)
+        self.assertEqual(out.tolist(), [False, True, False])  # strongest first: the 10-hp near-veteran
+
+    def test_kill_promotes_reward_and_stats(self):
+        view = battle_view({(1, 3): (ME, RIDER, 10, 2), (2, 2): (self.ENEMY, WARRIOR, 3, 0)})
+        a = real_attack(view, (1, 3), (2, 2), BONUS_NONE)
+        w = dict(W, kill_promotes=1.5)
+        self.assertEqual(er.event_rewards(w, {}, None, a, "ATTACK", [], view, None)["kill_promotes"], 1.5)
+        s = er.RuleStats()
+        s.on_action(view, a)
+        s.on_action(view, {"type": "MAKE_VETERAN", "src_x": 1, "src_y": 3})
+        self.assertEqual((s.v["promoting_kills"], s.v["promotions"], s.v["promotions_RIDER"]), (1, 1, 1))
+
+
+class SafeHealTest(unittest.TestCase):
+    def setUp(self):
+        from tools import unit_safety
+        self._orig = unit_safety.threat_map
+        unit_safety.threat_map = lambda view: SimpleNamespace(threatened=lambda x, y: (x, y) == (5, 5))
+
+    def tearDown(self):
+        from tools import unit_safety
+        unit_safety.threat_map = self._orig
+
+    def test_damaged_idle_safe_units_heal(self):
+        view = make_view(explored_all=True,
+                         unit_owner={(1, 1): ME, (2, 2): ME, (3, 3): ME, (4, 4): ME, (5, 5): ME},
+                         unit_kind={(1, 1): WARRIOR, (2, 2): WARRIOR, (3, 3): WARRIOR, (4, 4): WARRIOR,
+                                    (5, 5): WARRIOR},
+                         unit_health={(1, 1): 5, (2, 2): 9, (3, 3): 10, (4, 4): 5, (5, 5): 5},
+                         owner={(1, 1): ME}, unit_moved={(4, 4): 1})
+        # (1,1) own territory +4; (2,2) elsewhere, 1 short of full; (3,3) full; (4,4) moved; (5,5) in enemy reach
+        self.assertEqual(sorted(er.safe_healers(view)), [(1, 1, 4), (2, 2, 1)])
+        w = dict(W, safe_heal=0.25)
+        self.assertEqual(er.event_rewards(w, {}, None, END, "END_TURN", [], view, None)["safe_heal"], 1.25)
 
 
 if __name__ == "__main__":
