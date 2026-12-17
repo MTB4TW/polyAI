@@ -1,0 +1,28 @@
+{
+  "by_opponent": {
+    "champion_polybots": {
+      "games": 400,
+      "loss_rate": 0.7525,
+      "mean_decisions": 314.3275,
+      "mean_learner_turns": 16.2625,
+      "mean_lethal_at_end_turn": 7.1975,
+      "mean_lethal_moves": 11.0825,
+      "mean_lethal_veto": 3.6925,
+      "mean_lost_after_lethal_move": 3.94,
+      "mean_lost_veto": 1.58,
+      "stopped_rate": 0.0,
+      "timeout_rate": 0.23,
+      "unit_safety": 0.0,
+      "win_rate": 0.0175,
+      "win_rate_seat1": 0.015,
+      "win_rate_seat2": 0.02
+    }
+  },
+  "finished": "2026-12-17T09:40:49.445139+00:00",
+  "games": 400,
+  "label": "polybots diagnostic (not canonical)",
+  "lost_after_lethal_move": 1576,
+  "schema_version": "polybots_eval_v1",
+  "unit_safety": false,
+  "unit_safety_vetoes": 0
+}
