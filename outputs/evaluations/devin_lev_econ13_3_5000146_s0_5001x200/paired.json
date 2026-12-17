@@ -1,0 +1,287 @@
+{
+  "baseline": "outputs/evaluations/stats182_kevin_lev_econ12_3_5001634_s0_5001x200",
+  "by_opponent": {
+    "champion_polybots": {
+      "baseline_only_wins": 93,
+      "baseline_win_rate": 0.395,
+      "candidate_only_wins": 52,
+      "candidate_win_rate": 0.2925,
+      "difference": -0.1025,
+      "games": 400,
+      "metrics": {
+        "cities_turn10": {
+          "difference": -0.0575,
+          "games": 400,
+          "standard_error": 0.05825778315594934
+        },
+        "city_levels_turn15": {
+          "difference": -0.675,
+          "games": 400,
+          "standard_error": 0.2944319325536348
+        },
+        "explorers_after_lighthouses": {
+          "difference": -1.1225,
+          "games": 400,
+          "standard_error": 0.06012713660562073
+        },
+        "explorers_taken": {
+          "difference": -1.1625,
+          "games": 400,
+          "standard_error": 0.06490968759638002
+        },
+        "exposed_end_turn": {
+          "difference": 6.895,
+          "games": 400,
+          "standard_error": 1.002445599746504
+        },
+        "giants_gained": {
+          "difference": 0.2525,
+          "games": 400,
+          "standard_error": 0.06339880042033005
+        },
+        "hanging_city_turns": {
+          "difference": 0.2175,
+          "games": 400,
+          "standard_error": 0.8554047448833343
+        },
+        "hanging_stuck_turns": {
+          "difference": 0.2075,
+          "games": 400,
+          "standard_error": 0.7100415529335101
+        },
+        "idle_heal_units": {
+          "difference": 0.0,
+          "games": 400,
+          "standard_error": 0.0
+        },
+        "lost_after_exposed_move": {
+          "difference": 4.3225,
+          "games": 400,
+          "standard_error": 0.3152096559323373
+        },
+        "lost_after_threatened_move": {
+          "difference": 5.06,
+          "games": 400,
+          "standard_error": 0.3476249527427851
+        },
+        "mindbender_reach_units": {
+          "difference": 0.0,
+          "games": 400,
+          "standard_error": 0.0
+        },
+        "monument_giant": {
+          "difference": 0.03,
+          "games": 400,
+          "standard_error": 0.0390712991342763
+        },
+        "monument_level3": {
+          "difference": 0.1,
+          "games": 400,
+          "standard_error": 0.04005009394574071
+        },
+        "monument_no_level": {
+          "difference": 0.0175,
+          "games": 400,
+          "standard_error": 0.018201995952136788
+        },
+        "monuments": {
+          "difference": 0.1,
+          "games": 400,
+          "standard_error": 0.06918791381842906
+        },
+        "monuments_built": {
+          "difference": 0.0975,
+          "games": 400,
+          "standard_error": 0.06308671976356289
+        },
+        "promoting_kills": {
+          "difference": 0.06,
+          "games": 400,
+          "standard_error": 0.04946835144298034
+        },
+        "promotions": {
+          "difference": 0.0625,
+          "games": 400,
+          "standard_error": 0.049776285231308406
+        },
+        "promotions_RIDER": {
+          "difference": 0.025,
+          "games": 400,
+          "standard_error": 0.04865033028245007
+        },
+        "promotions_WARRIOR": {
+          "difference": 0.0375,
+          "games": 400,
+          "standard_error": 0.016686235379132698
+        },
+        "promotions_other": {
+          "difference": 0.0,
+          "games": 400,
+          "standard_error": 0.0
+        },
+        "suicide_attacks": {
+          "difference": -6.3275,
+          "games": 400,
+          "standard_error": 0.23572127752218663
+        },
+        "units_converted": {
+          "difference": -0.735,
+          "games": 400,
+          "standard_error": 0.050802457856985395
+        },
+        "units_lost": {
+          "difference": -1.44,
+          "games": 400,
+          "standard_error": 0.6039581223345164
+        },
+        "veteran_threat_kills": {
+          "difference": -0.1925,
+          "games": 400,
+          "standard_error": 0.09899803484037266
+        }
+      },
+      "standard_error": 0.029701680922534675
+    },
+    "rush": {
+      "baseline_only_wins": 62,
+      "baseline_win_rate": 0.93,
+      "candidate_only_wins": 15,
+      "candidate_win_rate": 0.8125,
+      "difference": -0.1175,
+      "games": 400,
+      "metrics": {
+        "cities_turn10": {
+          "difference": 0.1325,
+          "games": 400,
+          "standard_error": 0.05608228268426396
+        },
+        "city_levels_turn15": {
+          "difference": 1.585,
+          "games": 400,
+          "standard_error": 0.2705826582346758
+        },
+        "explorers_after_lighthouses": {
+          "difference": -1.4775,
+          "games": 400,
+          "standard_error": 0.07052424084218074
+        },
+        "explorers_taken": {
+          "difference": -1.3125,
+          "games": 400,
+          "standard_error": 0.08286601423858561
+        },
+        "exposed_end_turn": {
+          "difference": 4.0925,
+          "games": 400,
+          "standard_error": 0.32152886558364985
+        },
+        "giants_gained": {
+          "difference": 0.495,
+          "games": 400,
+          "standard_error": 0.06488808564866025
+        },
+        "hanging_city_turns": {
+          "difference": 3.93,
+          "games": 400,
+          "standard_error": 0.8111227096594653
+        },
+        "hanging_stuck_turns": {
+          "difference": 2.8525,
+          "games": 400,
+          "standard_error": 0.6396383371726185
+        },
+        "idle_heal_units": {
+          "difference": 0.0,
+          "games": 400,
+          "standard_error": 0.0
+        },
+        "lost_after_exposed_move": {
+          "difference": 2.36,
+          "games": 400,
+          "standard_error": 0.15732252203626035
+        },
+        "lost_after_threatened_move": {
+          "difference": 2.475,
+          "games": 400,
+          "standard_error": 0.16965522313457404
+        },
+        "mindbender_reach_units": {
+          "difference": 0.0,
+          "games": 400,
+          "standard_error": 0.0
+        },
+        "monument_giant": {
+          "difference": 0.1425,
+          "games": 400,
+          "standard_error": 0.031945824676876226
+        },
+        "monument_level3": {
+          "difference": 0.16,
+          "games": 400,
+          "standard_error": 0.039080919842543985
+        },
+        "monument_no_level": {
+          "difference": -0.005,
+          "games": 400,
+          "standard_error": 0.007911636048404022
+        },
+        "monuments": {
+          "difference": 0.4175,
+          "games": 400,
+          "standard_error": 0.06378208809614783
+        },
+        "monuments_built": {
+          "difference": 0.4175,
+          "games": 400,
+          "standard_error": 0.06378208809614783
+        },
+        "promoting_kills": {
+          "difference": 0.2275,
+          "games": 400,
+          "standard_error": 0.03748830226907514
+        },
+        "promotions": {
+          "difference": 0.2275,
+          "games": 400,
+          "standard_error": 0.03748830226907514
+        },
+        "promotions_RIDER": {
+          "difference": 0.205,
+          "games": 400,
+          "standard_error": 0.036548282344809176
+        },
+        "promotions_WARRIOR": {
+          "difference": 0.0225,
+          "games": 400,
+          "standard_error": 0.01389124875523975
+        },
+        "promotions_other": {
+          "difference": 0.0,
+          "games": 400,
+          "standard_error": 0.0
+        },
+        "suicide_attacks": {
+          "difference": -1.855,
+          "games": 400,
+          "standard_error": 0.10499999999999998
+        },
+        "units_converted": {
+          "difference": -0.3325,
+          "games": 400,
+          "standard_error": 0.03736106258517996
+        },
+        "units_lost": {
+          "difference": 0.68,
+          "games": 400,
+          "standard_error": 0.1951646050328904
+        },
+        "veteran_threat_kills": {
+          "difference": 0.035,
+          "games": 400,
+          "standard_error": 0.05389061138071703
+        }
+      },
+      "standard_error": 0.02116256151851809
+    }
+  }
+}
