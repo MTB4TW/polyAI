@@ -291,7 +291,9 @@ class SafeHealTest(unittest.TestCase):
     def setUp(self):
         from tools import unit_safety
         self._orig = unit_safety.threat_map
-        unit_safety.threat_map = lambda view: SimpleNamespace(threatened=lambda x, y: (x, y) == (5, 5))
+        unit_safety.threat_map = lambda view: SimpleNamespace(threatened=lambda x, y: (x, y) == (5, 5),
+                                                              attackers=[], cover=None,
+                                                              damage=lambda *a, **k: 99, bonus=lambda *a, **k: 10)
 
     def tearDown(self):
         from tools import unit_safety
@@ -308,6 +310,43 @@ class SafeHealTest(unittest.TestCase):
         self.assertEqual(sorted(er.safe_healers(view)), [(1, 1, 4), (2, 2, 1)])
         w = dict(W, safe_heal=0.25)
         self.assertEqual(er.event_rewards(w, {}, None, END, "END_TURN", [], view, None)["safe_heal"], 1.25)
+
+
+class SiegePriorityTest(unittest.TestCase):
+    """A damaged unit in reach still heals if it cannot be killed and every enemy in reach can hit our sieging unit."""
+
+    def view(self):
+        return make_view(explored_all=True, unit_owner={(1, 1): ME, (4, 4): ME, (3, 3): 2},
+                         unit_kind={(1, 1): WARRIOR, (4, 4): WARRIOR, (3, 3): WARRIOR},
+                         unit_health={(1, 1): 6, (4, 4): 10, (3, 3): 10},
+                         improvement={(4, 4): ab.IMPROVEMENT_CITY}, owner={(4, 4): 2})
+
+    def threat(self, covers_siege, lethal=False):
+        cover = np.zeros((1, SIZE, SIZE), bool)
+        cover[0, 1, 1] = True
+        cover[0, 4, 4] = covers_siege
+        dmg = 6 if lethal else 3
+        return SimpleNamespace(attackers=[object()], cover=cover, threatened=lambda x, y: bool(cover[0, x, y]),
+                               damage=lambda *a, **k: dmg, bonus=lambda *a, **k: 10)
+
+    def run_with(self, threat):
+        from tools import unit_safety
+        orig = (unit_safety.threat_map, unit_safety.lethal_for)
+        unit_safety.threat_map = lambda view: threat
+        unit_safety.lethal_for = lambda u, t, x=None, y=None: t.damage() >= u.hp
+        try:
+            return er.safe_healers(self.view())
+        finally:
+            unit_safety.threat_map, unit_safety.lethal_for = orig
+
+    def test_enemy_prefers_the_siege(self):
+        self.assertEqual(self.run_with(self.threat(covers_siege=True)), [(1, 1, 2)])
+
+    def test_no_siege_in_reach(self):
+        self.assertEqual(self.run_with(self.threat(covers_siege=False)), [])
+
+    def test_killable_unit_never_counts(self):
+        self.assertEqual(self.run_with(self.threat(covers_siege=True, lethal=True)), [])
 
 
 if __name__ == "__main__":

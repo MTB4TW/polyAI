@@ -41,6 +41,7 @@ the enemy a kill without killing (suicide attacks).
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 from typing import Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
@@ -490,7 +491,8 @@ HEAL_OWN, HEAL_OTHER = 4, 2  # engine_fast, measured: a unit that neither moves 
 
 def safe_healers(view) -> List[Tuple[int, int, int]]:
     """Item 7: (x, y, health it will heal) of our damaged units that have neither moved nor attacked this turn and that
-    no visible enemy can reach next turn (tools/unit_safety threat map): they heal at the turn's end, 4 in our
+    no visible enemy can reach next turn (tools/unit_safety threat map: movement, terrain, roads, zone of control;
+    an enemy warrior reaches 2 tiles, 3 on roads), or that the enemy has better targets for (`_covered_by_siege`): they heal at the turn's end, 4 in our
     territory, 2 elsewhere (engine_fast, measured on dev seeds 5001-5040; the Recover action heals the same)."""
     from tools import arena_bot as ab
     from tools import unit_safety
@@ -505,11 +507,36 @@ def safe_healers(view) -> List[Tuple[int, int, int]]:
     threat = unit_safety.threat_map(view)
     out = []
     for x, y in hurt:
-        if threat.threatened(x, y):
+        if threat.threatened(x, y) and not _covered_by_siege(view, p, me, threat, x, y):
             continue
         heal = HEAL_OWN if int(p["owner"][x, y]) == me else HEAL_OTHER
         out.append((x, y, min(heal, ab.max_health(view, p, x, y) - int(p["unit_health"][x, y]))))
     return out
+
+
+def _covered_by_siege(view, p, me, threat, x, y) -> bool:
+    """Devin's third case: the enemy has a higher priority than this damaged unit. It cannot kill the unit next turn,
+    and every enemy unit that can reach it can also reach one of our units sieging (standing on an enemy city or a
+    village, which it captures next turn)."""
+    from tools import arena_bot as ab
+    from tools import unit_safety
+
+    unit = SimpleNamespace(x=x, y=y, kind=int(p["unit_kind"][x, y]), hp=int(p["unit_health"][x, y]),
+                           max_hp=ab.max_health(view, p, x, y))
+    if unit_safety.lethal_for(unit, threat):
+        return False
+    siege = [(int(sx), int(sy)) for sx, sy in np.argwhere((p["unit_kind"] > 0) & (p["unit_owner"] == me)
+                                                          & (p["improvement"] == ab.IMPROVEMENT_CITY)
+                                                          & (p["owner"] != me))]
+    if not siege:
+        return False
+    cover = getattr(threat, "cover", None)
+    if cover is None:
+        return False
+    for k in range(len(threat.attackers)):
+        if cover[k, x, y] and not any(cover[k, sx, sy] for sx, sy in siege):
+            return False
+    return True
 
 
 def event_rewards(w, pre, post, action, action_type, legal, view, turn_start_state, start_obs=None, me=0) -> dict:

@@ -27,7 +27,9 @@ hung over the whole turn; reworks hanging_population, which stays on), `giant_pr
 giant), `monument_level3` / `monument_giant` / `monument_waste` (monuments valued by the level their population
 reaches; the preset turns the flat per-monument pay off), `kill_veteran_threat` (killing an enemy unit on 2+ kills
 that is not a veteran yet), `safe_heal` (item 7: at END_TURN, per HP our damaged units that neither moved nor
-attacked and that no visible enemy can reach will heal: engine_fast heals such a unit at its turn's end by 4 in
+attacked and that no visible enemy can reach (the threat map's movement model: a warrior reaches 2 tiles, 3 on
+roads; a rider 3; terrain and zone of control block) or that the enemy has better targets for (it cannot be killed
+next turn and every enemy in reach can also hit our unit sieging an enemy city or village) will heal: engine_fast heals such a unit at its turn's end by 4 in
 our territory and 2 elsewhere, measured on dev seeds 5001-5040, the same as the Recover action), `kill_promotes`
 (a kill by a unit on 2 kills). No existing term penalises an idle unit (role_positioning and capital_proximity
 score positions, so a unit healing in place keeps its score), so none needed an exemption. Per-game stats for all six items (explorers after all lighthouses, hanging-population
