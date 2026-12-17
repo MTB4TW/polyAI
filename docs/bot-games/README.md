@@ -2,7 +2,7 @@
 
 Games the bot `polyAI#7317` played online in *The Battle of Polytopia* (11x11 Drylands, Oumaji), built by `tools/bot_game_pages.py` from the bot's log. Live games, not an evaluation. Opponents are shown as letters, and games appear only after they end.
 
-**87 finished games: 31 wins, 56 losses.**
+**88 finished games: 31 wins, 57 losses.**
 
 ## Record by model
 
@@ -17,7 +17,7 @@ Games the bot `polyAI#7317` played online in *The Battle of Polytopia* (11x11 Dr
 | winter_B_250k + f3 | 2 | 0 | 2 | 0% | -6 |
 | lev_econ6_1001k + f3 | 1 | 1 | 0 | 100% | +29 |
 | lev_econ7_1001k + f3 | 4 | 0 | 4 | 0% | -12 |
-| lev_econ11_5002k + f3 | 7 | 4 | 3 | 57% | +47 |
+| lev_econ11_5002k + f3 | 8 | 4 | 4 | 50% | +46 |
 
 ![Bot Elo by model](charts/elo.svg)
 
@@ -25,6 +25,7 @@ Games the bot `polyAI#7317` played online in *The Battle of Polytopia* (11x11 Dr
 
 | Ended (Pacific) | Result | Opponent | Their tribe | Their Elo | Model | Bot Elo after | Turns |
 |---|---|---|---|---|---|---|---|
+| 2026-12-17 14:19 | [loss](2026-12-17-8f41c4d5.md) | Opponent AX | Oumaji | 1904 | lev_econ11_5002k + f3 | 1250 (-1) | 10 |
 | 2026-12-17 00:03 | [loss](2026-12-16-605ecff5.md) | Opponent AY | Yadakk | 1055 | lev_econ11_5002k + f3 | 1251 (-25) | 23 |
 | 2026-12-16 23:43 | [win](2026-12-16-b57377b4.md) | Opponent AY | Xin-xi | 1062 | lev_econ11_5002k + f3 | 1276 (+7) | 13 |
 | 2026-12-16 23:42 | [win](2026-12-16-519a9a5a.md) | Opponent A | Oumaji | 1610 | lev_econ11_5002k + f3 | 1269 (+29) | 10 |
