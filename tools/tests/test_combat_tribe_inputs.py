@@ -416,13 +416,14 @@ class TribesEngineTests(unittest.TestCase):
         env = self.make_env(True, POLYVISION_RULES="tribes_2020", POLYVISION_COMBAT_LEAGUE="1",
                             POLYVISION_COMBAT_LEAGUE_SIMPLE_PROB="1", POLYVISION_COMBAT_LEAGUE_SWAP_PROB="0.5")
         layout = C.observation_layout(11, 11, "tribes_2020", False, False, tribe_inputs=True)
-        seats, hidden = set(), 0
+        seats, hidden, self_met = set(), 0, 0
         for seed in range(10):
             obs, _ = env.reset(seed=seed)
             seat = int(env.tribes_env.learner_seat)
             seats.add(seat)
             raw = env.tribes_env.get_observation(relabel=False)["tribes"]
-            self.assertIn(seat, raw[str(seat)]["tribesMet"])  # the self-meeting this guards against
+            # the self-meeting this guards against; not every reset has it (seat 1 can list only [0]: real contact)
+            self_met += int(seat in raw[str(seat)]["tribesMet"])
             met = (1 - seat) in raw[str(seat)]["tribesMet"]  # real contact (capitals in sight)
             _, opp, met_bit, score = tribe_block(obs, layout)
             self.assertEqual(met_bit, 1.0 if met else 0.0, f"seed {seed}")
@@ -431,6 +432,7 @@ class TribesEngineTests(unittest.TestCase):
                 self.assertEqual((game_id_of(opp), score), (None, 0.0), f"seed {seed}")
         self.assertEqual(seats, {0, 1})
         self.assertGreater(hidden, 0)
+        self.assertGreater(self_met, 0)
 
     def test_opponent_hidden_until_contact_then_true_in_both_seats(self):
         env = self.make_env(True, POLYVISION_COMBAT_LEAGUE="1", POLYVISION_COMBAT_LEAGUE_SIMPLE_PROB="1",
