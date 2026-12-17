@@ -171,6 +171,9 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
         row.update({f"learner_{k}_moves": int(v) for k, v in learner.counts.items()})
         for k in learner.counts:
             learner.counts[k] = 0
+    if getattr(learner, "econ_rules", ()):  # the econ_rules masks (CHANGELOG 182)
+        row.update({f"learner_{k}": int(v) for k, v in learner.rule_counts.items()})
+        learner.rule_counts = {}
     if getattr(learner, "unit_safety", False):  # the play-time filter (PolicySeat unit_safety)
         row.update({f"learner_{k}": int(v) for k, v in learner.safety_counts.items()})
         for k in learner.safety_counts:
@@ -280,6 +283,10 @@ def parse_args(argv=None):
                         "to its best safe move; strict: not even from a tile in reach already when a safe one is "
                         "open, polybots_env.unsafe_moves_strict). Bare flag: basic. Default: off, or "
                         "POLYVISION_POLYBOTS_UNIT_SAFETY. Opponents never filter")
+    p.add_argument("--econ-rules", dest="econ_rules", default=None,
+                   help="the learner's play-time masks of pol_env/Tribes/py/econ_rules.py (CHANGELOG 182): all, off, "
+                        "or a comma list of explorer,no_suicide,attack_order. Default: what the checkpoint's sidecar "
+                        "records (`econ_rules`, written by a run trained with them), else off")
     p.add_argument("--no-coach-metrics", dest="coach_metrics", action="store_false",
                    help="leave out the coaching metrics (tools/coach_metrics.py; polybots engine only)")
     args = p.parse_args(argv)
@@ -345,6 +352,7 @@ def main(argv=None):
         max_turns = int(args.max_turns)
     removed = clear_training_only_environment(os.environ)
     os.environ.update({"POLYVISION_PHASE": "2", "POLYVISION_COMBAT_MODE": "1", "POLYVISION_FOG_MEMORY": "0"})
+    os.environ[pe.LEGAL_OVERFLOW_ENV_VAR] = "1"  # a position over max_legal_actions widens instead of crashing (181)
     ef = pe.import_engine()
     id_changes = pe.use_rule_ids(rules_path) if args.ids == "rules" and not kevinz else {}
     needs_encoder = model is not None or bool(snapshots)
@@ -354,7 +362,10 @@ def main(argv=None):
     if model is not None:
         learner_snap = pe.load_snapshot(str(model), encoder)
         learner_snap.deterministic = args.policy == "argmax"
-        learner = pe.PolicySeat(encoder.copy(), learner_snap.act, unit_safety=args.unit_safety)
+        if args.econ_rules is None:  # a checkpoint trained with the masks plays with them
+            args.econ_rules = str(meta.get("econ_rules", "") or "")
+        learner = pe.PolicySeat(encoder.copy(), learner_snap.act, unit_safety=args.unit_safety,
+                                econ_rules=args.econ_rules)
         origin = pe.checkpoint_origin(meta, encoder.metadata(actor_mode=meta["actor_mode"],
                                                             max_legal_actions=meta["max_legal_actions"]))
     elif pe.is_champion_spec(args.learner):  # the ported champion plays our seat, as --learner-tribe
@@ -381,6 +392,7 @@ def main(argv=None):
               "adapter_version": pe.ab.ADAPTER_VERSION,
               "opponents": args.opponents, "seeds": [seeds[0], seeds[-1]], "seats": args.seats, "map": args.map,
               "policy": args.policy, "seed": args.seed, "unit_safety": pe.UNIT_SAFETY_NAMES[args.unit_safety],
+              "econ_rules": ",".join(getattr(learner, "econ_rules", ()) or ()),
               "coach_metrics": bool(args.coach_metrics), "max_turns": max_turns, "encoder_horizon": horizon, "ids": args.ids,
               "id_changes_from_rule_data": id_changes, "interface": pe.checkpoint_interface(meta) if meta else {}, "removed_training_settings": removed,
               "started": datetime.now(timezone.utc).isoformat()}

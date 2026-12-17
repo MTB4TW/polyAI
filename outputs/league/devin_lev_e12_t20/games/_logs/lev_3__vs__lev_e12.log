@@ -1,0 +1,68 @@
+nice -n 10 /Users/devin/repos/polyAI/.venv/bin/python /Users/devin/repos/polyAI-econ-roads/tools/evaluate_polybots.py --model-path /Users/devin/repos/polyAI-econ-roads/runs/ladder/kevin_lev_n2_3/model_checkpoint_246897.cleanrl_model --opponents snapshot:/Users/devin/repos/polyAI-econ-roads/runs/PolybotsCombat-v0__kevin_lev_econ12_3__1__1797437898/model_checkpoint_5001634.cleanrl_model --seats 1 2 --learner-tribe oumaji --policy argmax --device cpu --seeds 40 --seed-start 5001 --max-turns 20 --unit-safety off --output-root runs/ladder/t20_rev/games --eval-id lev_3__vs__lev_e12
+/Users/devin/repos/polyAI-econ-roads/pol_env/Tribes/py/polybots_extra/threat.py:558: RuntimeWarning: divide by zero encountered in matmul
+  flat = w @ g.unpack(rows)
+/Users/devin/repos/polyAI-econ-roads/pol_env/Tribes/py/polybots_extra/threat.py:558: RuntimeWarning: overflow encountered in matmul
+  flat = w @ g.unpack(rows)
+/Users/devin/repos/polyAI-econ-roads/pol_env/Tribes/py/polybots_extra/threat.py:558: RuntimeWarning: invalid value encountered in matmul
+  flat = w @ g.unpack(rows)
+/Users/devin/repos/polyAI-econ-roads/pol_env/Tribes/py/polybots_extra/threat.py:598: RuntimeWarning: divide by zero encountered in matmul
+  col = _LEGAL_MAP @ np.concatenate((fs, fd, pa[None, :, 3].astype(np.float32)))
+/Users/devin/repos/polyAI-econ-roads/pol_env/Tribes/py/polybots_extra/threat.py:598: RuntimeWarning: overflow encountered in matmul
+  col = _LEGAL_MAP @ np.concatenate((fs, fd, pa[None, :, 3].astype(np.float32)))
+/Users/devin/repos/polyAI-econ-roads/pol_env/Tribes/py/polybots_extra/threat.py:598: RuntimeWarning: invalid value encountered in matmul
+  col = _LEGAL_MAP @ np.concatenate((fs, fd, pa[None, :, 3].astype(np.float32)))
+/Users/devin/repos/polyAI-econ-roads/pol_env/Tribes/py/polybots_extra/actions.py:331: RuntimeWarning: divide by zero encountered in matmul
+  seen = np.where(mountain, near2[d_k] @ u, near1[d_k] @ u)
+/Users/devin/repos/polyAI-econ-roads/pol_env/Tribes/py/polybots_extra/actions.py:331: RuntimeWarning: overflow encountered in matmul
+  seen = np.where(mountain, near2[d_k] @ u, near1[d_k] @ u)
+/Users/devin/repos/polyAI-econ-roads/pol_env/Tribes/py/polybots_extra/actions.py:331: RuntimeWarning: invalid value encountered in matmul
+  seen = np.where(mountain, near2[d_k] @ u, near1[d_k] @ u)
+/Users/devin/repos/polyAI-econ-roads/pol_env/Tribes/py/polybots_extra/terrain.py:312: RuntimeWarning: divide by zero encountered in matmul
+  out[rows, :6] = (_TGT @ planes[:, xs, ys]).T
+/Users/devin/repos/polyAI-econ-roads/pol_env/Tribes/py/polybots_extra/terrain.py:312: RuntimeWarning: overflow encountered in matmul
+  out[rows, :6] = (_TGT @ planes[:, xs, ys]).T
+/Users/devin/repos/polyAI-econ-roads/pol_env/Tribes/py/polybots_extra/terrain.py:312: RuntimeWarning: invalid value encountered in matmul
+  out[rows, :6] = (_TGT @ planes[:, xs, ys]).T
+[POLYBOTS] no rule file (ENGINE_FAST_RULES / POLYVISION_POLYBOTS_RULES_JSON unset): the adapter's ids, which match rules version 124
+[POLYBOTS] interface from the checkpoint: POLYVISION_UNIT_STATUS=1, POLYVISION_POLYBOTS_EXTRA=1, POLYVISION_COMBAT_RULES_OFF=city_wall_mask,unit2_backtrack,village_capture_freeze,village_forced_moves,village_progress_moves, POLYVISION_COMBAT_EXTRA_ACTIONS=BUILD_ROAD,DISBAND,BURN_FOREST,DESTROY,MAKE_VETERAN,HEAL_OTHERS,CONVERT, POLYVISION_POLYBOTS_MONUMENTS=1, POLYVISION_POLYBOTS_DIPLOMACY_TECH=0
+[20/80] {"snapshot:/Users/devin/repos/polyAI-econ-roads/runs/PolybotsCombat-v0__kevin_lev_econ12_3__1__1797437898/model_checkpoint_5001634.cleanrl_model": {"games": 20, "win_rate": 0.35, "loss_rate": 0.45, "timeout_rate": 0.2, "stopped_rate": 0.0, "mean_decisions": 297.85, "mean_learner_turns": 14.0, "win_rate_seat1": 0.4, "win_rate_seat2": 0.3, "coach_games": 20, "units_lost_per_game": 15.25, "units_lost_enemy_turn_per_game": 10.85, "lost_after_threatened_move_per_game": 7.55, "lost_after_exposed_move_per_game": 6.0, "threatened_moves_per_game": 19.2, "exposed_moves_per_game": 11.05, "threatened_move_loss_rate": 0.3932291666666667, "exposed_move_loss_rate": 0.5429864253393665, "exposed_units_per_end_turn": 0.9642857142857143, "organization_researched_rate": 1.0, "organization_turn_mean": 1.0, "cities_turn10_mean": 2.9, "city_levels_turn15_mean": 6.5, "giants_per_game": 0.1, "giants_max_mean": 0.1, "monuments_per_game": 1.1}}
+[40/80] {"snapshot:/Users/devin/repos/polyAI-econ-roads/runs/PolybotsCombat-v0__kevin_lev_econ12_3__1__1797437898/model_checkpoint_5001634.cleanrl_model": {"games": 40, "win_rate": 0.4, "loss_rate": 0.4, "timeout_rate": 0.2, "stopped_rate": 0.0, "mean_decisions": 281.6, "mean_learner_turns": 13.625, "win_rate_seat1": 0.45, "win_rate_seat2": 0.35, "coach_games": 40, "units_lost_per_game": 13.975, "units_lost_enemy_turn_per_game": 10.325, "lost_after_threatened_move_per_game": 7.125, "lost_after_exposed_move_per_game": 5.9, "threatened_moves_per_game": 17.7, "exposed_moves_per_game": 9.975, "threatened_move_loss_rate": 0.4025423728813559, "exposed_move_loss_rate": 0.5914786967418546, "exposed_units_per_end_turn": 0.8862385321100917, "organization_researched_rate": 1.0, "organization_turn_mean": 1.025, "cities_turn10_mean": 2.6, "city_levels_turn15_mean": 6.4, "giants_per_game": 0.15, "giants_max_mean": 0.15, "monuments_per_game": 1.025}}
+[60/80] {"snapshot:/Users/devin/repos/polyAI-econ-roads/runs/PolybotsCombat-v0__kevin_lev_econ12_3__1__1797437898/model_checkpoint_5001634.cleanrl_model": {"games": 60, "win_rate": 0.4166666666666667, "loss_rate": 0.43333333333333335, "timeout_rate": 0.15, "stopped_rate": 0.0, "mean_decisions": 255.66666666666666, "mean_learner_turns": 13.083333333333334, "win_rate_seat1": 0.43333333333333335, "win_rate_seat2": 0.4, "coach_games": 60, "units_lost_per_game": 12.316666666666666, "units_lost_enemy_turn_per_game": 8.933333333333334, "lost_after_threatened_move_per_game": 6.033333333333333, "lost_after_exposed_move_per_game": 5.033333333333333, "threatened_moves_per_game": 15.2, "exposed_moves_per_game": 8.316666666666666, "threatened_move_loss_rate": 0.3969298245614035, "exposed_move_loss_rate": 0.6052104208416834, "exposed_units_per_end_turn": 0.7847133757961784, "organization_researched_rate": 1.0, "organization_turn_mean": 1.0, "cities_turn10_mean": 2.3333333333333335, "city_levels_turn15_mean": 5.666666666666667, "giants_per_game": 0.1, "giants_max_mean": 0.1, "monuments_per_game": 0.8333333333333334}}
+[80/80] {"snapshot:/Users/devin/repos/polyAI-econ-roads/runs/PolybotsCombat-v0__kevin_lev_econ12_3__1__1797437898/model_checkpoint_5001634.cleanrl_model": {"games": 80, "win_rate": 0.4125, "loss_rate": 0.425, "timeout_rate": 0.1625, "stopped_rate": 0.0, "mean_decisions": 256.8125, "mean_learner_turns": 13.1625, "win_rate_seat1": 0.4, "win_rate_seat2": 0.425, "coach_games": 80, "units_lost_per_game": 12.6, "units_lost_enemy_turn_per_game": 9.0375, "lost_after_threatened_move_per_game": 6.275, "lost_after_exposed_move_per_game": 5.3125, "threatened_moves_per_game": 15.5125, "exposed_moves_per_game": 8.8125, "threatened_move_loss_rate": 0.40451248992747785, "exposed_move_loss_rate": 0.6028368794326241, "exposed_units_per_end_turn": 0.8224121557454891, "organization_researched_rate": 1.0, "organization_turn_mean": 1.025, "cities_turn10_mean": 2.275, "city_levels_turn15_mean": 5.725, "giants_per_game": 0.1125, "giants_max_mean": 0.1125, "monuments_per_game": 0.9125}}
+{
+  "schema_version": "polybots_eval_v1",
+  "label": "polybots diagnostic (not canonical)",
+  "by_opponent": {
+    "snapshot:/Users/devin/repos/polyAI-econ-roads/runs/PolybotsCombat-v0__kevin_lev_econ12_3__1__1797437898/model_checkpoint_5001634.cleanrl_model": {
+      "games": 80,
+      "win_rate": 0.4125,
+      "loss_rate": 0.425,
+      "timeout_rate": 0.1625,
+      "stopped_rate": 0.0,
+      "mean_decisions": 256.8125,
+      "mean_learner_turns": 13.1625,
+      "win_rate_seat1": 0.4,
+      "win_rate_seat2": 0.425,
+      "coach_games": 80,
+      "units_lost_per_game": 12.6,
+      "units_lost_enemy_turn_per_game": 9.0375,
+      "lost_after_threatened_move_per_game": 6.275,
+      "lost_after_exposed_move_per_game": 5.3125,
+      "threatened_moves_per_game": 15.5125,
+      "exposed_moves_per_game": 8.8125,
+      "threatened_move_loss_rate": 0.40451248992747785,
+      "exposed_move_loss_rate": 0.6028368794326241,
+      "exposed_units_per_end_turn": 0.8224121557454891,
+      "organization_researched_rate": 1.0,
+      "organization_turn_mean": 1.025,
+      "cities_turn10_mean": 2.275,
+      "city_levels_turn15_mean": 5.725,
+      "giants_per_game": 0.1125,
+      "giants_max_mean": 0.1125,
+      "monuments_per_game": 0.9125
+    }
+  },
+  "games": 80,
+  "finished": "2026-12-17T04:56:50.518067+00:00"
+}
+wrote runs/ladder/t20_rev/games/lev_3__vs__lev_e12

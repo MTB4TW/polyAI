@@ -2,6 +2,146 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Devin_Preset2_Safe_Heal-184] - (2026-12-17)
+
+New reward preset `launch_lever_run.py --devin 2`: preset 1 (182) with `safe_heal` 1.0 per HP instead of 0.25. At 0.25
+econ13 at 5M (diagnostic S0) still left no damaged unit to heal and moved one off a safe healing tile about 16-17 times
+per game against both opponents. At 1.0 a unit that would heal 4 HP is worth +4 at END_TURN if left, and moving it off
+costs -4 (183's move-time charge), so keeping it still is 8 better than moving it; the largest other per-event terms
+are monument_giant 6 and kill_promotes 1.5. Devin asked for a strong reward rather than a hard mask. Preset 1 is
+unchanged; reward only (no contract bump). econ13 switches to preset 2 at about 7.9M steps.
+
+Also `tools/wandb_run_bundle.py` (move a run to another computer through one W&B artifact: league snapshots, the
+newest resume bundle, run id, Elo window and extra checkpoints, restored to the same repo paths with SHA-256 checks)
+and `tools/batched/resume_econ13.sh` (portable econ13 resume with its settings and the learning rate raised).
+
+## [Phase2-Train_Legal_Truncate-183] - (2026-12-17)
+
+Training could crash on a rare position with more legal actions than `--max-legal-actions` (512): econ13 (CHANGELOG
+182's rules) reached 519-582 legal actions about every 5-10 minutes, and its supervisor's 30 resumes ran out at 3.53M
+steps. The cap is part of a run's resume contract, so it cannot be raised mid-run. New opt-in
+`POLYVISION_TRAIN_LEGAL_TRUNCATE=1` (`launch_lever_run.py --legal-truncate`): `polybots_env.legal_slot_tensors` keeps an
+evenly spaced 512 of the position's sorted legal ids instead of raising (id 0, END_TURN, is always kept; the choice
+depends only on the id set, so every caller that recomputes the slots agrees) and prints the first and every 100th
+truncation. Evaluation's widening (181) takes precedence when both are set. Off by default: other runs are unchanged.
+Also: `wiring.seat_eligible` sends a seat with econ_rules masks to the legacy PolicySeat.move (which applies them)
+rather than the batched copy, and `POLICY_SEAT_MOVE_SHA256` is updated for 182's change to `PolicySeat._move`.
+Also fixed 182's `units_converted` stat: it counted every own unit whose tile held a same-kind enemy unit next turn, so a same-kind enemy that killed our unit and moved onto its tile counted as a conversion. It now counts only units next to an enemy mind bender at END_TURN. A probe of 28 econ12 games vs champion and rush (dev seeds 5001-5010) saw no mind bender of either side (unit kind 10 never appeared) and 89 such false conversions. `safe_heal` (182, item 7) now also prices the choice when it is made: a MOVE that takes a damaged, unmoved unit off a tile where it would heal safely costs `-safe_heal` per HP it gives up (`econ_rules.forfeited_heal`; a move onto an enemy or neutral city or village is exempt), on top of the END_TURN pay for units left to heal. The END_TURN pay alone never fired: econ12 moved every unit every turn (dev seeds 5001-5004: all 443 of our units had moved at END_TURN, 103 of them damaged), so it taught nothing. New stat `heal_forfeit_moves` (econ12 5M, 16 diagnostic games: 6.25 per game vs rush, 0.62 vs champion). Tests: `tools/tests/test_legal_overflow.py`, `tools/tests/test_econ_rules.py`.
+
+Memory leak in the rollout shards (it crashed Devin's 24 GB Mac: kernel panics, jetsam kills, WindowServer watchdog timeouts; the 4 shards reached 22-24 GB each). `snapshot_exact.ExactForward._conv` / `_conv_state_gemm` cached their im2col buffers per (channels, batch size, h, w); under ragged batching the batch size changes almost every tick, so a new ~5 MB pair was kept for nearly every tick (malloc stack logging: 298 live pairs, 1.6 GB, after 2.5 minutes in one shard). They now keep one pair per (channels, h, w), grown to the largest batch and used through views (results identical to `conv2d`: max error 0.0 over growing and shrinking batches). `wiring` also copies each slot's observation row out of the tick's group buffer instead of keeping a view that pinned the whole buffer. 2-shard test from econ13 4.55M: shard footprint 1.3 -> 4.5 GB in 6 minutes before, 0.9 -> 1.6 GB after (flattening). `launch_lever_run.py --mps-watermark HIGH,LOW` sets the MPS watermarks (default unchanged, 1.0,0.8). The buffers are also shared by every ExactForward in the process (a set per league snapshot model grew with every checkpoint the league sampled), and `SnapshotPool.base` keeps at most 24 loaded snapshot models (least recently used out; it kept every one). Full econ13 run (4 shards) after these: about 1.5 GB per shard 8 minutes after a restart, against 4.2 GB with the per-model buffers and 22-24 GB before. `PV_SHARD_TRACEMALLOC=1` prints a shard's top allocation growth every 60 ticks (off by default).
+
+## [Phase2-Econ_Rules-182] - (2026-12-17)
+
+Devin's Dec 17 econ/micro rules, in `pol_env/Tribes/py/econ_rules.py` (polybots only, everything off by default).
+Hard masks for the exact cases (`POLYVISION_ECON_RULES=all` or a comma list; `launch_lever_run.py --rules`):
+`explorer` (the city reward EXPLORER is illegal once all four map corners, each holding a lighthouse, are explored:
+the workshop's +1 star per turn is the alternative), `no_suicide` (an attack the engine's preview says kills the
+attacker by retaliation without killing the target is illegal: it hands the enemy a kill toward a veteran), and
+`attack_order` (per target, only the killing attacks if one kills outright, else only the attacks dealing the most
+damage, from the engine preview: higher health first). The mask removes the forbidden slots from the learner's legal
+rows (valid slots stay a prefix, as the ragged trainer requires), never removes END_TURN and never empties a
+position. `veteran` (Devin's item 8): on a target, a kill goes to our unit on 2 kills (3 make a veteran: +5
+max health and a full heal); if no such kill is legal yet but another attack leaves the target where the
+near-veteran's next hit kills it (the preview's damage, then the battle formula at the lowered health, the
+defence bonus recovered by matching a preview against the formula), only the strongest such softening attacks stay
+legal. The training env applies it to the learner only (league snapshots and the champion play unmasked);
+`PolicySeat(econ_rules=...)` applies it at play time, and `ppo_ragged.py` records the rules in the checkpoint sidecar
+(`econ_rules`), which `evaluate_polybots.py` follows by default (`--econ-rules` overrides). `kill_plan` gives the
+exact attack sequence that kills a target, with the engine's battle formula (`tools/unit_safety.attack_damage`):
+three full-health warriors kill a defence-boosted warrior (hits 4, 5, kill), two do not.
+Reward terms (weights default 0; `launch_lever_run.py --devin 1`): `hanging_stuck` (progress toward a level-up that
+hung over the whole turn; reworks hanging_population, which stays on), `giant_progress` (population beyond level 4),
+`giant_missed` (END_TURN with a population action or its unlocking tech still available for a city close to a
+giant), `monument_level3` / `monument_giant` / `monument_waste` (monuments valued by the level their population
+reaches; the preset turns the flat per-monument pay off), `kill_veteran_threat` (killing an enemy unit on 2+ kills
+that is not a veteran yet), `safe_heal` (item 7: at END_TURN, per HP our damaged units that neither moved nor
+attacked and that no visible enemy can reach (the threat map's movement model: a warrior reaches 2 tiles, 3 on
+roads; a rider 3; terrain and zone of control block) or that the enemy has better targets for (it cannot be killed
+next turn and every enemy in reach can also hit our unit sieging an enemy city or village) will heal: engine_fast heals such a unit at its turn's end by 4 in
+our territory and 2 elsewhere, measured on dev seeds 5001-5040, the same as the Recover action), `kill_promotes`
+(a kill by a unit on 2 kills), `mindbender_reach` (item 9: at END_TURN, per unit of ours next to a visible enemy mind bender; engine_fast's mind bender converts only adjacent units and cannot move and then convert in one turn (after a move it was never offered a conversion in 2385 cases on dev seeds), so its reach is the 8 adjacent tiles; a mind bender killed this turn is gone from the view, and a rider that hits and moves away ends the turn out of reach, so neither is penalised; the conversion itself is already paid once by the unit-count and unit-value potentials and hp_lost, so no conversion term is added). No existing term penalises an idle unit (role_positioning and capital_proximity
+score positions, so a unit healing in place keeps its score), so none needed an exemption. Per-game stats for all nine items (explorers after all lighthouses, hanging-population
+city-turns, monuments by outcome, attacks that died without killing, veteran-threat kills, safe idle-heal units at END_TURN,
+promoting kills, promotions by unit type, units ending a turn next to an enemy mind bender, our units converted, and how many actions each mask removed) go to W&B as `combat_end_raw_*` and into every polybots evaluation's coaching metrics.
+The observation and the action catalog are unchanged, so no contract version moves; the masks are a play-time
+filter like unit safety. `slot_machine.ORACLE_SOURCE_SHA256["_observe"]` is updated (the mask is a no-op while
+off, so the L1 traces stand). Tests: `tools/tests/test_econ_rules.py`.
+
+## [Phase2-Eval_Legal_Overflow-181] - (2026-12-16)
+
+`tools/evaluate_polybots.py` no longer crashes on a position with more legal actions than the checkpoint's
+`max_legal_actions` (512): it sets `POLYVISION_EVAL_LEGAL_OVERFLOW=1`, and `polybots_env.legal_slot_tensors` then
+widens that position's arrays to its legal-action count instead of raising, and `WrapperEncoder.encode` builds its
+features at that width. The legal_features actor scores each candidate on its own, so the width does not change
+its choice: with the cap forced down to 24, econ12 5M chose the same action at all 547 decisions of two games
+(425 of them over the cap). Training never sets the variable and still raises, since its batches need the fixed
+width. This fixes the crashes in the econ11 ladder (514 actions) and econ12's 2M S0 (516). No contract change.
+Test: `tools/tests/test_legal_overflow.py`.
+
+## [Phase2-Elo_Window_Resume-180] - (2026-12-16)
+
+The running Elo's game windows (CHANGELOG 179) survive `--resume`: `ppo_ragged.py` writes them to
+`<run dir>/elo_window.json` each time it logs `elo/*` and reloads them when resuming, so a restart no longer
+empties `elo/games_in_window`. The file can hold a few games past the checkpoint the run resumes from. Logging
+only. Test: `tools/tests/test_elo_tracker.py`.
+
+## [Phase2-Running_Elo-179] - (2026-12-16)
+
+Running Elo on W&B for ragged runs (`combat_metrics.EloTracker`, logged once per rollout from `ppo_ragged.py`).
+`POLYVISION_ELO_ANCHORS` (`launch_lever_run.py --elo-anchors`, default `champion_polybots=1000`) names league
+opponents with fixed ladder ratings. From the last 300 training games against each, the trainer logs
+`elo/estimate` (maximum-likelihood Elo against those ratings, win 1 / timeout 0.5 / loss 0, one virtual draw per
+anchor as in `tools/league_ladder.py`), `elo/score_<opp>` and `elo/games_<opp>`. Training games sample actions,
+so this is a diagnostic that tracks progress, not a ladder rating. Plot it against wall-clock time in W&B to see
+Elo per hour. Logging only: no contract bump. Test: `tools/tests/test_elo_tracker.py`.
+
+## [Phase2-Econ_End_Stats-178] - (2026-12-16)
+
+Per-game economy stats on W&B for polybots combat runs (`polybots_env.econ_end_stats`, called from `_end_info`).
+Each finished game's final info gets `combat_end_raw_*` keys, which `combat_metrics.CombatMetrics` already logs as
+`combat_end_raw/<key>_last100` and `_ema`: `numCities_ours`, `roads_ours` (road tiles in our territory),
+`giants_ours`, `city_level_mean_ours`, `city_level_max_ours`, `city_level_sum_ours`, `cities_level5plus_ours`,
+`connected_ours` (cities connected to the capital, the capital not counted, from the learner's last own view) and
+`ruins_examined_ours` (EXAMINE actions this game, counted by `CombatReward`). Logging only: rewards, observations
+and actions are unchanged, so no contract bump. Test: `tools/tests/test_econ_end_stats.py`.
+
+## [Phase2-Focus_Rewards-177] - (2026-12-16)
+
+Opt-in combat reward terms from Devin's review of econ11's games (`pol_env/Tribes/py/focus_rewards.py`; every weight
+defaults to 0, so existing runs are unchanged). `POLYVISION_COMBAT_REWARD_<NAME>`:
+- `ruin_step`: per learner unit MOVE onto a ruin tile, each ruin tile at most once per game.
+- `ruin_examine`: per EXAMINE (examine ruins) action.
+- `city_level_focus`: at our END_TURN, per level an own city reached this turn (cities held at the turn's start),
+  weight x (level - 2)^2: level 3 pays 1, 4 pays 4, 5 (a giant) 9. Convex, so growth concentrated in one city beats
+  the same population spread over several (on top of `level_up`'s linear pay).
+- `focus_build`: on a BUILD or RESOURCE_GATHERING (farms, monuments, every building) with at least 2 own cities,
+  weight x clip(that city's level - mean own city level, -2, 2).
+- `village_bounce`: penalty when a learner unit standing on a village that is not ours moves off it while no enemy
+  unit is visible, last seen or possibly hidden (polybots_extra memory planes `memory.last_seen_enemy`,
+  `memory.enemy_ghost`) within `village_bounce_radius` (parameter, default 3; 0 = whole map) tiles of it.
+The view-based terms are polybots only; `city_level_focus` reads the combat state. All five are act-time
+(`batched/kernels/reward_split.py`). `tools/batched/launch_lever_run.py --focus 1` sets ruin_step 0.5, ruin_examine
+1.0, city_level_focus 0.5, focus_build 0.3, village_bounce 1.0 (radius 3). Rewards only: no observation or action
+change, so no contract bump. Test `tools/tests/test_focus_rewards.py`.
+
+## [Phase2-Econ_Probe-176] - (2026-12-15)
+
+`tools/econ_probe.py`: the roads/farms probe of Kevin's econ runs. It runs `tools/evaluate_polybots.py` with the same
+arguments (so the same games) and adds `roads_turn`, `end_roads`, `end_connected` and `end_farms` to each
+`episodes.jsonl` row, read from the learner's own view with `econ_rewards.Board` (the board the econ rewards read), then
+writes `econ_probe_summary.json`. On v7 it reproduces Kevin's probe exactly (13/40 Roads at turn 12.3, 0.88 roads,
+1.95 farms, 0 connected). Evaluation only; training and `evaluate_polybots.py` are unchanged.
+
+## [Phase2-Econ_Preset_Roads-175] - (2026-12-15)
+
+`tools/batched/launch_lever_run.py --econ 5` (Run R): econ preset 4 (v7's) with stronger road terms. `ECON_CONNECT`
+6.0 -> 15.0, `ECON_CONNECT_PROGRESS` 0.8 -> 2.5, `ECON_TECH_MISSED` 2.0 -> 3.0, and `ECON_WINDOW_END` 14 (the default)
+-> 10, so the Roads purchase bonus and the missed-tech penalty apply on turns 4-10. Farm, road-attack and boost terms
+are as in preset 4. Why: in a 40-game probe vs the champion (seeds 5001-5020, both seats), v7 researched Roads in
+13/40 games, built 0.88 roads/game and connected 0 cities; road rewards were about 4-5% of its return. Reward weights
+only, set by the launcher's environment: no observation, action or network change, so no contract bump. Presets 1-4
+are unchanged. Test `tools/tests/test_launch_lever_run.py`.
+
 ## [Phase2-WandB_Step_Is_Global_Step-174] - (2026-12-15)
 
 `--track` (CHANGELOG 166) and `tools/wandb_backfill_tb.py` log every W&B row with `step=global_step`, so W&B's own Step

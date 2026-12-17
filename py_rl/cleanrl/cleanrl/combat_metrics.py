@@ -136,3 +136,125 @@ class CombatMetrics:
         self._rollout_outcomes, self._rollout_potentials = [], []
         self._rollout_returns, self._rollout_lengths = [], []
         return out
+
+
+ELO_ANCHORS_ENV = "POLYVISION_ELO_ANCHORS"
+ELO_SCORES = {"win": 1.0, "timeout": 0.5, "loss": 0.0}  # as tools/league_ladder.py
+
+
+def parse_elo_anchors(spec: str) -> Dict[str, float]:
+    """"opp=rating,opp=rating" -> {opp: rating}; opp is a league opponent name (combat_league_opponent)."""
+    out: Dict[str, float] = {}
+    for part in (spec or "").split(","):
+        if "=" in part:
+            name, rating = part.rsplit("=", 1)
+            if name.strip():
+                out[name.strip()] = float(rating)
+    return out
+
+
+def elo_from_games(games, prior_games: float = 1.0) -> float:
+    """Maximum-likelihood Elo of one player from (anchor_rating, score) games against fixed-rating anchors,
+    with `prior_games` virtual draws against each anchor seen (keeps a perfect record finite), as
+    league_ladder.fit_bt's prior. Solved by bisection on the score equation (monotone in the rating)."""
+    by: Dict[float, list] = {}
+    for rating, score in games:
+        by.setdefault(float(rating), []).append(float(score))
+    if not by:
+        return float("nan")
+    rows = [(r, sum(s) + prior_games / 2, len(s) + prior_games) for r, s in by.items()]
+
+    def excess(x):  # actual score minus expected score; decreasing in x
+        return sum(w - n / (1.0 + 10 ** ((r - x) / 400.0)) for r, w, n in rows)
+
+    lo, hi = min(by) - 1500.0, max(by) + 1500.0
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if excess(mid) > 0 else (lo, mid)
+    return (lo + hi) / 2
+
+
+class EloTracker:
+    """Running Elo of the learner (CHANGELOG 179) from its training games against league opponents whose ratings
+    are fixed (POLYVISION_ELO_ANCHORS, e.g. the champion at 1000 and ladder-rated frozen checkpoints). Keeps the
+    last `window` games against each anchor and returns elo/estimate (MLE, see elo_from_games), elo/score_<opp>
+    and elo/games_<opp>. Training games sample actions, so the estimate is a diagnostic below an argmax ladder."""
+
+    def __init__(self, anchors: Dict[str, float], window: int = 300):
+        self.anchors = dict(anchors)
+        self.window = int(window)
+        self.games = {name: deque(maxlen=self.window) for name in self.anchors}
+        self.added = 0
+
+    @staticmethod
+    def from_env(environ=None) -> "EloTracker | None":
+        import os
+
+        anchors = parse_elo_anchors((environ if environ is not None else os.environ).get(ELO_ANCHORS_ENV, ""))
+        return EloTracker(anchors) if anchors else None
+
+    def add(self, final_infos: Iterable) -> int:
+        n = 0
+        for _slot, info in final_infos:
+            if not isinstance(info, dict):
+                continue
+            opp, outcome = info.get("combat_league_opponent"), info.get("combat_outcome")
+            if opp is None or outcome not in ELO_SCORES:
+                continue
+            opp = str(opp)
+            if opp in self.games:
+                self.games[opp].append(ELO_SCORES[outcome])
+                n += 1
+        self.added += n
+        return n
+
+    def scalars(self) -> Dict[str, float]:
+        if not self.added:
+            return {}
+        games = [(self.anchors[o], s) for o, d in self.games.items() for s in d]
+        out = {"elo/estimate": elo_from_games(games), "elo/games_in_window": float(len(games))}
+        for o, d in self.games.items():
+            short = o.split("/")[0]
+            if d:
+                out[f"elo/score_{short}"] = float(np.mean(d))
+            out[f"elo/games_{short}"] = float(len(d))
+        return out
+
+
+ELO_WINDOW_FILE = "elo_window.json"
+
+
+def _elo_save(self, path: str) -> None:
+    """Write the per-anchor windows (atomic replace), so --resume continues them (CHANGELOG 180). Never raises."""
+    import json
+    import os
+
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"anchors": self.anchors, "games": {o: list(d) for o, d in self.games.items()}}, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _elo_load(self, path: str) -> int:
+    """Refill the windows from _elo_save's file (anchors present in both); returns the games loaded, 0 if none."""
+    import json
+
+    try:
+        with open(path, encoding="utf-8") as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        return 0
+    n = 0
+    for o, scores in (saved.get("games") or {}).items():
+        if o in self.games:
+            self.games[o].extend(float(s) for s in scores)
+            n += len(scores)
+    self.added += n
+    return n
+
+
+EloTracker.save = _elo_save
+EloTracker.load = _elo_load

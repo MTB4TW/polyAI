@@ -1,0 +1,36 @@
+{
+  "by_opponent": {
+    "snapshot:/Users/devin/repos/polyAI-econ-roads/runs/init/winter_B_250k/model_checkpoint_250000.cleanrl_model": {
+      "cities_turn10_mean": 3.6625,
+      "city_levels_turn15_mean": 13.8875,
+      "coach_games": 80,
+      "exposed_move_loss_rate": 0.4308300395256917,
+      "exposed_moves_per_game": 3.1625,
+      "exposed_units_per_end_turn": 0.3336842105263158,
+      "games": 80,
+      "giants_max_mean": 1.1,
+      "giants_per_game": 1.1125,
+      "loss_rate": 0.075,
+      "lost_after_exposed_move_per_game": 1.3625,
+      "lost_after_threatened_move_per_game": 1.6875,
+      "mean_decisions": 218.4,
+      "mean_learner_turns": 11.875,
+      "monuments_per_game": 2.25,
+      "organization_researched_rate": 1.0,
+      "organization_turn_mean": 0.9875,
+      "stopped_rate": 0.0,
+      "threatened_move_loss_rate": 0.19313304721030042,
+      "threatened_moves_per_game": 8.7375,
+      "timeout_rate": 0.0,
+      "units_lost_enemy_turn_per_game": 2.7625,
+      "units_lost_per_game": 6.175,
+      "win_rate": 0.925,
+      "win_rate_seat1": 0.95,
+      "win_rate_seat2": 0.9
+    }
+  },
+  "finished": "2026-12-17T05:09:55.330345+00:00",
+  "games": 80,
+  "label": "polybots diagnostic (not canonical)",
+  "schema_version": "polybots_eval_v1"
+}

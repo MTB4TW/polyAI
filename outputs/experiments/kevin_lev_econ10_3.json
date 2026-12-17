@@ -1,0 +1,23 @@
+{
+  "name": "kevin_lev_econ10_3",
+  "description": "Run R: econ v7 continued 1M steps with econ preset 5 (stronger road rewards, CHANGELOG 175). Kevin's brief, run for Devin.",
+  "engine": "polybots-engine (engine_fast in the repo venv), Oumaji learner, map 1, max 20 turns, rules polytopia_2_15",
+  "network_arch": "spatial_resnet_composed",
+  "total_timesteps": 1000000,
+  "trained_timesteps": 1000895,
+  "seed": 1,
+  "launcher": "tools/batched/launch_lever_run.py --arm 3 --steps 1000000 --tag econ10 --init runs/init/econ_v7/model_checkpoint_1001116.cleanrl_model --econ 5 --critic-actor-pbx --boost-techs ROADS --boost-eps 0.2 --boost-families BUILD_ROAD --boost-family-eps 0.2 --teacher-from-init --teacher-decay-frac 1.0 --save 25000",
+  "shape": "4 shards x 512 slots, 4096 rows (default)",
+  "init_from": "kevin_lev_econ8_3 (v7) step 1001116, W&B kevin_lev_econ8_3:latest",
+  "submitted_by": "devinlai (Claude agent, Mac M5 24 GB, MPS)",
+  "sps": "about 1900 at the start, 450-550 for most of the run (wider legal action sets and a growing league), about 40 min end to end",
+  "wandb_run": "polyai-stanford/polyAI/ka08o7r6",
+  "wandb_artifact": "kevin_lev_econ10_3:v0",
+  "evaluation_id": "kevin_lev_econ10_kevin_lev_econ10_3_1000895_s0_5001x200",
+  "evaluation_baseline": "kevin_lev_econ8_kevin_lev_econ8_3_1001116_s0_5001x200",
+  "roads_probe": "roads_probe_econ10 (v7 on the same probe: roads_probe_econ_v7)",
+  "evaluated_on": "Mac (tools/eval_protocol.py S0 and tools/econ_probe.py; diagnostic, not canonical)",
+  "gate": {"games_with_connected_city": "1/40 (needs >= 8) FAIL", "roads_per_game": "2.23 (needs >= 2.0) pass",
+           "champion_paired_vs_v7": "+1.5 +/- 2.9 (needs >= -3.0) pass", "rush_win": "98.0% (needs >= 96%) pass",
+           "result": "FAIL (connections)"}
+}

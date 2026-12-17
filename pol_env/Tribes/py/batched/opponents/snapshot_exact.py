@@ -99,6 +99,13 @@ def eligible(agent) -> bool:
             and len(agent.action_scorer) == 3 and isinstance(agent.action_scorer[1], nn.Tanh))
 
 
+# im2col buffers shared by every ExactForward in the process (CHANGELOG 183): each conv call fills and reads them
+# within the call, one call at a time, so one set per (channels, h, w) serves every league snapshot instead of a set
+# per snapshot model, which grew with every checkpoint the league sampled
+_SHARED_PAD: dict = {}
+_SHARED_COLS: dict = {}
+
+
 class ExactForward:
     """Batch-1-exact probabilities for many states of one SpatialResNetAgent (see the module doc)."""
 
@@ -106,8 +113,8 @@ class ExactForward:
         import torch
         self.torch = torch_module or torch
         self.agent = agent
-        self._pad = {}
-        self._cols = {}
+        self._pad = _SHARED_PAD
+        self._cols = _SHARED_COLS
         self.fp = _fingerprint(agent)       # models with the same class and weights share checks
         rec = _CHECKS.setdefault(self.fp, {"ok": None, "verified": 0})
         self._rec = rec
@@ -143,11 +150,14 @@ class ExactForward:
         """conv on x laid out [C, k, H, W] -> [O, k, H, W] (im2col copies + one addmm)."""
         torch = self.torch
         c, k, h, w = x.shape
-        pad = self._pad.get((c, k, h, w))
-        if pad is None:
-            pad = self._pad[(c, k, h, w)] = torch.zeros(c, k, h + 2, w + 2)
-            self._cols[(c, k, h, w)] = torch.empty(c, 3, 3, k, h, w)
-        cols = self._cols[(c, k, h, w)]
+        # one buffer pair per (c, h, w), grown to the largest batch seen: keyed by k as well, a ragged batch size made
+        # a new 5 MB pair for almost every tick and the rollout shards grew by gigabytes (CHANGELOG 183)
+        big = self._pad.get((c, h, w))
+        if big is None or big.shape[1] < k:
+            big = self._pad[(c, h, w)] = torch.zeros(c, k, h + 2, w + 2)
+            self._cols[(c, h, w)] = torch.empty(c * 9 * k * h * w)
+        pad = big[:, :k]                      # rows < k keep their zero border: the layout does not depend on k
+        cols = self._cols[(c, h, w)][:c * 9 * k * h * w].view(c, 3, 3, k, h, w)
         pad[:, :, 1:h + 1, 1:w + 1] = x
         s = pad.stride()
         cols.copy_(pad.as_strided((c, 3, 3, k, h, w), (s[0], s[2], s[3], s[1], s[2], s[3])))
@@ -161,16 +171,14 @@ class ExactForward:
         `out_j[O, HW] = bias + W[O, C*9] @ cols_j[C*9, HW]` on blocks that start on 64-byte boundaries."""
         torch = self.torch
         k, c, h, w = x.shape
-        key = ("s", c, k, h, w)
+        key = ("s", c, h, w)  # grown to the largest batch, not one pair per batch size (see _conv)
         bufs = self._pad.get(key)
         o = conv.out_channels
         ncol, nout = c * 9 * h * w, o * h * w
         scol, sout = -(-ncol // 16) * 16, -(-nout // 16) * 16     # per-state strides in floats (64-byte multiples)
-        if bufs is None:
-            pad = torch.zeros(k, c, h + 2, w + 2)
-            cols = torch.empty(k, scol)
-            bufs = self._pad[key] = (pad, cols)
-        pad, cols = bufs
+        if bufs is None or bufs[0].shape[0] < k:
+            bufs = self._pad[key] = (torch.zeros(k, c, h + 2, w + 2), torch.empty(k, scol))
+        pad, cols = bufs[0][:k], bufs[1][:k]
         pad[:, :, 1:h + 1, 1:w + 1] = x
         s = pad.stride()
         cview = cols[:, :ncol].view(k, c, 3, 3, h, w) if scol == ncol else \

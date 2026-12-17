@@ -664,7 +664,7 @@ class ObservePipeline:
             so = objs[s]
             a, b = int(off[j]), int(off[j + 1])
             vec_catalog = so._id_to_raw is None
-            so.csr_raw, so.csr_gid = legal.raw_row[a:b], legal.gid[a:b]
+            so.csr_raw, so.csr_gid = legal.raw_row[a:b].copy(), legal.gid[a:b].copy()
             if vec_catalog:
                 so.queued = set()      # the vec catalog refuses every slot where a village rule could queue
                 if so.translated:
@@ -694,18 +694,22 @@ class ObservePipeline:
                 tr = RowTranslation(so.csr_raw)
                 i2r = {int(g): k for k, g in enumerate(legal.gid[a:b])}
                 so.queued = set()
-            enc = Encoded(out.obs[j], ids, valid, feats, i2r, set(so.queued))
+            # copies, not views: a kept observation (memo, a seat's last turn) held its whole tick's buffer alive,
+            # 4 MB a group, and the rollout shards grew by gigabytes a minute (CHANGELOG 183)
+            enc = Encoded(out.obs[j].copy(), ids, valid, feats, i2r, set(so.queued))
             w = so.w
             _set_wrapper_fields(w, so.req.turns_ended)
             w._queued_village_capture_unit_ids = set(so.queued)
-            priv = out.priv[out.row_of_slot[s]] if so.req.want_priv else None
+            priv = out.priv[out.row_of_slot[s]].copy() if so.req.want_priv else None
             results[s] = (tr, enc, priv)
 
 
 # --- PolicySeat as a coroutine with a batched observation -----------------------------------------------------
 
 # sha256 of inspect.getsource(polybots_env.PolicySeat._move), which _move_gen re-expresses (test_batched_wiring).
-POLICY_SEAT_MOVE_SHA256 = "cae43e7b868a705220095f6b59495a0b802dbd326dac2ee0f4933c2f2acd9ee6"
+# CHANGELOG 182 added the econ_rules filter to _move; _move_gen has none because seat_eligible sends masked seats to
+# the legacy move, so an unmasked seat runs the same lines as before.
+POLICY_SEAT_MOVE_SHA256 = "bca88a0d7cc918b3f7879e483d50d54b8ee17327cef5376f56ec2614b76b56c6"
 
 
 def policy_seat_move_hash() -> str:
@@ -718,7 +722,9 @@ def policy_seat_move_hash() -> str:
 def seat_eligible(seat) -> bool:
     from pol_env.Tribes.py import polybots_env as pe
 
-    return (not seat.unit_safety and seat.needs_extra and pe.encoder_reads_extra(seat.encoder)
+    # a seat with econ_rules masks (CHANGELOG 182) runs the legacy PolicySeat.move, which applies them
+    return (not seat.unit_safety and not getattr(seat, "econ_rules", None) and seat.needs_extra
+            and pe.encoder_reads_extra(seat.encoder)
             and wrapper_eligible(seat.encoder.wrapper))
 
 

@@ -1,0 +1,29 @@
+{
+  "schema_version": "league_ladder_v1",
+  "label": "polybots diagnostic (not canonical)",
+  "learner": {
+    "name": "lev_e12_35",
+    "spec": "model:runs/PolybotsCombat-v0__kevin_lev_econ12_3__1__1797437898/model_checkpoint_3500791.cleanrl_model",
+    "held_out": false,
+    "note": "econ12 at 3500791 (W&B kevin_lev_econ12_3:v0)"
+  },
+  "opponent": {
+    "name": "lev_e11",
+    "spec": "model:runs/PolybotsCombat-v0__kevin_lev_econ11_3__1__1797398735/model_checkpoint_5002649.cleanrl_model",
+    "held_out": false,
+    "note": "econ11: preset 5 (stronger roads), 5M from Run R, 5002649 (W&B kevin_lev_econ11_3:v2)"
+  },
+  "seeds": [
+    5001,
+    5040
+  ],
+  "seats": [
+    1,
+    2
+  ],
+  "learner_tribe": "oumaji",
+  "policy": "argmax",
+  "max_turns": 20,
+  "unit_safety": "off",
+  "played": "2026-12-17T04:59:31.238928+00:00"
+}

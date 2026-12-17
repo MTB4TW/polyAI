@@ -1,0 +1,11 @@
+{
+  "games": 40,
+  "roads_researched": 20,
+  "roads_turn_mean": 13.95,
+  "roads_per_game": 5.2,
+  "games_with_road": 20,
+  "connected_cities": 14,
+  "games_with_connected": 5,
+  "farms_per_game": 2.375,
+  "win_rate": 0.525
+}

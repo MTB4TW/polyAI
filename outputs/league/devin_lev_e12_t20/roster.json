@@ -1,0 +1,59 @@
+{
+  "label": "polybots diagnostic (not canonical), 20-turn limit",
+  "players": [
+    {
+      "name": "lev_e12",
+      "spec": "model:runs/PolybotsCombat-v0__kevin_lev_econ12_3__1__1797437898/model_checkpoint_5001634.cleanrl_model",
+      "held_out": false,
+      "note": "econ12: preset 5 + focus 1, 5M more from econ11 5M, 5001634 (W&B kevin_lev_econ12_3:v1)"
+    },
+    {
+      "name": "lev_e12_35",
+      "spec": "model:runs/PolybotsCombat-v0__kevin_lev_econ12_3__1__1797437898/model_checkpoint_3500791.cleanrl_model",
+      "held_out": false,
+      "note": "econ12 at 3500791 (W&B kevin_lev_econ12_3:v0)"
+    },
+    {
+      "name": "lev_e11",
+      "spec": "model:runs/PolybotsCombat-v0__kevin_lev_econ11_3__1__1797398735/model_checkpoint_5002649.cleanrl_model",
+      "held_out": false,
+      "note": "econ11: preset 5 (stronger roads), 5M from Run R, 5002649 (W&B kevin_lev_econ11_3:v2)"
+    },
+    {
+      "name": "lev_e7",
+      "spec": "model:runs/init/econ_v7/model_checkpoint_1001116.cleanrl_model",
+      "held_out": false,
+      "note": "econ v7: stronger road reward + ROADS/BUILD_ROAD boost, 1001116"
+    },
+    {
+      "name": "lev_e6",
+      "spec": "model:runs/ladder/kevin_lev_econ7_3/model_checkpoint_1001332.cleanrl_model",
+      "held_out": false,
+      "note": "econ v6: critic extra inputs + road boost, 1001332"
+    },
+    {
+      "name": "lev_3",
+      "spec": "model:runs/ladder/kevin_lev_n2_3/model_checkpoint_246897.cleanrl_model",
+      "held_out": false,
+      "note": ""
+    },
+    {
+      "name": "B_250k",
+      "spec": "model:runs/init/winter_B_250k/model_checkpoint_250000.cleanrl_model",
+      "held_out": false,
+      "note": "init of every arm"
+    },
+    {
+      "name": "champion",
+      "spec": "champion_polybots",
+      "held_out": false,
+      "note": ""
+    },
+    {
+      "name": "rush",
+      "spec": "rush",
+      "held_out": false,
+      "note": ""
+    }
+  ]
+}

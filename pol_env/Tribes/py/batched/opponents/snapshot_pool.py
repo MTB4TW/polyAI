@@ -29,6 +29,7 @@ the network decision so the machine can group requests across slots.
 from __future__ import annotations
 
 import copy
+from collections import OrderedDict
 import os
 from typing import Callable, Dict, List, Literal, Optional, Sequence
 
@@ -40,12 +41,17 @@ GROUPED_STATS = {"decisions": 0, "forwards": 0, "checked": 0, "agree": 0, "max_a
                  "legacy_route": 0}
 
 
+# league snapshot models kept loaded per process (CHANGELOG 183): unbounded, every checkpoint the league ever sampled
+# stayed in memory, and a run saving every 25k steps has hundreds
+MAX_BASE = 24
+
+
 class SnapshotPool:
     """Shared snapshot models; `loader(path, wrapper)` for a slot's CombatLeague returns that slot's own copy."""
 
     def __init__(self, encoder):
         self.encoder = encoder
-        self.base: Dict[str, object] = {}
+        self.base: "OrderedDict[str, object]" = OrderedDict()  # most recently used last, at most MAX_BASE (183)
         self.latest: Dict[str, tuple] = {}  # latest.cleanrl_model path -> ((mtime_ns, size), model); league mix only
         self.latest_loads = 0
 
@@ -55,6 +61,9 @@ class SnapshotPool:
         if path not in self.base:
             from pol_env.Tribes.py import polybots_env as pe
             self.base[path] = pe.load_snapshot(path, self.encoder, memo=False)
+            while len(self.base) > MAX_BASE:  # a slot still playing an evicted model keeps its own reference
+                self.base.popitem(last=False)
+        self.base.move_to_end(path)
         return self.base[path]
 
     def _shared_latest(self, path: str):

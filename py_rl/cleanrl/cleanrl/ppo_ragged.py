@@ -259,6 +259,10 @@ def interface_meta(args, infos, obs_space, act_space) -> dict:
     }
     if args.norm_obs:
         meta["observation_normalization"] = OBS_NORMALIZATION_VERSION
+    from pol_env.Tribes.py import econ_rules  # play-time masks the policy trained under (CHANGELOG 182)
+
+    if econ_rules.rules_from_env():
+        meta["econ_rules"] = econ_rules.rules_label(econ_rules.rules_from_env())
     # The values exactly as ppo.py reads them: per-env infos batched by gymnasium's VectorEnv._add_info (numbers
     # become numpy scalars, which the sidecar writer stores with default=str), then ppo._extract_vector_field.
     from py_rl.cleanrl.cleanrl.ppo import _extract_vector_field
@@ -1446,6 +1450,10 @@ def main(ppo_argv, opts):
     ep_len = np.zeros(G, dtype=np.int64)
     from py_rl.cleanrl.cleanrl import combat_metrics
     metrics = combat_metrics.CombatMetrics()  # ppo.py's per-game charts (CHANGELOG 168)
+    elo_log = combat_metrics.EloTracker.from_env()  # POLYVISION_ELO_ANCHORS: running Elo (CHANGELOG 179)
+    elo_path = os.path.join(run_dir, combat_metrics.ELO_WINDOW_FILE)
+    if elo_log is not None and args.resume:  # continue the windows across a resume (CHANGELOG 180)
+        print(f"[ELO] resumed {elo_log.load(elo_path)} games from {elo_path}", flush=True)
     static_shaping = float(os.environ.get("POLYVISION_COMBAT_REWARD_SHAPING_SCALE") or 1.0)
     t_start = time.perf_counter()
     cpu_monitor = training_records.CpuSpeedLimitMonitor().start()  # macOS only; cpu_limit= (CHANGELOG 164)
@@ -1607,6 +1615,10 @@ def main(ppo_argv, opts):
                   f"opponent={league_log.fmt(league_log.opponents)}", flush=True)
             for name, value in league_log.tracker.scalars().items():
                 writer.add_scalar(name, value, rollout_step)
+        if elo_log is not None and elo_log.add(batch.final_infos):
+            for name, value in elo_log.scalars().items():
+                writer.add_scalar(name, value, rollout_step)
+            elo_log.save(elo_path)
         elapsed = time.perf_counter() - t_start
         sps = int(global_step / max(elapsed, 1e-9))
         sps_now = int(B / max(time.perf_counter() - t_it, 1e-9))

@@ -1,0 +1,32 @@
+{
+  "name": "kevin_lev_econ12_3",
+  "description": "5M more steps from econ11 5M with econ preset 5 plus focus preset 1 (CHANGELOG 177: ruin step/examine rewards, convex city-level reward, builds in high-level cities, village-bounce penalty), from Devin's review of econ11's games.",
+  "engine": "polybots-engine (engine_fast in the repo venv), Oumaji learner, map 1, max 20 turns, rules polytopia_2_15",
+  "network_arch": "spatial_resnet_composed",
+  "total_timesteps": 5000000,
+  "trained_timesteps": 5001634,
+  "seed": 1,
+  "launcher": "tools/batched/launch_lever_run.py --arm 3 --steps 5000000 --tag econ12 --init <econ11 model_checkpoint_5002649> --econ 5 --focus 1 --critic-actor-pbx --boost-techs ROADS --boost-eps 0.2 --boost-families BUILD_ROAD --boost-family-eps 0.2 --teacher-from-init --teacher-decay-frac 1.0 --save 25000 --elo-anchors champion_polybots=1000,kevin_lev_econ11_3/model_checkpoint_5002649=1055,winter_B_250k/model_checkpoint_250000=865",
+  "shape": "4 shards x 512 slots, 4096 rows (default)",
+  "init_from": "kevin_lev_econ11_3 step 5002649, W&B kevin_lev_econ11_3:v2",
+  "interruptions": "Resumed with --resume four times: at 1,979,350 and 2,075,335 to add W&B logging (CHANGELOG 178, 179; rewards unchanged), and after Mac kernel panics (SOCD / iBoot) at about 4.43M (12:05, resumed from 4,426,362) and 4.77M (17:10, resumed from 4,750,386)",
+  "submitted_by": "devinlai (Claude agent, Mac M5 24 GB, MPS)",
+  "wandb_run": "polyai-stanford/polyAI/n3326mt0",
+  "wandb_artifacts": {
+    "3500791": "kevin_lev_econ12_3:v0",
+    "5001634": "kevin_lev_econ12_3:v1"
+  },
+  "best_checkpoint": "3500791 (kevin_lev_econ12_3:v0); neither beats econ11 5M",
+  "evaluation_ids": [
+    "kevin_lev_econ12_kevin_lev_econ12_3_3500791_s0_5001x200",
+    "kevin_lev_econ12_kevin_lev_econ12_3_5001634_s0_5001x200"
+  ],
+  "evaluation_failed": "2002196: S0 crashed (a position with 516 legal actions, over the evaluator's 512 cap)",
+  "roads_probes": [
+    "roads_probe_econ12_2002196",
+    "roads_probe_econ12_3500791",
+    "roads_probe_econ12_5001634"
+  ],
+  "evaluation_baseline": "kevin_lev_econ8_kevin_lev_econ8_3_1001116_s0_5001x200",
+  "evaluated_on": "Mac (tools/eval_protocol.py S0 and tools/econ_probe.py; diagnostic, not canonical)"
+}

@@ -1,0 +1,814 @@
+{
+  "schema_version": "league_ladder_v1",
+  "label": "polybots diagnostic (not canonical)",
+  "anchor": "champion",
+  "anchor_elo": 1000.0,
+  "prior": "1 virtual draw(s) of every player against the anchor",
+  "scoring": "win 1, timeout 0.5, loss 0; stopped games left out",
+  "bootstrap": {
+    "reps": 200,
+    "seed": 0,
+    "interval": "95% percentile, games resampled within each pair"
+  },
+  "games": 4080,
+  "stopped_games": 0,
+  "players": [
+    {
+      "name": "lev_e12_35",
+      "spec": "model:runs/PolybotsCombat-v0__kevin_lev_econ12_3__1__1797437898/model_checkpoint_3500791.cleanrl_model",
+      "held_out": false,
+      "note": "econ12 at 3500791 (W&B kevin_lev_econ12_3:v0)",
+      "games": 1040,
+      "elo": 1072.7,
+      "elo_low": 1041.1,
+      "elo_high": 1108.6,
+      "one_sided": false,
+      "score": 0.6658653846153846,
+      "win_rate_vs_anchor": 0.475,
+      "games_vs_anchor": 80,
+      "min_win_rate": 0.475,
+      "min_win_rate_vs": "champion",
+      "win_rate_vs_held_out": null,
+      "games_vs_held_out": 0
+    },
+    {
+      "name": "lev_e11",
+      "spec": "model:runs/PolybotsCombat-v0__kevin_lev_econ11_3__1__1797398735/model_checkpoint_5002649.cleanrl_model",
+      "held_out": false,
+      "note": "econ11: preset 5 (stronger roads), 5M from Run R, 5002649 (W&B kevin_lev_econ11_3:v2)",
+      "games": 1040,
+      "elo": 1050.2,
+      "elo_low": 1017.8,
+      "elo_high": 1089.4,
+      "one_sided": false,
+      "score": 0.6341346153846154,
+      "win_rate_vs_anchor": 0.5625,
+      "games_vs_anchor": 80,
+      "min_win_rate": 0.484375,
+      "min_win_rate_vs": "lev_e12_35",
+      "win_rate_vs_held_out": null,
+      "games_vs_held_out": 0
+    },
+    {
+      "name": "lev_e12",
+      "spec": "model:runs/PolybotsCombat-v0__kevin_lev_econ12_3__1__1797437898/model_checkpoint_5001634.cleanrl_model",
+      "held_out": false,
+      "note": "econ12: preset 5 + focus 1, 5M more from econ11 5M, 5001634 (W&B kevin_lev_econ12_3:v1)",
+      "games": 1040,
+      "elo": 1049.6,
+      "elo_low": 1011.8,
+      "elo_high": 1087.3,
+      "one_sided": false,
+      "score": 0.6331730769230769,
+      "win_rate_vs_anchor": 0.5625,
+      "games_vs_anchor": 80,
+      "min_win_rate": 0.41875,
+      "min_win_rate_vs": "lev_e12_35",
+      "win_rate_vs_held_out": null,
+      "games_vs_held_out": 0
+    },
+    {
+      "name": "champion",
+      "spec": "champion_polybots",
+      "held_out": false,
+      "note": "",
+      "games": 640,
+      "elo": 1000.0,
+      "elo_low": 1000.0,
+      "elo_high": 1000.0,
+      "one_sided": false,
+      "score": 0.603125,
+      "win_rate_vs_anchor": null,
+      "games_vs_anchor": 0,
+      "min_win_rate": 0.4375,
+      "min_win_rate_vs": "lev_e11",
+      "win_rate_vs_held_out": null,
+      "games_vs_held_out": 0
+    },
+    {
+      "name": "lev_e7",
+      "spec": "model:runs/init/econ_v7/model_checkpoint_1001116.cleanrl_model",
+      "held_out": false,
+      "note": "econ v7: stronger road reward + ROADS/BUILD_ROAD boost, 1001116",
+      "games": 1040,
+      "elo": 987.3,
+      "elo_low": 955.6,
+      "elo_high": 1028.2,
+      "one_sided": false,
+      "score": 0.5427884615384615,
+      "win_rate_vs_anchor": 0.45,
+      "games_vs_anchor": 80,
+      "min_win_rate": 0.35,
+      "min_win_rate_vs": "lev_e12_35",
+      "win_rate_vs_held_out": null,
+      "games_vs_held_out": 0
+    },
+    {
+      "name": "lev_e6",
+      "spec": "model:runs/ladder/kevin_lev_econ7_3/model_checkpoint_1001332.cleanrl_model",
+      "held_out": false,
+      "note": "econ v6: critic extra inputs + road boost, 1001332",
+      "games": 1040,
+      "elo": 961.9,
+      "elo_low": 930.8,
+      "elo_high": 1004.7,
+      "one_sided": false,
+      "score": 0.5057692307692307,
+      "win_rate_vs_anchor": 0.45,
+      "games_vs_anchor": 80,
+      "min_win_rate": 0.30625,
+      "min_win_rate_vs": "lev_e12_35",
+      "win_rate_vs_held_out": null,
+      "games_vs_held_out": 0
+    },
+    {
+      "name": "lev_3",
+      "spec": "model:runs/ladder/kevin_lev_n2_3/model_checkpoint_246897.cleanrl_model",
+      "held_out": false,
+      "note": "",
+      "games": 1040,
+      "elo": 887.5,
+      "elo_low": 852.1,
+      "elo_high": 925.0,
+      "one_sided": false,
+      "score": 0.40048076923076925,
+      "win_rate_vs_anchor": 0.3,
+      "games_vs_anchor": 80,
+      "min_win_rate": 0.259375,
+      "min_win_rate_vs": "lev_e12",
+      "win_rate_vs_held_out": null,
+      "games_vs_held_out": 0
+    },
+    {
+      "name": "B_250k",
+      "spec": "model:runs/init/winter_B_250k/model_checkpoint_250000.cleanrl_model",
+      "held_out": false,
+      "note": "init of every arm",
+      "games": 640,
+      "elo": 709.2,
+      "elo_low": 663.7,
+      "elo_high": 757.6,
+      "one_sided": false,
+      "score": 0.259375,
+      "win_rate_vs_anchor": 0.2875,
+      "games_vs_anchor": 80,
+      "min_win_rate": 0.075,
+      "min_win_rate_vs": "lev_e11",
+      "win_rate_vs_held_out": null,
+      "games_vs_held_out": 0
+    },
+    {
+      "name": "rush",
+      "spec": "rush",
+      "held_out": false,
+      "note": "",
+      "games": 640,
+      "elo": 218.8,
+      "elo_low": 92.7,
+      "elo_high": 308.4,
+      "one_sided": false,
+      "score": 0.01640625,
+      "win_rate_vs_anchor": 0.0875,
+      "games_vs_anchor": 80,
+      "min_win_rate": 0.0,
+      "min_win_rate_vs": "lev_e11",
+      "win_rate_vs_held_out": null,
+      "games_vs_held_out": 0
+    }
+  ],
+  "payoff": {
+    "lev_e12": {
+      "lev_e12_35": {
+        "win_rate": 0.41875,
+        "games": 160
+      },
+      "lev_e11": {
+        "win_rate": 0.465625,
+        "games": 160
+      },
+      "lev_e7": {
+        "win_rate": 0.609375,
+        "games": 160
+      },
+      "lev_e6": {
+        "win_rate": 0.665625,
+        "games": 160
+      },
+      "lev_3": {
+        "win_rate": 0.740625,
+        "games": 160
+      },
+      "B_250k": {
+        "win_rate": 0.86875,
+        "games": 80
+      },
+      "champion": {
+        "win_rate": 0.5625,
+        "games": 80
+      },
+      "rush": {
+        "win_rate": 1.0,
+        "games": 80
+      }
+    },
+    "lev_e12_35": {
+      "lev_e12": {
+        "win_rate": 0.58125,
+        "games": 160
+      },
+      "lev_e11": {
+        "win_rate": 0.515625,
+        "games": 160
+      },
+      "lev_e7": {
+        "win_rate": 0.65,
+        "games": 160
+      },
+      "lev_e6": {
+        "win_rate": 0.69375,
+        "games": 160
+      },
+      "lev_3": {
+        "win_rate": 0.6875,
+        "games": 160
+      },
+      "B_250k": {
+        "win_rate": 0.925,
+        "games": 80
+      },
+      "champion": {
+        "win_rate": 0.475,
+        "games": 80
+      },
+      "rush": {
+        "win_rate": 1.0,
+        "games": 80
+      }
+    },
+    "lev_e11": {
+      "lev_e12": {
+        "win_rate": 0.534375,
+        "games": 160
+      },
+      "lev_e12_35": {
+        "win_rate": 0.484375,
+        "games": 160
+      },
+      "lev_e7": {
+        "win_rate": 0.5625,
+        "games": 160
+      },
+      "lev_e6": {
+        "win_rate": 0.59375,
+        "games": 160
+      },
+      "lev_3": {
+        "win_rate": 0.703125,
+        "games": 160
+      },
+      "B_250k": {
+        "win_rate": 0.925,
+        "games": 80
+      },
+      "champion": {
+        "win_rate": 0.5625,
+        "games": 80
+      },
+      "rush": {
+        "win_rate": 1.0,
+        "games": 80
+      }
+    },
+    "lev_e7": {
+      "lev_e12": {
+        "win_rate": 0.390625,
+        "games": 160
+      },
+      "lev_e12_35": {
+        "win_rate": 0.35,
+        "games": 160
+      },
+      "lev_e11": {
+        "win_rate": 0.4375,
+        "games": 160
+      },
+      "lev_e6": {
+        "win_rate": 0.503125,
+        "games": 160
+      },
+      "lev_3": {
+        "win_rate": 0.6625,
+        "games": 160
+      },
+      "B_250k": {
+        "win_rate": 0.91875,
+        "games": 80
+      },
+      "champion": {
+        "win_rate": 0.45,
+        "games": 80
+      },
+      "rush": {
+        "win_rate": 1.0,
+        "games": 80
+      }
+    },
+    "lev_e6": {
+      "lev_e12": {
+        "win_rate": 0.334375,
+        "games": 160
+      },
+      "lev_e12_35": {
+        "win_rate": 0.30625,
+        "games": 160
+      },
+      "lev_e11": {
+        "win_rate": 0.40625,
+        "games": 160
+      },
+      "lev_e7": {
+        "win_rate": 0.496875,
+        "games": 160
+      },
+      "lev_3": {
+        "win_rate": 0.584375,
+        "games": 160
+      },
+      "B_250k": {
+        "win_rate": 0.86875,
+        "games": 80
+      },
+      "champion": {
+        "win_rate": 0.45,
+        "games": 80
+      },
+      "rush": {
+        "win_rate": 1.0,
+        "games": 80
+      }
+    },
+    "lev_3": {
+      "lev_e12": {
+        "win_rate": 0.259375,
+        "games": 160
+      },
+      "lev_e12_35": {
+        "win_rate": 0.3125,
+        "games": 160
+      },
+      "lev_e11": {
+        "win_rate": 0.296875,
+        "games": 160
+      },
+      "lev_e7": {
+        "win_rate": 0.3375,
+        "games": 160
+      },
+      "lev_e6": {
+        "win_rate": 0.415625,
+        "games": 160
+      },
+      "B_250k": {
+        "win_rate": 0.68125,
+        "games": 80
+      },
+      "champion": {
+        "win_rate": 0.3,
+        "games": 80
+      },
+      "rush": {
+        "win_rate": 0.98125,
+        "games": 80
+      }
+    },
+    "B_250k": {
+      "lev_e12": {
+        "win_rate": 0.13125,
+        "games": 80
+      },
+      "lev_e12_35": {
+        "win_rate": 0.075,
+        "games": 80
+      },
+      "lev_e11": {
+        "win_rate": 0.075,
+        "games": 80
+      },
+      "lev_e7": {
+        "win_rate": 0.08125,
+        "games": 80
+      },
+      "lev_e6": {
+        "win_rate": 0.13125,
+        "games": 80
+      },
+      "lev_3": {
+        "win_rate": 0.31875,
+        "games": 80
+      },
+      "champion": {
+        "win_rate": 0.2875,
+        "games": 80
+      },
+      "rush": {
+        "win_rate": 0.975,
+        "games": 80
+      }
+    },
+    "champion": {
+      "lev_e12": {
+        "win_rate": 0.4375,
+        "games": 80
+      },
+      "lev_e12_35": {
+        "win_rate": 0.525,
+        "games": 80
+      },
+      "lev_e11": {
+        "win_rate": 0.4375,
+        "games": 80
+      },
+      "lev_e7": {
+        "win_rate": 0.55,
+        "games": 80
+      },
+      "lev_e6": {
+        "win_rate": 0.55,
+        "games": 80
+      },
+      "lev_3": {
+        "win_rate": 0.7,
+        "games": 80
+      },
+      "B_250k": {
+        "win_rate": 0.7125,
+        "games": 80
+      },
+      "rush": {
+        "win_rate": 0.9125,
+        "games": 80
+      }
+    },
+    "rush": {
+      "lev_e12": {
+        "win_rate": 0.0,
+        "games": 80
+      },
+      "lev_e12_35": {
+        "win_rate": 0.0,
+        "games": 80
+      },
+      "lev_e11": {
+        "win_rate": 0.0,
+        "games": 80
+      },
+      "lev_e7": {
+        "win_rate": 0.0,
+        "games": 80
+      },
+      "lev_e6": {
+        "win_rate": 0.0,
+        "games": 80
+      },
+      "lev_3": {
+        "win_rate": 0.01875,
+        "games": 80
+      },
+      "B_250k": {
+        "win_rate": 0.025,
+        "games": 80
+      },
+      "champion": {
+        "win_rate": 0.0875,
+        "games": 80
+      }
+    }
+  },
+  "pairs": [
+    {
+      "players": [
+        "lev_e12",
+        "lev_e12_35"
+      ],
+      "games": 160,
+      "score_first": 0.41875,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e12",
+        "lev_e11"
+      ],
+      "games": 160,
+      "score_first": 0.465625,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e12",
+        "lev_e7"
+      ],
+      "games": 160,
+      "score_first": 0.609375,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e12",
+        "lev_e6"
+      ],
+      "games": 160,
+      "score_first": 0.665625,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e12",
+        "lev_3"
+      ],
+      "games": 160,
+      "score_first": 0.740625,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e12",
+        "B_250k"
+      ],
+      "games": 80,
+      "score_first": 0.86875,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e12",
+        "champion"
+      ],
+      "games": 80,
+      "score_first": 0.5625,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e12",
+        "rush"
+      ],
+      "games": 80,
+      "score_first": 1.0,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e12_35",
+        "lev_e11"
+      ],
+      "games": 160,
+      "score_first": 0.515625,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e12_35",
+        "lev_e7"
+      ],
+      "games": 160,
+      "score_first": 0.65,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e12_35",
+        "lev_e6"
+      ],
+      "games": 160,
+      "score_first": 0.69375,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e12_35",
+        "lev_3"
+      ],
+      "games": 160,
+      "score_first": 0.6875,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e12_35",
+        "B_250k"
+      ],
+      "games": 80,
+      "score_first": 0.925,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e12_35",
+        "champion"
+      ],
+      "games": 80,
+      "score_first": 0.475,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e12_35",
+        "rush"
+      ],
+      "games": 80,
+      "score_first": 1.0,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e11",
+        "lev_e7"
+      ],
+      "games": 160,
+      "score_first": 0.5625,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e11",
+        "lev_e6"
+      ],
+      "games": 160,
+      "score_first": 0.59375,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e11",
+        "lev_3"
+      ],
+      "games": 160,
+      "score_first": 0.703125,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e11",
+        "B_250k"
+      ],
+      "games": 80,
+      "score_first": 0.925,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e11",
+        "champion"
+      ],
+      "games": 80,
+      "score_first": 0.5625,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e11",
+        "rush"
+      ],
+      "games": 80,
+      "score_first": 1.0,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e7",
+        "lev_e6"
+      ],
+      "games": 160,
+      "score_first": 0.503125,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e7",
+        "lev_3"
+      ],
+      "games": 160,
+      "score_first": 0.6625,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e7",
+        "B_250k"
+      ],
+      "games": 80,
+      "score_first": 0.91875,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e7",
+        "champion"
+      ],
+      "games": 80,
+      "score_first": 0.45,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e7",
+        "rush"
+      ],
+      "games": 80,
+      "score_first": 1.0,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e6",
+        "lev_3"
+      ],
+      "games": 160,
+      "score_first": 0.584375,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e6",
+        "B_250k"
+      ],
+      "games": 80,
+      "score_first": 0.86875,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e6",
+        "champion"
+      ],
+      "games": 80,
+      "score_first": 0.45,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_e6",
+        "rush"
+      ],
+      "games": 80,
+      "score_first": 1.0,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_3",
+        "B_250k"
+      ],
+      "games": 80,
+      "score_first": 0.68125,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_3",
+        "champion"
+      ],
+      "games": 80,
+      "score_first": 0.3,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "lev_3",
+        "rush"
+      ],
+      "games": 80,
+      "score_first": 0.98125,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "B_250k",
+        "champion"
+      ],
+      "games": 80,
+      "score_first": 0.2875,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "B_250k",
+        "rush"
+      ],
+      "games": 80,
+      "score_first": 0.975,
+      "stopped": 0
+    },
+    {
+      "players": [
+        "champion",
+        "rush"
+      ],
+      "games": 80,
+      "score_first": 0.9125,
+      "stopped": 0
+    }
+  ],
+  "fitted": "2026-12-17T05:24:39.381440+00:00"
+}

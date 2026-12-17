@@ -620,8 +620,14 @@ class PolicySeat:
     is played as before, so the filter changes nothing until it vetoes. END_TURN and non-MOVE rows are never
     flagged, so a safe choice always remains."""
 
-    def __init__(self, encoder, act: Callable, needs_extra: bool = True, unit_safety=None):
+    def __init__(self, encoder, act: Callable, needs_extra: bool = True, unit_safety=None, econ_rules=None):
+        from pol_env.Tribes.py import econ_rules as er
+
         self.encoder, self.act = encoder, act
+        # Devin's Dec 17 masks (econ_rules.py, CHANGELOG 182): off unless given (a checkpoint trained with them
+        # names them in its sidecar, `econ_rules`)
+        self.econ_rules = er.parse_rules(econ_rules)
+        self.rule_counts: Dict[str, int] = {}
         self.needs_extra = bool(needs_extra)  # False: the snapshot drops the extra inputs, so they are not computed
         self.pending: Optional[set] = None
         self.counts = {"policy": 0, "deferred_capture": 0, "heuristic": 0}
@@ -659,6 +665,14 @@ class PolicySeat:
             return ab.heuristic_move(turn), "heuristic"
         if not enc.valid.any():
             return ab.heuristic_move(turn), "heuristic"
+        if self.econ_rules:
+            from pol_env.Tribes.py import econ_rules as er
+
+            forbid = er.forbidden(turn, tr.legal, self.econ_rules)
+            if forbid.any():
+                enc = er.filter_encoded(enc, tr.legal, forbid)  # a new Encoded: the memo's stays untouched
+                self.rule_counts["econ_rule_vetoed_decisions"] = self.rule_counts.get(
+                    "econ_rule_vetoed_decisions", 0) + 1
         gid = int(self.act(enc.vec, enc.ids, enc.valid, enc.feats))
         raw = enc.id_to_raw.get(gid)
         if raw is None:
@@ -839,6 +853,7 @@ def _reward_host_class():
             self._combat_learner_post_view = None  # and after the action (winter_rewards monument; CHANGELOG 158)
             self._winter_paid = set()  # winter_rewards: monument kinds / unit types already paid this game
             self._econ_state = {}  # econ_rewards: per-game record (CHANGELOG 167)
+            self._focus_paid = set()  # focus_rewards: ruin tiles already paid this game (CHANGELOG 177)
             self._combat_reset_turn_trackers()
 
     return RewardHost
@@ -848,6 +863,37 @@ def load_combat_reward_weights(environ=None) -> dict:
     from pol_env.Tribes.py.register_env import TribesGymWrapper
 
     return TribesGymWrapper._load_combat_reward_weights(environ)
+
+
+def econ_end_stats(state: dict, view=None, counts: Optional[dict] = None) -> dict:
+    """Per-game economy stats for W&B (CHANGELOG 178), as combat_end_raw_* keys, so CombatMetrics logs each as
+    combat_end_raw/<key>_last100 and _ema. From the end state (learner = tribe 0): cities, roads in territory,
+    giants, city levels (mean, max, sum, cities at level >= 5). From the learner's last own view: cities connected
+    to the capital (the capital not counted; 0 if we have no view or no capital). From `counts`: ruins examined."""
+    from pol_env.Tribes.py import combat_shaping
+
+    mine = combat_shaping.totals(state, "0").get("0", {})
+    levels = [int(c.get("level", 1)) for c in state.get("cities", []) if int(c["tribe"]) == 0]
+    out = {"combat_end_raw_numCities_ours": float(len(levels)),
+           "combat_end_raw_roads_ours": float(mine.get("roads", 0)),
+           "combat_end_raw_giants_ours": float(mine.get("giants", 0)),
+           "combat_end_raw_city_level_mean_ours": float(np.mean(levels)) if levels else 0.0,
+           "combat_end_raw_city_level_max_ours": float(max(levels, default=0)),
+           "combat_end_raw_city_level_sum_ours": float(sum(levels)),
+           "combat_end_raw_cities_level5plus_ours": float(sum(lv >= 5 for lv in levels)),
+           "combat_end_raw_ruins_examined_ours": float((counts or {}).get("ruins_examined", 0))}
+    connected = 0
+    if view is not None:
+        try:
+            from pol_env.Tribes.py import econ_rewards
+
+            b = econ_rewards.Board(view)
+            c = b.connected()
+            connected = max(0, len(c) - (1 if b.capital in c else 0))
+        except Exception:  # a stat must never end a game
+            connected = 0
+    out["combat_end_raw_connected_ours"] = float(connected)
+    return out
 
 
 class CombatReward:
@@ -866,13 +912,21 @@ class CombatReward:
         # terms of register_env.COMBAT_OUTCOME_TERMS (win / loss / timeout, early_win, turn_penalty) are never
         # scaled. 1.0 (default) returns the reward bit for bit. Logged components and info fields stay unscaled.
         self.shaping_scale = 1.0
+        self.game_counts: Dict[str, int] = {"ruins_examined": 0}  # econ_end_stats (CHANGELOG 178)
+        self.last_view = None
+        from pol_env.Tribes.py import econ_rules
+        self.rule_stats = econ_rules.RuleStats()  # Devin's Dec 17 per-item stats (CHANGELOG 182)
 
     def reset(self, state: dict):
         h = self.host
+        self.game_counts = {"ruins_examined": 0}
+        self.last_view = None
+        self.rule_stats = type(self.rule_stats)()
         h._turn_count = 0
         h._combat_ep_research_turn = {}
         h._winter_paid = set()
         h._econ_state = {}
+        h._focus_paid = set()
         h._combat_reset_turn_trackers()
         h._combat_turn_start_state = state
         self.prev_terms = h._combat_phi_terms(state)
@@ -889,6 +943,10 @@ class CombatReward:
         learner's own engine view at the decision (the threat of unit_exposed / exposed_loss reads only it)."""
         w, h = self.weights, self.host
         h._combat_learner_view = view
+        if view is not None:
+            self.last_view = view
+        if str(action.get("type")) == "EXAMINE":
+            self.game_counts["ruins_examined"] = self.game_counts.get("ruins_examined", 0) + 1
         if outcome == "win":
             outcome_reward = w["win"]
         elif outcome == "loss":
@@ -903,6 +961,10 @@ class CombatReward:
         shaping_terms = {k: tp * v - self.prev_terms.get(k, 0.0) for k, v in terms.items()}
         action_type = str(action.get("type"))
         events = h._combat_event_rewards(self.prev_state, post, action, action_type, legal, start_obs)
+        try:  # a stat must never end a game
+            self.rule_stats.on_action(view, action, self.prev_state, post, h._combat_turn_start_state)
+        except Exception:
+            pass
         self.prev_terms, self.prev_state = terms, (next_pre if next_pre is not None else post)
         if action_type == "END_TURN":
             h._combat_turn_start_state = self.prev_state
@@ -1072,13 +1134,31 @@ def use_rule_ids(engine_rules: Optional[str] = None) -> Dict[str, List[str]]:
 
 # --- the encoder ------------------------------------------------------------------------------------------------
 
+# evaluation only: 1 lets a position with more legal actions than the checkpoint's max_legal_actions widen its arrays
+# instead of raising (tools/evaluate_polybots.py sets it; training never does, its batches need the fixed width)
+LEGAL_OVERFLOW_ENV_VAR = "POLYVISION_EVAL_LEGAL_OVERFLOW"
+# training (opt-in, CHANGELOG 183): 1 keeps an evenly spaced max_legal of the sorted legal ids instead of raising.
+# Id 0 is END_TURN and always kept; the choice depends only on the id set, so every caller that recomputes the slots
+# from the same mapping gets the same ones. Off by default, so runs that never set it are unchanged.
+LEGAL_TRUNCATE_ENV_VAR = "POLYVISION_TRAIN_LEGAL_TRUNCATE"
+LEGAL_TRUNCATIONS = [0]  # positions truncated in this process (printed on the first and every 100th)
+
 def legal_slot_tensors(id_to_raw: dict, action_n: int, max_legal: int):
     """`TribesGymWrapper._build_legal_slot_tensors(mask)` from the mask's own source, the legal ids (`id_to_raw`
     keys): the ids in ascending order, padded to `max_legal`, and the valid mask. Same arrays, without scanning the
     93,454-entry mask (tools/tests/test_polybots_speed.py checks they agree)."""
     legal_ids = np.array(sorted(g for g in map(int, id_to_raw) if 0 <= g < action_n), dtype=np.int32)
     if legal_ids.size > max_legal:
-        raise RuntimeError(f"legal_action_count={int(legal_ids.size)} exceeded max_legal_actions={max_legal}")
+        if os.environ.get(LEGAL_OVERFLOW_ENV_VAR, "") != "1" and os.environ.get(LEGAL_TRUNCATE_ENV_VAR, "") == "1":
+            n = int(legal_ids.size)
+            legal_ids = legal_ids[np.round(np.linspace(0, n - 1, max_legal)).astype(np.int64)]
+            LEGAL_TRUNCATIONS[0] += 1
+            if LEGAL_TRUNCATIONS[0] % 100 == 1:
+                print(f"[LEGAL] kept {max_legal} of {n} legal actions (truncation {LEGAL_TRUNCATIONS[0]} here)", flush=True)
+        elif os.environ.get(LEGAL_OVERFLOW_ENV_VAR, "") != "1":
+            raise RuntimeError(f"legal_action_count={int(legal_ids.size)} exceeded max_legal_actions={max_legal}")
+        else:  # evaluation only (CHANGELOG 181): widen this position's arrays; the legal_features actor scores each
+            max_legal = int(legal_ids.size)  # candidate on its own, so the width does not change its choice among them
     padded = np.zeros((max_legal,), dtype=np.int32)
     valid = np.zeros((max_legal,), dtype=np.bool_)
     padded[:legal_ids.size] = legal_ids
@@ -1207,6 +1287,22 @@ class WrapperEncoder:
         else:
             _mask, id_to_raw, _diag = w._build_action_mask_and_mapping(legal, obs=obs)
         ids, valid = legal_slot_tensors(id_to_raw, int(w.action_space.n), int(w._max_legal_actions))
+        cap = int(w._max_legal_actions)
+        if len(ids) > cap:  # an evaluation overflow (CHANGELOG 181): build this position's features at its width
+            w._max_legal_actions = len(ids)
+        try:
+            feats, vec = self._features(w, fast, board, ids, valid, id_to_raw, legal, obs)
+        finally:
+            w._max_legal_actions = cap
+        if len(feats) != len(ids):
+            raise RuntimeError(f"legal features for {len(feats)} slots, {len(ids)} legal slots")
+        queued = {int(u) for u in getattr(w, "_queued_village_capture_unit_ids", set()) or set()}
+        return Encoded(np.asarray(vec, dtype=np.float32), np.asarray(ids, dtype=np.int64),
+                       np.asarray(valid, dtype=bool), np.asarray(feats, dtype=np.float32),
+                       {int(k): int(v) for k, v in dict(id_to_raw).items()}, queued)
+
+    @staticmethod
+    def _features(w, fast, board, ids, valid, id_to_raw, legal, obs):
         feats = vec = None
         if fast:
             try:
@@ -1221,10 +1317,7 @@ class WrapperEncoder:
             feats = w._build_legal_action_features_padded(ids, valid, id_to_raw, legal, obs)
         if vec is None:
             vec = w._dict_to_array(obs)
-        queued = {int(u) for u in getattr(w, "_queued_village_capture_unit_ids", set()) or set()}
-        return Encoded(np.asarray(vec, dtype=np.float32), np.asarray(ids, dtype=np.int64),
-                       np.asarray(valid, dtype=bool), np.asarray(feats, dtype=np.float32),
-                       {int(k): int(v) for k, v in dict(id_to_raw).items()}, queued)
+        return feats, vec
 
     def array(self, obs: dict, turns_ended: int) -> np.ndarray:
         self.wrapper._turn_count = int(turns_ended)
@@ -1793,9 +1886,25 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         for k, v in self._tr.unmapped.items():
             self.unmapped[k] = self.unmapped.get(k, 0) + v
         self._enc = self.encoder.encode(self._tr.obs, self._tr.legal, turns)
+        self._apply_rules()
         self._obs_vec = self._enc.vec
         if self._first_contact < 0 and any(u["tribeId"] == 1 for u in self._tr.obs["unit"].values()):
             self._first_contact = turns
+
+    def _apply_rules(self):
+        """POLYVISION_ECON_RULES (econ_rules.py, CHANGELOG 182): remove the learner's forbidden actions from this
+        observation's legal slots (the valid slots stay a prefix). Off: nothing."""
+        from pol_env.Tribes.py import econ_rules
+
+        rules = self.__dict__.get("econ_rules")
+        if rules is None:
+            rules = self.econ_rules = econ_rules.rules_from_env()
+        if not rules or self._enc is None or not self._tr.legal:
+            return
+        forbid = econ_rules.forbidden(self._turn, self._tr.legal, rules)
+        if forbid.any():
+            self._enc = econ_rules.filter_encoded(self._enc, self._tr.legal, forbid)
+            self.reward.rule_stats.add_vetoes(econ_rules.forbidden_by_rule(self._turn, self._tr.legal, rules))
 
     def _combat_state(self) -> dict:
         """From the mover's view and the other seat's (with two seats, one of them is the learner's)."""
@@ -1855,6 +1964,8 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         })
         for name in ("RIDER", "WARRIOR", "SWORDMAN"):
             info[f"combat_end_raw_units_{name}_ours"] = float(sum(u["type"] == name for u in mine))
+        info.update(econ_end_stats(s, self.reward.last_view, self.reward.game_counts))
+        info.update(self.reward.rule_stats.end_info())
         for k, v in self.reward.components.items():
             info[f"combat_end_component_{k}"] = float(v)
         if self.kevinz_game:
