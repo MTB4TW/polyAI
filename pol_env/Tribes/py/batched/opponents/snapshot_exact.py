@@ -99,6 +99,13 @@ def eligible(agent) -> bool:
             and len(agent.action_scorer) == 3 and isinstance(agent.action_scorer[1], nn.Tanh))
 
 
+# im2col buffers shared by every ExactForward in the process (CHANGELOG 183): each conv call fills and reads them
+# within the call, one call at a time, so one set per (channels, h, w) serves every league snapshot instead of a set
+# per snapshot model, which grew with every checkpoint the league sampled
+_SHARED_PAD: dict = {}
+_SHARED_COLS: dict = {}
+
+
 class ExactForward:
     """Batch-1-exact probabilities for many states of one SpatialResNetAgent (see the module doc)."""
 
@@ -106,8 +113,8 @@ class ExactForward:
         import torch
         self.torch = torch_module or torch
         self.agent = agent
-        self._pad = {}
-        self._cols = {}
+        self._pad = _SHARED_PAD
+        self._cols = _SHARED_COLS
         self.fp = _fingerprint(agent)       # models with the same class and weights share checks
         rec = _CHECKS.setdefault(self.fp, {"ok": None, "verified": 0})
         self._rec = rec
