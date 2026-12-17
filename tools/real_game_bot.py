@@ -891,7 +891,8 @@ class RealGameBot:
             from tools.human_games import binfmt
             turn = int(binfmt.read_blob(bytes(state), True).state.current_turn)
             try:
-                skip_turn_call(account.hub, [{"GameId": gid, "TurnNumber": turn, "IsAutoSkip": False}])
+                # UserId: the player skipped (without it the backend answers "User not participating in game")
+                skip_turn_call(account.hub, [{"GameId": gid, "UserId": holder, "TurnNumber": turn, "IsAutoSkip": False}])
             except Exception as e:  # noqa: BLE001
                 self.say(f"{self.tag(gid)} the opponent ran out of time ({_duration(over)} past their deadline): "
                          f"Skip turn refused ({type(e).__name__}: {str(e)[:60]})")

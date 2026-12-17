@@ -107,7 +107,7 @@ def test_skip_timed_out_calls_skip_turn_once_per_state(monkeypatch):
     account = SimpleNamespace(hub=None)
     bot.skip_timed_out(account, ["g"], lambda gid: state)
     bot.skip_timed_out(account, ["g"], lambda gid: state)
-    assert calls == [("SkipTurn", [{"GameId": "g", "TurnNumber": 9, "IsAutoSkip": False}])]
+    assert calls == [("SkipTurn", [{"GameId": "g", "UserId": THEM, "TurnNumber": 9, "IsAutoSkip": False}])]
     assert "skipped their turn 9" in bot.said[0]
 
     def refuse(hub, args):
