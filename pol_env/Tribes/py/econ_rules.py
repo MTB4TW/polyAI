@@ -367,6 +367,9 @@ def raw_action(turn, index: int, kind: str) -> dict:
         tx, ty = p.xy(dst)
         return {"type": "ATTACK", "attack_kills": kills, "attack_attacker_dies": dies, "target_x": tx, "target_y": ty,
                 "src_x": sx, "src_y": sy}
+    if kind == "Move" and src >= 0 and dst >= 0:
+        (sx, sy), (tx, ty) = p.xy(src), p.xy(dst)
+        return {"type": "MOVE", "src_x": sx, "src_y": sy, "target_x": tx, "target_y": ty}
     if kind == "Promote" and src >= 0:
         sx, sy = p.xy(src)
         return {"type": "MAKE_VETERAN", "src_x": sx, "src_y": sy}
@@ -514,6 +517,28 @@ def safe_healers(view) -> List[Tuple[int, int, int]]:
     return out
 
 
+def forfeited_heal(view, action: dict) -> int:
+    """Item 7, priced when the choice is made: the health a MOVE gives up by taking a damaged unit off a tile where it
+    would heal safely (`safe_healers`). The policy moved every unit every turn (econ12 on dev seeds: all 443 of our
+    units at END_TURN had moved, 103 of them damaged), so the END_TURN pay for idle healers never fired and taught
+    nothing. A move onto an enemy or neutral city or village (a capture next turn) gives up nothing."""
+    from tools import arena_bot as ab
+
+    if view is None or action.get("type") != "MOVE" or action.get("src_x") is None:
+        return 0
+    sx, sy = int(action["src_x"]), int(action["src_y"])
+    _, p = _planes(view)
+    me = viewer(view)
+    if int(p["unit_owner"][sx, sy]) != me or int(p["unit_moved"][sx, sy]) == 1 or int(p["unit_attacked"][sx, sy]) == 1 \
+            or int(p["unit_health"][sx, sy]) >= ab.max_health(view, p, sx, sy):
+        return 0
+    tx, ty = action.get("target_x"), action.get("target_y")
+    if tx is not None and int(p["improvement"][int(tx), int(ty)]) == ab.IMPROVEMENT_CITY \
+            and int(p["owner"][int(tx), int(ty)]) != me:
+        return 0
+    return next((h for x, y, h in safe_healers(view) if (x, y) == (sx, sy)), 0)
+
+
 def _covered_by_siege(view, p, me, threat, x, y) -> bool:
     """Devin's third case: the enemy has a higher priority than this damaged unit. It cannot kill the unit next turn,
     and every enemy unit that can reach it can also reach one of our units sieging (standing on an enemy city or a
@@ -584,6 +609,8 @@ def event_rewards(w, pre, post, action, action_type, legal, view, turn_start_sta
             out["kill_veteran_threat"] = w["kill_veteran_threat"]
     if "safe_heal" in out and end and view is not None:
         out["safe_heal"] = w["safe_heal"] * float(sum(h for _, _, h in safe_healers(view)))
+    elif "safe_heal" in out and action_type == "MOVE":
+        out["safe_heal"] = -w["safe_heal"] * float(forfeited_heal(view, action))
     if "kill_promotes" in out and action_type == "ATTACK" and action.get("attack_kills") and view is not None \
             and action.get("src_x") is not None and near_veteran(view, int(action["src_x"]), int(action["src_y"])):
         out["kill_promotes"] = w["kill_promotes"]
@@ -598,7 +625,7 @@ STAT_FIELDS = ("explorers_after_lighthouses", "explorers_taken", "hanging_city_t
                "monuments_built", "monument_level3", "monument_giant", "monument_no_level", "suicide_attacks",
                "veteran_threat_kills", "idle_heal_units", "promoting_kills", "promotions",
                "promotions_RIDER", "promotions_WARRIOR", "promotions_other", "mindbender_reach_units",
-               "units_converted")
+               "units_converted", "heal_forfeit_moves")
 
 
 class RuleStats:
@@ -641,6 +668,9 @@ class RuleStats:
             if action.get("attack_kills") and view is not None and action.get("src_x") is not None \
                     and near_veteran(view, int(action["src_x"]), int(action["src_y"])):
                 self.v["promoting_kills"] += 1
+        elif t == "MOVE":
+            if forfeited_heal(view, action) > 0:
+                self.v["heal_forfeit_moves"] += 1
         elif t == "MAKE_VETERAN":
             self.v["promotions"] += 1
             kind = None

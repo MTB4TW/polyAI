@@ -311,6 +311,27 @@ class SafeHealTest(unittest.TestCase):
         w = dict(W, safe_heal=0.25)
         self.assertEqual(er.event_rewards(w, {}, None, END, "END_TURN", [], view, None)["safe_heal"], 1.25)
 
+    def heal_view(self):
+        return make_view(explored_all=True, unit_owner={(1, 1): ME, (5, 5): ME, (6, 6): ME},
+                         unit_kind={(1, 1): WARRIOR, (5, 5): WARRIOR, (6, 6): WARRIOR},
+                         unit_health={(1, 1): 5, (5, 5): 5, (6, 6): 10},
+                         improvement={(2, 1): ab.IMPROVEMENT_CITY}, owner={(1, 1): ME, (2, 1): 2})
+
+    def move(self, sx, sy, tx, ty):
+        return {"type": "MOVE", "src_x": sx, "src_y": sy, "target_x": tx, "target_y": ty}
+
+    def test_moving_a_safe_healer_forfeits_its_heal(self):
+        view, w = self.heal_view(), dict(W, safe_heal=0.25)
+        rew = lambda a: er.event_rewards(w, {}, None, a, "MOVE", [], view, None)["safe_heal"]
+        self.assertEqual(rew(self.move(1, 1, 1, 2)), -1.0)  # 4 HP of healing in our territory given up
+        self.assertEqual(rew(self.move(5, 5, 5, 6)), 0.0)   # in enemy reach: it would not heal anyway
+        self.assertEqual(rew(self.move(6, 6, 6, 7)), 0.0)   # full health
+        self.assertEqual(rew(self.move(1, 1, 2, 1)), 0.0)   # onto an enemy city: a capture, not a forfeit
+        s = er.RuleStats()
+        s.on_action(view, self.move(1, 1, 1, 2))
+        s.on_action(view, self.move(6, 6, 6, 7))
+        self.assertEqual(s.v["heal_forfeit_moves"], 1)
+
 
 class SiegePriorityTest(unittest.TestCase):
     """A damaged unit in reach still heals if it cannot be killed and every enemy in reach can hit our sieging unit."""
