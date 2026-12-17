@@ -220,6 +220,22 @@ def _set_wrapper_fields(w, turns_ended: int) -> None:
     w._controlled_tribe_id = 0
 
 
+def padded_slot_arrays(gid, feats):
+    """(ids int64, valid bool, feats float32) of one slot's n CSR rows, padded to spec.MAX_LEGAL (512). A slot with
+    more rows (spatial_resnet_any training: polybots_env.LEGAL_CEILING_ENV_VAR lets the legacy catalog widen a
+    position up to the safety ceiling, CHANGELOG 183) gets arrays exactly n wide, as legal_slot_tensors widens them;
+    without the ceiling such a slot never gets here (the catalog raises above 512)."""
+    n = int(len(gid))
+    width = max(spec.MAX_LEGAL, n)
+    ids = np.zeros(width, np.int64)
+    ids[:n] = gid
+    valid = np.zeros(width, bool)
+    valid[:n] = True
+    out = np.zeros((width, spec.LEGAL_FEAT_DIM), np.float32)
+    out[:n] = feats
+    return ids, valid, out
+
+
 def wrapper_eligible(w) -> bool:
     """The coach-v1 layout the vec kernels were certified on (plus, opt-in, the 50 tribe inputs after it)."""
     try:
@@ -709,12 +725,7 @@ class ObservePipeline:
             so = objs[s]
             a, b = int(off[j]), int(off[j + 1])
             n = b - a
-            ids = np.zeros(spec.MAX_LEGAL, np.int64)
-            ids[:n] = legal.gid[a:b]
-            valid = np.zeros(spec.MAX_LEGAL, bool)
-            valid[:n] = True
-            feats = np.zeros((spec.MAX_LEGAL, spec.LEGAL_FEAT_DIM), np.float32)
-            feats[:n] = out.feats[a:b]
+            ids, valid, feats = padded_slot_arrays(legal.gid[a:b], out.feats[a:b])
             if so.translated:
                 tr, i2r = so.tr, so.id_to_raw
             else:   # lazy (PolicySeat, every piece vec): engine rows from the CSR, no translate (RowTranslation)
