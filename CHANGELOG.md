@@ -210,9 +210,22 @@ as written, followed by "Port to the econ line". References to entries 112-124 b
   fallbacks.
 - `tools/tests/test_tribe_aux_update.py` (new, 3 tests): the aux loss in `run_ppo_update` (off: no scalars, the head
   output stays exactly zero; on: logged and the head learns) and the ragged preamble.
-- `tools/tests/test_combat_tribe_inputs.py` (from the patch): 22 of 23 pass with `POLYVISION_RUN_JAVA_TESTS=1`;
+- `tools/tests/test_combat_tribe_inputs.py` (from the patch): 22 of 23 pass with `POLYVISION_RUN_JAVA_TESTS=1` (23 after
+  the stage review fix below);
   `test_tribes_2020_hides_the_opponent_at_reset` fails identically on origin/main's own 3f26f6ff (Tribes engine,
   `tribes_2020`: a tribe does not always meet itself at load), so it is pre-existing, not a port defect.
+
+### Stage review fixes (Dec 17)
+- **The tribe guess in re-implemented forwards.** `batched/opponents/snapshot_exact.ExactForward.encode` (league
+  snapshots on the batched path) and `tools/arena_bot.SizedPolicy.logits` (the arena bot above 11x11) called
+  `scalar_backbone` directly, so a `+tribe_guess` checkpoint whose guess input had trained off zero lost the guess
+  there: the exact forward failed its self-test (silent fall back to batch 1) and SizedPolicy played a different
+  policy. `SpatialResNetAgent.scalar_embedding` (new; `encode_state` calls it, same operations) is now used by all
+  three. Warm starts and checkpoints without the head are unchanged. Test: `tools/tests/test_tribe_guess_forwards.py`
+  (fails on the code before the fix).
+- `test_combat_tribe_inputs.test_tribes_2020_hides_the_opponent_at_reset` (Tribes engine, `POLYVISION_RUN_JAVA_TESTS=1`):
+  the self-meeting precondition is required in at least one reset instead of every one (seat 1 can list only the
+  opponent: real contact at load); the met-bit assertions are unchanged. All 23 now pass.
 
 ## [Phase2-Eval_Legal_Overflow-181] - (2026-12-16)
 

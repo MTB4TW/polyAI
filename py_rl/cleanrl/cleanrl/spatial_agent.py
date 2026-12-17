@@ -229,22 +229,27 @@ class SpatialResNetAgent(nn.Module):
             self.action_feature_encoder = None
             self.action_scorer = None
 
+    def scalar_embedding(self, spatial_emb: torch.Tensor, scalar_raw: torch.Tensor) -> torch.Tensor:
+        """The scalar branch's output, with the opponent-tribe guess fed back when the head is on (+tribe_guess).
+        Every forward that re-implements encode_state (batched/opponents/snapshot_exact.py, arena_bot.SizedPolicy)
+        calls this, so none of them can skip the guess input (CHANGELOG 182 review)."""
+        if not self.opponent_tribe_guess:
+            return self.scalar_backbone(scalar_raw)
+        first, rest = self.scalar_backbone[0], self.scalar_backbone[1:]
+        pre = first(scalar_raw)
+        tribe_raw = scalar_raw[:, scalar_raw.shape[1] - self.tribe_input_dim:]
+        guess_logits = self.tribe_guess_head(torch.cat([spatial_emb, rest(pre.clone()), tribe_raw], dim=-1))
+        self.last_tribe_guess_logits = guess_logits  # read by ppo_update's auxiliary loss
+        guess = torch.softmax(guess_logits.float(), dim=-1).to(pre.dtype).detach()
+        return rest(pre + self.tribe_guess_input(guess))
+
     def encode_state(self, x: torch.Tensor, return_grid=False):
         """Splits the raw obs (6424-dim under 2020 rules) into spatial grid and scalars, returning fused representation and combined embedding."""
         spatial_raw = x[:, :self.spatial_dim].contiguous().view(-1, self.spatial_channels, BOARD_HEIGHT, BOARD_WIDTH)
         scalar_raw = x[:, self.spatial_dim:].contiguous()
 
         spatial_emb, grid = self.spatial_backbone(spatial_raw, return_grid=True)
-        if self.opponent_tribe_guess:
-            first, rest = self.scalar_backbone[0], self.scalar_backbone[1:]
-            pre = first(scalar_raw)
-            tribe_raw = scalar_raw[:, scalar_raw.shape[1] - self.tribe_input_dim:]
-            guess_logits = self.tribe_guess_head(torch.cat([spatial_emb, rest(pre.clone()), tribe_raw], dim=-1))
-            self.last_tribe_guess_logits = guess_logits  # read by ppo.py's auxiliary loss
-            guess = torch.softmax(guess_logits.float(), dim=-1).to(pre.dtype).detach()
-            scalar_emb = rest(pre + self.tribe_guess_input(guess))
-        else:
-            scalar_emb = self.scalar_backbone(scalar_raw)
+        scalar_emb = self.scalar_embedding(spatial_emb, scalar_raw)
         combined = torch.cat([spatial_emb, scalar_emb], dim=-1)
         h = self.state_fusion(combined)
         return (h, combined, grid) if return_grid else (h, combined)

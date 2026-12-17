@@ -302,7 +302,7 @@ class ExactForward:
         hs = []
         for i in range(x.shape[0]):
             spatial_emb = bb.head(bb.pool(grid[i:i + 1]).flatten(1))
-            scalar_emb = ag.scalar_backbone(scalar[i:i + 1])
+            scalar_emb = ag.scalar_embedding(spatial_emb, scalar[i:i + 1])  # + the tribe guess (CHANGELOG 182)
             hs.append(ag.state_fusion(torch.cat([spatial_emb, scalar_emb], dim=-1)))
         return torch.cat(hs), grid
 

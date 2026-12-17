@@ -994,7 +994,9 @@ class SizedPolicy:
         c = a.spatial_channels
         spatial = x[:, :c * n * n].contiguous().view(-1, c, n, n)
         spatial_emb, grid = a.spatial_backbone(spatial, return_grid=True)
-        h = a.state_fusion(torch.cat([spatial_emb, a.scalar_backbone(x[:, c * n * n:].contiguous())], dim=-1))
+        # scalar_embedding: the agent's own scalar branch, with the opponent-tribe guess fed back (+tribe_guess)
+        h = a.state_fusion(torch.cat([spatial_emb, a.scalar_embedding(spatial_emb, x[:, c * n * n:].contiguous())],
+                                     dim=-1))
         ids = legal_ids.long()
         types = torch.bucketize(ids.clamp(min=0).contiguous(), self.starts, right=True) - 1
         features = features.float()
