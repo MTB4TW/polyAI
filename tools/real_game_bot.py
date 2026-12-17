@@ -828,10 +828,12 @@ class RealGameBot:
                 wanted += "\n" + Path(self.log_path).with_name("kick_games.txt").read_text()
             except OSError:
                 pass
-        kick = any(game_id.startswith(k.strip()) for k in wanted.split("\n") if len(k.strip()) >= 8)
+        lines = [k.strip() for k in wanted.split("\n") if len(k.strip().split(":")[0]) >= 8]
+        hits = [k for k in lines if game_id.startswith(k.split(":")[0])]
+        kick, stamp_self = bool(hits), any(k.endswith(":self") for k in hits)
         if not kick and os.environ.get("POLYAI_END_TIMED_OUT_TURNS") != "1":
             return None  # off: the backend refused an EndTurn sent for a timed-out opponent (Dec 16, RuntimeError)
-        found = timed_out_command(state, holder, getattr(self, "account_id", None), kick=kick)
+        found = timed_out_command(state, holder, getattr(self, "account_id", None), kick=kick, stamp_self=stamp_self)
         if found is None:
             return None
         command, index, what = found
@@ -1358,7 +1360,8 @@ def _account_key(text) -> str:
 RESIGN_COMMAND = 35  # Resign: the resigning player, the kicker (0: the server), kicked (a timed-out player removed)
 
 
-def timed_out_command(state: bytes, holder: str, me: Optional[str] = None, kick: bool = False) -> Optional[tuple]:
+def timed_out_command(state: bytes, holder: str, me: Optional[str] = None, kick: bool = False,
+                      stamp_self: bool = False) -> Optional[tuple]:
     """For a game whose player to move has run out of time: (the command that ends their turn, the index it is
     sent with, what it does), or None. The command is the one the server itself writes when a live game's player
     runs out of time (the logs of our games: EndTurn stamped with that player, three of them and the player is
@@ -1392,8 +1395,9 @@ def timed_out_command(state: bytes, holder: str, me: Optional[str] = None, kick:
         import struct
         version = struct.unpack("<i", bytes(state[:4]))[0]
         # as the server's own kick in our logs (Resign stamped with the kicked player, who is to move), kicker = us
-        command = struct.pack("<iHBBB?", version, RESIGN_COMMAND, int(mover.id), int(mover.id), int(ours[0]), True)
-        return command, len(blob.commands), "kicking them (Resign, kicked)"
+        stamp = int(ours[0]) if stamp_self else int(mover.id)  # ":self" in the kick list: stamped with us instead
+        command = struct.pack("<iHBBB?", version, RESIGN_COMMAND, stamp, int(mover.id), int(ours[0]), True)
+        return command, len(blob.commands), "kicking them (Resign, kicked" + (", stamped with us)" if stamp_self else ")")
     if code == 2:
         kind, what = END_TURN_COMMAND, "ending their turn"
     elif code == 3:
