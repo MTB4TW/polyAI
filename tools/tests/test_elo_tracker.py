@@ -48,3 +48,16 @@ def test_window_keeps_recent_games():
 def test_from_env():
     assert EloTracker.from_env({}) is None
     assert EloTracker.from_env({"POLYVISION_ELO_ANCHORS": f"{CHAMP}=1000"}).anchors == {CHAMP: 1000.0}
+
+
+def test_save_and_load_keep_the_window(tmp_path):
+    t = EloTracker({CHAMP: 1000.0, E11: 1055.0}, window=5)
+    t.add(_infos(CHAMP, ["win", "loss", "win", "win", "loss", "win", "timeout"]))
+    t.add(_infos(E11, ["loss"]))
+    p = str(tmp_path / "elo_window.json")
+    t.save(p)
+    u = EloTracker({CHAMP: 1000.0, "other": 900.0}, window=5)
+    assert u.load(p) == 5  # the 5 champion games in the window; u does not track econ11
+    assert list(u.games[CHAMP]) == list(t.games[CHAMP])
+    assert u.scalars()["elo/games_in_window"] == 5
+    assert EloTracker({CHAMP: 1000.0}).load(str(tmp_path / "missing.json")) == 0

@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Elo_Window_Resume-180] - (2026-12-16)
+
+The running Elo's game windows (CHANGELOG 179) survive `--resume`: `ppo_ragged.py` writes them to
+`<run dir>/elo_window.json` each time it logs `elo/*` and reloads them when resuming, so a restart no longer
+empties `elo/games_in_window`. The file can hold a few games past the checkpoint the run resumes from. Logging
+only. Test: `tools/tests/test_elo_tracker.py`.
+
 ## [Phase2-Running_Elo-179] - (2026-12-16)
 
 Running Elo on W&B for ragged runs (`combat_metrics.EloTracker`, logged once per rollout from `ppo_ragged.py`).

@@ -219,3 +219,42 @@ class EloTracker:
                 out[f"elo/score_{short}"] = float(np.mean(d))
             out[f"elo/games_{short}"] = float(len(d))
         return out
+
+
+ELO_WINDOW_FILE = "elo_window.json"
+
+
+def _elo_save(self, path: str) -> None:
+    """Write the per-anchor windows (atomic replace), so --resume continues them (CHANGELOG 180). Never raises."""
+    import json
+    import os
+
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"anchors": self.anchors, "games": {o: list(d) for o, d in self.games.items()}}, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _elo_load(self, path: str) -> int:
+    """Refill the windows from _elo_save's file (anchors present in both); returns the games loaded, 0 if none."""
+    import json
+
+    try:
+        with open(path, encoding="utf-8") as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        return 0
+    n = 0
+    for o, scores in (saved.get("games") or {}).items():
+        if o in self.games:
+            self.games[o].extend(float(s) for s in scores)
+            n += len(scores)
+    self.added += n
+    return n
+
+
+EloTracker.save = _elo_save
+EloTracker.load = _elo_load
