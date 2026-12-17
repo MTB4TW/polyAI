@@ -808,7 +808,7 @@ class ShardedRaggedScheduler(_RaggedRows):
             raise ValueError(f"{shards} shards must divide {num_slots} slots")
         self.S = int(shards)
         self.Gs = int(num_slots) // self.S
-        self._init_rows(num_slots, SP.OBS_DIM, legal_trim, max_legal, priv, feat_dim, store)
+        self._init_rows(num_slots, SP.obs_dim_from_env(), legal_trim, max_legal, priv, feat_dim, store)
         spec = dict(spec or {}, privileged=bool(priv))
         self._shm_o = shared_memory.SharedMemory(create=True, size=self.G * self.obs_dim * 4)
         self._obs = np.ndarray((self.G, self.obs_dim), dtype=np.float32, buffer=self._shm_o.buf)

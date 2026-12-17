@@ -498,6 +498,15 @@ def _run_ppo_update_body(state: UpdateState, batch: UpdateBatch, args) -> Update
     human_bc_now = human_bc.coef_at(rollout_step) if human_bc is not None and not critic_warmup_now else 0.0
     human_bc_rng = human_bc.update_rng(it) if human_bc_now > 0.0 else None
     human_bc_sum, human_bc_n = 0.0, 0
+    # --opponent-tribe-aux-coef (CHANGELOG 182; tribe_guess.py): the opponent-tribe guess head's cross-entropy to the
+    # tribe in the privileged observation. 0 (the default) or no privileged observation: off, nothing changes.
+    tribe_aux_coef = float(getattr(args, "opponent_tribe_aux_coef", 0.0) or 0.0)
+    tribe_aux = None
+    if tribe_aux_coef > 0.0 and b_priv_obs is not None:
+        import os
+
+        from py_rl.cleanrl.cleanrl.tribe_guess import TribeGuessAux
+        tribe_aux = TribeGuessAux(b_obs, b_priv_obs, max_turns=int(os.environ.get("POLYVISION_MAX_TURNS", "20")))
     n_real = int(b_obs.shape[0]) if batch.real_rows is None else int(batch.real_rows)
     if batch.real_rows is not None and batch.minibatch_indices is None:
         raise ValueError("UpdateBatch.real_rows needs minibatch_indices (minibatches of real rows only)")
@@ -713,6 +722,11 @@ def _run_ppo_update_body(state: UpdateState, batch: UpdateBatch, args) -> Update
                     pc_newvalue = privileged_critic.normalized(b_priv_obs[mb_inds])
                 elif privileged_critic is not None:
                     pc_newvalue = privileged_critic(b_priv_obs[mb_inds])
+            tribe_guess_ce = None
+            if tribe_aux is not None:
+                # read right after the minibatch forward (the human-BC forward below would overwrite the logits)
+                tribe_guess_ce = tribe_aux.loss(getattr(agent, "policy", agent).last_tribe_guess_logits, mb_inds,
+                                                record=epoch == 0)
             if amp_on:
                 # Losses in float32 (the network ran under autocast).
                 newlogprob, entropy, newvalue = newlogprob.float(), entropy.float(), newvalue.float()
@@ -792,6 +806,8 @@ def _run_ppo_update_body(state: UpdateState, batch: UpdateBatch, args) -> Update
                 if teacher_ce is not None:
                     # Kickstarting: cross-entropy to the teacher's legal slot, weighted by the decaying coefficient.
                     loss = loss + teacher_coef_now * teacher_ce
+                if tribe_guess_ce is not None:
+                    loss = loss + tribe_aux_coef * tribe_guess_ce
                 if human_bc_now > 0.0:
                     # --human-bc-data: weighted cross-entropy on a separate batch of human moves (human_bc_aux.py),
                     # under the update's autocast (the loss itself is computed in float32).
@@ -841,6 +857,8 @@ def _run_ppo_update_body(state: UpdateState, batch: UpdateBatch, args) -> Update
         out.append(("losses/value_loss", v_loss.item()))
     out.append(("losses/policy_loss", pg_loss.item()))
     out.append(("losses/entropy", entropy_loss.item()))
+    if tribe_aux is not None:
+        out.extend(tribe_aux.scalars())
     out.append(("losses/old_approx_kl", old_approx_kl.item()))
     out.append(("losses/approx_kl", approx_kl.item()))
     out.append(("losses/clipfrac", np.mean(clipfracs)))

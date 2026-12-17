@@ -166,6 +166,53 @@ as written, followed by "Port to the econ line". References to entries 112-124 b
   `opponent_tribes`; `use_checkpoint_interface` growables are econ's list plus `POLYVISION_TRIBE_INPUTS`.
 - The econ line's update body lives in `ppo_update.run_ppo_update`, so main's inline aux loss is not taken; see the
   follow-up items in this entry (aux loss in `ppo_update.py`, ragged trainer, batched kernels, anchor adapter).
+- **Aux loss in the shared update.** `--opponent-tribe-aux-coef` is read by `ppo_update.run_ppo_update` (both
+  `ppo.py` and the ragged trainer): `TribeGuessAux` on the rollout's privileged observation, the cross-entropy read
+  right after each minibatch's forward (before the human-BC forward, which would overwrite the head's logits), added
+  with the coefficient outside the critic warm-up, `tribe_guess/*` logged. 0 (the default): nothing runs.
+  `ppo_ragged.build_args` runs `ppo._configure_privileged_obs_and_tribe_guess` when the flag or the arch suffix is
+  given (adds `+tribe_guess`, needs tribe inputs and `--privileged-critic`).
+- **Batched path (vec kernels).** `batched/spec.py`: `TRIBE_DIM`, `TRIBE_SCALARS` (after the coach-v1 observation),
+  `OBS_DIM_TRIBE`, `obs_dim(tribe)`, `obs_dim_from_env()`; the sharded scheduler and `ShardedVecEnv` size their rows
+  and shared memory with it. `kernels/tribe.py` (new): the 50 scalars vectorised from the tick arrays (player table,
+  explored and climate planes) and the game's setup; for the privileged rows on the merged tiles with the opponent
+  revealed. No fallback is needed. `wiring`: `wrapper_eligible` accepts the tribe width, `_WrapperConfig` keys on the
+  tribe flag and sizes its rows, `ObservePipeline` writes the block after the other kernels, `ObsRequest.game_tribes`
+  reaches `translate` and the legacy privileged kernel (`legacy_privileged_vector(..., game_tribes)`, which now sets
+  `revealOpponentTribe` as `_info` does; a no-op without tribe inputs). Without the flag every width, key and value is
+  as before.
+- **Slot machine.** `SlotEnv._observe_gen` passes `game.tribe_pair(learner_seat)`, `_snapshot_move` passes the
+  seat's tribes (`pe.seat_move` in batch1 mode); `snapshot_pool.policy_seat_move_gen` and
+  `wiring.policy_seat_move_gen` re-express the new `PolicySeat._move` (game_tribes, the tribe bypass of the memo);
+  `tools/batched/eval_slots.py` follows `evaluate_polybots.play_game`'s new learner line. Pins re-derived:
+  `ORACLE_SOURCE_SHA256` (`_play_opponent`, `_observe`, `_info`) and `POLICY_SEAT_MOVE_SHA256`.
+- **Anchor adapter.** `--teacher checkpoint:X` where X has no tribe inputs and the run has them (econ11 as the
+  anchor): `anchor_kl.tribe_strip` finds the run's block, `check_interface` compares the versions without
+  `+tribe_inputs_v3` and the observation sizes without the 50, `load_anchor` builds X at its own size (tribe inputs
+  off for the construction only) and wraps it in `TribeStrippedAnchor`, which drops the columns before each forward.
+  Any other interface difference is still refused.
+- **Privileged critic with actor pbx.** Checked, no change needed: the tribe block follows both actor-pbx ranges, so
+  `actor_pbx_ranges` is the same with and without it, and `load_privileged_critic_for_init` grows econ11's
+  `privileged_critic_v2+actor_pbx_v1` by layout with zero weights on the 50 columns.
+- `tools/batched/vecenv_parity.py`: configs `rush_tribes` (special tribes, both seats) and `league_tribes`.
+
+### Port validation (diagnostic; dev seeds 5001-5040)
+- `tools/tests/test_econ11_tribe_warm_start.py` (new, 6 tests): on 200+ real 11x11 positions (learner tribes 10/4/3/16
+  against 7/13/17/5/10, both seats, before and after contact), econ11 warm-started into
+  `spatial_resnet_composed+tribe_guess` with tribe inputs gives the same logits over the legal slots and the same value
+  as econ11 (atol 1e-5), row by row, in padded batches (trimmed to 32 and the full 512); scrambling the tribe block
+  changes nothing at the start; econ11's privileged critic grown by layout gives the same normalised V (atol 1e-5);
+  the anchor adapter gives econ11's own logits and KL 0 to the warm start.
+- `pol_env/Tribes/py/tests/test_batched_tribe_inputs.py` (new, 7 tests): spec, the kernel on hand-built arrays, the
+  vec block equal to the legacy env's observation and privileged view at every learner decision (12 games), and L3
+  bitwise parity of the all-vec wired vector env against the legacy one with tribe inputs (rush with special tribes;
+  the league with the allfeat 1M snapshot through the strip adapter; the league with a tribe-input snapshot), zero
+  fallbacks.
+- `tools/tests/test_tribe_aux_update.py` (new, 3 tests): the aux loss in `run_ppo_update` (off: no scalars, the head
+  output stays exactly zero; on: logged and the head learns) and the ragged preamble.
+- `tools/tests/test_combat_tribe_inputs.py` (from the patch): 22 of 23 pass with `POLYVISION_RUN_JAVA_TESTS=1`;
+  `test_tribes_2020_hides_the_opponent_at_reset` fails identically on origin/main's own 3f26f6ff (Tribes engine,
+  `tribes_2020`: a tribe does not always meet itself at load), so it is pre-existing, not a port defect.
 
 ## [Phase2-Eval_Legal_Overflow-181] - (2026-12-16)
 

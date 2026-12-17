@@ -127,6 +127,9 @@ class ObsRequest:
     # False: the requester reads only the legal rows' engine moves (PolicySeat); the translation is then built only
     # if a legacy piece (a fallback) needs it, and the answer carries a RowTranslation instead (see below)
     need_tr: bool = True
+    # (this seat's game tribe, the other's) from the game's setup, for the tribe inputs (CHANGELOG 182); None: read
+    # from the view's player table (and ignored by a wrapper without tribe inputs)
+    game_tribes: Any = None
 
 
 class RowTranslation:
@@ -183,7 +186,7 @@ class SlotObs:
         if self._tr is None:
             from tools import arena_bot as ab
             ts = time.perf_counter()
-            self._tr = ab.translate(self.req.turn, int(self.req.turns_ended))
+            self._tr = ab.translate(self.req.turn, int(self.req.turns_ended), game_tribes=self.req.game_tribes)
             if self._stats is not None:
                 self._stats["seconds_translate"] += time.perf_counter() - ts
                 self._stats["translations"] = self._stats.get("translations", 0) + 1
@@ -218,11 +221,11 @@ def _set_wrapper_fields(w, turns_ended: int) -> None:
 
 
 def wrapper_eligible(w) -> bool:
-    """The coach-v1 layout the vec kernels were certified on."""
+    """The coach-v1 layout the vec kernels were certified on (plus, opt-in, the 50 tribe inputs after it)."""
     try:
         return (bool(getattr(w, "POLYBOTS_EXTRA", False)) and bool(getattr(w, "UNIT_STATUS", False))
                 and not bool(getattr(w, "FOG_MEMORY", False))
-                and tuple(w.observation_space.shape) == (spec.OBS_DIM,)
+                and tuple(w.observation_space.shape) == (spec.obs_dim(bool(getattr(w, "TRIBE_INPUTS", False))),)
                 and int(w.ACTION_FEATURE_DIM) == spec.LEGAL_FEAT_DIM
                 and int(w._max_legal_actions) == spec.MAX_LEGAL)
     except Exception:
@@ -443,7 +446,7 @@ class WiredPrivileged(_Wired):
         for r, slot in zip(rows.tolist(), np.asarray(sel, np.int64).tolist()):
             so = objs[slot]
             out.priv[r] = legacy_privileged_vector(so.req.encoder, so.req.turn, so.req.game.other_turn(),
-                                                   int(so.req.turns_ended))
+                                                   int(so.req.turns_ended), game_tribes=so.req.game_tribes)
         return np.ones(len(sel), bool)
 
 
@@ -498,7 +501,10 @@ class _WrapperConfig:
         self.wrapper = w   # keeps id(w) unique while cached
         self.spec = CatalogSpec.from_wrapper(w)
         self.base_cfg = BaseObsConfig.from_wrapper(w)
-        self.key = (self.spec, self.base_cfg)
+        # tribe inputs (CHANGELOG 182): 50 more observation columns, written by kernels/tribe.py
+        self.tribe = bool(getattr(w, "TRIBE_INPUTS", False))
+        self.obs_dim = spec.obs_dim(self.tribe)
+        self.key = (self.spec, self.base_cfg, self.tribe)
         self.tables = tables_for(self.spec, names)
         self.type_starts = np.array([s for _, s, _ in action_type_table(w._catalog)], np.int64)
         self._lf_tables = None
@@ -631,6 +637,24 @@ class ObservePipeline:
             self._last_turn[r][s] = req.turn
         return role
 
+    @staticmethod
+    def _tribe_inputs(ta, sel: np.ndarray, priv_sel: np.ndarray, objs, out) -> None:
+        """The 50 tribe inputs (kernels/tribe.py, vectorised; no legacy fallback needed) of the actor rows and, with
+        the opponent revealed, of the privileged rows (the merged view keeps the learner's player table)."""
+        from pol_env.Tribes.py.batched.kernels.tribe import game_tribes_array, tribe_block
+
+        gt = game_tribes_array([objs[s].req.game_tribes for s in sel.tolist()])
+        out.obs[out.rows(sel), spec.TRIBE_SCALARS] = tribe_block(ta.tiles, ta.scalars, ta.players, sel, gt, False)
+        if len(priv_sel):
+            gp = game_tribes_array([objs[s].req.game_tribes for s in priv_sel.tolist()])
+            other = ta.other()
+            their = np.asarray(other.scalars)[priv_sel, 0].astype(np.int64)
+            from pol_env.Tribes.py.batched.kernels.privileged import merge_tiles
+            merged = merge_tiles(np.asarray(ta.tiles)[priv_sel], np.asarray(other.tiles)[priv_sel], their)
+            loc = np.arange(len(priv_sel), dtype=np.int64)
+            out.priv[out.rows(priv_sel), spec.TRIBE_SCALARS] = tribe_block(
+                merged, np.asarray(ta.scalars)[priv_sel], np.asarray(ta.players)[priv_sel], loc, gp, True)
+
     def _run_group(self, ta, cfg: _WrapperConfig, sel: np.ndarray, objs, results) -> None:
         from pol_env.Tribes.py.batched.kernels.catalog import run_catalog
         from pol_env.Tribes.py.polybots_env import Encoded
@@ -653,8 +677,9 @@ class ObservePipeline:
             extras["pbx_role"] = self._bank_roles(ta, sel, objs)
             del extras["pbx_memory"]
         ctx = K.TickContext(tick=ta, extras=extras)
-        out = K.KernelOut.for_selection(G, sel, obs=np.zeros((g, spec.OBS_DIM), np.float32),
-                                        priv=np.zeros((g, spec.OBS_DIM), np.float32) if len(priv_sel) else None)
+        D = cfg.obs_dim
+        out = K.KernelOut.for_selection(G, sel, obs=np.zeros((g, D), np.float32),
+                                        priv=np.zeros((g, D), np.float32) if len(priv_sel) else None)
         kset = self.kset
         legal = self._timed("catalog", run_catalog, kset, ctx, sel, out)
         off = legal.offsets
@@ -674,6 +699,8 @@ class ObservePipeline:
             self._timed(name, kset.run, name, ctx, sel, out)
         if len(priv_sel):
             self._timed("privileged", kset.run, "privileged", ctx, priv_sel, out)
+        if cfg.tribe:
+            self._timed("tribe", self._tribe_inputs, ta, sel, priv_sel, objs, out)
         # polybots_extra.compute_all refuses non-finite values
         if not (np.isfinite(out.obs[:, spec.PBX_OBS]).all() and np.isfinite(out.obs[:, spec.PBX_SCALARS]).all()
                 and np.isfinite(out.feats[:, spec.LEGAL_PBX]).all()):
@@ -705,7 +732,7 @@ class ObservePipeline:
 # --- PolicySeat as a coroutine with a batched observation -----------------------------------------------------
 
 # sha256 of inspect.getsource(polybots_env.PolicySeat._move), which _move_gen re-expresses (test_batched_wiring).
-POLICY_SEAT_MOVE_SHA256 = "cae43e7b868a705220095f6b59495a0b802dbd326dac2ee0f4933c2f2acd9ee6"
+POLICY_SEAT_MOVE_SHA256 = "3443da1e34412ca8284548e61664852fc040f06477d7ca1a698324139bcb33fe"  # CHANGELOG 182
 
 
 def policy_seat_move_hash() -> str:
@@ -722,23 +749,25 @@ def seat_eligible(seat) -> bool:
             and wrapper_eligible(seat.encoder.wrapper))
 
 
-def policy_seat_move_gen(seat, turn, turns_ended: int, decide_snapshot: bool = False, role: int = ROLE_OPPONENT):
+def policy_seat_move_gen(seat, turn, turns_ended: int, decide_snapshot: bool = False, role: int = ROLE_OPPONENT,
+                         game_tribes=None):
     """PolicySeat.move with its translate + attach_extra + encode answered by the machine's ObservePipeline
     (`("observe", ObsRequest)`). `decide_snapshot`: the network decision is yielded as ("decide", "snapshot",
     (snapshot, enc)) (SnapshotPool grouped mode); otherwise `act` runs inline (batch 1). Seats the pipeline does
     not cover run the legacy PolicySeat.move. `role`: the seat's MemoryBank row (1 a league snapshot opponent,
-    0 the evaluator's learner)."""
+    0 the evaluator's learner). `game_tribes`: (this seat's game tribe, the other's), for a seat with tribe inputs
+    (polybots_env.seat_move; CHANGELOG 182)."""
     if not seat_eligible(seat):
         if decide_snapshot:
             from pol_env.Tribes.py.batched.opponents.snapshot_pool import policy_seat_move_gen as legacy_gen
-            return (yield from legacy_gen(seat, turn, turns_ended))
-        return seat.move(turn, turns_ended)
-    index, source = yield from _move_gen(seat, turn, turns_ended, decide_snapshot, role)
+            return (yield from legacy_gen(seat, turn, turns_ended, game_tribes=game_tribes))
+        return seat.move(turn, turns_ended, game_tribes=game_tribes)
+    index, source = yield from _move_gen(seat, turn, turns_ended, decide_snapshot, role, game_tribes)
     seat.counts[source] = seat.counts.get(source, 0) + 1
     return index
 
 
-def _move_gen(seat, turn, turns_ended, decide_snapshot, role=ROLE_OPPONENT):
+def _move_gen(seat, turn, turns_ended, decide_snapshot, role=ROLE_OPPONENT, game_tribes=None):
     """PolicySeat._move, line for line, for an eligible seat (no unit safety, extras read)."""
     from pol_env.Tribes.py import polybots_env as pe
     ab = pe.ab
@@ -750,7 +779,7 @@ def _move_gen(seat, turn, turns_ended, decide_snapshot, role=ROLE_OPPONENT):
         seat.pending = None
         return pe.end_turn_index(turn), "policy"
     tr, enc, _ = yield ("observe", ObsRequest(turn, int(turns_ended), seat.encoder, seat.memory, role=role,
-                                              need_tr=False))
+                                              need_tr=False, game_tribes=game_tribes))
     if not tr.legal:
         return ab.heuristic_move(turn), "heuristic"
     if not enc.valid.any():

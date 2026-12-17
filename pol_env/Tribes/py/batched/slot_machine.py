@@ -61,10 +61,10 @@ ORACLE_SOURCE_SHA256: Dict[str, str] = {
     "reset": "aeaa975d40f44d9b53f937419203b1fbca9fc3a9eb938937470e53260b0034cb",  # CHANGELOG 161 (league mix)
     "_start_game": "d010142df6b7c067fc97a807456227cf1f02ece5b6ee0a46714f7c186907d2c5",
     "step": "78d4087b147c2484238e922ae6bb2aceeb01265fb88f027b2e9792bb8ac2fb9d",  # CHANGELOG 158: post view
-    "_play_opponent": "c0276f5b4a8c69618cdaff0247b95b0c4c3488bf7aa33e25ff7bfa7d259020a9",
+    "_play_opponent": "9f31f3964c06fa974f30212f111fd59aa017146e284e7b1def117d47d14facdd",  # CHANGELOG 182: seat_move(tribes)
     # re-expressed by the kernel wiring (SlotEnv._observe_gen, SlotEnv._info; batched/wiring.py)
-    "_observe": "dc8a31eba5bb1e3bee4a36ed28c54aab490ee9d82a96735e0431ae2cc00d6d1b",
-    "_info": "2876d8be5ff5162f3eaa36f639d6054c8aa9d752556a60449bcb5bdf3a7f1473",
+    "_observe": "a06882950cbc593ff793e0de078e45d99789d86930a0f2613752b7187714d9f6",  # CHANGELOG 182: game_tribes
+    "_info": "ae7e254d092798e10d6f355aeffeee87515cf80ae52cab18c54c36de0e6341e1",  # CHANGELOG 182: revealOpponentTribe
 }
 ORACLE_METHODS = ("reset", "_start_game", "step", "_play_opponent", "_observe", "_info")
 
@@ -180,7 +180,8 @@ def slot_env_class():
                 turns = self.game.turns_ended[self.learner_seat]
                 turn = self.game.turn()
                 tr, enc, priv = yield ("observe", ObsRequest(turn, int(turns), self.encoder, self._pbx_memory,
-                                                             self.game, bool(self.privileged_obs)))
+                                                             self.game, bool(self.privileged_obs),
+                                                             game_tribes=self.game.tribe_pair(self.learner_seat)))
                 self._turn = turn
                 self._tr = tr
                 for k, v in self._tr.unmapped.items():
@@ -385,7 +386,8 @@ def slot_env_class():
                         index = yield from self._champion_move()
                         source = "opp_champion"
                     elif self.opponent_seat_policy is not None:
-                        index = yield from self._snapshot_move(turn, self.game.turns_ended.get(seat, 0))
+                        index = yield from self._snapshot_move(turn, self.game.turns_ended.get(seat, 0),
+                                                               self.game.tribe_pair(seat))
                         source = "opp_snapshot"
                     else:
                         index, source = pe.SCRIPTED[self.config.opponent](turn, self._opp_rng), "opp_rush"
@@ -400,16 +402,18 @@ def slot_env_class():
                     return self.opponent_seat_policy.move_game(self.game)
                 return (yield ("decide", "champion", self))
 
-            def _snapshot_move(self, turn, turns_ended: int):
+            def _snapshot_move(self, turn, turns_ended: int, game_tribes=None):
+                """The oracle's `seat_move(policy, turn, turns_ended, game.tribe_pair(seat))` (CHANGELOG 182)."""
                 mode = self.machine_modes.get("snapshot", "batch1")
                 if self.observer_on:  # kernel wiring: the seat's encode joins the machine's observation batch
                     from pol_env.Tribes.py.batched.wiring import policy_seat_move_gen as wired_gen
                     return (yield from wired_gen(self.opponent_seat_policy, turn, turns_ended,
-                                                 decide_snapshot=mode != "batch1"))
+                                                 decide_snapshot=mode != "batch1", game_tribes=game_tribes))
                 if mode == "batch1":
-                    return self.opponent_seat_policy.move(turn, turns_ended)
+                    return pe.seat_move(self.opponent_seat_policy, turn, turns_ended, game_tribes)
                 from pol_env.Tribes.py.batched.opponents.snapshot_pool import policy_seat_move_gen
-                return (yield from policy_seat_move_gen(self.opponent_seat_policy, turn, turns_ended))
+                return (yield from policy_seat_move_gen(self.opponent_seat_policy, turn, turns_ended,
+                                                        game_tribes=game_tribes))
 
         _CLASSES["env"] = SlotEnv
     return _CLASSES["env"]

@@ -228,34 +228,37 @@ def sample_slot(model, probs, gen, valid) -> int:
     return slot
 
 
-def policy_seat_move_gen(seat, turn, turns_ended: int):
-    """PolicySeat.move as a coroutine: the network decision is yielded as ("decide", "snapshot", request)."""
-    index, source = yield from _move_gen(seat, turn, turns_ended)
+def policy_seat_move_gen(seat, turn, turns_ended: int, game_tribes=None):
+    """PolicySeat.move as a coroutine: the network decision is yielded as ("decide", "snapshot", request).
+    `game_tribes`: (this seat's game tribe, the other's), for a snapshot with tribe inputs (CHANGELOG 182)."""
+    index, source = yield from _move_gen(seat, turn, turns_ended, game_tribes)
     seat.counts[source] = seat.counts.get(source, 0) + 1
     return index
 
 
-def _move_gen(seat, turn, turns_ended):
+def _move_gen(seat, turn, turns_ended, game_tribes=None):
     """PolicySeat._move, line for line, with `self.act(...)` yielded (unit safety: the legacy path inline)."""
     from pol_env.Tribes.py import polybots_env as pe
     ab = pe.ab
 
     if seat.unit_safety:  # the filter may call act twice; keep the legacy code (batch 1)
-        return seat._move(turn, turns_ended)
+        return seat._move(turn, turns_ended, game_tribes)
     if seat.pending is not None:
         i = pe.deferred_capture_index(turn, turns_ended, seat.pending)
         if i is not None:
             return i, "deferred_capture"
         seat.pending = None
         return pe.end_turn_index(turn), "policy"
-    if seat.needs_extra and pe.encoder_reads_extra(seat.encoder):
-        tr = ab.translate(turn, turns_ended)
-        pe.attach_extra(seat.encoder, tr, turn, turns_ended, seat.memory)
+    reads_extra = seat.needs_extra and pe.encoder_reads_extra(seat.encoder)
+    if reads_extra or pe.encoder_reads_tribes(seat.encoder, game_tribes):
+        tr = ab.translate(turn, turns_ended, game_tribes=game_tribes)
+        if reads_extra:
+            pe.attach_extra(seat.encoder, tr, turn, turns_ended, seat.memory)
         enc = seat.encoder.encode(tr.obs, tr.legal, turns_ended) if tr.legal else None
     elif hasattr(seat.encoder, "translate_encode"):
         tr, enc = seat.encoder.translate_encode(turn, turns_ended)
     else:
-        tr = ab.translate(turn, turns_ended)
+        tr = ab.translate(turn, turns_ended, game_tribes=game_tribes)
         enc = seat.encoder.encode(tr.obs, tr.legal, turns_ended) if tr.legal else None
     if not tr.legal:
         return ab.heuristic_move(turn), "heuristic"

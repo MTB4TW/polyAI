@@ -36,7 +36,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 PLAY_LINE = "kind = game.play(index)"
-LEARNER_LINE = "index = learner.move(turn, game.turns_ended[mover])"
+LEARNER_LINE = "index = pe.seat_move(learner, turn, game.turns_ended[mover], game.tribe_pair(mover))"  # CHANGELOG 182
 SKIP_FIELDS = ("duration_seconds",)
 
 
@@ -61,7 +61,8 @@ def play_game_gen(wired: bool = False):
         if src.count(LEARNER_LINE) != 1:
             raise RuntimeError(f"evaluate_polybots.play_game changed: expected exactly one {LEARNER_LINE!r}")
         src = src.replace(LEARNER_LINE,
-                          "index = yield from _wired_move(learner, turn, game.turns_ended[mover])")
+                          "index = yield from _wired_move(learner, turn, game.turns_ended[mover], "
+                          "game_tribes=game.tribe_pair(mover))")
     ns = dict(vars(EP))
     ns["_machine_play"] = _machine_play
     if wired:

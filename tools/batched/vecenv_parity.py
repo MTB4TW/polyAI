@@ -62,6 +62,16 @@ CONFIGS = {
                           ("EXPLORER_WASTE", "1.0"), ("UNIT_DIVERSITY", "0.5"), ("UNIT_TYPES", "0.2"),
                           ("GIANT_USE", "0.05"), ("GIANT_KILL", "0.5"), ("STAR_SPEND", "0.015"),
                           ("FRONTLINE_ROAD", "0.1"), ("UNIT_EXPOSED", "1.5"), ("EXPOSED_LOSS", "1.0"))}},
+    # combat tribe inputs (POLYVISION_TRIBE_INPUTS=1, CHANGELOG 182): learner and opponent tribes varied (special
+    # tribes included), both seats, privileged obs; the vec tribe block (kernels/tribe.py) must match bitwise
+    "rush_tribes": {"POLYVISION_COMBAT_LEAGUE": "0", "POLYVISION_POLYBOTS_OPPONENT": "rush",
+                    "POLYVISION_MAX_TURNS": "8", "POLYVISION_TRIBE_INPUTS": "1",
+                    "POLYVISION_POLYBOTS_LEARNER_TRIBES": "10,4,3",
+                    "POLYVISION_POLYBOTS_OPPONENT_TRIBES": "7,13,16,17,5"},
+    # the league with tribe inputs: the allfeat 1M snapshot (no tribe inputs) plays through the strip adapter
+    "league_tribes": {"POLYVISION_COMBAT_LEAGUE": "1", "POLYVISION_POLYBOTS_MAX_DECISIONS": "60",
+                      "POLYVISION_TRIBE_INPUTS": "1", "POLYVISION_POLYBOTS_LEARNER_TRIBES": "10,4",
+                      "POLYVISION_POLYBOTS_OPPONENT_TRIBES": "7,13,10"},
 }
 
 

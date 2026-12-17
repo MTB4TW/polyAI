@@ -139,6 +139,10 @@ def build_args(ppo_argv):
             raise SystemExit(f"{what} is not supported with --scheduler ragged (M3)")
     args.update_precision = str(args.update_precision).strip().lower()
     args.old_logprob_recompute_mode = str(args.old_logprob_recompute_mode).strip().lower()
+    if float(args.opponent_tribe_aux_coef) > 0.0 or str(args.network_arch).endswith("+tribe_guess"):
+        # --opponent-tribe-aux-coef (CHANGELOG 182): ppo.py's checks and "+tribe_guess" arch suffix; the loss itself
+        # is run_ppo_update's. Off (0, the default): nothing here runs.
+        P._configure_privileged_obs_and_tribe_guess(args, True)
     return args
 
 

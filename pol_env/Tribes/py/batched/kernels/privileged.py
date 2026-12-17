@@ -114,14 +114,17 @@ class PrivilegedVec:
         return privileged(ctx.tick, other, sel, out.priv, B.viewer_turns(ctx, sel), rows=out.rows(sel), cfg=cfg)
 
 
-def legacy_privileged_vector(encoder, learner_turn, other_turn, turns_ended: int) -> np.ndarray:
-    """The legacy env's privileged obs of one state (polybots_env._info)."""
+def legacy_privileged_vector(encoder, learner_turn, other_turn, turns_ended: int, game_tribes=None) -> np.ndarray:
+    """The legacy env's privileged obs of one state (polybots_env._info). `game_tribes`: (ours, theirs) from the
+    game's setup, for the tribe inputs (CHANGELOG 182; ignored without them)."""
     from pol_env.Tribes.py.polybots_env import merge_views
     from tools import arena_bot as ab
 
     merged = merge_views(learner_turn, other_turn)
-    full = ab.translate(merged, int(turns_ended), with_moves=False)
-    return np.asarray(encoder.array(full.obs, int(turns_ended)), dtype=np.float32)
+    full = ab.translate(merged, int(turns_ended), with_moves=False, game_tribes=game_tribes)
+    obs = full.obs
+    obs["revealOpponentTribe"] = True  # tribe inputs: the critic sees the opponent's tribe (and score), as _info
+    return np.asarray(encoder.array(obs, int(turns_ended)), dtype=np.float32)
 
 
 def slot_other_turn(other, i: int, names: dict):

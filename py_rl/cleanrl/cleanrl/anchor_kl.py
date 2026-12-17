@@ -20,6 +20,13 @@ techs, e.g. ROADS,FARMING) and POLYVISION_ANCHOR_BOOST_EPS (default 0.1). CHANGE
 own eps, applied in turn (a later group takes its eps from the already boosted distribution); ppo_ragged adds whole
 action families from POLYVISION_ANCHOR_BOOST_FAMILIES (e.g. BUILD_ROAD: eps spread over the legal road tiles) with
 POLYVISION_ANCHOR_BOOST_FAMILY_EPS (default 0.1).
+
+Tribe-input adapter (CHANGELOG 182, opt-in by the run's interface): a run with POLYVISION_TRIBE_INPUTS=1
+(`+tribe_inputs_v3`) may anchor to a checkpoint trained without them (econ11). `tribe_strip` finds the run's 50 tribe
+scalars (the last values of its observation), `check_interface` then compares the versions without that suffix and
+the observation sizes without those 50, and `load_anchor` builds the anchor at its own size and wraps it in
+`TribeStrippedAnchor`, which drops those columns before every anchor forward. Without tribe inputs on the run, or with
+an anchor that has them too, nothing changes.
 """
 from __future__ import annotations
 
@@ -54,17 +61,41 @@ def _base_version(version) -> str:
     return ENGINE_MARKER_RE.sub("", str(version))
 
 
+def tribe_strip(meta: dict, expected: dict):
+    """(start, end) of the run's tribe inputs when the run (`expected`) has them and the anchor (`meta`) does not,
+    else None (the adapter is off)."""
+    from pol_env.Tribes.py.environment_contract import TRIBE_INPUTS_VERSION_SUFFIX, tribe_inputs_of_version
+    from py_rl.cleanrl.cleanrl.init_from import observation_layout_for
+    run_v, anchor_v = expected.get("phase1_environment_version"), meta.get("phase1_environment_version")
+    if run_v is None or anchor_v is None or not tribe_inputs_of_version(run_v) or tribe_inputs_of_version(anchor_v):
+        return None
+    if TRIBE_INPUTS_VERSION_SUFFIX not in str(run_v):
+        return None  # pragma: no cover (tribe_inputs_of_version reads this suffix)
+    layout = observation_layout_for(expected)
+    start, end = int(layout.tribe_scalar_start), int(layout.tribe_scalar_end)
+    if end <= start:
+        raise RuntimeError("anchor tribe adapter: the run's layout has no tribe inputs")
+    return start, end
+
+
 def check_interface(meta: dict, expected: dict, path: str = "") -> None:
     """Raise unless the anchor checkpoint `meta` has the run's action interface `expected` (keys the run has not
     filled in are skipped). The environment version is compared without the engine marker, so an anchor trained
     on Tribes, polybots-engine or kevinz917's engine fits a run on another of them with the same interface, but a
-    riders-interface anchor (unit status, extra actions, rules off) never fits a default-interface run."""
+    riders-interface anchor (unit status, extra actions, rules off) never fits a default-interface run. A run with
+    tribe inputs fits an anchor without them (the tribe adapter, `tribe_strip`)."""
+    strip = tribe_strip(meta, expected)
     for key in INTERFACE_KEYS:
         a, b = meta.get(key), expected.get(key)
         if a is None or b is None:
             continue
         if key == "phase1_environment_version":
             a, b = _base_version(a), _base_version(b)
+            if strip is not None:
+                from pol_env.Tribes.py.environment_contract import TRIBE_INPUTS_VERSION_SUFFIX
+                b = b.replace(TRIBE_INPUTS_VERSION_SUFFIX, "")
+        if key == "observation_dim" and strip is not None:
+            b = int(b) - (strip[1] - strip[0])
         if str(a) != str(b):
             raise RuntimeError(f"--teacher {ANCHOR_PREFIX}{path}: {key} {a!r} differs from the run's {b!r}")
 
@@ -77,19 +108,60 @@ def load_anchor(path: str, envs, device, expected_meta: Optional[dict] = None):
     from py_rl.cleanrl.cleanrl.obs_normalization import observation_normalization_from_metadata
 
     meta = read_checkpoint_metadata(path)
+    strip = None
     if expected_meta is not None:
         check_interface(meta, expected_meta, path)
-    adapter = SimpleNamespace(single_observation_space=envs.single_observation_space,
-                              single_action_space=envs.single_action_space)
-    agent = make_agent(adapter, network_arch=meta.get("network_arch", "mlp"), actor_mode=meta["actor_mode"],
-                       max_legal_actions=int(meta["max_legal_actions"]),
-                       legal_action_feature_dim=int(meta["legal_action_feature_dim"]),
-                       observation_normalization=observation_normalization_from_metadata(meta))
+        strip = tribe_strip(meta, expected_meta)
+    obs_space = envs.single_observation_space
+    if strip is not None:
+        import gymnasium as gym
+        import numpy as np
+        n = int(np.prod(obs_space.shape)) - (strip[1] - strip[0])
+        obs_space = gym.spaces.Box(low=-np.inf, high=np.inf, shape=(n,), dtype=np.float32)
+    adapter = SimpleNamespace(single_observation_space=obs_space, single_action_space=envs.single_action_space)
+    import os
+    saved = os.environ.get("POLYVISION_TRIBE_INPUTS")
+    if strip is not None:
+        os.environ["POLYVISION_TRIBE_INPUTS"] = "0"  # the anchor's own layout (the network sizes itself from it)
+    try:
+        agent = make_agent(adapter, network_arch=meta.get("network_arch", "mlp"), actor_mode=meta["actor_mode"],
+                           max_legal_actions=int(meta["max_legal_actions"]),
+                           legal_action_feature_dim=int(meta["legal_action_feature_dim"]),
+                           observation_normalization=observation_normalization_from_metadata(meta))
+    finally:
+        if strip is not None:
+            if saved is None:
+                os.environ.pop("POLYVISION_TRIBE_INPUTS", None)
+            else:
+                os.environ["POLYVISION_TRIBE_INPUTS"] = saved
     agent.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
     agent.to(device).eval()
     for p in agent.parameters():
         p.requires_grad_(False)
+    if strip is not None:
+        print(f"[ANCHOR] {path}: trained without tribe inputs; observation columns [{strip[0]}, {strip[1]}) are "
+              f"dropped before its forward (CHANGELOG 182)", flush=True)
+        return TribeStrippedAnchor(agent, strip)
     return agent
+
+
+class TribeStrippedAnchor(torch.nn.Module):
+    """An anchor trained without tribe inputs, fed the run's observation with the tribe columns dropped."""
+
+    def __init__(self, agent, strip):
+        super().__init__()
+        self.agent = agent
+        self.strip = (int(strip[0]), int(strip[1]))
+
+    def _obs(self, obs):
+        a, b = self.strip
+        return torch.cat([obs[..., :a], obs[..., b:]], dim=-1)
+
+    def get_action_distribution(self, obs, **kwargs):
+        return self.agent.get_action_distribution(self._obs(obs), **kwargs)
+
+    def get_action_and_value(self, obs, *args, **kwargs):
+        return self.agent.get_action_and_value(self._obs(obs), *args, **kwargs)
 
 
 def set_boost(anchor, ids, eps: float) -> None:
@@ -135,4 +207,5 @@ def anchor_kl(anchor, dist: torch.distributions.Categorical, obs, legal_ids, leg
     return kl.mean()
 
 
-__all__ = ["ANCHOR_PREFIX", "anchor_path", "anchor_kl", "boosted", "check_interface", "load_anchor", "set_boost"]
+__all__ = ["ANCHOR_PREFIX", "TribeStrippedAnchor", "anchor_path", "anchor_kl", "boosted", "check_interface", "load_anchor",
+           "set_boost", "tribe_strip"]

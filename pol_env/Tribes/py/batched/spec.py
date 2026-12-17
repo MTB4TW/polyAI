@@ -33,6 +33,23 @@ PBX_OBS = slice(7139, 22022)
 BASE_SCALARS = slice(22022, 22183)
 PBX_SCALARS = slice(22183, 22423)
 
+# Combat tribe inputs (opt-in, POLYVISION_TRIBE_INPUTS=1, CHANGELOG 182): 50 scalars appended after the extra polybots
+# scalars (environment_contract.TRIBE_INPUTS_SCALAR_DIM), so every range above is unchanged and the observation grows
+# to OBS_DIM_TRIBE. The batched path writes them with kernels/tribe.py (vectorised) and sizes its rows by `obs_dim`.
+TRIBE_DIM = int(_ec.TRIBE_INPUTS_SCALAR_DIM)
+TRIBE_SCALARS = slice(OBS_DIM, OBS_DIM + TRIBE_DIM)
+OBS_DIM_TRIBE = OBS_DIM + TRIBE_DIM
+
+
+def obs_dim(tribe_inputs: bool = False) -> int:
+    """The batched observation width without / with the tribe inputs."""
+    return OBS_DIM_TRIBE if tribe_inputs else OBS_DIM
+
+
+def obs_dim_from_env(environ=None) -> int:
+    """`obs_dim` for this process's POLYVISION_TRIBE_INPUTS (the shards inherit it)."""
+    return obs_dim(_ec.resolve_tribe_inputs(environ))
+
 # The outputs the legacy env's Batch is made with (polybots_env.make_batch). Never add `defence` / `max_health`:
 # with them `arena_bot.battle()` stops taking its None path and the attack-outcome features change (gaps B2).
 ENGINE_OUTPUTS = ("previews", "other_view", "progression", "city_work")

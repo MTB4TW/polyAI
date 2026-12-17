@@ -103,7 +103,7 @@ class ShardedVecEnv(gym.vector.VectorEnv):
             raise ValueError(f"{shards} shards must divide {num_envs} columns")
         self.num_envs, self.S = int(num_envs), int(shards)
         self.G = self.num_envs // self.S
-        self.obs_dim = spec.OBS_DIM
+        self.obs_dim = spec.obs_dim_from_env()  # + the tribe inputs with POLYVISION_TRIBE_INPUTS=1 (CHANGELOG 182)
         self._shm = shared_memory.SharedMemory(create=True, size=self.num_envs * self.obs_dim * 4)
         self._obs = np.ndarray((self.num_envs, self.obs_dim), dtype=np.float32, buffer=self._shm.buf)
         ctx = mp.get_context(context)
