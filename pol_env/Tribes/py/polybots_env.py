@@ -1113,13 +1113,21 @@ def use_rule_ids(engine_rules: Optional[str] = None) -> Dict[str, List[str]]:
 
 # --- the encoder ------------------------------------------------------------------------------------------------
 
+# evaluation only: 1 lets a position with more legal actions than the checkpoint's max_legal_actions widen its arrays
+# instead of raising (tools/evaluate_polybots.py sets it; training never does, its batches need the fixed width)
+LEGAL_OVERFLOW_ENV_VAR = "POLYVISION_EVAL_LEGAL_OVERFLOW"
+
 def legal_slot_tensors(id_to_raw: dict, action_n: int, max_legal: int):
     """`TribesGymWrapper._build_legal_slot_tensors(mask)` from the mask's own source, the legal ids (`id_to_raw`
     keys): the ids in ascending order, padded to `max_legal`, and the valid mask. Same arrays, without scanning the
     93,454-entry mask (tools/tests/test_polybots_speed.py checks they agree)."""
     legal_ids = np.array(sorted(g for g in map(int, id_to_raw) if 0 <= g < action_n), dtype=np.int32)
     if legal_ids.size > max_legal:
-        raise RuntimeError(f"legal_action_count={int(legal_ids.size)} exceeded max_legal_actions={max_legal}")
+        if os.environ.get(LEGAL_OVERFLOW_ENV_VAR, "") != "1":
+            raise RuntimeError(f"legal_action_count={int(legal_ids.size)} exceeded max_legal_actions={max_legal}")
+        # evaluation only (CHANGELOG 181): widen this position's arrays; the legal_features actor scores each
+        # candidate on its own, so the width does not change its choice among them
+        max_legal = int(legal_ids.size)
     padded = np.zeros((max_legal,), dtype=np.int32)
     valid = np.zeros((max_legal,), dtype=np.bool_)
     padded[:legal_ids.size] = legal_ids
@@ -1248,6 +1256,22 @@ class WrapperEncoder:
         else:
             _mask, id_to_raw, _diag = w._build_action_mask_and_mapping(legal, obs=obs)
         ids, valid = legal_slot_tensors(id_to_raw, int(w.action_space.n), int(w._max_legal_actions))
+        cap = int(w._max_legal_actions)
+        if len(ids) > cap:  # an evaluation overflow (CHANGELOG 181): build this position's features at its width
+            w._max_legal_actions = len(ids)
+        try:
+            feats, vec = self._features(w, fast, board, ids, valid, id_to_raw, legal, obs)
+        finally:
+            w._max_legal_actions = cap
+        if len(feats) != len(ids):
+            raise RuntimeError(f"legal features for {len(feats)} slots, {len(ids)} legal slots")
+        queued = {int(u) for u in getattr(w, "_queued_village_capture_unit_ids", set()) or set()}
+        return Encoded(np.asarray(vec, dtype=np.float32), np.asarray(ids, dtype=np.int64),
+                       np.asarray(valid, dtype=bool), np.asarray(feats, dtype=np.float32),
+                       {int(k): int(v) for k, v in dict(id_to_raw).items()}, queued)
+
+    @staticmethod
+    def _features(w, fast, board, ids, valid, id_to_raw, legal, obs):
         feats = vec = None
         if fast:
             try:
@@ -1262,10 +1286,7 @@ class WrapperEncoder:
             feats = w._build_legal_action_features_padded(ids, valid, id_to_raw, legal, obs)
         if vec is None:
             vec = w._dict_to_array(obs)
-        queued = {int(u) for u in getattr(w, "_queued_village_capture_unit_ids", set()) or set()}
-        return Encoded(np.asarray(vec, dtype=np.float32), np.asarray(ids, dtype=np.int64),
-                       np.asarray(valid, dtype=bool), np.asarray(feats, dtype=np.float32),
-                       {int(k): int(v) for k, v in dict(id_to_raw).items()}, queued)
+        return feats, vec
 
     def array(self, obs: dict, turns_ended: int) -> np.ndarray:
         self.wrapper._turn_count = int(turns_ended)

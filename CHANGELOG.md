@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Eval_Legal_Overflow-181] - (2026-12-16)
+
+`tools/evaluate_polybots.py` no longer crashes on a position with more legal actions than the checkpoint's
+`max_legal_actions` (512): it sets `POLYVISION_EVAL_LEGAL_OVERFLOW=1`, and `polybots_env.legal_slot_tensors` then
+widens that position's arrays to its legal-action count instead of raising, and `WrapperEncoder.encode` builds its
+features at that width. The legal_features actor scores each candidate on its own, so the width does not change
+its choice: with the cap forced down to 24, econ12 5M chose the same action at all 547 decisions of two games
+(425 of them over the cap). Training never sets the variable and still raises, since its batches need the fixed
+width. This fixes the crashes in the econ11 ladder (514 actions) and econ12's 2M S0 (516). No contract change.
+Test: `tools/tests/test_legal_overflow.py`.
+
 ## [Phase2-Elo_Window_Resume-180] - (2026-12-16)
 
 The running Elo's game windows (CHANGELOG 179) survive `--resume`: `ppo_ragged.py` writes them to

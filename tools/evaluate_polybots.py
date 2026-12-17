@@ -345,6 +345,7 @@ def main(argv=None):
         max_turns = int(args.max_turns)
     removed = clear_training_only_environment(os.environ)
     os.environ.update({"POLYVISION_PHASE": "2", "POLYVISION_COMBAT_MODE": "1", "POLYVISION_FOG_MEMORY": "0"})
+    os.environ[pe.LEGAL_OVERFLOW_ENV_VAR] = "1"  # a position over max_legal_actions widens instead of crashing (181)
     ef = pe.import_engine()
     id_changes = pe.use_rule_ids(rules_path) if args.ids == "rules" and not kevinz else {}
     needs_encoder = model is not None or bool(snapshots)
