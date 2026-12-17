@@ -52,6 +52,15 @@ from .environment_contract import (
     versioned_for_fog_memory,
     resolve_unit_status,
     versioned_for_unit_status,
+    resolve_tribe_inputs,
+    versioned_for_tribe_inputs,
+    game_tribe_of,
+    tribe_one_hot,
+    MET_FIELD,
+    TRIBES_MET_FIELD,
+    REVEAL_OPPONENT_FIELD,
+    CLIMATE_FIELD,
+    TRIBE_INPUTS_SCORE_SCALE,
     resolve_combat_rules_off,
     versioned_for_rules_off,
     resolve_combat_extra_actions,
@@ -487,6 +496,10 @@ class TribesGymWrapper(gym.Env):
         # and legal-action features from pol_env/Tribes/py/polybots_extra, given in the obs dict by polybots_env.
         self.POLYBOTS_EXTRA = resolve_polybots_extra()
         self.PHASE1_ENVIRONMENT_VERSION = versioned_for_polybots_extra(self.PHASE1_ENVIRONMENT_VERSION, self.POLYBOTS_EXTRA)
+        # Combat tribe inputs (POLYVISION_TRIBE_INPUTS=1, combat only): one-hots of our tribe and the opponent's,
+        # appended to the scalars. A version suffix keeps checkpoints without them out.
+        self.TRIBE_INPUTS = resolve_tribe_inputs()
+        self.PHASE1_ENVIRONMENT_VERSION = versioned_for_tribe_inputs(self.PHASE1_ENVIRONMENT_VERSION, self.TRIBE_INPUTS)
         # Optional wrapper rules (POLYVISION_COMBAT_RULES_OFF, combat only; environment_contract.COMBAT_OPTIONAL_RULES).
         # Optional extra action families (POLYVISION_COMBAT_EXTRA_ACTIONS, combat only): appended catalog blocks.
         self.EXTRA_ACTIONS = resolve_combat_extra_actions()
@@ -519,6 +532,8 @@ class TribesGymWrapper(gym.Env):
             self.tribes_env._env.setFogMemory(True, bool(fog_memory_sees_moves()))
         if self.UNIT_STATUS:
             self.tribes_env._env.setCombatDetail(True)  # unit JSON gains maxHP, ATTACK actions their outcome
+        if self.TRIBE_INPUTS:
+            self.tribes_env._env.setTribesMetDetail(True)  # tribe JSON gains tribesMet (first contact)
         # Privileged critic (POLYVISION_PRIVILEGED_OBS=1, combat only): info["privileged_obs"] is the unfogged state.
         self._privileged_obs = resolve_privileged_obs()
         self._init_search_teacher()
@@ -6491,6 +6506,7 @@ class TribesGymWrapper(gym.Env):
         enemy unit, city and territory tile is filled in. The fog-memory block (if on) is all zeros here, since
         nothing is hidden."""
         full = self.tribes_env.get_observation(full_visibility=True)
+        full[REVEAL_OPPONENT_FIELD] = True  # tribe inputs: the critic sees the opponent's tribe before contact
         arr = self._dict_to_array(full)
         if tuple(arr.shape) != tuple(self.observation_space.shape):
             raise RuntimeError(f"privileged_obs shape {arr.shape} != observation shape {self.observation_space.shape}")
@@ -6505,7 +6521,8 @@ class TribesGymWrapper(gym.Env):
         else:
             width, height = 0, 0
         layout = observation_layout(width, height, getattr(self, "RULES_VERSION", None), getattr(self, "FOG_MEMORY", None),
-                                    getattr(self, "UNIT_STATUS", None), bool(getattr(self, "POLYBOTS_EXTRA", False)))
+                                    getattr(self, "UNIT_STATUS", None), bool(getattr(self, "POLYBOTS_EXTRA", False)),
+                                    tribe_inputs=getattr(self, "TRIBE_INPUTS", None))
 
         # 1. Terrain Channel (1 channel: width x height)
         terrain_raw = np.asarray(board.get("terrain", []), dtype=np.int16)
@@ -6746,6 +6763,11 @@ class TribesGymWrapper(gym.Env):
         if layout.polybots_extra_scalar_end > layout.polybots_extra_scalar_start:
             features.extend(self._polybots_extra_block(
                 obs_dict, "scalars", layout.polybots_extra_scalar_end - layout.polybots_extra_scalar_start))
+        # 14. Combat tribe inputs only (the very last values): one-hot of our game tribe id, then one of the opponent's.
+        if layout.tribe_scalar_end > layout.tribe_scalar_start:
+            features.extend(self._tribe_input_scalars(tribes_info, controlled_tribe,
+                                                      bool(obs_dict.get(REVEAL_OPPONENT_FIELD))))
+            features.extend(self._climate_seen_scalars(obs_dict.get(CLIMATE_FIELD), width * height))
 
         if len(features) != layout.expected_obs_dim:
             raise ObservationContractError(
@@ -6754,6 +6776,42 @@ class TribesGymWrapper(gym.Env):
 
         return features.array()
     
+    @staticmethod
+    def _tribe_input_scalars(tribes_info, controlled_tribe, reveal=False):
+        """TRIBE_INPUTS_SCALARS: our tribe's one-hot over the 16 game tribe ids, the opponent's (the first other tribe
+        in the observation: combat is 1v1), whether we have met it, and its score / 1000. The opponent's one-hot and
+        score stay zero until first contact (unless `reveal`: the privileged critic's view). Unknown tribe: zeros."""
+        tribes_info = tribes_info if isinstance(tribes_info, dict) else {}
+        own_rec = tribes_info.get(str(controlled_tribe)) or {}
+        others = sorted((k for k in tribes_info if str(k) != str(controlled_tribe)), key=lambda k: int(k))
+        opp_rec = (tribes_info.get(others[0]) or {}) if others else {}
+        if MET_FIELD in opp_rec:  # arena / polybots translation: the opponent is in the view's player table
+            met = bool(opp_rec[MET_FIELD])
+        elif TRIBES_MET_FIELD in own_rec:  # Tribes engine (setTribesMetDetail)
+            # Test for the opponent's id, not a non-empty list: under tribes_2020 a tribe meets itself while the level
+            # loads (Tribe.meetTribe skips that only under the modern rules), so tribesMet is never empty there.
+            met_ids = {int(t) for t in (own_rec[TRIBES_MET_FIELD] or [])}
+            met = bool(others) and int(others[0]) in met_ids
+        elif not others:
+            met = False
+        else:
+            raise ObservationContractError("tribe inputs need the contact state (tribesMet or met) in the observation")
+        shown = bool(reveal) or met
+        opponent = game_tribe_of(opp_rec) if shown else None
+        score = float(opp_rec.get("score", 0) or 0) / TRIBE_INPUTS_SCORE_SCALE if shown else 0.0
+        return tribe_one_hot(game_tribe_of(own_rec)) + tribe_one_hot(opponent) + [1.0 if met else 0.0, score]
+
+    @staticmethod
+    def _climate_seen_scalars(counts, n_tiles):
+        """The last 16 tribe inputs: 1 if we have explored a tile of that tribe's climate (zeros without climate:
+        Tribes engine). A 0/1 flag, not a share of the board: a few foreign tiles would be ~0.02, which the guess
+        head learns from far too slowly at PPO learning rates (CHANGELOG 123)."""
+        if counts is None:
+            return [0.0] * 16
+        if len(counts) != 16:
+            raise ObservationContractError(f"{CLIMATE_FIELD} needs 16 counts, got {len(counts)}")
+        return [1.0 if int(c) > 0 else 0.0 for c in counts]
+
     # Engine turn statuses (core.Types.TURN_STATUS) under which an own unit can still move / attack this turn.
     UNIT_CAN_MOVE_STATUSES = frozenset({"FRESH"})
     UNIT_CAN_ATTACK_STATUSES = frozenset({"FRESH", "MOVED"})

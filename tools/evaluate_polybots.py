@@ -10,7 +10,8 @@ each seed in both seats, against every opponent in --opponents: `rush` (the scri
 `heuristic` (the arena adapter's fallback), `random`, `snapshot:PATH` (a fixed checkpoint, highest-logit action), or
 `champion_polybots` (kevinz917's champion, raw argmax policy, ported onto this engine: tools/kevinz_bot/champion.py).
 The learner is Bardur unless --learner-tribe says otherwise; the opponent's tribe cycles Imperius, Xin-xi, Oumaji
-with the seed (the champion: Bardur). The checkpoint plays its
+(--opponent-tribes) with the seed (the champion: Bardur). A checkpoint with tribe inputs sees both tribes (from the
+game setup; the opponent's only after first contact). The checkpoint plays its
 highest-logit action (`--policy sampled` samples with a per-game seed derived from --seed). Every game is a pure
 function of (opponent, map seed, seat, policy), so two evaluations with the same settings are paired game by game:
 `--baseline DIR` writes the paired difference in win rate against an earlier evaluation.
@@ -125,9 +126,9 @@ def play_game(game: pe.EngineGame, g: Game, learner, opponent, max_turns: int, m
         elif hasattr(learner if mover == g.seat else opponent, "move_game"):  # their bot (tools/kevinz_bot)
             index = (learner if mover == g.seat else opponent).move_game(game)
         elif mover == g.seat:
-            index = learner.move(turn, game.turns_ended[mover])
+            index = pe.seat_move(learner, turn, game.turns_ended[mover], game.tribe_pair(mover))
         elif hasattr(opponent, "move"):
-            index = opponent.move(turn, game.turns_ended[mover])
+            index = pe.seat_move(opponent, turn, game.turns_ended[mover], game.tribe_pair(mover))
         else:
             index = opponent(turn)
         if coach is not None and mover == g.seat:
@@ -264,6 +265,8 @@ def parse_args(argv=None):
     p.add_argument("--learner-tribe", choices=sorted(LEARNER_TRIBES), default="bardur",
                    help="the tribe our checkpoint plays (polybots engine only; their engine is Bardur only)")
     p.add_argument("--map", type=int, default=1, choices=sorted(pe.MAP_PRESETS), help="map preset (1 drylands)")
+    p.add_argument("--opponent-tribes", type=int, nargs="+", default=list(OPPONENT_TRIBES),
+                   help="game tribe ids the opponent cycles through with the seed (7 13 10)")
     p.add_argument("--policy", choices=["argmax", "sampled"], default="argmax")
     p.add_argument("--opponent-sampled", action="store_true", help="snapshot opponents sample instead of argmax")
     p.add_argument("--seed", type=int, default=42, help="base of the per-game sampling seeds (--policy sampled)")
@@ -366,7 +369,7 @@ def main(argv=None):
         learner = make_kevinz_seat(args.learner, args.size, args.max_rounds)
     game = pe.EngineGame(pe.make_batch(ef, args.size, rules=rules_path), ef)
     tribes = (dict(learner_tribe=4, opponent_tribes=(4,)) if kevinz  # their engine: Bardur only
-              else dict(learner_tribe=LEARNER_TRIBES[args.learner_tribe]))
+              else dict(learner_tribe=LEARNER_TRIBES[args.learner_tribe], opponent_tribes=tuple(args.opponent_tribes)))
     seeds = seed_range(args)
     games = schedule(args.opponents, seeds, tuple(args.seats), args.map, **tribes)
     stem = model.stem if model else args.learner.replace(":", "_").replace("+", "_")
@@ -381,6 +384,7 @@ def main(argv=None):
               "engine_rules_version": ef.RULES if kevinz else pe.ENGINE_RULES_VERSION,
               "adapter_version": pe.ab.ADAPTER_VERSION,
               "opponents": args.opponents, "seeds": [seeds[0], seeds[-1]], "seats": args.seats, "map": args.map,
+              "opponent_tribes": list(tribes["opponent_tribes"]),
               "policy": args.policy, "seed": args.seed, "unit_safety": pe.UNIT_SAFETY_NAMES[args.unit_safety],
               "coach_metrics": bool(args.coach_metrics), "max_turns": max_turns, "encoder_horizon": horizon, "ids": args.ids,
               "id_changes_from_rule_data": id_changes, "interface": pe.checkpoint_interface(meta) if meta else {}, "removed_training_settings": removed,

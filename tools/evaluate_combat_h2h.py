@@ -197,12 +197,13 @@ def print_summary(pool, n_maps, summary, out_dir):
 
 def game_of_version(environment_version) -> str:
     """The game a checkpoint was trained for: its environment version without the parts B can be adapted across
-    (combat_selfplay.SnapshotOpponent): unit-status inputs, optional wrapper rules and extra action families. The
-    environment follows A; B plays under A's rules (CHANGELOG 090)."""
+    (combat_selfplay.SnapshotOpponent): unit-status and tribe inputs, optional wrapper rules and extra action
+    families. The environment follows A; B plays under A's rules (CHANGELOG 090). A B with inputs A lacks is refused
+    (swap A and B)."""
     from pol_env.Tribes.py.environment_contract import (
-        UNIT_STATUS_VERSION_SUFFIX, with_extra_actions, with_rules_off)
+        TRIBE_INPUTS_VERSION_SUFFIX, UNIT_STATUS_VERSION_SUFFIX, with_extra_actions, with_rules_off)
     v = with_rules_off(with_extra_actions(str(environment_version or ""), ()), ())
-    return v.replace(UNIT_STATUS_VERSION_SUFFIX, "")
+    return v.replace(UNIT_STATUS_VERSION_SUFFIX, "").replace(TRIBE_INPUTS_VERSION_SUFFIX, "")
 
 
 def main(argv=None):
@@ -234,6 +235,8 @@ def main(argv=None):
     from pol_env.Tribes.py.environment_contract import extra_actions_of_version, rules_off_of_version, unit_status_of_version
     # The env follows checkpoint A; a B without unit status plays through the old-contract adapter (combat_selfplay).
     unit_status = unit_status_of_version(meta_a.get("phase1_environment_version"))
+    from pol_env.Tribes.py.environment_contract import tribe_inputs_of_version
+    tribe_inputs = tribe_inputs_of_version(meta_a.get("phase1_environment_version"))
     for key in [k for k in os.environ if k.startswith(("POLYVISION_COMBAT_REWARD_", "POLYVISION_COMBAT_LEAGUE",
                                                        "POLYVISION_PRIVILEGED_OBS"))]:
         del os.environ[key]  # no league (the hook below sets the opponent), no reward weights, no critic input
@@ -242,7 +245,8 @@ def main(argv=None):
         "POLYVISION_LEVEL_POOL_GLOB": f"levels/{POOL_VERSION}/{args.pool}/*.csv",
         "POLYVISION_LEVEL_SELECTION_MODE": "round_robin", "POLYVISION_INFO_MODE": "fast",
         "POLYVISION_MAX_TURNS": str(max_turns), "POLYVISION_RULES": rules,
-        "POLYVISION_FOG_MEMORY": "1" if fog_memory else "0", "POLYVISION_UNIT_STATUS": "1" if unit_status else "0", "POLYVISION_MAX_LEGAL_ACTIONS": str(max_legal),
+        "POLYVISION_FOG_MEMORY": "1" if fog_memory else "0", "POLYVISION_UNIT_STATUS": "1" if unit_status else "0",
+        "POLYVISION_TRIBE_INPUTS": "1" if tribe_inputs else "0", "POLYVISION_MAX_LEGAL_ACTIONS": str(max_legal),
         # Optional wrapper rules follow checkpoint A; B plays under them (combat_selfplay.SnapshotOpponent).
         "POLYVISION_COMBAT_RULES_OFF": ",".join(sorted(rules_off_of_version(meta_a.get("phase1_environment_version")))),
         "POLYVISION_COMBAT_EXTRA_ACTIONS": ",".join(extra_actions_of_version(meta_a.get("phase1_environment_version"))),

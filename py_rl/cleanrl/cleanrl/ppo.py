@@ -42,6 +42,7 @@ from py_rl.cleanrl.cleanrl.ppo_update import (
 )
 from py_rl.cleanrl.cleanrl.precision import no_tf32
 from py_rl.cleanrl.cleanrl import vector_env_factory
+from py_rl.cleanrl.cleanrl.agent_factory import unwrap_policy
 from py_rl.cleanrl.cleanrl.init_from import apply_init_from, format_report, load_checkpoint
 from py_rl.cleanrl.cleanrl.obs_normalization import OBS_NORMALIZATION_VERSION, ObsNormalizedAgent
 from py_rl.cleanrl.cleanrl.privileged_critic import privileged_critic_path
@@ -110,6 +111,11 @@ class Args:
     at most --privileged-critic-max-reinits times, then stop) or "stop" (end the run with an error)"""
     privileged_critic_max_reinits: int = 3
     """with --privileged-critic-flat-action reinit: stop the run instead once the critic has been reset this often"""
+    opponent_tribe_aux_coef: float = 0.0
+    """combat with POLYVISION_TRIBE_INPUTS=1 and --privileged-critic: > 0 adds the opponent-tribe guess head
+    (network_arch gains "+tribe_guess") and trains it with this weight on the cross-entropy to the true tribe, read
+    from the privileged observation (a training-only label). Its detached softmax feeds the policy, which can then
+    act on a guess before first contact. 0 (default): no head, nothing changes"""
     critic_warmup_steps: int = 0
     """train only the critic head for the first N environment steps (policy, shared trunk and teacher loss frozen);
     for warm starts with a fresh critic, so the policy is not pushed around by an untrained value estimate"""
@@ -576,7 +582,7 @@ def _polybots_interface_from_init(args):
         return None
     from pol_env.Tribes.py.environment_contract import (
         COMBAT_EXTRA_ACTIONS_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR, DIPLOMACY_TECH_ENV_VAR, MONUMENTS_ENV_VAR,
-        POLYBOTS_EXTRA_ENV_VAR, UNIT_STATUS_ENV_VAR, read_checkpoint_metadata,
+        POLYBOTS_EXTRA_ENV_VAR, TRIBE_INPUTS_ENV_VAR, UNIT_STATUS_ENV_VAR, read_checkpoint_metadata,
     )
     from pol_env.Tribes.py.polybots_env import use_checkpoint_interface
 
@@ -585,11 +591,13 @@ def _polybots_interface_from_init(args):
         return use_checkpoint_interface(read_checkpoint_metadata(checkpoint), source="resumed checkpoint")
     if not args.init_from:
         return None
-    # POLYVISION_UNIT_STATUS=1 may be added to a checkpoint without it (CHANGELOG 115: zero-weight inputs).
+    # POLYVISION_UNIT_STATUS=1 (CHANGELOG 115) and POLYVISION_TRIBE_INPUTS=1 (CHANGELOG 123) may be added to a
+    # checkpoint without them: zero-weight inputs.
     return use_checkpoint_interface(read_checkpoint_metadata(args.init_from), source="--init-from checkpoint",
                                     growable=(UNIT_STATUS_ENV_VAR, POLYBOTS_EXTRA_ENV_VAR, COMBAT_RULES_OFF_ENV_VAR,
                                               COMBAT_EXTRA_ACTIONS_ENV_VAR, MONUMENTS_ENV_VAR,  # CHANGELOG 155
-                                              DIPLOMACY_TECH_ENV_VAR))  # CHANGELOG 157
+                                              DIPLOMACY_TECH_ENV_VAR,  # CHANGELOG 157
+                                              TRIBE_INPUTS_ENV_VAR))  # CHANGELOG 182
 
 
 def _configure_polybots_engine(args):
@@ -1777,6 +1785,31 @@ def _validate_action_interface(
         env.close()
 
 
+def _configure_privileged_obs_and_tribe_guess(args, _combat_run):
+    """Set or clear POLYVISION_PRIVILEGED_OBS from --privileged-critic, and check the opponent-tribe guess flags
+    (which need the privileged observation for their label). Kept separate so a test can pin the pairing."""
+    from pol_env.Tribes.py.environment_contract import PRIVILEGED_OBS_ENV_VAR
+    if args.privileged_critic:
+        if not _combat_run:
+            raise SystemExit("--privileged-critic is combat-only (set POLYVISION_COMBAT_MODE=1 / POLYVISION_PHASE=2)")
+        if args.actor_mode == "dense_debug":
+            raise SystemExit("--privileged-critic does not support --actor-mode dense_debug")
+        os.environ[PRIVILEGED_OBS_ENV_VAR] = "1"
+        print("[PRIVILEGED_CRITIC] advantages from a full-information critic (training only)")
+    elif os.environ.pop(PRIVILEGED_OBS_ENV_VAR, None) not in (None, "", "0"):
+        print(f"[PRIVILEGED_CRITIC] ignoring {PRIVILEGED_OBS_ENV_VAR} from the environment; use --privileged-critic")
+    if float(args.opponent_tribe_aux_coef) > 0.0:
+        from pol_env.Tribes.py.environment_contract import TRIBE_GUESS_ARCH_SUFFIX, resolve_tribe_inputs
+        if not (_combat_run and resolve_tribe_inputs() and args.privileged_critic):
+            raise SystemExit("--opponent-tribe-aux-coef needs combat, POLYVISION_TRIBE_INPUTS=1 and --privileged-critic "
+                             "(the label is the opponent's tribe in the privileged observation)")
+        if not args.network_arch.endswith(TRIBE_GUESS_ARCH_SUFFIX):
+            args.network_arch = args.network_arch + TRIBE_GUESS_ARCH_SUFFIX
+        print(f"[TRIBE_GUESS] opponent-tribe guess head, aux coef {args.opponent_tribe_aux_coef}; arch {args.network_arch}")
+    elif str(args.network_arch).endswith("+tribe_guess"):
+        raise SystemExit("network_arch ...+tribe_guess needs --opponent-tribe-aux-coef > 0")
+
+
 if __name__ == "__main__":
     args = tyro.cli(Args)
     args.actor_mode = str(args.actor_mode).strip().lower()
@@ -1973,16 +2006,7 @@ if __name__ == "__main__":
     if teacher_mode is not None:
         os.environ[TEACHER_ENV_VAR] = teacher_mode
         print(f"[TEACHER] mode={teacher_mode} coef={args.teacher_coef} decay_frac={args.teacher_decay_frac}")
-    from pol_env.Tribes.py.environment_contract import PRIVILEGED_OBS_ENV_VAR
-    if args.privileged_critic:
-        if not _combat_run:
-            raise SystemExit("--privileged-critic is combat-only (set POLYVISION_COMBAT_MODE=1 / POLYVISION_PHASE=2)")
-        if args.actor_mode == "dense_debug":
-            raise SystemExit("--privileged-critic does not support --actor-mode dense_debug")
-        os.environ[PRIVILEGED_OBS_ENV_VAR] = "1"
-        print("[PRIVILEGED_CRITIC] advantages from a full-information critic (training only)")
-    elif os.environ.pop(PRIVILEGED_OBS_ENV_VAR, None) not in (None, "", "0"):
-        print(f"[PRIVILEGED_CRITIC] ignoring {PRIVILEGED_OBS_ENV_VAR} from the environment; use --privileged-critic")
+    _configure_privileged_obs_and_tribe_guess(args, _combat_run)
     from py_rl.cleanrl.cleanrl.shared_rows import ENV_VAR as SHM_PRIVILEGED_OBS_ENV_VAR
     # Spawned workers inherit os.environ; only --shm-privileged-obs turns this on.
     os.environ[SHM_PRIVILEGED_OBS_ENV_VAR] = "1" if (args.shm_privileged_obs and args.privileged_critic) else "0"
