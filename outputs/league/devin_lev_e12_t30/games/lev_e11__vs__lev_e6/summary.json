@@ -1,0 +1,36 @@
+{
+  "by_opponent": {
+    "snapshot:/Users/devin/repos/polyAI-econ-roads/runs/ladder/kevin_lev_econ7_3/model_checkpoint_1001332.cleanrl_model": {
+      "cities_turn10_mean": 3.5625,
+      "city_levels_turn15_mean": 12.8125,
+      "coach_games": 80,
+      "exposed_move_loss_rate": 0.3508771929824561,
+      "exposed_moves_per_game": 5.7,
+      "exposed_units_per_end_turn": 0.5084586466165414,
+      "games": 80,
+      "giants_max_mean": 1.0125,
+      "giants_per_game": 1.0125,
+      "loss_rate": 0.15,
+      "lost_after_exposed_move_per_game": 2.0,
+      "lost_after_threatened_move_per_game": 2.575,
+      "mean_decisions": 291.3375,
+      "mean_learner_turns": 13.3,
+      "monuments_per_game": 2.15,
+      "organization_researched_rate": 1.0,
+      "organization_turn_mean": 0.9875,
+      "stopped_rate": 0.0,
+      "threatened_move_loss_rate": 0.1996124031007752,
+      "threatened_moves_per_game": 12.9,
+      "timeout_rate": 0.05,
+      "units_lost_enemy_turn_per_game": 4.2875,
+      "units_lost_per_game": 10.2875,
+      "win_rate": 0.8,
+      "win_rate_seat1": 0.675,
+      "win_rate_seat2": 0.925
+    }
+  },
+  "finished": "2026-12-17T05:11:59.424804+00:00",
+  "games": 80,
+  "label": "polybots diagnostic (not canonical)",
+  "schema_version": "polybots_eval_v1"
+}

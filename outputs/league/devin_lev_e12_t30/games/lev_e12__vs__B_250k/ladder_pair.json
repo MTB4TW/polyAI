@@ -1,0 +1,29 @@
+{
+  "schema_version": "league_ladder_v1",
+  "label": "polybots diagnostic (not canonical)",
+  "learner": {
+    "name": "lev_e12",
+    "spec": "model:runs/PolybotsCombat-v0__kevin_lev_econ12_3__1__1797437898/model_checkpoint_5001634.cleanrl_model",
+    "held_out": false,
+    "note": "econ12: preset 5 + focus 1, 5M more from econ11 5M, 5001634 (W&B kevin_lev_econ12_3:v1)"
+  },
+  "opponent": {
+    "name": "B_250k",
+    "spec": "model:runs/init/winter_B_250k/model_checkpoint_250000.cleanrl_model",
+    "held_out": false,
+    "note": "init of every arm"
+  },
+  "seeds": [
+    5001,
+    5040
+  ],
+  "seats": [
+    1,
+    2
+  ],
+  "learner_tribe": "oumaji",
+  "policy": "argmax",
+  "max_turns": 30,
+  "unit_safety": "off",
+  "played": "2026-12-17T05:07:02.070657+00:00"
+}
