@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
 
 import time
 
+import os
 import numpy as np
 
 
@@ -586,6 +587,11 @@ def _ragged_shard_main(pipe, shard: int, G: int, offset: int, obs_name: str, pri
                                   int(spec["pipeline"]))
             return
         announced = np.zeros(G, dtype=bool)
+        trace = os.environ.get("PV_SHARD_TRACEMALLOC", "") == "1"  # leak hunting: top growth every 300 ticks
+        if trace:
+            import tracemalloc
+            tracemalloc.start(6)
+            trace_base, trace_ticks = tracemalloc.take_snapshot(), 0
 
         def payload():
             out = []
@@ -630,6 +636,18 @@ def _ragged_shard_main(pipe, shard: int, G: int, offset: int, obs_name: str, pri
                 slots, actions, drain = data
                 core.act(slots, actions)
                 announced[np.asarray(slots, dtype=np.int64)] = False
+                if trace:
+                    trace_ticks += 1
+                    if trace_ticks % 60 == 0:
+                        snap = tracemalloc.take_snapshot()
+                        top = snap.compare_to(trace_base, "traceback")[:8]
+                        trace_base = snap
+                        print(f"[TRACEMALLOC] shard {shard} tick {trace_ticks} traced "
+                              f"{tracemalloc.get_traced_memory()[0] / 2**20:.0f} MB", flush=True)
+                        for st in top:
+                            print(f"[TRACEMALLOC] +{st.size_diff / 2**20:.1f} MB n={st.count_diff} "
+                                  + " <- ".join(f"{f.filename.split('/')[-1]}:{f.lineno}" for f in st.traceback[:6]),
+                                  flush=True)
                 run(bool(drain))
                 closed, final = events()
                 pipe.send(("ok", (closed, final, payload(), None)))

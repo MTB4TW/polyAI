@@ -664,7 +664,7 @@ class ObservePipeline:
             so = objs[s]
             a, b = int(off[j]), int(off[j + 1])
             vec_catalog = so._id_to_raw is None
-            so.csr_raw, so.csr_gid = legal.raw_row[a:b], legal.gid[a:b]
+            so.csr_raw, so.csr_gid = legal.raw_row[a:b].copy(), legal.gid[a:b].copy()
             if vec_catalog:
                 so.queued = set()      # the vec catalog refuses every slot where a village rule could queue
                 if so.translated:
@@ -694,11 +694,13 @@ class ObservePipeline:
                 tr = RowTranslation(so.csr_raw)
                 i2r = {int(g): k for k, g in enumerate(legal.gid[a:b])}
                 so.queued = set()
-            enc = Encoded(out.obs[j], ids, valid, feats, i2r, set(so.queued))
+            # copies, not views: a kept observation (memo, a seat's last turn) held its whole tick's buffer alive,
+            # 4 MB a group, and the rollout shards grew by gigabytes a minute (CHANGELOG 183)
+            enc = Encoded(out.obs[j].copy(), ids, valid, feats, i2r, set(so.queued))
             w = so.w
             _set_wrapper_fields(w, so.req.turns_ended)
             w._queued_village_capture_unit_ids = set(so.queued)
-            priv = out.priv[out.row_of_slot[s]] if so.req.want_priv else None
+            priv = out.priv[out.row_of_slot[s]].copy() if so.req.want_priv else None
             results[s] = (tr, enc, priv)
 
 

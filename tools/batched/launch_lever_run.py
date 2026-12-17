@@ -151,7 +151,8 @@ def build(a) -> tuple:
     if a.critic_actor_pbx:  # CHANGELOG 173
         env["POLYVISION_PRIVILEGED_CRITIC_ACTOR_PBX"] = "1"
     if not a.no_mps_watermark:  # a 4 GB AMD GPU faults when MPS oversubscribes its VRAM; harmless elsewhere
-        env["PYTORCH_MPS_HIGH_WATERMARK_RATIO"], env["PYTORCH_MPS_LOW_WATERMARK_RATIO"] = "1.0", "0.8"
+        high, low = (a.mps_watermark or "1.0,0.8").split(",")  # a 24 GB MacBook Air needs less: its UI shares the memory
+        env["PYTORCH_MPS_HIGH_WATERMARK_RATIO"], env["PYTORCH_MPS_LOW_WATERMARK_RATIO"] = high, low
     argv = [str(bc.BATCHED), *bc.ALL_ON, "--shards", str(shards), *rec, "--num-envs", str(slots), "--num-steps", "8",
             "--num-minibatches", "8", "--scheduler", "ragged", "--slots", str(slots), "--rows-per-rollout", str(rows),
             "--async-update", "--save-model", *flags, "--total-timesteps", str(a.steps), "--seed", str(a.seed),
@@ -192,6 +193,8 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--no-track", action="store_true")
     p.add_argument("--no-mps-watermark", action="store_true")
+    p.add_argument("--mps-watermark", default=None, help="HIGH,LOW MPS watermark ratios (default 1.0,0.8); lower keeps "
+                   "the GPU's pool from pinning the memory a laptop's window server needs")
     p.add_argument("--dry-run", action="store_true", help="print the command and exit")
     p.add_argument("extra", nargs=argparse.REMAINDER, help="after --: more trainer flags")
     a = p.parse_args(argv)
