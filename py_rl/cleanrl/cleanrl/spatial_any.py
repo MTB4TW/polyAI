@@ -517,6 +517,21 @@ class SpatialAnyAgent(nn.Module):
         h = torch.as_tensor(board_hw, device=tiles.device).long().view(-1, 2)[:, 1:2].clamp_min(1)
         return torch.where(tiles >= 0, (tiles // h) * pad + tiles % h, tiles)
 
+    def _bad_type_report(self, bad, type_id, legal_ids, raw, valid, n_types):
+        """The out-of-range error's message; with POLYVISION_DEBUG_DUMP_DIR set, the offending tensors are saved there."""
+        rows = bad.any(dim=1).nonzero().view(-1)[:8].tolist()
+        msg = (f"legal action type id outside the network's {n_types} types: {int(bad.sum())} slot(s) in rows {rows}; "
+               f"type ids {type_id[bad][:8].tolist()}, global ids {legal_ids[bad][:8].tolist()}, "
+               f"int_columns={self.legal_int_columns}, feature width {raw.shape[-1]}, K={valid.shape[1]}, "
+               f"device {type_id.device}")
+        out = os.environ.get("POLYVISION_DEBUG_DUMP_DIR")
+        if out:
+            path = os.path.join(out, f"bad_type_{os.getpid()}.pt")
+            torch.save({"type_id": type_id.cpu(), "legal_ids": legal_ids.cpu(), "features": raw.cpu(),
+                        "valid": valid.cpu(), "starts": getattr(self, "legacy_type_starts", torch.empty(0)).cpu()}, path)
+            msg += f"; tensors saved to {path}"
+        return msg
+
     def _distribution(self, h, grid, legal_global_ids, legal_action_valid_mask, legal_action_features,
                       board_hw=None, chunk=None):
         valid = legal_action_valid_mask.bool()
@@ -525,8 +540,9 @@ class SpatialAnyAgent(nn.Module):
         raw = legal_action_features.double() if h.dtype == torch.float64 else legal_action_features.float()
         features, type_id, src, tgt = self.legal_columns(legal_global_ids, raw)
         n_types = self.action_type_embedding.num_embeddings
-        if bool(((type_id < 0) | (type_id >= n_types))[valid].any()):
-            raise ValueError(f"legal action type id outside the network's {n_types} types")
+        bad = ((type_id < 0) | (type_id >= n_types)) & valid
+        if bool(bad.any()):
+            raise ValueError(self._bad_type_report(bad, type_id, legal_global_ids, raw, valid, n_types))
         type_id = type_id.clamp(0, n_types - 1)
         pad = int(grid.shape[2])
         src, tgt = self._padded_tiles(src, board_hw, pad), self._padded_tiles(tgt, board_hw, pad)
