@@ -2,7 +2,7 @@
 
 Games the bot `polyAI#7317` played online in *The Battle of Polytopia* (11x11 Drylands, Oumaji), built by `tools/bot_game_pages.py` from the bot's log. Live games, not an evaluation. Opponents are shown as letters, and games appear only after they end.
 
-**83 finished games: 28 wins, 55 losses.**
+**84 finished games: 29 wins, 55 losses.**
 
 ## Record by model
 
@@ -17,7 +17,7 @@ Games the bot `polyAI#7317` played online in *The Battle of Polytopia* (11x11 Dr
 | winter_B_250k + f3 | 2 | 0 | 2 | 0% | -6 |
 | lev_econ6_1001k + f3 | 1 | 1 | 0 | 100% | +29 |
 | lev_econ7_1001k + f3 | 4 | 0 | 4 | 0% | -12 |
-| lev_econ11_5002k + f3 | 3 | 1 | 2 | 33% | +27 |
+| lev_econ11_5002k + f3 | 4 | 2 | 2 | 50% | +36 |
 
 ![Bot Elo by model](charts/elo.svg)
 
@@ -25,6 +25,7 @@ Games the bot `polyAI#7317` played online in *The Battle of Polytopia* (11x11 Dr
 
 | Ended (Pacific) | Result | Opponent | Their tribe | Their Elo | Model | Bot Elo after | Turns |
 |---|---|---|---|---|---|---|---|
+| 2026-12-16 23:35 | [win](2026-12-16-2b4d5279.md) | Opponent AY | Xin-xi | 1071 | lev_econ11_5002k + f3 | 1240 (+9) | 16 |
 | 2026-12-16 22:48 | [win](2026-12-08-36ee7fef.md) | Opponent AT | Tribe #16 | 1498 | coach_s11_1500k + f3 → lev_econ11_5002k + f3 | 1231 (+27) | 10 |
 | 2026-12-16 20:18 | [win](2026-12-16-868e85e7.md) | Opponent A | Imperius | 1623 | lev_econ11_5002k + f3 | 1204 (+30) | 8 |
 | 2026-12-16 09:07 | [loss](2026-12-16-df9ae399.md) | Opponent AX | Oumaji | 1904 | lev_econ11_5002k + f3 | 1174 (+0) | 14 |
