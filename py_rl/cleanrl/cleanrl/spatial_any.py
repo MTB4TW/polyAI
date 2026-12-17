@@ -193,7 +193,8 @@ class AnySpatialTrunk(nn.Module):
         md = F.max_pool2d(mask, kernel_size=2, stride=2, ceil_mode=True)
         d = F.relu(self.u_down(f)) * md
         d = self.u_res2(self.u_res1(d, md, scale), md, scale)
-        up = F.interpolate(d, scale_factor=2, mode="nearest")[:, :, : f.shape[2], : f.shape[3]] * mask
+        # nearest x2 upsample as plain indexing: MPS's resize op asserted / misbehaved mid-run (CHANGELOG 193)
+        up = d.repeat_interleave(2, dim=2).repeat_interleave(2, dim=3)[:, :, : f.shape[2], : f.shape[3]] * mask
         return self.u_up(up) * mask
 
     def forward(self, x, return_grid=False, mask=None):

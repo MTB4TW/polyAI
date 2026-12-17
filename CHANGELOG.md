@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Any_Upsample_MPS-193] - (2026-12-17)
+
+`spatial_resnet_any`'s U level upsampled with `F.interpolate(mode="nearest")`. On MPS (torch 2.11) the 12-tribe
+training run failed three times between steps 334k and 373k:
+- a Metal assertion in `GPUResizeOps` ("data layout to resample should be nchw or nhwc");
+- an old-logprob mismatch of 7.5;
+- an "impossible" out-of-range action type.
+
+The upsample is now `repeat_interleave` along both axes, which is bit-identical to nearest x2 (checked on CPU and MPS).
+Checkpoints and the econ11 warm start are unchanged, and there is no contract change.
+
 ## [Phase2-Tribe_Guess_Any_Size-192] - (2026-12-17)
 
 Bug fix found while writing docs/tribes-maps/REPORT.md. `TribeGuessAux` (`py_rl/cleanrl/cleanrl/tribe_guess.py`,
