@@ -404,6 +404,29 @@ class DeviceTurn:
         self.acquire()
 
 
+def _dump_logprob_mismatch(recomputed, stored, b_obs, legal_batch_fn, selected, net, args):
+    """With POLYVISION_DEBUG_DUMP_DIR set, save the worst rows of a failed old-logprob check (observation, legal rows,
+    selected slot, both logprobs) and the behaviour net's weights, to recompute offline. Never raises."""
+    import os
+
+    out = os.environ.get("POLYVISION_DEBUG_DUMP_DIR")
+    if not out:
+        return
+    try:
+        diff = (recomputed.float() - stored.float()).abs()
+        rows = torch.argsort(diff, descending=True)[:16].cpu().numpy()
+        ids, valid, feats = legal_batch_fn(rows)
+        path = os.path.join(out, f"logprob_mismatch_{os.getpid()}.pt")
+        torch.save({"rows": rows, "diff": diff[rows].cpu(), "recomputed": recomputed[rows].cpu(),
+                    "stored": stored[rows].cpu(), "obs": b_obs[rows].cpu(), "ids": ids.cpu(), "valid": valid.cpu(),
+                    "feats": None if feats is None else feats.cpu(), "selected": selected[rows].cpu(),
+                    "state_dict": {k: v.detach().cpu() for k, v in net.state_dict().items()},
+                    "n_over_tol": int((diff > float(args.old_logprob_recompute_tol)).sum())}, path)
+        print(f"[DEBUG] old-logprob mismatch dump: {path}", flush=True)
+    except Exception as e:  # diagnostics must never mask the real error
+        print(f"[DEBUG] old-logprob mismatch dump failed: {e!r}", flush=True)
+
+
 def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
     """The PPO update (_run_ppo_update_body); with state.device_turn it holds the device for the update, offering it
     back to the rollout between minibatches."""
@@ -621,6 +644,8 @@ def _run_ppo_update_body(state: UpdateState, batch: UpdateBatch, args) -> Update
                         b_logprobs, recomputed_old_logprob[:n_real], torch.arange(n_real, device=b_logprobs.device),
                         max_abs_diff, max_abs_diff, float(args.old_logprob_recompute_tol), out)
                 elif max_abs_diff > float(args.old_logprob_recompute_tol):
+                    _dump_logprob_mismatch(recomputed_old_logprob[:n_real], b_logprobs[:n_real], b_obs,
+                                           _legal_batch, b_selected_slots, behaviour_net, args)
                     raise RuntimeError(
                         f"Pre-update old_logprob invariant failed: max_abs_diff={max_abs_diff:.8f} "
                         f"> tol={float(args.old_logprob_recompute_tol):.8f}"

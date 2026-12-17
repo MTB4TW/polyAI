@@ -80,13 +80,18 @@ def legal_int_columns_default(environ=None) -> bool:
 # --- pure helpers -------------------------------------------------------------------------------------------------
 
 def derive_legal_columns(legal_ids: torch.Tensor, features: torch.Tensor, type_starts: torch.Tensor,
-                         type_has_tile: torch.Tensor, width: int = 11, height: int = 11):
+                         type_has_tile: torch.Tensor, width: int = 11, height: int = 11, type_of_id=None):
     """(type_id, src, tgt) int64 [B, K] of each legal slot from today's env: the action type is the catalog block
     holding the global id (bucketize over `type_starts`), the tiles come from feature columns 43:47 (coordinates /
     (side - 1)), flat index x * height + y; tile-less types get src = tgt = -1. This reproduces econ11's scorer
     input exactly (spatial_agent.action_types and gather_local_features times action_type_has_tile)."""
     ids = legal_ids.long().clamp(min=0).contiguous()
-    types = torch.bucketize(ids, type_starts, right=True) - 1
+    if type_of_id is not None:
+        # a gather from the id -> type table (built on the CPU): MPS torch.bucketize returned garbage types mid-run
+        # (CHANGELOG 194); ids past the table map to the last type, as bucketize does
+        types = type_of_id[ids.clamp(max=type_of_id.numel() - 1)].long()
+    else:
+        types = torch.bucketize(ids, type_starts, right=True) - 1
     coords = features[..., _COORD_COLUMNS].float().clamp(0, 1)
     xy = (coords * (int(width) - 1)).round().long()
     src = xy[..., 0] * int(height) + xy[..., 1]
@@ -388,6 +393,9 @@ class SpatialAnyAgent(nn.Module):
                                  persistent=False)
             self.register_buffer("legacy_type_has_tile", torch.tensor([t for _, _, t in table], dtype=torch.bool),
                                  persistent=False)
+            n_ids = int(n_actions)
+            self.register_buffer("legacy_type_of_id", torch.bucketize(torch.arange(n_ids), self.legacy_type_starts,
+                                                                      right=True) - 1, persistent=False)
         self.action_type_embedding = nn.Embedding(len(table), H)
         nn.init.normal_(self.action_type_embedding.weight, mean=0.0, std=0.02)
         self.action_feature_encoder = nn.Sequential(layer_init(nn.Linear(self.feature_dim, 32)), nn.Tanh(),
@@ -501,7 +509,8 @@ class SpatialAnyAgent(nn.Module):
         if self.legal_int_columns:
             ints = features[..., self.feature_dim:self.feature_dim + LEGAL_INT_COLUMNS].round().long()
             return features[..., : self.feature_dim], ints[..., 0], ints[..., 1], ints[..., 2]
-        t, s, g = derive_legal_columns(legal_ids, features, self.legacy_type_starts, self.legacy_type_has_tile)
+        t, s, g = derive_legal_columns(legal_ids, features, self.legacy_type_starts, self.legacy_type_has_tile,
+                                       type_of_id=self.legacy_type_of_id)
         return features, t, s, g
 
     @staticmethod

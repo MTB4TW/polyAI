@@ -664,3 +664,20 @@ class Econ11AnyWarmStartTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TypeTableTest(unittest.TestCase):
+    def test_type_table_equals_bucketize_for_every_id(self):
+        """CHANGELOG 194: derive_legal_columns' gather from the id -> type table equals the bucketize it replaces, for
+        every id, negative ids and ids past the catalog included."""
+        from py_rl.cleanrl.cleanrl.spatial_any import derive_legal_columns
+
+        starts = torch.tensor([0, 1, 30, 31, 200, 977])
+        has = torch.tensor([False, True, True, False, True, True])
+        table = torch.bucketize(torch.arange(1000), starts, right=True) - 1
+        ids = torch.arange(-5, 1010).view(1, -1)
+        feats = torch.rand(1, ids.shape[1], 161)
+        a = derive_legal_columns(ids, feats, starts, has)
+        b = derive_legal_columns(ids, feats, starts, has, type_of_id=table)
+        for x, y in zip(a, b):
+            self.assertTrue(torch.equal(x, y))

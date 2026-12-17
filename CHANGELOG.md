@@ -2,6 +2,24 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Any_Type_Table_MPS-194] - (2026-12-17)
+
+The root cause of the 12-tribe run's crashes on MPS (see 193): `torch.bucketize` on MPS (torch 2.11) occasionally
+returns garbage. In one crash, 409,212 legal slots got type ids near -1.1e12 while their global ids were ordinary
+(4159, 5481, ...). That happened in a single-threaded run, so it is not a threading race. When the garbage
+lands in range, the action types are silently wrong, which gave the old-logprob mismatches (0.1 to 10.6).
+Recomputing the dumped rows on the CPU matched the stored rollout log-probs to 1e-6.
+
+`spatial_resnet_any` without the integer legal columns now maps id -> type with a gather from a table built once on
+the CPU (`legacy_type_of_id`, a non-persistent buffer). It is exactly equal to the bucketize for every id. Test:
+`TypeTableTest` in `tools/tests/test_spatial_any.py`. There is no contract change.
+
+Also: `ppo_update` saves the worst rows and the behaviour weights when the old-logprob check fails, and the
+out-of-range type error names the ids, both when `POLYVISION_DEBUG_DUMP_DIR` is set.
+
+Not changed: econ11's `SpatialResNetAgent.action_types` still uses bucketize. The live bot runs on the CPU, but MPS
+training of the composed network may have the same exposure.
+
 ## [Phase2-Any_Upsample_MPS-193] - (2026-12-17)
 
 `spatial_resnet_any`'s U level upsampled with `F.interpolate(mode="nearest")`. On MPS (torch 2.11) the 12-tribe
