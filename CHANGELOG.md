@@ -2,6 +2,29 @@
 
 All notable changes to this project are documented in this file.
 
+## [LiveBot-Binfmt_Pending_Queue-189] - (2026-12-17)
+
+### Scope (live-bot state reader only: `tools/human_games/binfmt.py`; no environment, observation, action space, reward, network or training-loop change, so no contract version changes)
+
+### Changes
+- `read_blob` parses the server's pending engine-action queue instead of raising `"N pending actions after the
+  command stack"`. Fixed payload sizes in `PENDING_ACTION_SIZES` (27: 16 bytes, 44: 4, 45: 2, 62: 2, 85: 0, plus
+  25/26/28/40/48/54), fitted on the bot's own saved states. Action 30 is variable: wc, u32, wc, u32 n, n wc
+  (24 + 8n bytes; looks like a unit walk). Entries are kept raw on `Blob.pending` (`PendingAction`: id, player,
+  payload, offset, path). An unknown action id raises `FormatError` naming the id and offset (no guessed size).
+- Kind 21 (Stay) documented as the AI-only hold (`STAY`): only computer seats issue it, on their own city tile.
+- Kinds 32, 33 and 37 (`UNOBSERVED_COMMAND_KINDS`) were never observed: the parser raises
+  `UnobservedCommandError(kind, offset)` instead of reading a layout ported unchecked from polytopia-sim.
+- `tools/human_games/check_bot_states.py`: local-only count of how many saved states read exactly (prints counts only).
+
+### Numbers (local check over the bot's own states, nothing copied into the repo)
+- Pending-queue states: 661 of 661 now read exactly (before: 0). All 12,780 saved states read exactly.
+- `unreadable/`: 18 of 18 now read exactly (before: 13; 5 had a pending queue).
+
+### Validation
+- `tools/tests/test_binfmt_pending.py` (synthetic byte fixtures only): 22 passed. Bot and human-game suites:
+  133 passed, 5 skipped (data/engine not present).
+
 ## [Phase2-Unit_Safety_Filter-122] - (2026-12-04)
 
 ### Scope (play time only: a filter on the moves a checkpoint plays, behind an explicit `--unit-safety` flag that is off by default; no environment, observation, action space, reward, network or training-loop change, so no contract version changes and existing results are unchanged with the flag off)

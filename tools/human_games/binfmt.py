@@ -4,7 +4,10 @@ Layout (ported from ``src/engine/load.rs`` and ``src/engine/replay.rs`` of Kenzi
 
     blob     = i32 version (little-endian) . GameState . [command stack]   # the stack only in cur.bin
     GameState = i32 version . header . GameSettings . Map(w*h tiles, each may hold one unit) . Players
-    stack    = u16 n_triggers . trigger* . u16 n_commands . command* . u16 n_pending(=0) . [bool] . [i32]
+    stack    = u16 n_triggers . trigger* . u16 n_commands . command* . u16 n_pending . pending* . [bool] . [i32]
+
+``pending`` is the server's queue of engine *actions* still to resolve when the snapshot was taken mid-command (about
+5% of the live bot's saved states). Actions use their own id enum, not the command ids; see :data:`PENDING_ACTION_SIZES`.
 
 This is the same "game state as the backend returns it" that polybots-engine's ``load(slot, state, account)`` and
 polybots-client's ``decide(game_id, state)`` take: a 4-byte little-endian rules version, then the serialised state.
@@ -38,7 +41,24 @@ COMMAND_NAMES = {
     30: "EstablishEmbassy", 32: "Unknown32", 33: "Unknown33", 35: "Resign", 36: "Disembark", 37: "Unknown37",
     38: "Swarm", 39: "ClearTileEffect",
 }
+# Kind 21 (Stay) is the AI-only hold: in the live bot's saved states it is only ever issued by a computer (auto-play)
+# seat, as the first command of its turn, on one of its own city tiles (a garrison choice). Humans and the bot never
+# send it, and engine_fast's KINDS leaves it out. Its layout (u16 kind, u8 player, wc tile; 11 bytes) is verified.
+STAY = 21
+# Kinds 32, 33 and 37 never occur in any saved state we have, so their layouts are unknown. The parser refuses to
+# guess and raises :class:`UnobservedCommandError` naming the kind and offset (log the raw bytes when it happens).
+UNOBSERVED_COMMAND_KINDS = frozenset({32, 33, 37})
 END_TURN, START_MATCH, END_MATCH, RESIGN = 15, 20, 22, 35
+
+# Pending engine-action payload sizes in bytes (after the u16 action id and u8 player), fitted to the live bot's own
+# saved states (docs/tribes-maps/scout/commands.md). Names are not known; the ids are carried raw.
+#   27: i32, i32, wc (16)   44: 4   45: 2   62: u16 (2)   85: none
+PENDING_ACTION_SIZES = {25: 8, 26: 20, 27: 16, 28: 16, 40: 8, 44: 4, 45: 2, 48: 4, 54: 8, 62: 2, 85: 0}
+# Action 30 is variable: wc, u32, wc, u32 n, then n wc (24 + 8n bytes). The values look like a unit walk (from tile,
+# unit id, to tile, path tiles ending at the destination). Fitted on our own states only; n is bounded below.
+PENDING_ACTION_PATH = 30
+_MAX_PENDING_PATH = 4096
+
 IMPROVEMENT_CITY = 1
 
 GAME_STATUS = {1: "Lobby", 3: "FinalTurn", 4: "Ended"}  # anything else: Started
@@ -46,6 +66,14 @@ GAME_STATUS = {1: "Lobby", 3: "FinalTurn", 4: "Ended"}  # anything else: Started
 
 class FormatError(ValueError):
     pass
+
+
+class UnobservedCommandError(FormatError):
+    """A command kind whose layout was never observed (32, 33, 37): the parser stops rather than guess."""
+
+    def __init__(self, kind: int, offset: int):
+        super().__init__(f"unobserved command kind {kind} at offset {offset}: layout unknown, not guessed")
+        self.kind, self.offset = kind, offset
 
 
 class Reader:
@@ -314,14 +342,17 @@ def read_game_state(r: Reader) -> State:
 
 
 def _read_command(r: Reader) -> Command:
+    start = r.p
     kind = r.u16()
+    if kind in UNOBSERVED_COMMAND_KINDS:
+        raise UnobservedCommandError(kind, start)
     c = Command(kind, r.u8())
     if kind in (1, 5, 16, 39):
         c.n = r.u16()
         c.a = r.wc()
     elif kind == 2:
         c.unit, c.a, c.b = r.u32(), r.wc(), r.wc()
-    elif kind in (3, 4, 9, 10, 13, 14, 17, 18, 21, 24, 25, 26, 33, 36, 37, 38):
+    elif kind in (3, 4, 9, 10, 13, 14, 17, 18, 21, 24, 25, 26, 36, 38):  # 21: Stay, the AI-only hold
         c.a = r.wc()
     elif kind == 6:
         c.a, c.b, c.unit = r.wc(), r.wc(), r.u32()
@@ -334,7 +365,7 @@ def _read_command(r: Reader) -> Command:
         c.n = r.u16()
     elif kind in (15, 20, 22):
         pass
-    elif kind in (27, 29, 30, 32):
+    elif kind in (27, 29, 30):
         c.a = r.wc()
         c.n = r.u8()
     elif kind == 28:
@@ -353,12 +384,42 @@ def read_commands(r: Reader) -> List[Command]:
 
 
 @dataclass
+class PendingAction:
+    """One queued engine action. ``kind`` is the raw action id (not a command id); ``payload`` its raw bytes."""
+
+    kind: int
+    player: int
+    payload: bytes = b""
+    offset: int = 0  # byte offset of the entry in the blob
+    path: List[Tuple[int, int]] = field(default_factory=list)  # action 30 only: the listed tiles
+
+
+def _read_pending(r: Reader) -> PendingAction:
+    start = r.p
+    kind, player = r.u16(), r.u8()
+    body = r.p
+    path: List[Tuple[int, int]] = []
+    if kind in PENDING_ACTION_SIZES:
+        r.take(PENDING_ACTION_SIZES[kind])
+    elif kind == PENDING_ACTION_PATH:
+        r.wc(), r.u32(), r.wc()
+        n = r.u32()
+        if n > _MAX_PENDING_PATH:
+            raise FormatError(f"pending action 30 at offset {start} lists {n} tiles")
+        path = [r.wc() for _ in range(n)]
+    else:
+        raise FormatError(f"unknown pending action {kind} at offset {start}: payload size unknown, not guessed")
+    return PendingAction(kind, player, r.b[body:r.p], start, path)
+
+
+@dataclass
 class Blob:
     header_version: int
     state: State
     commands: List[Command]
     consumed: int  # bytes read
     size: int
+    pending: List[PendingAction] = field(default_factory=list)  # queued engine actions (snapshot taken mid-command)
 
     @property
     def exact(self) -> bool:
@@ -372,16 +433,15 @@ def read_blob(data: bytes, with_commands: bool) -> Blob:
     r = Reader(data, 4)
     state = read_game_state(r)
     commands: List[Command] = []
+    pending: List[PendingAction] = []
     if with_commands:
         commands = read_commands(r)
-        pending = r.u16()
-        if pending != 0:
-            raise FormatError(f"{pending} pending actions after the command stack")
+        pending = [_read_pending(r) for _ in range(r.u16())]
         if state.version > 0x61:
             r.bool()
         if state.version > 0x79:
             r.i32()
-    return Blob(header_version, state, commands, r.p, len(data))
+    return Blob(header_version, state, commands, r.p, len(data), pending)
 
 
 def read_rules_version(data: bytes) -> int:
