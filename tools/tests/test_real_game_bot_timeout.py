@@ -72,8 +72,15 @@ def _bot(rgb, overdue, dry_run=False):
     return bot
 
 
+def test_timeout_move_is_off_unless_asked(monkeypatch):
+    rgb = pytest.importorskip("tools.real_game_bot")
+    monkeypatch.delenv("POLYAI_END_TIMED_OUT_TURNS", raising=False)
+    assert _bot(rgb, overdue=86400).timeout_move("g", _state(monkeypatch)) is None
+
+
 def test_timeout_move_waits_for_deadline_bank_and_grace(monkeypatch):
     rgb = pytest.importorskip("tools.real_game_bot")
+    monkeypatch.setenv("POLYAI_END_TIMED_OUT_TURNS", "1")
     state = _state(monkeypatch)
     assert _bot(rgb, overdue=60 + rgb.TIMEOUT_GRACE_SECONDS - 5).timeout_move("g", state) is None
     bot = _bot(rgb, overdue=60 + rgb.TIMEOUT_GRACE_SECONDS + 5)

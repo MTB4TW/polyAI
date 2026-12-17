@@ -812,6 +812,8 @@ class RealGameBot:
         end it as the server ends a timed-out turn (timed_out_command), or EndMatch if the game is in its final
         turn. Said and logged once per state; the client's journal never sends the same command twice for one
         state, and a command the backend refuses leaves the game as it was. None otherwise (or in a dry run)."""
+        if os.environ.get("POLYAI_END_TIMED_OUT_TURNS") != "1":
+            return None  # off: the backend refused an EndTurn sent for a timed-out opponent (Dec 16, RuntimeError)
         game_id = str(game_id)
         clock = (getattr(self, "their_clock", None) or {}).get(game_id)
         if not clock or clock[0] is None:
