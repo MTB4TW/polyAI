@@ -612,8 +612,8 @@ class RuleStats:
         self._own_at_end = None  # {tile: kind} of our units at our last END_TURN (conversions found next turn)
 
     def _resolve_conversions(self, view):
-        """Our next turn has begun: an own unit recorded at END_TURN whose tile now holds an enemy unit of the same
-        kind was converted (our units do not move in the opponent's turn)."""
+        """Our next turn has begun: an own unit next to an enemy mind bender at END_TURN whose tile now holds an
+        enemy unit of the same kind was converted (our units do not move in the opponent's turn)."""
         if self._own_at_end is None or view is None:
             return
         _, p = _planes(view)
@@ -656,10 +656,12 @@ class RuleStats:
             self._resolve_conversions(view)
             if view is not None:
                 self.v["idle_heal_units"] += len(safe_healers(view))
-                self.v["mindbender_reach_units"] += len(in_mindbender_reach(view))
+                reach = in_mindbender_reach(view)
+                self.v["mindbender_reach_units"] += len(reach)
+                # only units a mind bender could convert: a same-kind enemy that kills our unit moves onto its tile,
+                # which a check of every own unit counted as a conversion
                 _, p = _planes(view)
-                mine = np.argwhere((p["unit_kind"] > 0) & (p["unit_owner"] == viewer(view)))
-                self._own_at_end = {(int(x), int(y)): int(p["unit_kind"][x, y]) for x, y in mine}
+                self._own_at_end = {(x, y): int(p["unit_kind"][x, y]) for x, y in reach}
             self.v["hanging_city_turns"] += hanging_cities(pre, me)
             if turn_start is not None:
                 start = _cities(turn_start, me)

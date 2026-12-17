@@ -383,6 +383,15 @@ class MindbenderTest(unittest.TestCase):
         s.on_action(after, {"type": "MOVE"})
         self.assertEqual((s.v["mindbender_reach_units"], s.v["units_converted"]), (1, 1))
 
+    def test_same_kind_kill_out_of_reach_is_not_a_conversion(self):
+        # an enemy rider killed our rider at (0, 0) and moved onto its tile; no mind bender was next to it
+        s = er.RuleStats()
+        before = self.view({(3, 3): (2, self.MB), (0, 0): (ME, RIDER)})
+        s.on_action(before, END, {"cities": []}, None, None)
+        after = self.view({(3, 3): (2, self.MB), (0, 0): (2, RIDER)})
+        s.on_action(after, {"type": "MOVE"})
+        self.assertEqual(s.v["units_converted"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

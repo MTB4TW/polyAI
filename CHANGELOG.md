@@ -13,7 +13,7 @@ depends only on the id set, so every caller that recomputes the slots agrees) an
 truncation. Evaluation's widening (181) takes precedence when both are set. Off by default: other runs are unchanged.
 Also: `wiring.seat_eligible` sends a seat with econ_rules masks to the legacy PolicySeat.move (which applies them)
 rather than the batched copy, and `POLICY_SEAT_MOVE_SHA256` is updated for 182's change to `PolicySeat._move`.
-Tests: `tools/tests/test_legal_overflow.py`.
+Also fixed 182's `units_converted` stat: it counted every own unit whose tile held a same-kind enemy unit next turn, so a same-kind enemy that killed our unit and moved onto its tile counted as a conversion. It now counts only units next to an enemy mind bender at END_TURN. A probe of 28 econ12 games vs champion and rush (dev seeds 5001-5010) saw no mind bender of either side (unit kind 10 never appeared) and 89 such false conversions. Tests: `tools/tests/test_legal_overflow.py`, `tools/tests/test_econ_rules.py`.
 
 ## [Phase2-Econ_Rules-182] - (2026-12-17)
 
