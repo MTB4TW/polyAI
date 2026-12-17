@@ -849,6 +849,51 @@ class RealGameBot:
             return None
         return command, index
 
+    def skip_timed_out(self, account, playing, read_state):
+        """Skip the turn of an opponent past their deadline and time bank (by TIMEOUT_GRACE_SECONDS, from the game
+        list), as a player does in the app (the player's timer, then Skip turn): the backend's SkipTurn call with the
+        game, its current turn and IsAutoSkip false, not a game command (the backend refuses an EndTurn or a Resign
+        sent for another player). Only when the game's player to move is the account whose deadline passed (never us,
+        Nature or a computer player) and the game is being played. Tried once per state, said and logged; a refusal
+        is caught here (no reconnect). Off with POLYAI_SKIP_TIMED_OUT=0."""
+        if os.environ.get("POLYAI_SKIP_TIMED_OUT", "1") == "0" or self.account_id is None:
+            return
+        import hashlib
+        tried = self.__dict__.setdefault("_skips_tried", set())
+        for gid in list(playing):
+            gid = str(gid)
+            clock = (getattr(self, "their_clock", None) or {}).get(gid)
+            if not clock or clock[0] is None or gid in self.unplayable:
+                continue
+            deadline, bank, _, holder = clock
+            over = time.time() - (deadline + float(bank or 0.0))
+            if over < TIMEOUT_GRACE_SECONDS:
+                continue
+            try:
+                state = read_state(gid)
+            except Exception:  # noqa: BLE001
+                continue
+            key = (gid, hashlib.sha256(state).hexdigest())
+            if key in tried:
+                continue
+            tried.add(key)
+            found = timed_out_command(state, holder, self.account_id)
+            if found is None or "EndMatch" in found[2]:
+                continue
+            from tools.human_games import binfmt
+            turn = int(binfmt.read_blob(bytes(state), True).state.current_turn)
+            try:
+                account.call("SkipTurn", [{"GameId": gid, "TurnNumber": turn, "IsAutoSkip": False}])
+            except Exception as e:  # noqa: BLE001
+                self.say(f"{self.tag(gid)} the opponent ran out of time ({_duration(over)} past their deadline): "
+                         f"Skip turn refused ({type(e).__name__}: {str(e)[:60]})")
+                self.record(gid, "opponent_skip", ok=False, turn=turn, overdue_seconds=round(over),
+                            error=f"{type(e).__name__}: {str(e)[:120]}")
+                continue
+            self.say(f"{self.tag(gid)} the opponent ran out of time ({_duration(over)} past their deadline): "
+                     f"skipped their turn {turn}")
+            self.record(gid, "opponent_skip", ok=True, turn=turn, overdue_seconds=round(over))
+
     def _turn_summary(self, game_id: str, g: GameSeat, turn):
         from tools import arena_bot as ab
         from collections import Counter
@@ -2469,7 +2514,9 @@ def main(argv=None):
             urgent = bot.urgent()  # the games on a short clock first
             playing = pass_games(playing, urgent)
         except Exception:  # noqa: BLE001
-            pass
+            urgent = {}
+        if not urgent and not args.dry_run:
+            bot.skip_timed_out(a, playing, lambda gid: client.state(a, gid))
         for gid in ended:
             if gid in bot.seen and gid not in bot.reported and bot.account_id is not None:
                 try:

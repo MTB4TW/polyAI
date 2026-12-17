@@ -39,7 +39,8 @@ def _state(monkeypatch, code=2, mover=1, auto=False, exact=True, n=57):
                SimpleNamespace(id=2, auto_play=False, account=ME),
                SimpleNamespace(id=255, auto_play=True, account="00000000-0000-0000-0000-000000000000")]
     players[[1, 2, 255].index(mover)].auto_play = auto or mover == 255
-    st = SimpleNamespace(players=players, current_player_index=[1, 2, 255].index(mover), status_code=code)
+    st = SimpleNamespace(players=players, current_player_index=[1, 2, 255].index(mover), status_code=code,
+                         current_turn=9)
     monkeypatch.setattr(binfmt, "read_blob", lambda data, with_commands: SimpleNamespace(
         state=st, commands=[None] * n, exact=exact))
     return struct.pack("<i", 124) + b"\0" * 8
@@ -93,3 +94,28 @@ def test_timeout_move_waits_for_deadline_bank_and_grace(monkeypatch):
     none = _bot(rgb, overdue=86400)
     none.their_clock = {}
     assert none.timeout_move("g", state) is None  # the list shows no deadline of theirs
+
+
+def test_skip_timed_out_calls_skip_turn_once_per_state(monkeypatch):
+    rgb = pytest.importorskip("tools.real_game_bot")
+    monkeypatch.delenv("POLYAI_SKIP_TIMED_OUT", raising=False)
+    state = _state(monkeypatch)
+    bot = _bot(rgb, overdue=86400)
+    bot.unplayable = {}
+    calls = []
+    account = SimpleNamespace(call=lambda name, args: calls.append((name, args)))
+    bot.skip_timed_out(account, ["g"], lambda gid: state)
+    bot.skip_timed_out(account, ["g"], lambda gid: state)
+    assert calls == [("SkipTurn", [{"GameId": "g", "TurnNumber": 9, "IsAutoSkip": False}])]
+    assert "skipped their turn 9" in bot.said[0]
+
+    def refuse(name, args):
+        raise RuntimeError("backend operation rejected")
+    late = _bot(rgb, overdue=86400)
+    late.unplayable = {}
+    late.skip_timed_out(SimpleNamespace(call=refuse), ["g"], lambda gid: state)  # caught: no reconnect
+    assert "refused" in late.said[0]
+    early = _bot(rgb, overdue=10)
+    early.unplayable = {}
+    early.skip_timed_out(account, ["g"], lambda gid: state)
+    assert len(calls) == 1  # not yet past deadline, bank and grace
