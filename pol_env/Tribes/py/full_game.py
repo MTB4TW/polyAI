@@ -35,6 +35,12 @@ def enable_full_game(w) -> None:
     if missing:
         raise ValueError(f"{EC.FULL_GAME_ENV_VAR}=1 needs the extra action families {missing} "
                          f"({EC.COMBAT_EXTRA_ACTIONS_ENV_VAR})")
+    # The full game translates the monuments always (their Build moves and the building planes): the observation must
+    # say so in its version, and a source without them would not warm-start function-preserving (review of
+    # CHANGELOG 185), so the monuments setting is required rather than switched on behind the version's back.
+    if not EC.resolve_monuments():
+        raise ValueError(f"{EC.FULL_GAME_ENV_VAR}=1 needs {EC.MONUMENTS_ENV_VAR}=1 (the full game draws and offers "
+                         "the monuments)")
     w.FULL_GAME = True
     w.ALLOWED_ACTION_TYPES = set(w.ALLOWED_ACTION_TYPES) | set(EC.FULL_GAME_FAMILIES) \
         | set(EC.DIPLOMACY_TRIBE_ACTION_TYPES)

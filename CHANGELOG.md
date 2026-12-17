@@ -33,7 +33,8 @@ changes (every existing test passes unchanged). Contract suffix: environment `+f
 
 ### Warm start (`init_from.py`)
 - New planes, scalars and action-type rows start at zero, so econ11 warm-starts with equal value and logits on
-  positions where no new action is legal (only `actions.n_legal_log` differs elsewhere). `_type_row_pairs` builds
+  positions where no new action is legal (elsewhere only the legal-set summaries `actions.*` of the extra inputs
+  differ: `n_legal_log`, `only_end_turn`, the per-family counts). `_type_row_pairs` builds
   the source table at the source's own board size.
 - `checkpoint_interface` records `POLYVISION_FULL_GAME=1` for full-game checkpoints; the flag is growable.
 
@@ -46,6 +47,27 @@ changes (every existing test passes unchanged). Contract suffix: environment `+f
 ### Known gaps
 - The vectorised batched kernels fall back to the legacy path under the flag (slower).
 - DISEMBARK is a tile family (the engine gives only the source tile).
+
+### Review fixes (adversarial review of stage 4)
+- The full game translates the monuments always (building planes and Build moves), so `enable_full_game` now
+  refuses to start without `POLYVISION_POLYBOTS_MONUMENTS=1` instead of changing the observation behind the version
+  (a warm start from a source without monuments would not have been function-preserving).
+- It also always offers DIPLOMACY research: `polybots_environment_version` now adds `+diplomacy_tech_v1` to a
+  full-game version, so the checkpoint's interface records it and a league snapshot without it gets the DIPLOMACY
+  mask as in a `POLYVISION_POLYBOTS_DIPLOMACY_TECH=1` run. Versions without the full game are unchanged.
+- `test_wrapper_part_of_the_observation_is_econ11s` allowed only `actions.n_legal_log` to differ where the legal
+  set grows; on special tribes `actions.only_end_turn` differs too (expected). It now allows the `actions.*`
+  legal-set summaries.
+- New regression tests: `Econ11SpecialTribesMixedBatchTest` (econ11 warm start on Aquarion / Polaris vs Elyrion /
+  Cymanti on a lakes map, full-game planes set, value and logits equal within 1e-5 when scored in one batch with
+  14x14 rows that have new actions and more legal slots) and `test_monuments_required_and_diplomacy_in_the_version`.
+- Checked, no change needed: fast encoder equals slow on 2,400 special-tribe water-map positions (dev seeds 61-100,
+  every new family present), integer columns carry each full-game tile family's decoded tile, overflow cities'
+  BUILD / LEVEL_UP / RESOURCE_GATHERING / SPAWN all canonicalise and stay legal, the privileged critic warm start
+  zeroes the full-game planes and scalars, PeaceRequestResponse option 1 = accept (as the champion port reads it).
+- Noted, not changed (pre-existing, stage 3): the integer src / tgt of BUILD_ROAD, BURN_FOREST and DISBAND come
+  from the wrapper's feature coordinates and differ from the tile decoded from their global id; econ11's composed
+  scorer read the same columns, so changing it would break the function-preserving warm start.
 
 ## [Phase2-Env_Any_Size-184] - (2026-12-17)
 

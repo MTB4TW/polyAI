@@ -173,6 +173,30 @@ class LayoutAndFlagTest(unittest.TestCase):
         pe.use_checkpoint_interface(new, env)
         self.assertEqual(env["POLYVISION_FULL_GAME"], "1")
 
+    def test_monuments_required_and_diplomacy_in_the_version(self):
+        """Review of CHANGELOG 185: the full game translates the monuments and DIPLOMACY research always, so it
+        needs POLYVISION_POLYBOTS_MONUMENTS=1 (an observation change) and its polybots version carries
+        +diplomacy_tech_v1 (what is legal); a version without the full game is unchanged."""
+        from pol_env.Tribes.py import environment_contract as C
+        from pol_env.Tribes.py import full_game as FG
+        from pol_env.Tribes.py import polybots_env as pe
+        w = SimpleNamespace(RULES_VERSION="polytopia_2_15", EXTRA_ACTIONS=EXTRA, ALLOWED_ACTION_TYPES=set(),
+                            PHASE1_ENVIRONMENT_VERSION="combat_v5+rules_polytopia_2_15_r2")
+        off = dict(COMBAT, POLYVISION_POLYBOTS_MONUMENTS="0", POLYVISION_POLYBOTS_DIPLOMACY_TECH="0")
+        with patch.dict(os.environ, off):
+            with self.assertRaises(ValueError):
+                FG.enable_full_game(w)
+            self.assertFalse(getattr(w, "FULL_GAME", False))
+            v = "combat_v5+unit_status_v1+rules_polytopia_2_15_r2"
+            self.assertFalse(C.diplomacy_tech_of_version(pe.polybots_environment_version(v)))
+            self.assertTrue(C.diplomacy_tech_of_version(pe.polybots_environment_version(C.full_game_version(v))))
+            self.assertFalse(C.diplomacy_tech_of_version(
+                pe.polybots_environment_version(C.full_game_version(v), diplomacy_tech=False)))
+        with patch.dict(os.environ, dict(COMBAT, POLYVISION_POLYBOTS_MONUMENTS="1")):
+            FG.enable_full_game(w)
+            self.assertTrue(w.FULL_GAME)
+            self.assertTrue(C.full_game_of_version(w.PHASE1_ENVIRONMENT_VERSION))
+
     def test_init_from_keeps_the_critic_and_maps_blocks(self):
         from pol_env.Tribes.py import environment_contract as C
         from py_rl.cleanrl.cleanrl import init_from as I
@@ -598,9 +622,11 @@ class Econ11FullGameWarmStartTest(_WrapperCase):
         from pol_env.Tribes.py import any_size as AS
         from pol_env.Tribes.py import full_game as FG
         from pol_env.Tribes.py import polybots_extra as PBX
-        # Positions where no new action is legal: identical. Elsewhere only actions.n_legal_log (the log of the
-        # number of legal actions, one extra-input scalar) may differ, since the full game offers more actions.
-        n_legal = self.src_layout.polybots_extra_scalar_start + list(PBX.scalar_names()).index("actions.n_legal_log")
+        # Positions where no new action is legal: identical. Elsewhere only the extra inputs that summarise the
+        # legal set (actions.*: n_legal_log, only_end_turn, the per-family counts) may differ, since the full game
+        # offers more actions (special tribes on lakes maps change only_end_turn too; review of CHANGELOG 185).
+        s0 = self.src_layout.polybots_extra_scalar_start
+        legal_summary = {s0 + i for i, nm in enumerate(PBX.scalar_names()) if nm.startswith("actions.")}
         same = 0
         for r in self.rows:
             fg = AS.unpad_observation(r["obs"], self.fg_layout, self.layout)
@@ -610,7 +636,7 @@ class Econ11FullGameWarmStartTest(_WrapperCase):
                 same += 1
             else:
                 diff = set(np.flatnonzero(got != r["old_vec"]).tolist())
-                self.assertLessEqual(diff, {n_legal})
+                self.assertLessEqual(diff, legal_summary)
         self.assertGreater(same, 10)
 
     def test_new_inputs_and_types_start_at_zero(self):
@@ -679,6 +705,103 @@ class Econ11FullGameWarmStartTest(_WrapperCase):
             np.testing.assert_array_equal(fast.feats, slow.feats)
             np.testing.assert_array_equal(fast.vec, slow.vec)
         self.assertGreater(len(self.fast_slow), 3)
+
+
+
+@unittest.skipUnless(REAL_OK, "needs the econ11 checkpoint and engine_fast")
+class Econ11SpecialTribesMixedBatchTest(Econ11FullGameWarmStartTest):
+    """Review of CHANGELOG 185: the warm start on special tribes (Aquarion, Polaris vs Elyrion, Cymanti: the full
+    game's unit, terrain and climate planes are set) on a lakes map, scored in one batch with 14x14 rows (P = 14,
+    rows with new actions and more legal slots): the 11x11 rows where no new action is legal keep econ11's value and
+    logits."""
+
+    EXTRA_ENV = {"POLYVISION_POLYBOTS_LEARNER_TRIBES": "3,16", "POLYVISION_POLYBOTS_OPPONENT_TRIBES": "5,17",
+                 "POLYVISION_POLYBOTS_MAP": "2", "POLYVISION_FAST_ENCODER_EXTRA": "1"}
+
+    @classmethod
+    def setUpClass(cls):
+        _WrapperCase.setUpClass.__func__(cls)
+        from pol_env.Tribes.py import any_size as AS
+        from pol_env.Tribes.py import polybots_env as pe
+        from tools import arena_bot as ab
+
+        cls.envs, cls.rows, cls.big, cls.fast_slow = {}, [], [], []
+        for size in (11, 14):
+            cls.envs[size] = pe.PolybotsCombatEnv(encoder=cls.base.copy(),
+                                                  config=AS.config_for_size(pe.PolybotsConfig.from_environ(), size))
+        old_enc = cls.base.copy()
+        rng = np.random.default_rng(5)
+        for size, seeds in ((11, range(5011, 5017)), (14, range(5011, 5013))):
+            env = cls.envs[size]
+            for seed in seeds:
+                memory = {}
+                obs, info = env.reset(seed=seed, options={"map_seed": seed})
+                for step in range(150):
+                    if step % 4 == 0:
+                        row = dict(obs=obs.copy(),
+                                   ids=np.asarray(info["legal_global_ids_padded"]).astype(np.int64).copy(),
+                                   valid=np.asarray(info["legal_action_valid_mask"], bool).copy(),
+                                   feats=np.asarray(info["legal_action_features_padded"], np.float32).copy())
+                        if size == 11:
+                            turns = env.game.turns_ended[env.learner_seat]
+                            tr = ab.translate(env._turn, turns, full_game=False,
+                                              game_tribes=env.game.tribe_pair(env.learner_seat))
+                            pe.attach_extra(old_enc, tr, env._turn, turns, copy.deepcopy(memory))
+                            e = old_enc.encode(tr.obs, tr.legal, turns)
+                            row.update(old_vec=np.asarray(e.vec, np.float32), old_ids=np.asarray(e.ids, np.int64),
+                                       old_valid=np.asarray(e.valid, bool), old_feats=np.asarray(e.feats, np.float32))
+                            cls.rows.append(row)
+                        else:
+                            cls.big.append(row)
+                    ids, valid = info["legal_global_ids_padded"], np.flatnonzero(info["legal_action_valid_mask"])
+                    memory = copy.deepcopy(env._pbx_memory)
+                    obs, _r, te, tr_, info = env.step(int(ids[int(rng.choice(valid))]))
+                    if te or tr_:
+                        break
+        enc = cls.envs[11].encoder
+        cls.env_meta = dict(enc.metadata(actor_mode="legal_features", max_legal_actions=512), network_arch=cls.ARCH)
+        cls.layout, cls.src_layout, cls.fg_layout = enc.layout, enc.src_layout, enc.fg_layout
+
+    def test_fast_encoder_matches_slow(self):
+        self.skipTest("covered by Econ11FullGameWarmStartTest")
+
+    def test_full_game_rows_carry_their_tile(self):
+        self.skipTest("covered by Econ11FullGameWarmStartTest")
+
+    def test_mixed_batch_value_and_logits_equal_econ11(self):
+        src, tgt, _ = self.models()
+        rows = [r for r in self.rows if _same_legal(r)]
+        self.assertGreater(len(rows), 10)
+        lay = self.layout
+        self.assertTrue(any(np.abs(r["obs"][lay.full_game_start:lay.full_game_end]).sum() > 0 for r in rows))
+        self.assertGreater(len(self.big), 5)
+        allr = rows + self.big
+        K = max(len(r["ids"]) for r in allr)
+
+        def pad(a, fill):
+            out = np.full((K,) + a.shape[1:], fill, dtype=a.dtype)
+            out[:len(a)] = a
+            return out
+
+        x_old = torch.as_tensor(np.stack([self.econ11_obs(r) for r in rows]))
+        x_new = torch.as_tensor(np.stack([r["obs"] for r in allr]))
+        with torch.no_grad():
+            torch.testing.assert_close(src.get_value(x_old), tgt.get_value(x_new)[:len(rows)], rtol=0, atol=1e-5)
+            a = src.get_action_distribution(
+                x_old, legal_global_ids=torch.as_tensor(np.stack([r["old_ids"] for r in rows])),
+                legal_action_valid_mask=torch.as_tensor(np.stack([r["old_valid"] for r in rows])),
+                legal_action_features=torch.as_tensor(np.stack([r["old_feats"] for r in rows]))).logits
+            b = tgt.get_action_distribution(
+                x_new, legal_global_ids=torch.as_tensor(np.stack([pad(r["ids"], -1) for r in allr])),
+                legal_action_valid_mask=torch.as_tensor(np.stack([pad(r["valid"], False) for r in allr])),
+                legal_action_features=torch.as_tensor(np.stack([pad(r["feats"], 0) for r in allr]))).logits
+        for k, r in enumerate(rows):
+            old = dict(zip(r["old_ids"][r["old_valid"]].tolist(), a[k][torch.as_tensor(r["old_valid"])].tolist()))
+            vk = pad(r["valid"], False)
+            new = dict(zip(pad(r["ids"], -1)[vk].tolist(), b[k][torch.as_tensor(vk)].tolist()))
+            self.assertEqual(set(old), set(new))
+            for gid, v in old.items():
+                self.assertAlmostEqual(v, new[gid], delta=1e-5)
 
 
 if __name__ == "__main__":

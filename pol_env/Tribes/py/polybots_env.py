@@ -210,9 +210,15 @@ def polybots_environment_version(tribes_version: str, marker: Optional[str] = No
         resolve_monuments,
     )
 
+    from pol_env.Tribes.py.environment_contract import full_game_of_version
+
     marker = marker or version_marker()
     if resolve_monuments() if monuments is None else bool(monuments):
         marker = marker + MONUMENTS_VERSION_SUFFIX
+    # The full game (CHANGELOG 185) always offers DIPLOMACY research (tools/arena_bot.translate), so its version says
+    # so: a snapshot without it is then masked as in a DIPLOMACY_TECH run, and the checkpoint's interface sets it.
+    if diplomacy_tech is None and full_game_of_version(tribes_version):
+        diplomacy_tech = True
     if resolve_diplomacy_tech() if diplomacy_tech is None else bool(diplomacy_tech):
         marker = marker + DIPLOMACY_TECH_VERSION_SUFFIX
     v = str(tribes_version).replace(MONUMENTS_VERSION_SUFFIX, "").replace(DIPLOMACY_TECH_VERSION_SUFFIX, "")
