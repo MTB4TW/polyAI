@@ -47,8 +47,46 @@ def obs_dim(tribe_inputs: bool = False) -> int:
 
 
 def obs_dim_from_env(environ=None) -> int:
-    """`obs_dim` for this process's POLYVISION_TRIBE_INPUTS (the shards inherit it)."""
-    return obs_dim(_ec.resolve_tribe_inputs(environ))
+    """`obs_dim` for this process's POLYVISION_TRIBE_INPUTS (the shards inherit it). With POLYVISION_ANY_SIZE=1
+    (CHANGELOG 184): the any-size observation padded to the run's largest board (`Spec(P).any_obs_dim`)."""
+    tribe = _ec.resolve_tribe_inputs(environ)
+    if _ec.resolve_any_size(environ):
+        from pol_env.Tribes.py import any_size as _as
+        return Spec(_as.pad_size(_as.size_mix(environ))).any_obs_dim(tribe)
+    return obs_dim(tribe)
+
+
+class Spec:
+    """The size-dependent constants of the coach-v1 interface for one board side (CHANGELOG 184, any board size).
+    `Spec(11)` equals the module constants (BOARD, NT, OBS_DIM, TRANSPOSE). The vec kernels are certified at 11x11
+    only; at another size the slots take the legacy path (batched/wiring.py logs it)."""
+
+    _CACHE: Dict[int, "Spec"] = {}
+
+    def __new__(cls, size: int = BOARD):
+        size = int(size)
+        hit = cls._CACHE.get(size)
+        if hit is not None:
+            return hit
+        self = super().__new__(cls)
+        self.board = size
+        self.nt = size * size
+        self.layout = _ec.observation_layout(size, size, "polytopia_2_15", False, True, True)
+        self.obs_dim = int(self.layout.expected_obs_dim)
+        xy = np.arange(self.nt, dtype=np.int64)
+        self.transpose = (xy % size) * size + xy // size   # obs cell x*n+y -> engine tile y*n+x
+        self.transpose.setflags(write=False)
+        self.coord_scale = float(max(1, size - 1))         # legal feature coordinates: x / (side - 1)
+        cls._CACHE[size] = self
+        return self
+
+    def obs_dim_tribe(self, tribe_inputs: bool = False) -> int:
+        return self.obs_dim + (TRIBE_DIM if tribe_inputs else 0)
+
+    def any_obs_dim(self, tribe_inputs: bool = False) -> int:
+        """The any-size observation width padded to this side (mask plane + ANY_SIZE_SCALARS)."""
+        return int(_ec.observation_layout(self.board, self.board, "polytopia_2_15", False, True, True,
+                                          tribe_inputs=bool(tribe_inputs), any_size=True).expected_obs_dim)
 
 # The outputs the legacy env's Batch is made with (polybots_env.make_batch). Never add `defence` / `max_health`:
 # with them `arena_bot.battle()` stops taking its None path and the attack-outcome features change (gaps B2).

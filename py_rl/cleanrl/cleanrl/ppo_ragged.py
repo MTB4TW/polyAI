@@ -130,6 +130,15 @@ def build_args(ppo_argv):
     if resolve_polybots_extra() and int(args.legal_action_feature_dim) <= int(W.ACTION_FEATURE_DIM) + 4:
         from pol_env.Tribes.py import polybots_extra
         args.legal_action_feature_dim = int(args.legal_action_feature_dim) + len(polybots_extra.legal_names())
+    from pol_env.Tribes.py.environment_contract import ANY_SIZE_LEGAL_INT_COLUMNS, resolve_any_size
+    if resolve_any_size():
+        # POLYVISION_ANY_SIZE=1 (CHANGELOG 184): the env appends the three integer legal columns; spatial_resnet_any only
+        from py_rl.cleanrl.cleanrl.spatial_any import parse_any_arch
+        if not parse_any_arch(args.network_arch)[0]:
+            raise SystemExit("POLYVISION_ANY_SIZE=1 needs --network-arch spatial_resnet_any (the any-size observation "
+                             "and integer legal columns)")
+        if not any(a == "--legal-action-feature-dim" or a.startswith("--legal-action-feature-dim=") for a in ppo_argv):
+            args.legal_action_feature_dim = int(args.legal_action_feature_dim) + len(ANY_SIZE_LEGAL_INT_COLUMNS)
     any_legal_ceiling(args, ppo_argv)  # spatial_resnet_any only (CHANGELOG 183); nothing changes otherwise
     os.environ["POLYVISION_MAX_LEGAL_ACTIONS"] = str(int(getattr(args, "env_max_legal_actions", None)
                                                          or args.max_legal_actions))
@@ -498,9 +507,27 @@ def shard_spec(args, opts) -> dict:
 
 
 def build_shard(args, opts):
-    from pol_env.Tribes.py.batched.scheduler import build_ragged_machine
+    from pol_env.Tribes.py.batched.scheduler import build_ragged_machine, shard_board_sizes
 
-    return build_ragged_machine(int(opts["slots"]), 0, shard_spec(args, opts))
+    spec = shard_spec(args, opts)
+    n_sizes = _any_size_mix_size_count()
+    if n_sizes > 1:  # one in-process shard holds one engine Batch, so one board size
+        raise SystemExit(f"POLYVISION_POLYBOTS_SIZES has {n_sizes} board sizes: use --shards >= that many (each shard "
+                         "owns one size)")
+    size = shard_board_sizes(1)[0]
+    if size is not None:
+        spec["board_size"] = int(size)
+    return build_ragged_machine(int(opts["slots"]), 0, spec)
+
+
+def _any_size_mix_size_count() -> int:
+    """Board sizes in the POLYVISION_POLYBOTS_SIZES mix under POLYVISION_ANY_SIZE=1 (CHANGELOG 184); 0 when off."""
+    from pol_env.Tribes.py.environment_contract import resolve_any_size
+
+    if not resolve_any_size():
+        return 0
+    from pol_env.Tribes.py import any_size as AS
+    return len(AS.size_mix())
 
 
 def build_scheduler(args, opts, legal_trim: int):
@@ -891,6 +918,8 @@ def main(ppo_argv, opts):
         if actor_pbx_on:  # CHANGELOG 173
             from pol_env.Tribes.py.environment_contract import observation_layout
             lay = observation_layout(BOARD_WIDTH, BOARD_HEIGHT)
+            if getattr(privileged_critic, "any_size", False):  # CHANGELOG 184: the padded any-size layout
+                lay = privileged_critic.layout
             if int(lay.expected_obs_dim) != int(np.prod(obs_space.shape)):
                 raise SystemExit(f"{ACTOR_PBX_ENV_VAR}: layout {lay.expected_obs_dim} != observation "
                                  f"{int(np.prod(obs_space.shape))}")
@@ -937,6 +966,10 @@ def main(ppo_argv, opts):
     if _parse_any(args.network_arch)[0]:
         meta["network_arch_version"] = ANY_ARCH_VERSION
         meta["legal_ceiling"] = int(args.max_legal_actions)
+    if _any_size_mix_size_count():  # CHANGELOG 184: the board sizes this run trained on (geometry-exempt sidecar)
+        from pol_env.Tribes.py import any_size as AS
+        meta["supported_sizes"] = AS.supported_sizes(AS.size_mix())
+        meta["any_size_padded_size"] = AS.pad_size(AS.size_mix())
     if privileged_critic is not None:
         from py_rl.cleanrl.cleanrl.privileged_critic import ANY_TRUNK, ANY_TRUNK_SUFFIX
         meta["privileged_critic"] = PRIVILEGED_CRITIC_VERSION + (ACTOR_PBX_SUFFIX if getattr(

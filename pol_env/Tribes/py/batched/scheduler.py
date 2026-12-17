@@ -529,8 +529,19 @@ def build_ragged_machine(G: int, offset: int = 0, spec: Optional[dict] = None):
         machine, encoder = SM.build_shard(int(G), workers=int(spec.get("engine_workers", 1)), leagues=leagues,
                                           privileged_obs=spec.get("privileged"), modes=modes, deciders=deciders,
                                           snapshot_pool=bool(spec.get("snapshot_pool")),
-                                          kernels=spec.get("kernels"))
+                                          kernels=spec.get("kernels"), board_size=spec.get("board_size"))
     return machine, encoder
+
+
+def shard_board_sizes(shards: int, environ=None):
+    """POLYVISION_ANY_SIZE=1 (CHANGELOG 184): each shard's board size (any_size.assign_shard_sizes over the
+    POLYVISION_POLYBOTS_SIZES mix); None per shard when any-size is off (the configured size, unchanged)."""
+    from pol_env.Tribes.py.environment_contract import resolve_any_size
+
+    if not resolve_any_size(environ):
+        return [None] * int(shards)
+    from pol_env.Tribes.py import any_size as AS
+    return AS.assign_shard_sizes(AS.size_mix(environ), int(shards))
 
 
 def _small_info(info: dict) -> dict:
@@ -819,11 +830,13 @@ class ShardedRaggedScheduler(_RaggedRows):
         ctx = mp.get_context(context)
         self._pipes, self._procs = [], []
         self.closed = False
+        self.board_sizes = shard_board_sizes(self.S)  # None per shard unless POLYVISION_ANY_SIZE=1 (CHANGELOG 184)
         for s in range(self.S):
             a, b = ctx.Pipe()
+            spec_s = spec if self.board_sizes[s] is None else dict(spec, board_size=int(self.board_sizes[s]))
             p = ctx.Process(target=_ragged_shard_main,
                             args=(b, s, self.Gs, s * self.Gs, self._shm_o.name,
-                                  self._shm_p.name if self._shm_p is not None else None, self.G, self.obs_dim, spec),
+                                  self._shm_p.name if self._shm_p is not None else None, self.G, self.obs_dim, spec_s),
                             daemon=True)
             p.start()
             b.close()

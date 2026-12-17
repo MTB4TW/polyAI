@@ -89,13 +89,15 @@ def observation_layout_for(meta: dict):
     width = _int_or_none(meta.get("map_width")) or 11
     height = _int_or_none(meta.get("map_height")) or 11
     from pol_env.Tribes.py.environment_contract import (
-        fog_memory_of_version, polybots_extra_of_version, tribe_inputs_of_version, unit_status_of_version,
+        any_size_of_version, fog_memory_of_version, polybots_extra_of_version, tribe_inputs_of_version,
+        unit_status_of_version,
     )
 
     version = meta.get("phase1_environment_version")
     layout = observation_layout(width, height, rules_of_version(version), fog_memory_of_version(version),
                                 unit_status_of_version(version), polybots_extra_of_version(version),
-                                tribe_inputs=tribe_inputs_of_version(version))
+                                tribe_inputs=tribe_inputs_of_version(version),
+                                any_size=any_size_of_version(version))  # CHANGELOG 184: padded to P, mask plane
     dim = _int_or_none(meta.get("observation_dim"))
     if dim is not None and dim != layout.expected_obs_dim:
         raise InitFromError(f"--init-from: observation_dim={dim} does not match the "
@@ -103,13 +105,32 @@ def observation_layout_for(meta: dict):
     return layout
 
 
+_SPATIAL_BLOCKS = frozenset(_LAYOUT_BLOCKS[:11])  # the per-tile blocks (planes); the rest are scalars
+
+
 def observation_index_map(src, tgt) -> Optional[List[int]]:
-    """Target flat index of every source observation index, or None if a source block is missing in the target."""
+    """Target flat index of every source observation index, or None if a source block is missing in the target.
+
+    A target on a larger board (the any-size layout padded to P, CHANGELOG 184) holds each source plane in the top-left
+    W x H corner of its P x P plane (cell x * P + y), as any_size.pad_observation writes it."""
     out: List[int] = []
+    sw, sh, tw, th = int(src.width), int(src.height), int(tgt.width), int(tgt.height)
+    resized = (sw, sh) != (tw, th)
+    if resized and (sw > tw or sh > th):
+        return None
     for block in _LAYOUT_BLOCKS:
         s0, s1 = getattr(src, block + "_start", 0), getattr(src, block + "_end", 0)
         t0, t1 = getattr(tgt, block + "_start", 0), getattr(tgt, block + "_end", 0)
         if s1 - s0 == 0:
+            continue
+        if resized and block in _SPATIAL_BLOCKS:
+            channels = (s1 - s0) // (sw * sh)
+            if channels * sw * sh != s1 - s0 or channels * tw * th != t1 - t0:
+                return None
+            for c in range(channels):
+                for x in range(sw):
+                    base = t0 + c * tw * th + x * th
+                    out.extend(range(base, base + sh))
             continue
         if s1 - s0 != t1 - t0:
             return None
@@ -217,6 +238,9 @@ def _reward_version(environment_version) -> str:
     out = out.replace(MONUMENTS_VERSION_SUFFIX, "").replace(DIPLOMACY_TECH_VERSION_SUFFIX, "")  # and CHANGELOG 157
     # Tribe inputs add observation values only (the reward and game are the same), so gaining them keeps the critic.
     out = out.replace(TRIBE_INPUTS_VERSION_SUFFIX, "")
+    # Any board size (CHANGELOG 184) pads the inputs and adds size scalars; the game and reward are the same.
+    from pol_env.Tribes.py.environment_contract import ANY_SIZE_VERSION_SUFFIX
+    out = out.replace(ANY_SIZE_VERSION_SUFFIX, "")
     for prefix in (COMBAT_RULES_OFF_PREFIX, COMBAT_EXTRA_ACTIONS_PREFIX):
         out = re.sub(re.escape(prefix) + r"[a-z0-9_\-]+", "", out)
     return out
@@ -362,7 +386,14 @@ def apply_init_from(agent: torch.nn.Module, path: str, *, target_meta: dict, net
     target_any = target_base == ANY_ARCH
     if (source_base, target_base) not in ALLOWED_ARCH_CHANGES:
         check_equal("network_arch", source_base, target_base)
-    for field in ("actor_mode", "map_width", "map_height"):
+    from pol_env.Tribes.py.environment_contract import any_size_of_version
+
+    target_any_size = any_size_of_version(target_meta.get("phase1_environment_version"))
+    if target_any_size and not target_any:
+        raise InitFromError(f"--init-from: the any-size interface (POLYVISION_ANY_SIZE=1) needs --network-arch {ANY_ARCH}")
+    # CHANGELOG 184: an any-size run pads every board to its largest size; a smaller-board checkpoint's planes map to
+    # the top-left corner of the padded planes (observation_index_map), so the board size may differ
+    for field in ("actor_mode",) + (() if target_any_size else ("map_width", "map_height")):
         check_equal(field, source_meta.get(field), target_meta.get(field))
     # Legal-action features: identical, or the target appends columns to the source's (e.g. the unit-status attack
     # outcome, whose feature version extends the source's): the feature encoder's new input columns start at zero.

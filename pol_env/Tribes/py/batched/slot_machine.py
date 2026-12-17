@@ -182,6 +182,13 @@ def slot_env_class():
                 tr, enc, priv = yield ("observe", ObsRequest(turn, int(turns), self.encoder, self._pbx_memory,
                                                              self.game, bool(self.privileged_obs),
                                                              game_tribes=self.game.tribe_pair(self.learner_seat)))
+                if getattr(self.encoder, "is_any_size", False):
+                    # POLYVISION_ANY_SIZE=1 (CHANGELOG 184): the pipeline encodes this size's wrapper format; the any-size
+                    # finish (padding, mask plane, size scalars, integer legal columns) is the legacy encoder's own.
+                    # The privileged vector's size scalars are read from the learner's obs (its own tribe's totals).
+                    enc = self.encoder.finish(tr.obs, enc, int(turns))
+                    if priv is not None:
+                        priv = self.encoder.finish_vec(priv, tr.obs, int(turns))
                 self._turn = turn
                 self._tr = tr
                 for k, v in self._tr.unmapped.items():
@@ -663,13 +670,22 @@ def base_encoder(max_turns: Optional[int] = None):
 
 def build_shard(G: int, workers: int = 1, encoder=None, leagues=None, privileged_obs=None, modes=None,
                 config_factory=None, reward_weights=None, share_champion: bool = True, deciders=None,
-                share_encoder: bool = False, snapshot_pool: bool = False, kernels: Optional[str] = None):
+                share_encoder: bool = False, snapshot_pool: bool = False, kernels: Optional[str] = None,
+                board_size: Optional[int] = None):
     """An in-process shard: one EngineBatch(G), one base encoder, G SlotEnvs (each with its own encoder copy and,
     optionally, its own league), and the SlotMachine over them. `leagues`: None, "auto" (what the legacy env
     builds from POLYVISION_COMBAT_LEAGUE), a list or a callable(i). `share_encoder=True` gives every slot the same
-    learner encoder object (only for test_batched_encoder_interleaving; the default keeps one copy per slot)."""
+    learner encoder object (only for test_batched_encoder_interleaving; the default keeps one copy per slot).
+    `board_size` (POLYVISION_ANY_SIZE=1, CHANGELOG 184): this shard's board side (one engine Batch holds one size);
+    every slot's config takes it, with the per-turn decision cap of that size. None: the configured size."""
     pe = _pe()
     cfg0 = pe.PolybotsConfig.from_environ()
+    if board_size is not None:
+        from pol_env.Tribes.py import any_size as AS
+        cfg0 = AS.config_for_size(cfg0, int(board_size))
+        if config_factory is None:
+            config_factory = lambda _i: AS.config_for_size(pe.PolybotsConfig.from_environ(), int(board_size))  # noqa: E731
+        print(f"[ANY] shard board size {int(board_size)} ({G} slots)", flush=True)
     if cfg0.ids == "rules":
         pe.use_rule_ids(cfg0.rules_path)   # what the legacy env's __init__ does once per process
     eb = EB.EngineBatch(G, workers, size=cfg0.size, rules=cfg0.rules_path)
@@ -734,6 +750,11 @@ def attach_kernels(machine: SlotMachine, kernels: Optional[str] = None):
     if pipe is not None:
         for env in machine.slots:
             env.observer_on = wiring.wrapper_eligible(env.encoder.wrapper)
+        fallback = sum(1 for env in machine.slots if getattr(env.encoder, "is_any_size", False) and not env.observer_on)
+        if fallback:  # CHANGELOG 184: the vec kernels are certified at 11x11; any other board size runs the legacy path
+            sizes = sorted({int(env.encoder.size) for env in machine.slots if not env.observer_on})
+            print(f"[ANY] kernel pipeline: {fallback}/{len(machine.slots)} any-size slot(s) of board size(s) {sizes} "
+                  "take the legacy path (vec kernels are 11x11 only)", flush=True)
         on = sum(1 for env in machine.slots if env.observer_on)
         if not on:
             print(f"[BATCHED] --kernels {flag}: no slot encoder has the coach-v1 layout; legacy path", flush=True)

@@ -328,6 +328,52 @@ OPP_SEAT_OFFSET, OPP_ALIVE_OFFSET, OPP_CLIMATE_OFFSET = 20, 23, 24
 OPPONENT_SLOT_DIM = 40
 
 
+# Any board size (CHANGELOG 184, docs/tribes-maps/DESIGN.md section 2; opt-in POLYVISION_ANY_SIZE=1, combat on
+# polybots-engine only). The env (pol_env/Tribes/py/any_size.py) pads every observation to the run's largest board P
+# (planes x-major, cell x * P + y, zeros on padding), adds one mask plane after every other plane (1 on board tiles)
+# and appends ANY_SIZE_SCALARS after every other scalar; each legal row gets LEGAL_INT_COLUMNS integer columns
+# (type_id, src = x * H + y or -1, tgt or -1) after its features. Geometry keys (map size, observation_dim, catalog)
+# are then exempt from checkpoint compatibility (the network is size-free) and the sidecar lists supported_sizes.
+ANY_SIZE_ENV_VAR = "POLYVISION_ANY_SIZE"
+ANY_SIZE_VERSION_SUFFIX = "+any_size_v1"
+ANY_SIZE_SIZES_ENV_VAR = "POLYVISION_POLYBOTS_SIZES"
+ANY_SIZE_SCALE = 30.0           # W / 30, H / 30, turn / 30
+ANY_SIZE_AREA_SCALE = 900.0     # area / 900
+ANY_SIZE_MAX_SEATS = 4.0        # n_seats / 4
+ANY_SIZE_TURN_LOG_HORIZON = 60  # log1p(turn) / log(61)
+ANY_SIZE_MAP_PRESETS = 6        # one-hot of the engine's map preset 1..6
+ANY_SIZE_SCALARS = (("board_width", "board_height", "board_area", "n_seats")
+                    + tuple(f"map_preset_{i}" for i in range(1, ANY_SIZE_MAP_PRESETS + 1))
+                    + ("turn_linear", "turn_log",
+                       # size-normalised copies of the scalars that saturate on big boards (cities / 6, score / 1000,
+                       # kills / 10, the legacy ones are kept): the same scales times area / 121
+                       "cities_per_area", "score_per_area", "kills_per_area"))
+ANY_SIZE_SCALAR_DIM = len(ANY_SIZE_SCALARS)  # 15
+ANY_SIZE_N_SEATS_OFFSET = ANY_SIZE_SCALARS.index("n_seats")
+ANY_SIZE_LEGAL_INT_COLUMNS = ("legal_type_id", "legal_src_tile", "legal_tgt_tile")
+ANY_SIZE_GEOMETRY_KEYS = ("map_width", "map_height", "observation_dim", "action_space_n", "global_action_space_n",
+                          "action_catalog_fingerprint", "action_offset_table_hash")
+
+
+def resolve_any_size(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether POLYVISION_ANY_SIZE=1 is set (combat only: asking for it outside combat is an error)."""
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(ANY_SIZE_ENV_VAR, "") or "").strip().lower()
+    if raw in ("", "0", "false"):
+        return False
+    if raw not in ("1", "true"):
+        raise ValueError(f"{ANY_SIZE_ENV_VAR}={raw!r}: expected 0 or 1")
+    combat = str(environ.get("POLYVISION_COMBAT_MODE", "")).strip() == "1" or \
+        str(environ.get("POLYVISION_PHASE", "")).strip() == "2"
+    if not combat:
+        raise ValueError(f"{ANY_SIZE_ENV_VAR}=1 is combat-only (set POLYVISION_COMBAT_MODE=1 / POLYVISION_PHASE=2)")
+    return True
+
+
+def any_size_of_version(environment_version) -> bool:
+    return ANY_SIZE_VERSION_SUFFIX in str(environment_version or "")
+
+
 def resolve_tribe_inputs(environ: Mapping[str, str] | None = None) -> bool:
     """Whether the combat tribe one-hots are on. Combat-only: asking for them outside combat is an error."""
     environ = os.environ if environ is None else environ
@@ -850,6 +896,20 @@ class ObservationLayout:
     # Combat tribe inputs only; empty range when they are off.
     tribe_scalar_start: int = 0
     tribe_scalar_end: int = 0
+    # Any board size only (CHANGELOG 184); empty ranges when it is off. The mask plane is the last plane.
+    board_mask_start: int = 0
+    board_mask_end: int = 0
+    any_size_scalar_start: int = 0
+    any_size_scalar_end: int = 0
+
+    @property
+    def any_size(self) -> bool:
+        return self.any_size_scalar_end > self.any_size_scalar_start
+
+    @property
+    def n_seats_scalar(self):
+        """Absolute index of the n_seats / 4 scalar (any-size layouts), None otherwise."""
+        return self.any_size_scalar_start + ANY_SIZE_N_SEATS_OFFSET if self.any_size else None
 
     @property
     def spatial_channels(self) -> int:
@@ -863,11 +923,16 @@ class ObservationLayout:
 
 def observation_layout(width: int, height: int, rules_version: str | None = None,
                        fog_memory: bool | None = None, unit_status: bool | None = None,
-                       polybots_extra: bool | None = None, tribe_inputs: bool | None = None) -> ObservationLayout:
+                       polybots_extra: bool | None = None, tribe_inputs: bool | None = None,
+                       any_size: bool = False) -> ObservationLayout:
     """Observation layout for a board; ``rules_version`` defaults to the POLYVISION_RULES setting, ``fog_memory`` to
     POLYVISION_FOG_MEMORY, ``unit_status`` to POLYVISION_UNIT_STATUS, ``polybots_extra`` to POLYVISION_POLYBOTS_EXTRA
     and ``tribe_inputs`` to POLYVISION_TRIBE_INPUTS. With both of the last two, the tribe inputs come after the extra
-    polybots scalars (they are the very last values)."""
+    polybots scalars (they are the very last values).
+
+    ``any_size`` (explicit only, never read from the environment: the Tribes wrapper's own encoding never has it) adds
+    the any-size board mask plane after every other plane and ANY_SIZE_SCALARS after every other scalar (CHANGELOG
+    184); width and height are then the padded size P."""
     diplomacy = rules_have_diplomacy(rules_version)
     fog_memory = resolve_fog_memory() if fog_memory is None else bool(fog_memory)
     unit_status = resolve_unit_status() if unit_status is None else bool(unit_status)
@@ -928,6 +993,11 @@ def observation_layout(width: int, height: int, rules_version: str | None = None
     cur += extra_planes * n_tiles
     polybots_extra_end = cur
 
+    board_mask_start = cur
+    if any_size:
+        cur += n_tiles
+    board_mask_end = cur
+
     legacy_scalar_start = cur
     cur += LEGACY_SCALAR_DIM
     legacy_scalar_end = cur
@@ -962,6 +1032,11 @@ def observation_layout(width: int, height: int, rules_version: str | None = None
     if tribe_inputs:
         cur += TRIBE_INPUTS_SCALAR_DIM
     tribe_scalar_end = cur
+
+    any_size_scalar_start = cur
+    if any_size:
+        cur += ANY_SIZE_SCALAR_DIM
+    any_size_scalar_end = cur
 
     expected_obs_dim = cur
 
@@ -1010,6 +1085,10 @@ def observation_layout(width: int, height: int, rules_version: str | None = None
         polybots_extra_scalar_end=polybots_extra_scalar_end,
         tribe_scalar_start=tribe_scalar_start,
         tribe_scalar_end=tribe_scalar_end,
+        board_mask_start=board_mask_start,
+        board_mask_end=board_mask_end,
+        any_size_scalar_start=any_size_scalar_start,
+        any_size_scalar_end=any_size_scalar_end,
     )
 
 
@@ -1155,6 +1234,12 @@ def validate_checkpoint_compatibility(
         )
 
     fields = list(CHECKPOINT_REQUIRED_FIELDS)
+    if any_size_of_version(checkpoint.get("phase1_environment_version")) and \
+            any_size_of_version(environment.get("phase1_environment_version")):
+        # CHANGELOG 184: the any-size network is size-free (it reads the true board from the observation and each
+        # legal action's type and tiles from the integer legal columns), so the padded geometry, the per-size catalog
+        # and the legal width may differ; everything else (features, versions, actor mode) must still match
+        fields = [f for f in fields if f not in ANY_SIZE_GEOMETRY_KEYS and f != "max_legal_actions"]
     differences = []
     for field in fields:
         checkpoint_value = _normalized_value(field, checkpoint.get(field))

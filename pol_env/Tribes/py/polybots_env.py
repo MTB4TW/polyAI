@@ -1548,13 +1548,25 @@ class PolybotsConfig:
     def from_environ(cls, environ=None) -> "PolybotsConfig":
         e = os.environ if environ is None else environ
         g = lambda k, d=None: e.get(f"POLYVISION_POLYBOTS_{k}", d)  # noqa: E731
-        c = cls(size=int(g("SIZE", 11)), maps=_ints(g("MAP"), (1,)), mode=int(g("MODE", MODE_MIGHT)),
+        from pol_env.Tribes.py.environment_contract import resolve_any_size
+
+        any_size = resolve_any_size(e)
+        size = int(g("SIZE", 11))
+        if any_size and g("SIZE") is None:
+            # POLYVISION_ANY_SIZE=1 (CHANGELOG 184): one board size per engine Batch; the batched shards set
+            # POLYVISION_POLYBOTS_SIZE to theirs, a legacy env without it takes the mix's smallest size
+            from pol_env.Tribes.py import any_size as AS
+            size = AS.supported_sizes(AS.size_mix(e))[0]
+        c = cls(size=size, maps=_ints(g("MAP"), (1,)), mode=int(g("MODE", MODE_MIGHT)),
                 learner_tribes=_ints(g("LEARNER_TRIBES"), cls.learner_tribes),
                 opponent_tribes=_ints(g("OPPONENT_TRIBES"), cls.opponent_tribes),
                 opponent=str(g("OPPONENT", "rush")).strip().lower(), swap_prob=float(g("SWAP_PROB", 0.0)),
                 max_turns=int(e.get("POLYVISION_MAX_TURNS", 20)), action_limit=int(g("ACTION_LIMIT", 3000)),
                 max_decisions=int(g("MAX_DECISIONS", 1000)), ids=str(g("IDS", "rules")).strip().lower(),
                 rules_path=e.get(RULES_ENV_VAR) or None)
+        if any_size:  # the per-turn decision cap follows the board (tools/arena_bot.turn_cap; CHANGELOG 184)
+            from pol_env.Tribes.py import any_size as AS
+            c.max_decisions_per_turn = AS.decisions_per_turn(c.size)
         c.validate()
         return c
 
@@ -1658,9 +1670,20 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             if changed:
                 print(f"[POLYBOTS] ids from the rule data replace the adapter's: {json.dumps(changed)}")
         self.encoder = encoder or WrapperEncoder(start_tribes_wrapper(max_turns=self.config.max_turns))
+        from pol_env.Tribes.py.environment_contract import resolve_any_size
+
+        self.any_size = bool(resolve_any_size()) and not getattr(self.ef, "FAKE_ENGINE", False)
+        if self.any_size:
+            # POLYVISION_ANY_SIZE=1 (CHANGELOG 184): this env's board size (its engine Batch's) encoded by the shared
+            # wrapper's catalog rebuilt at that size (no JVM level), padded to the run's largest size P
+            from pol_env.Tribes.py.any_size import wrap_encoder
+
+            self.encoder = wrap_encoder(self.encoder, self.config.size, context=self)
         self.opponent_encoder = self.encoder.copy()
         self.opponent_encoder._turn_memo = None  # the turn memo is for search and evaluation; training runs the original code
         width = int(self.encoder.info_metadata()["map_width"])
+        if self.any_size:
+            width = self.config.size
         if width != self.config.size:
             raise SystemExit(f"POLYVISION_POLYBOTS_SIZE={self.config.size} but the Tribes catalog is {width}x{width}: "
                              "point POLYVISION_LEVEL_POOL_GLOB at Tribes levels of that size (and train a network "
@@ -1708,9 +1731,17 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             self._kevinz = make_kevinz_seat(self.kevinz_spec, self.ef, self.config.size)
         self.kevinz_game = False
         self._meta = self.encoder.info_metadata()
+        if self.any_size:  # the true board and the run's sizes (the sidecar's supported_sizes)
+            self._meta.update({"polybots_board_size": int(self.config.size),
+                               "any_size_supported_sizes": ",".join(str(s) for s in self.encoder.sizes)})
         self._rng = np.random.default_rng()
         self._episode = 0
         self.league_branch = None
+
+    def any_size_context(self):
+        """(seats in this game, map preset) for the any-size scalars (AnySizeEncoder; CHANGELOG 184)."""
+        seats = len(getattr(self.game, "seats", ()) or ()) or 2
+        return int(seats), (getattr(self, "episode_info", None) or {}).get("polybots_map")
 
     # -- episode setup ----------------------------------------------------------------------------------------
 

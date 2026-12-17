@@ -335,8 +335,15 @@ def compute(ta, sel: np.ndarray, offsets: np.ndarray, gid: np.ndarray, raw_row: 
         ok[:] = False                      # battle() would leave its None path
         return out, ok
     tiles = np.asarray(ta.tiles)
-    if tiles.shape[-1] != NT:
-        raise ValueError(f"legal_features: board of {tiles.shape[-1]} tiles (this kernel is for 11x11)")
+    # the board side (CHANGELOG 184): coordinates are x / (side - 1) and move distances / side, as the wrapper divides
+    # by its own board; the move tables (tables.py) are 11x11, so any other side is refused here and its slots take the
+    # legacy path (batched/wiring.py: an any-size slot of another size is never wired to the vec kernels)
+    side = int(round(float(tiles.shape[-1]) ** 0.5))
+    if side * side != tiles.shape[-1] or tiles.shape[-1] != NT:
+        raise ValueError(f"legal_features: board of {tiles.shape[-1]} tiles; this kernel's tables are "
+                         f"{spec.BOARD}x{spec.BOARD} (other sizes take the legacy path)")
+    coord_scale = spec.Spec(side).coord_scale      # 10.0 at 11x11
+    dist_norm = float(side)                        # 11.0 at 11x11
     Tp = tiles[sel[:, None], READ_PLANES[None, :]]                      # [g, 10, 121], the engine's int16
     viewer = np.asarray(ta.scalars)[sel, 0].astype(np.int64)
     idx = np.arange(NT, dtype=np.int64)
@@ -435,7 +442,7 @@ def compute(ta, sel: np.ndarray, offsets: np.ndarray, gid: np.ndarray, raw_row: 
             lst = vl[jm[hr]]
             db = TB.MANH_PAD[sm[hr][:, None], lst].min(axis=1)
             da = TB.MANH_PAD[dm[hr][:, None], lst].min(axis=1)
-            f7[hr] = _clip((db.astype(np.float64) - da.astype(np.float64)) / 11.0, -1.0, 1.0)
+            f7[hr] = _clip((db.astype(np.float64) - da.astype(np.float64)) / dist_norm, -1.0, 1.0)
         # capital: the first viewer city (x-major) that is its owner's capital, else (-1, -1)
         capm = (my_city[slots_m] & (Tp[slots_m, R_CAP] == own[slots_m]))[:, TB.OBS_ORDER]
         has_cap = capm.any(axis=1)
@@ -444,7 +451,7 @@ def compute(ta, sel: np.ndarray, offsets: np.ndarray, gid: np.ndarray, raw_row: 
         cy = np.where(has_cap, TB.TILE_Y[cap_tile], -1)[pos]
         before = np.abs(TB.TILE_X[sm] - cx) + np.abs(TB.TILE_Y[sm] - cy)
         after = np.abs(TB.TILE_X[dm] - cx) + np.abs(TB.TILE_Y[dm] - cy)
-        f10 = _clip((after.astype(np.float64) - before.astype(np.float64)) / 11.0, -1.0, 1.0)
+        f10 = _clip((after.astype(np.float64) - before.astype(np.float64)) / dist_norm, -1.0, 1.0)
         mf = np.empty((len(mvr), 11), np.float64)
         mf[:, 0], mf[:, 1], mf[:, 2], mf[:, 3] = f1, f2, f3, revealed == 0
         mf[:, 4], mf[:, 5], mf[:, 6] = hv & village[jm, dm], hv, f7
@@ -469,10 +476,10 @@ def compute(ta, sel: np.ndarray, offsets: np.ndarray, gid: np.ndarray, raw_row: 
     src0 = np.clip(opnd[SRC_OP[fam], ar], 0, NT - 1)
     tgt0 = np.clip(opnd[TGT_OP[fam], ar], 0, NT - 1)
     ef[:, 6] = out[:, 42]
-    ef[:, 7] = np.where(has_xy, TB.TILE_X[src0], 0).astype(np.float64) / 10.0
-    ef[:, 8] = np.where(has_xy, TB.TILE_Y[src0], 0).astype(np.float64) / 10.0
-    ef[:, 9] = np.where(has_xy, TB.TILE_X[tgt0], 0).astype(np.float64) / 10.0
-    ef[:, 10] = np.where(has_xy, TB.TILE_Y[tgt0], 0).astype(np.float64) / 10.0
+    ef[:, 7] = np.where(has_xy, TB.TILE_X[src0], 0).astype(np.float64) / coord_scale
+    ef[:, 8] = np.where(has_xy, TB.TILE_Y[src0], 0).astype(np.float64) / coord_scale
+    ef[:, 9] = np.where(has_xy, TB.TILE_X[tgt0], 0).astype(np.float64) / coord_scale
+    ef[:, 10] = np.where(has_xy, TB.TILE_Y[tgt0], 0).astype(np.float64) / coord_scale
     out[:, 36:47] = ef.astype(np.float32)
 
     # attack outcome 47-50 (battle() None path)

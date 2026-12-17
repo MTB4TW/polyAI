@@ -2,6 +2,57 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Env_Any_Size-184] - (2026-12-17)
+
+Board sizes other than 11x11 on polybots-engine (docs/tribes-maps/DESIGN.md section 2, stage 3). Opt-in with
+`POLYVISION_ANY_SIZE=1` (combat only); with the flag off nothing changes (every existing test passes unchanged).
+Contract suffixes: environment `+any_size_v1`, legal-feature `+legal_int_columns_v1`.
+
+### Environment (`pol_env/Tribes/py/any_size.py`, new; `polybots_env.py`)
+- `POLYVISION_POLYBOTS_SIZES="11,14:2,16"`: size mix (sizes 8 or 11..30, optional weights); falls back to
+  `POLYVISION_POLYBOTS_SIZE`. A single env plays one size (`POLYVISION_POLYBOTS_SIZE`, else the smallest of the mix);
+  the run's padded size P is the largest of the mix.
+- Per-size catalog and wrapper with no JVM level: `sized_wrapper` copies the 11x11 wrapper with a fresh
+  `GlobalActionCatalog(W, H)`, fingerprint, spaces and empty per-catalog caches. `size_spec` caches the action-type
+  table per size (`decode` / `encode` of global ids).
+- `AnySizeEncoder` wraps the env's encoder (hook in `__init__` only; the oracle-pinned methods are untouched):
+  observation padded to P x P plus a board-mask plane (last plane), then 15 scalars (`ANY_SIZE_SCALARS`: W/30, H/30,
+  area/900, seats/4, 6-way map preset one-hot, unclipped turn/30 and log1p(turn)/log1p(60), cities/score/kills per
+  area). Legal features gain 3 integer columns (type_id, src, tgt; flat x*H+y on the true board, -1 when the type has
+  no tile), computed from the same feature columns econ11's scorer reads, so an 11x11 row reproduces econ11 exactly.
+- Decisions per turn: `max(200, round(200 * area / 121))`.
+- Checkpoint compatibility: when both versions carry `+any_size_v1`, the geometry keys (map size, observation dim,
+  action space sizes, catalog fingerprint, offset hash) and `max_legal_actions` are exempt. The sidecar records
+  `supported_sizes` and `any_size_padded_size`.
+
+### Batched pipeline
+- `batched/spec.py`: `Spec(size)` (board, layout, obs dims, coordinate scale) cached per size.
+- `kernels/legal_features.py`: coordinates use `Spec(side).coord_scale` and distances `side` instead of `/10.0` and
+  `/11.0` (identical at 11). The kernel refuses other sizes; those slots take the legacy path, logged by
+  `attach_kernels`.
+- `scheduler.shard_board_sizes` / `any_size.assign_shard_sizes`: each shard plays one size (an EngineBatch per size,
+  every size gets at least one shard). `ppo_ragged` requires `spatial_resnet_any`, adds the 3 columns to the
+  legal-feature dim and refuses a multi-size mix with in-process shards (`--shards 1`).
+
+### Network / warm start
+- `spatial_any.py`: P is read from the batch width, so one network serves any padded size; the mask comes from
+  the mask plane and `board_hw` from the size scalars. `privileged_critic.py` builds the any-size layout for the
+  `any` trunk. `init_from.observation_index_map` maps an 11x11 source into the top-left of the padded planes, with
+  zero weights for the mask and new scalars; econ11 warm-starts with logits equal within 1e-5.
+
+### Tests
+`tools/tests/test_any_size.py` (19): size mix, layout and padding round trips (11/14/16/20/30), per-size catalogs
+and decode round trip for 11/14/16/20/30, int columns vs `derive_legal_columns`, compatibility exemption, Spec and
+kernel refusal, padding invariance of the network, real envs at 11/14/16/20/30, econ11 warm-start equality, and a
+random-policy rollout through `ShardedRaggedScheduler` on an 11+14 mix with `spatial_resnet_any`.
+
+### Known gaps
+- The vec kernels stay 11x11; other sizes run the legacy per-slot path (slower).
+- Seat count is always 2 (N-player is the next stage); league snapshots of non-any checkpoints and `snapshot_exact`
+  are not supported under any-size; an econ11 anchor is refused by interface keys.
+- `checkpoint_interface` does not carry `POLYVISION_ANY_SIZE`: set the flag when evaluating an any-size checkpoint.
+- The extra action families (DISBAND, BUILD_ROAD, ...) carry tile (0, 0) in the int columns, as econ11's scorer saw.
+
 ## [Phase2-Network_Spatial_Resnet_Any-183] - (2026-12-17)
 
 New network `--network-arch spatial_resnet_any` (optional suffixes `+nseat_value`, `+tribe_guess`), built as

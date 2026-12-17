@@ -119,7 +119,7 @@ def privileged_critic_path(model_path: str) -> str:
     return f"{model_path}{PRIVILEGED_CRITIC_SUFFIX}"
 
 
-def _grow_inputs_by_layout(state: dict, own: dict, init_from: str) -> dict:
+def _grow_inputs_by_layout(state: dict, own: dict, init_from: str, target_layout=None) -> dict:
     """Input layers of a saved critic whose observation is contained in the run's (unit status, a rules change),
     remapped block by block with init_from's own code (new inputs at zero weight, new normaliser entries fresh).
     Needs the checkpoint's sidecar for its layout; {} without it or when nothing differs."""
@@ -136,7 +136,8 @@ def _grow_inputs_by_layout(state: dict, own: dict, init_from: str) -> dict:
         return {}
     with open(sidecar, encoding="utf-8") as fh:
         src = observation_layout_for(json.load(fh))
-    tgt = observation_layout(BOARD_WIDTH, BOARD_HEIGHT)  # the run's: the critic sized itself from the same settings
+    # the run's: the critic sized itself from the same settings (the any-size critic passes its padded layout)
+    tgt = target_layout if target_layout is not None else observation_layout(BOARD_WIDTH, BOARD_HEIGHT)
     index_map = observation_index_map(src, tgt) if src.expected_obs_dim != tgt.expected_obs_dim else None
     if index_map is None:
         return {}
@@ -215,7 +216,7 @@ def load_privileged_critic_for_init(critic: nn.Module, init_from: str, map_locat
             state.update(grown_any)
             print(f"[PRIVILEGED_CRITIC] init: grown into the any-size trunk (new parameters start at zero): "
                   f"{len(grown_any)} tensors")
-    grown_inputs = _grow_inputs_by_layout(state, own, init_from)
+    grown_inputs = _grow_inputs_by_layout(state, own, init_from, getattr(critic, "layout", None))
     if grown_inputs:
         state = dict(state)
         state.update(grown_inputs)
@@ -271,11 +272,24 @@ class PrivilegedCritic(nn.Module):
         self.trunk = trunk
         channels, scalar_dim = observation_sizes()
         spatial_dim = channels * BOARD_WIDTH * BOARD_HEIGHT
+        self.any_size = False
+        if trunk == ANY_TRUNK and int(obs_dim) != spatial_dim + scalar_dim:
+            # POLYVISION_ANY_SIZE=1 (CHANGELOG 184): the any-size observation (planes padded to P, the mask plane last,
+            # the any-size scalars last); P is read from each batch's width, the mask plane is the trunk's M
+            from pol_env.Tribes.py.environment_contract import observation_layout
+            from py_rl.cleanrl.cleanrl.spatial_any import any_size_pad_of
+
+            lay = observation_layout(any_size_pad_of(int(obs_dim)), any_size_pad_of(int(obs_dim)), any_size=True)
+            channels, scalar_dim = lay.spatial_channels, lay.scalar_dim
+            spatial_dim = lay.legacy_scalar_start
+            self.any_size = True
+            self.layout = lay
         if int(obs_dim) != spatial_dim + scalar_dim:
             raise ValueError(
                 f"Privileged critic needs the 11x11 spatial observation ({spatial_dim} + {scalar_dim}); got {obs_dim}"
             )
         self.obs_dim = int(obs_dim)
+        self.scalar_dim = int(scalar_dim)
         self.spatial_channels = channels
         self.spatial_dim = spatial_dim
         self.hidden_channels = int(hidden_channels)
@@ -332,6 +346,13 @@ class PrivilegedCritic(nn.Module):
         """[B, obs_dim] -> [B, 1] standardised value (the raw value when value normalisation is off)."""
         if self.obs_normalizer is not None:
             x = self.obs_normalizer(x)
+        if self.any_size:
+            c = self.spatial_channels
+            p = int(round(((x.shape[1] - self.scalar_dim) / c) ** 0.5))
+            spatial = x[:, : c * p * p].contiguous().view(-1, c, p, p)
+            scalars = x[:, c * p * p:].contiguous()
+            h = torch.cat([self.spatial_backbone(spatial, mask=spatial[:, -1:]), self.scalar_backbone(scalars)], dim=-1)
+            return self.value_head(h)
         spatial = x[:, : self.spatial_dim].contiguous().view(-1, self.spatial_channels, BOARD_HEIGHT, BOARD_WIDTH)
         scalars = x[:, self.spatial_dim :].contiguous()
         h = torch.cat([self.spatial_backbone(spatial), self.scalar_backbone(scalars)], dim=-1)

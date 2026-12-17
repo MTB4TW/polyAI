@@ -285,8 +285,8 @@ class SpatialAnyAgent(nn.Module):
     def __init__(self, envs=None, action_space_n: int = 63913, actor_mode: str = "legal_features",
                  max_legal_actions: int = 256, legal_action_feature_dim: int = 47, spatial_channels: int | None = None,
                  scalar_dim: int | None = None, widths: dict | None = None, opponent_tribe_guess: bool = False,
-                 nseat_value: bool = False, legal_int_columns: bool | None = None, board_size: int = 11,
-                 scorer_chunk: int = SCORER_CHUNK, u_net: bool = True):
+                 nseat_value: bool = False, legal_int_columns: bool | None = None, board_size: int | None = None,
+                 scorer_chunk: int = SCORER_CHUNK, u_net: bool = True, any_size: bool | None = None):
         super().__init__()
         from pol_env.Tribes.py import environment_contract as EC
 
@@ -297,7 +297,19 @@ class SpatialAnyAgent(nn.Module):
         self.widths = w
         self.composed_actions = True
         self.local_action_features = True
-        layout = EC.observation_layout(11, 11)  # channel and scalar counts do not depend on the board size
+        # POLYVISION_ANY_SIZE=1 (CHANGELOG 184): the env's any-size observation (planes padded to P, a mask plane last,
+        # the any-size scalars last) and the integer legal columns; P is read from each batch's width
+        self.any_size = legal_int_columns_default() if any_size is None else bool(any_size)
+        obs_dim = None
+        if envs is not None and getattr(envs, "single_observation_space", None) is not None:
+            obs_dim = int(torch.tensor(envs.single_observation_space.shape).prod())
+        if self.any_size:
+            if board_size is None:
+                board_size = any_size_pad_of(obs_dim) if obs_dim is not None else 11
+            layout = EC.observation_layout(int(board_size), int(board_size), any_size=True)
+        else:
+            layout = EC.observation_layout(11, 11)  # channel and scalar counts do not depend on the board size
+        board_size = 11 if board_size is None else int(board_size)
         channels = layout.spatial_channels if spatial_channels is None else int(spatial_channels)
         scalar_dim = layout.scalar_dim if scalar_dim is None else int(scalar_dim)
         if channels != layout.spatial_channels or scalar_dim != layout.scalar_dim:
@@ -307,12 +319,14 @@ class SpatialAnyAgent(nn.Module):
         self.spatial_channels = channels
         self.spatial_dim = channels * self.board_size * self.board_size
         self.scalar_dim = scalar_dim
-        if envs is not None and getattr(envs, "single_observation_space", None) is not None:
-            obs_dim = int(torch.tensor(envs.single_observation_space.shape).prod())
-            if obs_dim != self.spatial_dim + scalar_dim:
-                raise ValueError(f"{ANY_ARCH} got a {obs_dim}-dim observation; expected {channels} x "
-                                 f"{self.board_size} x {self.board_size} + {scalar_dim}")
+        self._pad_of_dim = {}  # observation width -> P (any-size)
+        if obs_dim is not None and obs_dim != self.spatial_dim + scalar_dim:
+            raise ValueError(f"{ANY_ARCH} got a {obs_dim}-dim observation; expected {channels} x "
+                             f"{self.board_size} x {self.board_size} + {scalar_dim}")
         self.legal_int_columns = legal_int_columns_default() if legal_int_columns is None else bool(legal_int_columns)
+        if self.any_size and not self.legal_int_columns:
+            raise ValueError(f"{ANY_ARCH} on the any-size observation needs the integer legal columns")
+        self.size_scalar_index = (layout.any_size_scalar_start - layout.legacy_scalar_start) if self.any_size else None
         self.max_legal_actions = int(max_legal_actions)
         self.legal_action_feature_dim = int(legal_action_feature_dim)
         self.feature_dim = self.legal_action_feature_dim - (LEGAL_INT_COLUMNS if self.legal_int_columns else 0)
@@ -406,13 +420,42 @@ class SpatialAnyAgent(nn.Module):
         guess = torch.softmax(logits[:, 0].float(), dim=-1).to(pre.dtype).detach()
         return rest(pre + self.tribe_guess_input(guess))
 
+    def pad_of(self, x) -> int:
+        """The padded board side P of a batch (any-size: from its width; otherwise board_size)."""
+        if not self.any_size:
+            return self.board_size
+        width = int(x.shape[1])
+        p = self._pad_of_dim.get(width)
+        if p is None:
+            c = self.spatial_channels
+            p = int(round(((width - self.scalar_dim) / c) ** 0.5))
+            if c * p * p + self.scalar_dim != width:
+                raise ValueError(f"{ANY_ARCH}: a {width}-wide observation is no {c} x P x P + {self.scalar_dim} layout")
+            self._pad_of_dim[width] = p
+        return p
+
     def split_obs(self, x):
-        planes = x[:, : self.spatial_dim].contiguous().view(-1, self.spatial_channels, self.board_size, self.board_size)
-        return planes, x[:, self.spatial_dim:].contiguous()
+        p = self.pad_of(x)
+        d = self.spatial_channels * p * p
+        planes = x[:, :d].contiguous().view(-1, self.spatial_channels, p, p)
+        return planes, x[:, d:].contiguous()
+
+    def scalars_of(self, x):
+        return x[:, self.spatial_channels * self.pad_of(x) ** 2:]
+
+    def board_hw_from(self, scalar_raw):
+        """[B, 2] true (W, H) from the any-size scalars (W / 30, H / 30)."""
+        from pol_env.Tribes.py.environment_contract import ANY_SIZE_SCALE
+
+        i = self.size_scalar_index
+        return torch.round(scalar_raw[:, i:i + 2].float() * ANY_SIZE_SCALE).long()
 
     def encode_state(self, x, return_grid=False, board_hw=None):
         planes, scalar_raw = self.split_obs(x)
-        mask = board_mask(planes.shape[0], self.board_size, self.board_size, board_hw, planes.device, planes.dtype)
+        if self.any_size:  # the mask plane (the last plane) is M; the stem reads it too (zero weight at warm start)
+            mask = planes[:, -1:]
+        else:
+            mask = board_mask(planes.shape[0], self.board_size, self.board_size, board_hw, planes.device, planes.dtype)
         spatial_emb, grid = self.spatial_backbone(planes, return_grid=True, mask=mask)
         combined = torch.cat([spatial_emb, self.scalar_embedding(spatial_emb, scalar_raw)], dim=-1)
         h = self.state_fusion(combined)
@@ -444,7 +487,7 @@ class SpatialAnyAgent(nn.Module):
 
     def get_value(self, x, board_hw=None):
         _, combined = self.encode_state(x, board_hw=board_hw)
-        return self.value_from(combined, x[:, self.spatial_dim:])
+        return self.value_from(combined, self.scalars_of(x))
 
     # --- actions --------------------------------------------------------------------------------------------------
     def legal_columns(self, legal_ids, features):
@@ -461,12 +504,13 @@ class SpatialAnyAgent(nn.Module):
         out = flat.gather(1, idx.unsqueeze(-1).expand(-1, -1, flat.shape[-1]))
         return out * (tiles >= 0).unsqueeze(-1).to(out.dtype)
 
-    def _padded_tiles(self, tiles, board_hw):
+    def _padded_tiles(self, tiles, board_hw, pad=None):
         """Env tile index x * H + y (true H) -> index into the padded P x P grid (x * P + y)."""
         if board_hw is None:
             return tiles
-        h = torch.as_tensor(board_hw, device=tiles.device).long().view(-1, 2)[:, 1:2]
-        return torch.where(tiles >= 0, (tiles // h) * self.board_size + tiles % h, tiles)
+        pad = self.board_size if pad is None else int(pad)
+        h = torch.as_tensor(board_hw, device=tiles.device).long().view(-1, 2)[:, 1:2].clamp_min(1)
+        return torch.where(tiles >= 0, (tiles // h) * pad + tiles % h, tiles)
 
     def _distribution(self, h, grid, legal_global_ids, legal_action_valid_mask, legal_action_features,
                       board_hw=None, chunk=None):
@@ -479,7 +523,8 @@ class SpatialAnyAgent(nn.Module):
         if bool(((type_id < 0) | (type_id >= n_types))[valid].any()):
             raise ValueError(f"legal action type id outside the network's {n_types} types")
         type_id = type_id.clamp(0, n_types - 1)
-        src, tgt = self._padded_tiles(src, board_hw), self._padded_tiles(tgt, board_hw)
+        pad = int(grid.shape[2])
+        src, tgt = self._padded_tiles(src, board_hw, pad), self._padded_tiles(tgt, board_hw, pad)
         flat = grid.flatten(2).transpose(1, 2)
         K = int(valid.shape[1])
         step = self.scorer_chunk if chunk is None else max(1, int(chunk))
@@ -494,8 +539,14 @@ class SpatialAnyAgent(nn.Module):
         logits = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
         return Categorical(logits=logits.float().masked_fill(~valid, -1e8))
 
+    def _board_hw(self, x, board_hw):
+        if self.any_size and board_hw is None:
+            return self.board_hw_from(self.scalars_of(x))
+        return board_hw
+
     def get_action_distribution(self, x, action_mask=None, legal_global_ids=None, legal_action_valid_mask=None,
                                 legal_action_features=None, board_hw=None):
+        board_hw = self._board_hw(x, board_hw)
         h, _, grid = self.encode_state(x, return_grid=True, board_hw=board_hw)
         return self._distribution(h, grid, legal_global_ids, legal_action_valid_mask, legal_action_features,
                                   board_hw=board_hw)
@@ -503,8 +554,9 @@ class SpatialAnyAgent(nn.Module):
     def get_action_and_value(self, x, action=None, action_mask=None, legal_global_ids=None,
                              legal_action_valid_mask=None, legal_action_features=None, selected_slot=None,
                              return_distribution=False, board_hw=None):
+        board_hw = self._board_hw(x, board_hw)
         h, combined, grid = self.encode_state(x, return_grid=True, board_hw=board_hw)
-        value = self.value_from(combined, x[:, self.spatial_dim:])
+        value = self.value_from(combined, self.scalars_of(x))
         legal_ids = legal_global_ids.long()
         probs = self._distribution(h, grid, legal_global_ids, legal_action_valid_mask, legal_action_features,
                                    board_hw=board_hw)
@@ -514,6 +566,17 @@ class SpatialAnyAgent(nn.Module):
         selected_global_id = legal_ids.gather(1, selected_slot.unsqueeze(1)).squeeze(1)
         out = (selected_global_id, selected_slot, probs.log_prob(selected_slot), probs.entropy(), value)
         return out + (probs,) if return_distribution else out
+
+
+def any_size_pad_of(obs_dim: int) -> int:
+    """The padded board side P of an any-size observation width (environment_contract.observation_layout with
+    any_size=True and the active settings); ValueError if no engine size matches."""
+    from pol_env.Tribes.py import environment_contract as EC
+
+    for p in (8,) + tuple(range(11, 31)):
+        if EC.observation_layout(p, p, any_size=True).expected_obs_dim == int(obs_dim):
+            return p
+    raise ValueError(f"{ANY_ARCH}: no any-size layout of side 8 or 11..30 has {obs_dim} values")
 
 
 def new_parameter_names(agent: nn.Module, init_report: dict) -> list:
