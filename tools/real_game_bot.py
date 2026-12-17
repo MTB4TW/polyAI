@@ -812,8 +812,6 @@ class RealGameBot:
         end it as the server ends a timed-out turn (timed_out_command), or EndMatch if the game is in its final
         turn. Said and logged once per state; the client's journal never sends the same command twice for one
         state, and a command the backend refuses leaves the game as it was. None otherwise (or in a dry run)."""
-        if os.environ.get("POLYAI_END_TIMED_OUT_TURNS") != "1":
-            return None  # off: the backend refused an EndTurn sent for a timed-out opponent (Dec 16, RuntimeError)
         game_id = str(game_id)
         clock = (getattr(self, "their_clock", None) or {}).get(game_id)
         if not clock or clock[0] is None:
@@ -822,7 +820,18 @@ class RealGameBot:
         over = time.time() - (deadline + float(bank or 0.0))
         if over < TIMEOUT_GRACE_SECONDS:
             return None
-        found = timed_out_command(state, holder, getattr(self, "account_id", None))
+        # games to kick a timed-out opponent in: game id prefixes (8+ characters), one per line, in kick_games.txt
+        # beside the log, or in POLYAI_KICK_GAMES (comma separated)
+        wanted = os.environ.get("POLYAI_KICK_GAMES", "").replace(",", "\n")
+        if getattr(self, "log_path", None) is not None:
+            try:
+                wanted += "\n" + Path(self.log_path).with_name("kick_games.txt").read_text()
+            except OSError:
+                pass
+        kick = any(game_id.startswith(k.strip()) for k in wanted.split("\n") if len(k.strip()) >= 8)
+        if not kick and os.environ.get("POLYAI_END_TIMED_OUT_TURNS") != "1":
+            return None  # off: the backend refused an EndTurn sent for a timed-out opponent (Dec 16, RuntimeError)
+        found = timed_out_command(state, holder, getattr(self, "account_id", None), kick=kick)
         if found is None:
             return None
         command, index, what = found
@@ -1346,7 +1355,10 @@ def _account_key(text) -> str:
     return "".join(ch for ch in str(text or "").lower() if ch not in "-{} ")
 
 
-def timed_out_command(state: bytes, holder: str, me: Optional[str] = None) -> Optional[tuple]:
+RESIGN_COMMAND = 35  # Resign: the resigning player, the kicker (0: the server), kicked (a timed-out player removed)
+
+
+def timed_out_command(state: bytes, holder: str, me: Optional[str] = None, kick: bool = False) -> Optional[tuple]:
     """For a game whose player to move has run out of time: (the command that ends their turn, the index it is
     sent with, what it does), or None. The command is the one the server itself writes when a live game's player
     runs out of time (the logs of our games: EndTurn stamped with that player, three of them and the player is
@@ -1373,6 +1385,15 @@ def timed_out_command(state: bytes, holder: str, me: Optional[str] = None) -> Op
             or account == _account_key(me or BOT_ACCOUNT_ID)):
         return None
     code = getattr(st, "status_code", -1)
+    if kick and code == 2:
+        ours = [p.id for p in st.players if _account_key(getattr(p, "account", "")) == _account_key(me or BOT_ACCOUNT_ID)]
+        if len(ours) != 1:
+            return None
+        import struct
+        version = struct.unpack("<i", bytes(state[:4]))[0]
+        # as the server's own kick in our logs (Resign stamped with the kicked player, who is to move), kicker = us
+        command = struct.pack("<iHBBB?", version, RESIGN_COMMAND, int(mover.id), int(mover.id), int(ours[0]), True)
+        return command, len(blob.commands), "kicking them (Resign, kicked)"
     if code == 2:
         kind, what = END_TURN_COMMAND, "ending their turn"
     elif code == 3:
