@@ -57,6 +57,7 @@ ACT_TERMS = (
     "ruin_step", "ruin_examine", "city_level_focus", "focus_build", "village_bounce",
     # Devin's Dec 17 terms (CHANGELOG 182): the turn-start and decision states, the legal list and the decision view
     "hanging_stuck", "giant_progress", "giant_missed", "kill_veteran_threat", "safe_heal", "kill_promotes",
+    "mindbender_reach",
 )
 STEP_ARGS = ("post", "action", "legal", "start_obs", "outcome", "terminated", "truncated", "turns_ended",
              "next_pre", "view")

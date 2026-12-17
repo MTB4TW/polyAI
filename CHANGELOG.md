@@ -31,10 +31,10 @@ attacked and that no visible enemy can reach (the threat map's movement model: a
 roads; a rider 3; terrain and zone of control block) or that the enemy has better targets for (it cannot be killed
 next turn and every enemy in reach can also hit our unit sieging an enemy city or village) will heal: engine_fast heals such a unit at its turn's end by 4 in
 our territory and 2 elsewhere, measured on dev seeds 5001-5040, the same as the Recover action), `kill_promotes`
-(a kill by a unit on 2 kills). No existing term penalises an idle unit (role_positioning and capital_proximity
-score positions, so a unit healing in place keeps its score), so none needed an exemption. Per-game stats for all six items (explorers after all lighthouses, hanging-population
+(a kill by a unit on 2 kills), `mindbender_reach` (item 9: at END_TURN, per unit of ours next to a visible enemy mind bender; engine_fast's mind bender converts only adjacent units and cannot move and then convert in one turn (after a move it was never offered a conversion in 2385 cases on dev seeds), so its reach is the 8 adjacent tiles; a mind bender killed this turn is gone from the view, and a rider that hits and moves away ends the turn out of reach, so neither is penalised; the conversion itself is already paid once by the unit-count and unit-value potentials and hp_lost, so no conversion term is added). No existing term penalises an idle unit (role_positioning and capital_proximity
+score positions, so a unit healing in place keeps its score), so none needed an exemption. Per-game stats for all nine items (explorers after all lighthouses, hanging-population
 city-turns, monuments by outcome, attacks that died without killing, veteran-threat kills, safe idle-heal units at END_TURN,
-promoting kills, promotions by unit type, and how many actions each mask removed) go to W&B as `combat_end_raw_*` and into every polybots evaluation's coaching metrics.
+promoting kills, promotions by unit type, units ending a turn next to an enemy mind bender, our units converted, and how many actions each mask removed) go to W&B as `combat_end_raw_*` and into every polybots evaluation's coaching metrics.
 The observation and the action catalog are unchanged, so no contract version moves; the masks are a play-time
 filter like unit safety. `slot_machine.ORACLE_SOURCE_SHA256["_observe"]` is updated (the mask is a no-op while
 off, so the L1 traces stand). Tests: `tools/tests/test_econ_rules.py`.

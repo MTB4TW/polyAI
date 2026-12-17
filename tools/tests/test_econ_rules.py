@@ -349,5 +349,40 @@ class SiegePriorityTest(unittest.TestCase):
         self.assertEqual(self.run_with(self.threat(covers_siege=True, lethal=True)), [])
 
 
+class MindbenderTest(unittest.TestCase):
+    """Item 9: no ending a turn where an enemy mind bender converts the unit next turn (no dash: adjacent only)."""
+    MB = ab.UNIT_MIND_BENDER
+    W9 = dict(W, mindbender_reach=1.0)
+
+    def view(self, units):
+        return battle_view({xy: (o, k, 10, 0) for xy, (o, k) in units.items()})
+
+    def penalty(self, view):
+        return er.event_rewards(self.W9, {}, None, END, "END_TURN", [], view, None)["mindbender_reach"]
+
+    def test_unit_next_to_a_live_mindbender_is_penalised(self):
+        view = self.view({(3, 3): (2, self.MB), (4, 4): (ME, WARRIOR), (2, 3): (ME, RIDER), (5, 5): (ME, WARRIOR)})
+        self.assertEqual(er.in_mindbender_reach(view), [(2, 3), (4, 4)])  # (5, 5) is two tiles away
+        self.assertEqual(self.penalty(view), -2.0)
+
+    def test_mindbender_killed_first_is_not(self):
+        # the warrior killed the mind bender and stepped into its tile: no mind bender left in the view
+        view = self.view({(3, 3): (ME, WARRIOR), (4, 4): (ME, WARRIOR)})
+        self.assertEqual(self.penalty(view), 0.0)
+
+    def test_rider_hits_and_escapes_is_not(self):
+        # the rider attacked from (4, 4), then escaped to (5, 6): two tiles from the surviving mind bender
+        view = self.view({(3, 3): (2, self.MB), (5, 6): (ME, RIDER)})
+        self.assertEqual(self.penalty(view), 0.0)
+
+    def test_stats_count_reach_and_conversions(self):
+        s = er.RuleStats()
+        before = self.view({(3, 3): (2, self.MB), (4, 4): (ME, WARRIOR), (0, 0): (ME, RIDER)})
+        s.on_action(before, END, {"cities": []}, None, None)
+        after = self.view({(3, 3): (2, self.MB), (4, 4): (2, WARRIOR), (0, 0): (ME, RIDER)})  # converted
+        s.on_action(after, {"type": "MOVE"})
+        self.assertEqual((s.v["mindbender_reach_units"], s.v["units_converted"]), (1, 1))
+
+
 if __name__ == "__main__":
     unittest.main()

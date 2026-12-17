@@ -60,15 +60,15 @@ FOREST_TERRAIN = 5  # arena terrain
 LEVEL4_POPULATION = 9  # total population at which a city reaches level 4 (level L at (L - 1)(L + 2) / 2)
 
 TERMS = ("hanging_stuck", "giant_progress", "giant_missed", "monument_placement", "kill_veteran_threat", "safe_heal",
-         "kill_promotes")
+         "kill_promotes", "mindbender_reach")
 TERM_WEIGHTS = {"hanging_stuck": ("hanging_stuck",), "giant_progress": ("giant_progress",),
                 "giant_missed": ("giant_missed",),
                 "monument_placement": ("monument_level3", "monument_giant", "monument_waste"),
                 "kill_veteran_threat": ("kill_veteran_threat",), "safe_heal": ("safe_heal",),
-                "kill_promotes": ("kill_promotes",)}
+                "kill_promotes": ("kill_promotes",), "mindbender_reach": ("mindbender_reach",)}
 DEFAULTS = {"hanging_stuck": 0.0, "giant_progress": 0.0, "giant_missed": 0.0, "monument_level3": 0.0,
             "monument_giant": 0.0, "monument_waste": 0.0, "kill_veteran_threat": 0.0, "safe_heal": 0.0,
-            "kill_promotes": 0.0,
+            "kill_promotes": 0.0, "mindbender_reach": 0.0,
             # parameter (not a weight)
             "giant_near_pop": 3.0}
 PARAMETERS = ("giant_near_pop",)
@@ -539,6 +539,28 @@ def _covered_by_siege(view, p, me, threat, x, y) -> bool:
     return True
 
 
+def in_mindbender_reach(view) -> List[Tuple[int, int]]:
+    """Item 9: our units a visible enemy mind bender can convert next turn. engine_fast's mind bender has no dash
+    (measured: after a Move it is never offered a convert, 2385 times next to an enemy on dev seeds 5001-5100), so
+    next turn it converts only from the tile it stands on, range 1: our units on the 8 tiles around it. A mind
+    bender killed this turn is gone from the view and threatens nothing."""
+    from tools import arena_bot as ab
+
+    _, p = _planes(view)
+    me = viewer(view)
+    owner, kind = p["unit_owner"], p["unit_kind"]
+    benders = np.argwhere((kind == ab.UNIT_MIND_BENDER) & (owner > 0) & (owner != me))
+    if not len(benders):
+        return []
+    out = set()
+    for bx, by in benders:
+        for x in range(max(0, bx - 1), min(p.size, bx + 2)):
+            for y in range(max(0, by - 1), min(p.size, by + 2)):
+                if int(kind[x, y]) > 0 and int(owner[x, y]) == me:
+                    out.add((int(x), int(y)))
+    return sorted(out)
+
+
 def event_rewards(w, pre, post, action, action_type, legal, view, turn_start_state, start_obs=None, me=0) -> dict:
     """This module's reward terms for one learner step (only the terms that are on; 0.0 when on but not fired)."""
     out = {t: 0.0 for t in TERMS if any(w.get(k) for k in TERM_WEIGHTS[t])}
@@ -565,6 +587,8 @@ def event_rewards(w, pre, post, action, action_type, legal, view, turn_start_sta
     if "kill_promotes" in out and action_type == "ATTACK" and action.get("attack_kills") and view is not None \
             and action.get("src_x") is not None and near_veteran(view, int(action["src_x"]), int(action["src_y"])):
         out["kill_promotes"] = w["kill_promotes"]
+    if "mindbender_reach" in out and end and view is not None:
+        out["mindbender_reach"] = -w["mindbender_reach"] * float(len(in_mindbender_reach(view)))
     return out
 
 
@@ -573,7 +597,8 @@ def event_rewards(w, pre, post, action, action_type, legal, view, turn_start_sta
 STAT_FIELDS = ("explorers_after_lighthouses", "explorers_taken", "hanging_city_turns", "hanging_stuck_turns",
                "monuments_built", "monument_level3", "monument_giant", "monument_no_level", "suicide_attacks",
                "veteran_threat_kills", "idle_heal_units", "promoting_kills", "promotions",
-               "promotions_RIDER", "promotions_WARRIOR", "promotions_other")
+               "promotions_RIDER", "promotions_WARRIOR", "promotions_other", "mindbender_reach_units",
+               "units_converted")
 
 
 class RuleStats:
@@ -584,9 +609,25 @@ class RuleStats:
     def __init__(self):
         self.v = {k: 0 for k in STAT_FIELDS}
         self.vetoes: Dict[str, int] = {}
+        self._own_at_end = None  # {tile: kind} of our units at our last END_TURN (conversions found next turn)
+
+    def _resolve_conversions(self, view):
+        """Our next turn has begun: an own unit recorded at END_TURN whose tile now holds an enemy unit of the same
+        kind was converted (our units do not move in the opponent's turn)."""
+        if self._own_at_end is None or view is None:
+            return
+        _, p = _planes(view)
+        me = viewer(view)
+        for (x, y), k in self._own_at_end.items():
+            o = int(p["unit_owner"][x, y])
+            if o > 0 and o != me and int(p["unit_kind"][x, y]) == k:
+                self.v["units_converted"] += 1
+        self._own_at_end = None
 
     def on_action(self, view, action: dict, pre=None, post=None, turn_start=None, me=0):
         t = action.get("type")
+        if t != "END_TURN":
+            self._resolve_conversions(view)
         if t == "LEVEL_UP" and action.get("levelup_choice") == "EXPLORER":
             self.v["explorers_taken"] += 1
             if view is not None and lighthouses_found(view) >= 4:
@@ -612,8 +653,13 @@ class RuleStats:
             if post is not None:
                 self.monument_result(levels_reached(pre, post, action.get("city_x"), action.get("city_y"), me))
         elif t == "END_TURN" and pre is not None:
+            self._resolve_conversions(view)
             if view is not None:
                 self.v["idle_heal_units"] += len(safe_healers(view))
+                self.v["mindbender_reach_units"] += len(in_mindbender_reach(view))
+                _, p = _planes(view)
+                mine = np.argwhere((p["unit_kind"] > 0) & (p["unit_owner"] == viewer(view)))
+                self._own_at_end = {(int(x), int(y)): int(p["unit_kind"][x, y]) for x, y in mine}
             self.v["hanging_city_turns"] += hanging_cities(pre, me)
             if turn_start is not None:
                 start = _cities(turn_start, me)
