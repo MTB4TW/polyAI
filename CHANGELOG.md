@@ -53,6 +53,17 @@ random-policy rollout through `ShardedRaggedScheduler` on an 11+14 mix with `spa
 - `checkpoint_interface` does not carry `POLYVISION_ANY_SIZE`: set the flag when evaluating an any-size checkpoint.
 - The extra action families (DISBAND, BUILD_ROAD, ...) carry tile (0, 0) in the int columns, as econ11's scorer saw.
 
+### Review fixes (adversarial review of stage 3)
+- `PrivilegedCritic.diagnostics()` (called by `ppo_update` after every update) viewed the padded any-size planes as
+  11x11 and crashed on the first PPO update of an any-size run with a privileged critic. Forward and diagnostics now
+  share one `_features` helper; the any-size mask plane is read from the raw observation, before any normaliser.
+- `ppo_ragged` refuses `--norm-obs` under `POLYVISION_ANY_SIZE=1` (a running normaliser would rescale the actor's
+  mask plane and the W/H scalars it reads the true board from); `ppo.py` (and the lockstep slot machine that runs it)
+  refuses `POLYVISION_ANY_SIZE=1`, which only the ragged trainer wires (integer legal columns, a Batch per size).
+- `batched.spec.Spec(size).layout` passes `tribe_inputs=False` explicitly: the cached layout read
+  `POLYVISION_TRIBE_INPUTS` at first use, so `obs_dim_tribe(True)` could count the tribe block twice.
+- Tests: `ReviewRegressionTest` (4) in `tools/tests/test_any_size.py`. Flags-off behaviour unchanged.
+
 ## [Phase2-Network_Spatial_Resnet_Any-183] - (2026-12-17)
 
 New network `--network-arch spatial_resnet_any` (optional suffixes `+nseat_value`, `+tribe_guess`), built as

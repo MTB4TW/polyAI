@@ -137,6 +137,11 @@ def build_args(ppo_argv):
         if not parse_any_arch(args.network_arch)[0]:
             raise SystemExit("POLYVISION_ANY_SIZE=1 needs --network-arch spatial_resnet_any (the any-size observation "
                              "and integer legal columns)")
+        if bool(getattr(args, "norm_obs", False)):
+            # the network reads the board mask plane and the true (W, H) from the raw observation; a running
+            # normaliser would rescale them (CHANGELOG 184 review)
+            raise SystemExit("POLYVISION_ANY_SIZE=1 does not support --norm-obs (the board mask plane and the "
+                             "board-size scalars must reach the network unnormalised)")
         if not any(a == "--legal-action-feature-dim" or a.startswith("--legal-action-feature-dim=") for a in ppo_argv):
             args.legal_action_feature_dim = int(args.legal_action_feature_dim) + len(ANY_SIZE_LEGAL_INT_COLUMNS)
     any_legal_ceiling(args, ppo_argv)  # spatial_resnet_any only (CHANGELOG 183); nothing changes otherwise

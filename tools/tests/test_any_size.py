@@ -336,6 +336,71 @@ class NetworkAnySizeTest(unittest.TestCase):
                 torch.testing.assert_close(v, outs[0][1], rtol=0, atol=1e-9)
 
 
+class ReviewRegressionTest(unittest.TestCase):
+    """CHANGELOG 184 review fixes."""
+
+    def _env(self):
+        return {"POLYVISION_RULES": "polytopia_2_15", **COMBAT, "POLYVISION_UNIT_STATUS": "1",
+                "POLYVISION_POLYBOTS_EXTRA": "1", "POLYVISION_ANY_SIZE": "1"}
+
+    def test_privileged_critic_diagnostics_on_any_size(self):
+        # ppo_update calls diagnostics() after every update; it used to view the padded planes as 11x11 and crash
+        from pol_env.Tribes.py import environment_contract as C
+        from py_rl.cleanrl.cleanrl.privileged_critic import PrivilegedCritic
+        with _clean_env(self._env()):
+            lay = C.observation_layout(14, 14, any_size=True)
+            torch.manual_seed(0)
+            critic = PrivilegedCritic(lay.expected_obs_dim, value_norm=True, trunk="any")
+            x = torch.randn(5, lay.expected_obs_dim)
+            x[:, lay.board_mask_start:lay.board_mask_end] = 0.0
+            x[:, lay.board_mask_start:lay.board_mask_end].view(5, 14, 14)[:, :11, :11] = 1.0
+            diag = critic.diagnostics(x)
+            self.assertTrue(all(np.isfinite(v) for v in diag.values()))
+            self.assertEqual(tuple(critic(x).shape), (5, 1))
+
+    def test_privileged_critic_mask_read_before_the_normaliser(self):
+        from pol_env.Tribes.py import environment_contract as C
+        from py_rl.cleanrl.cleanrl.privileged_critic import PrivilegedCritic
+        with _clean_env(self._env()):
+            lay = C.observation_layout(14, 14, any_size=True)
+            torch.manual_seed(0)
+            critic = PrivilegedCritic(lay.expected_obs_dim, value_norm=False, trunk="any", norm_obs=True).double()
+            x = torch.randn(4, lay.expected_obs_dim, dtype=torch.float64)
+            m = x[:, lay.board_mask_start:lay.board_mask_end].view(4, 14, 14)
+            m.zero_()
+            m[:, :11, :11] = 1.0
+            critic.update_normalizer(x)
+            seen = {}
+            orig = critic.spatial_backbone.forward
+            critic.spatial_backbone.forward = lambda t, mask=None, **kw: (seen.setdefault("m", mask), orig(t, mask=mask, **kw))[1]
+            critic(x)
+            torch.testing.assert_close(seen["m"], m.unsqueeze(1))
+
+    def test_batched_spec_does_not_read_tribe_inputs_from_env(self):
+        with _clean_env(COMBAT):
+            from pol_env.Tribes.py.batched import spec
+        spec.Spec._CACHE.pop(17, None)
+        with _clean_env(dict(COMBAT, POLYVISION_TRIBE_INPUTS="1")):
+            s17 = spec.Spec(17)
+        try:
+            self.assertEqual(s17.obs_dim_tribe(True), s17.obs_dim + spec.TRIBE_DIM)
+            with _clean_env(COMBAT):
+                from pol_env.Tribes.py import environment_contract as C
+                self.assertEqual(s17.obs_dim, C.observation_layout(17, 17, "polytopia_2_15", False, True, True,
+                                                                   tribe_inputs=False).expected_obs_dim)
+        finally:
+            spec.Spec._CACHE.pop(17, None)
+
+    def test_ragged_refuses_norm_obs_and_ppo_refuses_any_size(self):
+        from py_rl.cleanrl.cleanrl import ppo_ragged
+        with _clean_env(self._env()):
+            with self.assertRaisesRegex(SystemExit, "norm-obs"):
+                ppo_ragged.build_args(["--network-arch", "spatial_resnet_any", "--actor-mode", "legal_features",
+                                       "--norm-obs"])
+        src = open(os.path.join(os.path.dirname(__file__), "..", "..", "py_rl", "cleanrl", "cleanrl", "ppo.py")).read()
+        self.assertIn("POLYVISION_ANY_SIZE=1 is supported by ppo_batched.py --scheduler ragged only", src)
+
+
 # --- real games ------------------------------------------------------------------------------------------------------
 
 def _real_env(extra=None):

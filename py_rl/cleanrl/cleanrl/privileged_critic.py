@@ -342,21 +342,29 @@ class PrivilegedCritic(nn.Module):
         var = (self.return_sq_mean - self.return_mean ** 2).clamp_min(0.0)
         return var.sqrt().clamp_min(self.value_norm_min_std)
 
-    def normalized(self, x: torch.Tensor) -> torch.Tensor:
-        """[B, obs_dim] -> [B, 1] standardised value (the raw value when value normalisation is off)."""
-        if self.obs_normalizer is not None:
-            x = self.obs_normalizer(x)
+    def _features(self, x: torch.Tensor):
+        """[B, obs_dim] raw observation -> (spatial embedding [B, 128], scalar embedding [B, 64])."""
         if self.any_size:
+            # POLYVISION_ANY_SIZE=1 (CHANGELOG 184): P from the batch width; the board mask is read from the raw
+            # observation (an observation normaliser must never rescale M)
             c = self.spatial_channels
             p = int(round(((x.shape[1] - self.scalar_dim) / c) ** 0.5))
+            if c * p * p + self.scalar_dim != x.shape[1]:
+                raise ValueError(f"privileged critic: a {x.shape[1]}-wide observation is no {c} x P x P + "
+                                 f"{self.scalar_dim} any-size layout")
+            mask = x[:, (c - 1) * p * p: c * p * p].contiguous().view(-1, 1, p, p)
+            if self.obs_normalizer is not None:
+                x = self.obs_normalizer(x)
             spatial = x[:, : c * p * p].contiguous().view(-1, c, p, p)
-            scalars = x[:, c * p * p:].contiguous()
-            h = torch.cat([self.spatial_backbone(spatial, mask=spatial[:, -1:]), self.scalar_backbone(scalars)], dim=-1)
-            return self.value_head(h)
+            return self.spatial_backbone(spatial, mask=mask), self.scalar_backbone(x[:, c * p * p:].contiguous())
+        if self.obs_normalizer is not None:
+            x = self.obs_normalizer(x)
         spatial = x[:, : self.spatial_dim].contiguous().view(-1, self.spatial_channels, BOARD_HEIGHT, BOARD_WIDTH)
-        scalars = x[:, self.spatial_dim :].contiguous()
-        h = torch.cat([self.spatial_backbone(spatial), self.scalar_backbone(scalars)], dim=-1)
-        return self.value_head(h)
+        return self.spatial_backbone(spatial), self.scalar_backbone(x[:, self.spatial_dim :].contiguous())
+
+    def normalized(self, x: torch.Tensor) -> torch.Tensor:
+        """[B, obs_dim] -> [B, 1] standardised value (the raw value when value normalisation is off)."""
+        return self.value_head(torch.cat(self._features(x), dim=-1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """[B, obs_dim] -> [B, 1] value in return units."""
@@ -407,11 +415,7 @@ class PrivilegedCritic(nn.Module):
     @torch.no_grad()
     def diagnostics(self, x: torch.Tensor) -> dict:
         """Health of the critic's features on a batch (a collapsed critic gives the same output for every state)."""
-        if self.obs_normalizer is not None:
-            x = self.obs_normalizer(x)
-        spatial = x[:, : self.spatial_dim].contiguous().view(-1, self.spatial_channels, BOARD_HEIGHT, BOARD_WIDTH)
-        s = self.spatial_backbone(spatial)
-        c = self.scalar_backbone(x[:, self.spatial_dim :].contiguous())
+        s, c = self._features(x)  # the any-size layout too (CHANGELOG 184 review)
         h = torch.cat([s, c], dim=-1)
         pre1 = self.value_head[0](h)
         a1 = torch.tanh(pre1)

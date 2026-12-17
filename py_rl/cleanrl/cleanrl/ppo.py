@@ -1820,6 +1820,10 @@ if __name__ == "__main__":
     if int(args.legal_action_feature_dim) <= 0:
         raise RuntimeError("--legal-action-feature-dim must be > 0.")
     _polybots_interface_from_init(args)
+    from pol_env.Tribes.py.environment_contract import resolve_any_size
+    if resolve_any_size():  # CHANGELOG 184 review: the any-size interface is wired into the ragged trainer only
+        raise SystemExit("POLYVISION_ANY_SIZE=1 is supported by ppo_batched.py --scheduler ragged only (this trainer "
+                         "does not add the integer legal columns or one engine Batch per board size)")
     from pol_env.Tribes.py.environment_contract import UNIT_STATUS_ACTION_FEATURES, resolve_unit_status
     if resolve_unit_status() and int(args.legal_action_feature_dim) == int(TribesGymWrapper.ACTION_FEATURE_DIM):
         # POLYVISION_UNIT_STATUS=1 appends the attack-outcome features (environment_contract.UNIT_STATUS_ACTION_FEATURES).

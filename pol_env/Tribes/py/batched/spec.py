@@ -71,7 +71,8 @@ class Spec:
         self = super().__new__(cls)
         self.board = size
         self.nt = size * size
-        self.layout = _ec.observation_layout(size, size, "polytopia_2_15", False, True, True)
+        # tribe inputs explicit (off): the cached layout must not depend on the process env at first use
+        self.layout = _ec.observation_layout(size, size, "polytopia_2_15", False, True, True, tribe_inputs=False)
         self.obs_dim = int(self.layout.expected_obs_dim)
         xy = np.arange(self.nt, dtype=np.int64)
         self.transpose = (xy % size) * size + xy // size   # obs cell x*n+y -> engine tile y*n+x
