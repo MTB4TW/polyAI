@@ -112,6 +112,36 @@ class BankTests(unittest.TestCase):
             self.assertEqual((bank[1]["roads"], bank[1]["cities"]), (1.0, 2.0))  # the by-turn row's own statistic
             self.assertEqual(len(SZ.load_bank([fp, byturn], min_score=1.0)), 1)
 
+    def test_bank_keeps_only_targets_of_the_runs_count_kind(self):
+        """Under POLYVISION_STRATZ_TURN the games report turn-N counts: end-of-game targets (fingerprint vectors, own
+        rows without by-turn counts) would set unreachable roads / cities targets, and vice versa."""
+        with tempfile.TemporaryDirectory() as d:
+            fp = os.path.join(d, "main.jsonl")
+            LR.append_fingerprints(fp, [(0, _info("win"))])                              # end counts
+            byturn = os.path.join(d, "lexp_c0.jsonl")
+            LR.append_fingerprints(byturn, [(0, _info("win", order="HUNTING", byturn=(1, 0, 2)))])
+            own = os.path.join(d, "games.jsonl")
+            SZ.append_games(own, [(0, _info("win", order="CLIMBING")),
+                                  (1, _info("win", order="MINING", byturn=(2, 0, 2)))])
+            hand = os.path.join(d, "bank.jsonl")
+            with open(hand, "w") as f:
+                f.write(json.dumps({"techs": ["ORGANIZATION"], "roads": 0, "giants": 0, "cities": 2}) + "\n")
+            paths = [fp, byturn, own, hand]
+            first = lambda bank: [b["techs"][0] for b in bank]  # noqa: E731
+            self.assertEqual(first(SZ.load_bank(paths)), ["RIDING", "HUNTING", "CLIMBING", "MINING", "ORGANIZATION"])
+            self.assertEqual(first(SZ.load_bank(paths, by_turn=True)), ["HUNTING", "MINING", "ORGANIZATION"])
+            self.assertEqual(first(SZ.load_bank(paths, by_turn=False)), ["RIDING", "CLIMBING", "ORGANIZATION"])
+            cfg = SZ.StratZConfig(sources=[fp, byturn, hand])
+            with patch.dict(os.environ, {"POLYVISION_STRATZ_TURN": "10"}):
+                rt = SZ.StratZRuntime(cfg, own_games_path=own)
+            rt.reload()
+            self.assertTrue(rt.by_turn)
+            self.assertEqual(first(rt.bank), ["HUNTING", "ORGANIZATION", "MINING"])
+            with patch.dict(os.environ, {"POLYVISION_STRATZ_TURN": ""}):
+                rt = SZ.StratZRuntime(cfg, own_games_path=own)
+            rt.reload()
+            self.assertEqual(first(rt.bank), ["RIDING", "ORGANIZATION", "CLIMBING"])
+
     def test_fingerprint_rows_unchanged_without_by_turn_fields(self):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "f.jsonl")

@@ -14,6 +14,8 @@ z (all zeros: no target), otherwise a statistic sampled uniformly from the bank.
 >= bank_min_score (default 0.5: wins and timeouts) found in the sources: league fingerprint files
 (<root>/fingerprints/*.jsonl, rows {"fp": [...], "stratz": {...}?}), bank files of plain statistics
 ({"techs": [...], "roads": r, "giants": g, "cities": c}), and this run's own finished games (<run>/stratz/games.jsonl).
+Only targets whose counts are of the run's kind are kept (turn N under POLYVISION_STRATZ_TURN, the game's end
+otherwise; hand-written statistics always), so a turn-N game is never scored against end-of-game counts.
 
 Vector (STRATZ_DIM = 79): [active flag | 3 x 25 tech one-hots (league_roles.FP_TECHS order; a tech outside it, e.g.
 a special tribe's raw id, has no column) | roads / 10 | giants / 2 | cities / 5]. The free z is all zeros.
@@ -179,6 +181,19 @@ def stratz_bonus(info: dict, target: Optional[dict], coef: float, gate: float = 
 
 # --- the bank -----------------------------------------------------------------------------------------------------
 
+def _row_by_turn(row) -> Optional[bool]:
+    """Whether a bank row's counts were taken at turn N (POLYVISION_STRATZ_TURN) or at the game's end; None for a
+    hand-written statistic (row with "techs"), which is used either way. A league fingerprint row carries "stratz" only
+    when its game had by-turn counts (league_roles.append_fingerprints); this run's own rows say so ("by_turn")."""
+    if not isinstance(row, dict):
+        return None
+    if isinstance(row.get("stratz"), dict):
+        return bool(row.get("by_turn", True))
+    if "techs" in row:
+        return None
+    return False  # a fingerprint vector: the end counts
+
+
 def _row_stats(row) -> Optional[dict]:
     if not isinstance(row, dict):
         return None
@@ -191,9 +206,12 @@ def _row_stats(row) -> Optional[dict]:
     return None
 
 
-def load_bank(paths: Sequence[str], min_score: float = 0.5, max_rows: int = 5000) -> List[dict]:
+def load_bank(paths: Sequence[str], min_score: float = 0.5, max_rows: int = 5000,
+              by_turn: Optional[bool] = None) -> List[dict]:
     """The newest max_rows statistics of the source games scored >= min_score (a row without a score counts: a
-    hand-written bank); unreadable lines and files are skipped."""
+    hand-written bank); unreadable lines and files are skipped. `by_turn` True / False keeps only rows whose counts
+    were taken at turn N / at the game's end (`_row_by_turn`; hand-written rows always), so a target is never compared
+    with counts of the other kind (end-of-game roads and cities are far above turn-N ones); None keeps every row."""
     out: deque = deque(maxlen=int(max_rows))
     for p in paths:
         try:
@@ -206,6 +224,10 @@ def load_bank(paths: Sequence[str], min_score: float = 0.5, max_rows: int = 5000
                     score = row.get("score") if isinstance(row, dict) else None
                     if score is not None and float(score) < float(min_score):
                         continue
+                    if by_turn is not None:
+                        kind = _row_by_turn(row)
+                        if kind is not None and kind != bool(by_turn):
+                            continue
                     st = _row_stats(row)
                     if st is not None:
                         out.append(st)
@@ -221,7 +243,8 @@ def append_games(path: str, final_infos) -> int:
         info = item[1] if isinstance(item, tuple) else item
         st = game_stats(info) if isinstance(info, dict) and "combat_outcome" in info else None
         if st is not None:
-            rows.append(json.dumps({"stratz": st, "score": game_score(info)}))
+            rows.append(json.dumps({"stratz": st, "score": game_score(info),
+                                    "by_turn": "league_fp_byturn_turn" in info}))
     if not rows:
         return 0
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
@@ -291,8 +314,15 @@ class StratZRuntime:
     """One z per game (slot, episode), the rows' z columns, the bank, and the pseudo-reward. Its own numpy
     Generator: the global random streams are never touched."""
 
-    def __init__(self, cfg: StratZConfig, seed: int = 0, own_games_path: Optional[str] = None):
+    def __init__(self, cfg: StratZConfig, seed: int = 0, own_games_path: Optional[str] = None,
+                 by_turn: Optional[bool] = None):
         self.cfg = cfg
+        # the kind of counts this run's games report (POLYVISION_STRATZ_TURN set: turn N; otherwise the game's end);
+        # the bank keeps only targets of that kind
+        if by_turn is None:  # polybots_env.stratz_turn_of_environ's reading, without importing the env
+            raw = str(os.environ.get("POLYVISION_STRATZ_TURN", "") or "").strip()
+            by_turn = bool(raw) and int(float(raw)) > 0
+        self.by_turn = bool(by_turn)
         self.rng = np.random.default_rng(int(seed) + 0x57A72)
         self.own_games_path = own_games_path
         self.bank: List[dict] = []
@@ -314,7 +344,7 @@ class StratZRuntime:
         return paths
 
     def reload(self) -> int:
-        self.bank = load_bank(self.source_paths(), self.cfg.bank_min_score, self.cfg.bank_max)
+        self.bank = load_bank(self.source_paths(), self.cfg.bank_min_score, self.cfg.bank_max, by_turn=self.by_turn)
         return len(self.bank)
 
     # z per game
