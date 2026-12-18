@@ -175,6 +175,11 @@ def build_args(ppo_argv):
         # --opponent-tribe-aux-coef (CHANGELOG 182): ppo.py's checks and "+tribe_guess" arch suffix; the loss itself
         # is run_ppo_update's. Off (0, the default): nothing here runs.
         P._configure_privileged_obs_and_tribe_guess(args, True)
+    if bool(getattr(args, "opponent_tribe_aux_all_slots", False)) and not float(args.opponent_tribe_aux_coef) > 0.0:
+        raise SystemExit("--opponent-tribe-aux-all-slots needs --opponent-tribe-aux-coef > 0")
+    if float(getattr(args, "seat_placement_coef", 0.0) or 0.0) > 0.0:  # nplayers: the seat heads' placement loss
+        from py_rl.cleanrl.cleanrl.seat_placement import check_args as _seat_check
+        _seat_check(args, args.network_arch)
     return args
 
 
@@ -719,6 +724,13 @@ def ragged_update_host(batch, args, legal_trim: int, dense_legal: bool = False, 
     if sz is not None:  # strategy z (stratz_v1): each row's game target after its observation, and the bootstrap's
         h["obs"] = sz.augment_update(h["obs"], st.col("slot")[order], st.col("episode")[order], n)
         h["boot_obs"] = sz.augment_boot(h["boot_obs"], h["boot_done"])
+    h["seat_place"] = None
+    if float(getattr(args, "seat_placement_coef", 0.0) or 0.0) > 0.0:
+        # nplayers (seat_placement.py): each row's game places from the final infos; padding rows unlabelled (NaN)
+        from py_rl.cleanrl.cleanrl.seat_placement import row_place_targets
+        places, _ = row_place_targets(st.col("slot")[order], st.col("done_next")[order], seg_off, seg_slots,
+                                      getattr(batch, "final_infos", None) or [])
+        h["seat_place"] = col(places, np.nan)
     h["groups"] = col(st.col("forward_group_id")[order].astype(np.int64), -1)
     h["widths"] = col(np.minimum(st.col("group_width")[order].astype(np.int64), width), legal_trim or cap)
     return h
@@ -740,6 +752,7 @@ def ragged_update_device(h: dict, device, args):
         "values": t(h["values"]).view(B, 1),
         "priv_obs": t(h["priv_obs"]).view(B, 1, -1) if h["priv_obs"] is not None else None,
         "selected_slots": t(h["selected_slots"]).view(B, 1),
+        "seat_place": t(h["seat_place"]) if h.get("seat_place") is not None else None,
         "teacher_slots": None,
         "legal_global_ids": None, "legal_action_valid_mask": None, "legal_action_features": None,
         "action_masks": None,
@@ -1021,6 +1034,9 @@ def main(ppo_argv, opts):
             pc_loaded = load_privileged_critic_for_init(privileged_critic, args.init_from, map_location=device)
             if pc_loaded:
                 check_actor_pbx_source(args.init_from, merging=actor_pbx_on)
+                from py_rl.cleanrl.cleanrl.privileged_critic import (all_opponent_views_suffix,
+                                                                     check_all_opponent_views_source)
+                check_all_opponent_views_source(args.init_from, on=bool(all_opponent_views_suffix()))  # nplayers
         if actor_pbx_on:  # CHANGELOG 173
             from pol_env.Tribes.py.environment_contract import observation_layout
             lay = observation_layout(BOARD_WIDTH, BOARD_HEIGHT)
@@ -1094,6 +1110,8 @@ def main(ppo_argv, opts):
         meta["privileged_critic"] = PRIVILEGED_CRITIC_VERSION + (ACTOR_PBX_SUFFIX if getattr(
             args, "critic_actor_pbx_ranges", None) else "") + (
             ANY_TRUNK_SUFFIX if getattr(privileged_critic, "trunk", "") == ANY_TRUNK else "")
+        from py_rl.cleanrl.cleanrl.privileged_critic import all_opponent_views_suffix
+        meta["privileged_critic"] += all_opponent_views_suffix()  # nplayers: "" with POLYVISION_ALL_OPPONENT_VIEWS off
         if args.init_from:
             meta["privileged_critic_init"] = "loaded" if pc_loaded else "fresh"
     if args.trim_legal_padding:

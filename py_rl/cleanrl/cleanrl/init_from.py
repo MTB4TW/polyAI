@@ -413,6 +413,14 @@ def apply_init_from(agent: torch.nn.Module, path: str, *, target_meta: dict, net
                             f"this run ({network_arch}) would drop it")
     source_base = source_base.replace(COORD_PLANES_ARCH_SUFFIX, "")
     target_base = target_base.replace(COORD_PLANES_ARCH_SUFFIX, "")
+    # "+seat_rank" (nplayers, the per-seat ranking head; used only with more than two seats) likewise: added, never
+    # dropped; stripped wherever it stands before the "+nseat_value" check below
+    from py_rl.cleanrl.cleanrl.spatial_any import SEAT_RANK_ARCH_SUFFIX, strip_arch_suffix
+    (source_base, source_rank), (target_base, target_rank) = (strip_arch_suffix(source_base, SEAT_RANK_ARCH_SUFFIX),
+                                                              strip_arch_suffix(target_base, SEAT_RANK_ARCH_SUFFIX))
+    if source_rank and not target_rank:
+        raise InitFromError(f"--init-from: checkpoint network_arch={source_arch} has the {SEAT_RANK_ARCH_SUFFIX} head; "
+                            f"this run ({network_arch}) would drop it")
     # spatial_resnet_any's "+nseat_value" head may be added (it is used only with more than two seats), never dropped
     source_nseat, target_nseat = source_base.endswith(NSEAT_VALUE_ARCH_SUFFIX), target_base.endswith(NSEAT_VALUE_ARCH_SUFFIX)
     if source_nseat and not target_nseat:

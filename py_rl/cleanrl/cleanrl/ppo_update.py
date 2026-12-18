@@ -651,7 +651,17 @@ def _run_ppo_update_body(state: UpdateState, batch: UpdateBatch, args) -> Update
         import os
 
         from py_rl.cleanrl.cleanrl.tribe_guess import TribeGuessAux
-        tribe_aux = TribeGuessAux(b_obs, b_priv_obs, max_turns=int(os.environ.get("POLYVISION_MAX_TURNS", "20")))
+        tribe_aux = TribeGuessAux(b_obs, b_priv_obs, max_turns=int(os.environ.get("POLYVISION_MAX_TURNS", "20")),
+                                  all_slots=bool(getattr(args, "opponent_tribe_aux_all_slots", False)))
+    # --seat-placement-coef (nplayers; seat_placement.py): the seat heads' cross-entropy to each game's final ranking
+    # (R["seat_place"], from the ragged rollout's final infos). 0 (the default): off, nothing changes.
+    seat_coef = float(getattr(args, "seat_placement_coef", 0.0) or 0.0)
+    seat_aux = None
+    if seat_coef > 0.0:
+        if R.get("seat_place") is None:
+            raise RuntimeError("--seat-placement-coef needs the rollout's placement labels (the ragged trainer)")
+        from py_rl.cleanrl.cleanrl.seat_placement import SeatPlacementAux
+        seat_aux = SeatPlacementAux(R["seat_place"].reshape(-1, R["seat_place"].shape[-1]))
     n_real = int(b_obs.shape[0]) if batch.real_rows is None else int(batch.real_rows)
     if batch.real_rows is not None and batch.minibatch_indices is None:
         raise ValueError("UpdateBatch.real_rows needs minibatch_indices (minibatches of real rows only)")
@@ -894,7 +904,14 @@ def _run_ppo_update_body(state: UpdateState, batch: UpdateBatch, args) -> Update
             if tribe_aux is not None:
                 # read right after the minibatch forward (the human-BC forward below would overwrite the logits)
                 tribe_guess_ce = tribe_aux.loss(getattr(agent, "policy", agent).last_tribe_guess_logits, mb_inds,
-                                                record=epoch == 0)
+                                                record=epoch == 0, slot_logits=getattr(
+                                                    getattr(agent, "policy", agent), "last_tribe_guess_slot_logits",
+                                                    None) if tribe_aux.all_slots else None)
+            seat_ce = None
+            if seat_aux is not None:  # read right after the minibatch forward, as the tribe guess
+                _pol = getattr(agent, "policy", agent)
+                seat_ce = seat_aux.loss(getattr(_pol, "last_seat_win_logits", None),
+                                        getattr(_pol, "last_seat_rank_logits", None), mb_inds, record=epoch == 0)
             if amp_on:
                 # Losses in float32 (the network ran under autocast).
                 newlogprob, entropy, newvalue = newlogprob.float(), entropy.float(), newvalue.float()
@@ -976,6 +993,8 @@ def _run_ppo_update_body(state: UpdateState, batch: UpdateBatch, args) -> Update
                     loss = loss + teacher_coef_now * teacher_ce
                 if tribe_guess_ce is not None:
                     loss = loss + tribe_aux_coef * tribe_guess_ce
+                if seat_ce is not None:
+                    loss = loss + seat_coef * seat_ce
                 if human_bc_now > 0.0:
                     # --human-bc-data: weighted cross-entropy on a separate batch of human moves (human_bc_aux.py),
                     # under the update's autocast (the loss itself is computed in float32).
@@ -1027,6 +1046,8 @@ def _run_ppo_update_body(state: UpdateState, batch: UpdateBatch, args) -> Update
     out.append(("losses/entropy", entropy_loss.item()))
     if tribe_aux is not None:
         out.extend(tribe_aux.scalars())
+    if seat_aux is not None:
+        out.extend(seat_aux.scalars())
     out.append(("losses/old_approx_kl", old_approx_kl.item()))
     out.append(("losses/approx_kl", approx_kl.item()))
     out.append(("losses/clipfrac", np.mean(clipfracs)))

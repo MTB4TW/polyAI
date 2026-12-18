@@ -89,6 +89,26 @@ def check_actor_pbx_source(model_path: str, merging: bool) -> None:
                          f"inputs ({version}); set {ACTOR_PBX_ENV_VAR}=1 (ragged trainer) to load it")
 
 
+def all_opponent_views_suffix(environ=None) -> str:
+    """The critic version suffix of POLYVISION_ALL_OPPONENT_VIEWS=1 (nplayers: its input merges every opponent's
+    view), "" when the flag is off."""
+    from pol_env.Tribes.py.environment_contract import ALL_OPPONENT_VIEWS_CRITIC_SUFFIX, resolve_all_opponent_views
+
+    return ALL_OPPONENT_VIEWS_CRITIC_SUFFIX if resolve_all_opponent_views(environ) else ""
+
+
+def check_all_opponent_views_source(model_path: str, on: bool) -> None:
+    """Refuse a critic trained on all-opponent views (its version has the suffix) in a run without them: it would read
+    one opponent where it learned to read all of them. The other way (a one-opponent critic grown into an
+    all-opponent run) is a warm start: the same layout, with more of the board filled in."""
+    from pol_env.Tribes.py.environment_contract import ALL_OPPONENT_VIEWS_CRITIC_SUFFIX, ALL_OPPONENT_VIEWS_ENV_VAR
+
+    version = str(privileged_critic_source_meta(model_path).get("privileged_critic", ""))
+    if ALL_OPPONENT_VIEWS_CRITIC_SUFFIX in version and not on:
+        raise SystemExit(f"[PRIVILEGED_CRITIC] {model_path}: its critic was trained on every opponent's view "
+                         f"({version}); set {ALL_OPPONENT_VIEWS_ENV_VAR}=1 to load it")
+
+
 @torch.no_grad()
 def zero_actor_pbx_weights(critic, layout) -> float:
     """Zero the critic's first-layer weights that read the extra polybots block (stem conv input channels, scalar MLP

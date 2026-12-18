@@ -201,6 +201,14 @@ class _CachedBatch:
         o = self._o.fetch().other()
         return o.tiles, o.scalars, o.players, o.tech
 
+    def seat_views(self, seats):
+        """Any seat's own view per slot (POLYVISION_ALL_OPPONENT_VIEWS=1), when the engine has Batch.seat_views
+        (docs/tribes-maps/engine-seat-views.md); uncached (asked rarely). NotImplementedError otherwise."""
+        fn = getattr(self._o.batch, "seat_views", None)
+        if fn is None:
+            raise NotImplementedError("this engine_fast has no Batch.seat_views")
+        return fn(np.asarray(seats, dtype=np.int32))
+
     def progression(self):
         return self._o.fetch().progression()
 

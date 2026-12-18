@@ -17,6 +17,10 @@ The build spec is docs/tribes-maps/DESIGN.md section 1. In short, econ11's compo
   slot 0's detached softmax feeds back through a zero-initialised Linear(16 -> 64) as before;
 - "+nseat_value": an extra head with one logit per seat (N_MAX_SEATS); with more than two seats the baseline is
   2 p(our seat) - 1; with two seats econ11's tanh critic is used unchanged;
+- "+seat_rank" (opt-in, nplayers): a per-seat ranking head, N_MAX_SEATS x N_MAX_SEATS logits (seat j, place p),
+  softmax over places, trained by ppo_update's placement cross-entropy (--seat-placement-coef, seat_placement.py);
+  with more than two seats the baseline becomes our seat's expected placement reward sum_p P_0(p) r_n(p) (vector-valued
+  multiplayer AlphaZero, Petosa & Balch 2019); with two seats econ11's critic is used unchanged;
 - a scorer that reads each legal action's (type_id, src, tgt) from three integer columns the env appends after the
   161 features, never from the global id. Until the env provides them (`legal_int_columns=False`, today's env),
   `derive_legal_columns` computes them from the 11x11 global id and feature columns 43:47, exactly as econ11's
@@ -63,6 +67,7 @@ from py_rl.cleanrl.cleanrl.spatial_agent import DEFAULT_WIDTHS, layer_init
 ANY_ARCH = "spatial_resnet_any"
 NSEAT_VALUE_ARCH_SUFFIX = "+nseat_value"
 FACTORED_SCORER_ARCH_SUFFIX = "+factored_scorer"  # agent_factory.FACTORED_SCORER_ARCH_SUFFIX
+SEAT_RANK_ARCH_SUFFIX = "+seat_rank"   # the per-seat ranking head (nplayers; seat_placement.py)
 ANY_ARCH_VERSION = "spatial_resnet_any_v1"   # sidecar network_arch_version
 COORD_PLANES_ARCH_SUFFIX = "+coord_planes_v1"  # opt-in coordinate planes (sizecurr); absent: the trunk is unchanged
 COORD_PLANES = ("x_rel", "y_rel", "edge_distance")
@@ -95,6 +100,30 @@ def parse_any_arch(network_arch: str):
 def has_coord_planes(network_arch: str) -> bool:
     """Whether a network_arch string carries COORD_PLANES_ARCH_SUFFIX (any position among the suffixes)."""
     return COORD_PLANES_ARCH_SUFFIX in {"+" + p for p in str(network_arch).split("+")[1:]}
+
+
+def has_seat_rank(network_arch: str) -> bool:
+    """Whether a network_arch string has the per-seat ranking head ("+seat_rank", any position among the suffixes)."""
+    return SEAT_RANK_ARCH_SUFFIX in {"+" + p for p in str(network_arch).split("+")[1:]}
+
+
+def strip_arch_suffix(network_arch: str, suffix: str):
+    """(network_arch without `suffix`, whether it had it): the suffix may stand anywhere among the suffixes."""
+    parts = str(network_arch).split("+")
+    name = suffix.lstrip("+")
+    if name not in parts[1:]:
+        return str(network_arch), False
+    rest = [p for p in parts[1:] if p != name]
+    return "+".join([parts[0]] + rest), True
+
+
+def placement_rewards(n_seats: torch.Tensor, places: int = N_MAX_SEATS) -> torch.Tensor:
+    """[B, places] placement reward r_n(p) = 1 - 2 (p - 1) / (n - 1) of place p = 1..places for each row's seat count n
+    (n_players.placement_reward); 0 for places past n."""
+    n = n_seats.view(-1, 1).clamp_min(2).to(torch.float32)
+    p = torch.arange(1, int(places) + 1, device=n_seats.device, dtype=torch.float32).unsqueeze(0)
+    r = 1.0 - 2.0 * (p - 1.0) / (n - 1.0)
+    return torch.where(p <= n, r, torch.zeros_like(r))
 
 
 def legal_int_columns_default(environ=None) -> bool:
@@ -392,7 +421,8 @@ class SpatialAnyAgent(nn.Module):
                  scalar_dim: int | None = None, widths: dict | None = None, opponent_tribe_guess: bool = False,
                  nseat_value: bool = False, legal_int_columns: bool | None = None, board_size: int | None = None,
                  scorer_chunk: int = SCORER_CHUNK, u_net: bool = True, any_size: bool | None = None,
-                 factored_scorer: bool = False, coord_planes: bool = False, strategy_z: bool = False):
+                 factored_scorer: bool = False, coord_planes: bool = False, strategy_z: bool = False,
+                 seat_rank: bool = False):
         super().__init__()
         from pol_env.Tribes.py import environment_contract as EC
 
@@ -489,6 +519,10 @@ class SpatialAnyAgent(nn.Module):
         if self.nseat_value:
             self.seat_value_head = nn.Sequential(layer_init(nn.Linear(combined_dim, A)), nn.Tanh(),
                                                  layer_init(nn.Linear(A, N_MAX_SEATS), std=0.01))
+        # the minibatch's seat logits (ppo_update's placement loss reads them right after the forward, as the
+        # tribe-guess logits): win [B, N_MAX_SEATS] (+nseat_value), rank [B, N_MAX_SEATS, N_MAX_SEATS] (+seat_rank)
+        self.last_seat_win_logits = None
+        self.last_seat_rank_logits = None
 
         table = type_vocabulary(n_actions, self.legal_int_columns)
         self.action_type_names = [name for name, _, _ in table]
@@ -516,6 +550,13 @@ class SpatialAnyAgent(nn.Module):
         if self.factored_scorer:
             self.source_scorer = nn.Sequential(layer_init(nn.Linear(H + C + H + 2, A)), nn.Tanh(),
                                                layer_init(nn.Linear(A, 1), std=0.01))
+        # "+seat_rank" (nplayers): logits [seat j, place p] of every seat's final place, seat 0 = us, then the next
+        # seats in turn order (the opponent slots' order); the placement cross-entropy trains it (seat_placement.py);
+        # built last, so every other parameter draws the same initial values as without it
+        self.seat_rank = bool(seat_rank)
+        if self.seat_rank:
+            self.seat_rank_head = nn.Sequential(layer_init(nn.Linear(combined_dim, A)), nn.Tanh(),
+                                                layer_init(nn.Linear(A, N_MAX_SEATS * N_MAX_SEATS), std=0.01))
 
     # --- state ----------------------------------------------------------------------------------------------------
     def opponent_slots(self, scalar_raw: torch.Tensor):
@@ -646,15 +687,39 @@ class SpatialAnyAgent(nn.Module):
             logits = logits.masked_fill(seat >= n_seats.view(-1, 1).clamp(2, N_MAX_SEATS), float("-inf"))
         return logits
 
+    def seat_rank_logits(self, combined, n_seats=None):
+        """[B, N_MAX_SEATS, N_MAX_SEATS] logits (seat j, place p = 1..N_MAX_SEATS); places past n_seats masked."""
+        logits = self.seat_rank_head(combined).float().view(-1, N_MAX_SEATS, N_MAX_SEATS)
+        if n_seats is not None:
+            place = torch.arange(N_MAX_SEATS, device=logits.device).view(1, 1, -1)
+            logits = logits.masked_fill(place >= n_seats.view(-1, 1, 1).clamp(2, N_MAX_SEATS), float("-inf"))
+        return logits
+
+    def seat_expected_rewards(self, combined, n_seats):
+        """[B, N_MAX_SEATS] each seat's expected placement reward sum_p P_j(p) r_n(p) (the vector value)."""
+        probs = torch.softmax(self.seat_rank_logits(combined, n_seats), dim=-1)
+        return (probs * placement_rewards(n_seats).unsqueeze(1)).sum(dim=-1)
+
     def value_from(self, combined, scalar_raw):
         v = self.critic(combined)
-        if not self.nseat_value:
+        if not (self.nseat_value or self.seat_rank):
             return v
         n = self.n_seats(scalar_raw)
+        if self.nseat_value:
+            win = self.seat_win_logits(combined, n)
+            self.last_seat_win_logits = win
+        if self.seat_rank:
+            rank = self.seat_rank_logits(combined, n)
+            self.last_seat_rank_logits = rank
         if n is None:
             return v
-        p = torch.softmax(self.seat_win_logits(combined, n), dim=-1)[:, :1]
-        return torch.where((n > 2).view(-1, 1), (2.0 * p - 1.0).to(v.dtype), v)
+        if self.seat_rank:  # the expected placement reward of our seat
+            probs = torch.softmax(rank[:, 0], dim=-1)
+            base = (probs * placement_rewards(n)).sum(dim=-1, keepdim=True)
+        else:
+            p = torch.softmax(win, dim=-1)[:, :1]
+            base = 2.0 * p - 1.0
+        return torch.where((n > 2).view(-1, 1), base.to(v.dtype), v)
 
     def get_value(self, x, board_hw=None):
         x, z = self.split_z(x)

@@ -399,6 +399,12 @@ class EngineGame:
         self._fresh = 0
         self.eliminated: List[int] = []  # seats in elimination order (N players, CHANGELOG 186)
         self.eliminated_turns: Dict[int, int] = {}
+        # POLYVISION_ALL_OPPONENT_VIEWS=1 (nplayers): every seat's own view as last fetched (seat -> turn), for the
+        # further opponents the engine's other_views does not give; off (the default): nothing is kept
+        from pol_env.Tribes.py.environment_contract import resolve_all_opponent_views
+        self.all_views = bool(resolve_all_opponent_views())
+        self._seat_views: Dict[int, SimpleNamespace] = {}
+        self._engine_seat_views: Optional[bool] = None  # whether the engine has Batch.seat_views (asked once)
 
     def reset(self, seed: int, tribes: Sequence[int], map_preset: int = 1, mode: int = MODE_MIGHT,
               action_limit: int = 3000):
@@ -412,6 +418,7 @@ class EngineGame:
         self._turn = self._other = None
         self.eliminated = []
         self.eliminated_turns = {}
+        self._seat_views = {}
         self.snapshot_ids()
 
     def tribe_pair(self, seat: int):
@@ -486,6 +493,8 @@ class EngineGame:
             if len(self.seats) > 2:  # the seat count, for the full game's per-seat actions (CHANGELOG 185)
                 self._turn.n_seats = len(self.seats)
                 self._turn.eliminated = self.eliminated  # N players: the alive flags (CHANGELOG 186), a live list
+            if self.all_views and len(self.seats) > 2:
+                self._seat_views[int(self._turn.seat)] = self._turn
         return self._turn
 
     def other_turn(self) -> SimpleNamespace:
@@ -498,7 +507,62 @@ class EngineGame:
                 players=np.asarray(players[self.slot]), tech=np.asarray(tech[self.slot]),
                 moves=np.zeros((0, len(self.names["move_fields"])), dtype=np.int32),
                 previews=np.zeros((0, 4), dtype=np.int16), names=self.names)
+            if self.all_views and len(self.seats) > 2:
+                self._seat_views[int(self._other.seat)] = self._other
+                # the further opponents (neither the mover nor this seat), for merge_views and the reward; the
+                # seat -> tribe map lets the privileged view name every seat's tribe (nplayers)
+                self._other.extra_views = self.further_views(int(self._other.seat))
+                self._other.seat_tribes = dict(getattr(self, "tribes", {}) or {})
         return self._other
+
+    def further_views(self, other_seat: int) -> List[SimpleNamespace]:
+        """POLYVISION_ALL_OPPONENT_VIEWS=1: the own view of every live seat other than the mover and `other_seat`,
+        in turn order after `other_seat`. Live (`.live = True`) from the engine's Batch.seat_views when it has it,
+        else the seat's view as last fetched (`.live = False`; a seat never seen yet is left out)."""
+        mover = self.mover()
+        seats = [s for s in self.seats if s not in (mover, int(other_seat)) and s not in self.eliminated]
+        if not seats:
+            return []
+        i = self.seats.index(int(other_seat)) if int(other_seat) in self.seats else 0
+        order = {s: (self.seats.index(s) - i) % len(self.seats) for s in seats}
+        seats.sort(key=lambda s: order[s])
+        out = []
+        for s in seats:
+            v = self._live_seat_view(s)
+            if v is None:
+                cached = self._seat_views.get(s)
+                if cached is None:
+                    continue
+                v = SimpleNamespace(**{k: x for k, x in vars(cached).items() if k not in ("extra_views", "seat_tribes")})
+                v.live = False
+            out.append(v)
+        return out
+
+    def _live_seat_view(self, seat: int) -> Optional[SimpleNamespace]:
+        """Seat `seat`'s own view now, from the engine's Batch.seat_views(seats) (one seat per slot, -1 = none;
+        laid out as other_views); None when the engine has no such call (polybots-engine 0.2.0)."""
+        if self._engine_seat_views is False:
+            return None
+        fn = getattr(self.batch, "seat_views", None)
+        if fn is None:
+            self._engine_seat_views = False
+            return None
+        want = np.full(len(self.batch), -1, dtype=np.int32)
+        want[self.slot] = int(seat)
+        try:
+            tiles, scalars, players, tech = fn(want)
+        except NotImplementedError:
+            self._engine_seat_views = False
+            return None
+        self._engine_seat_views = True
+        if int(np.asarray(scalars)[self.slot][0]) != int(seat):
+            return None
+        return SimpleNamespace(
+            game=f"slot{self.slot}", seat=int(seat), size=self.size,
+            tiles=np.asarray(tiles[self.slot]), scalars=np.asarray(scalars[self.slot]),
+            players=np.asarray(players[self.slot]), tech=np.asarray(tech[self.slot]),
+            moves=np.zeros((0, len(self.names["move_fields"])), dtype=np.int32),
+            previews=np.zeros((0, 4), dtype=np.int16), names=self.names, live=True)
 
     def mover(self) -> int:
         return int(self.turn().scalars[self.names["scalar_fields"].index("viewer")])
@@ -876,6 +940,53 @@ def combat_states_from_views(learner_turn, opponent_turn, kills: Dict[int, int],
     return out
 
 
+def patch_stale_view(stale_turn, learner_turn) -> SimpleNamespace:
+    """A further opponent's own view from its last decision (POLYVISION_ALL_OPPONENT_VIEWS=1 without the engine's
+    Batch.seat_views) with every tile the learner has explored taken from the learner's current view: there the
+    learner sees what is on the board now (units killed or damaged since, cities taken), elsewhere the stale view
+    is the best we have. Only the tile planes change; the seat's scalars and player rows stand."""
+    names = list(learner_turn.names["tile_planes"])
+    ex = names.index("explored")
+    tiles = np.array(stale_turn.tiles, copy=True)
+    mine = np.asarray(learner_turn.tiles)
+    seen = mine[ex] == 1
+    keep = tiles[ex].copy()
+    tiles[:, seen] = mine[:, seen]
+    tiles[ex] = keep
+    return SimpleNamespace(**{**vars(stale_turn), "tiles": tiles})
+
+
+def combat_states_from_seat_views(learner_turn, opponent_turns: Sequence, kills: Dict[int, int], tick: int = 0,
+                                  stats: Optional[dict] = None, unit_ids: Sequence = (None,)) -> List[dict]:
+    """POLYVISION_ALL_OPPONENT_VIEWS=1: combat_states_from_views with every opponent as the enemy side (tribe 1):
+    each opponent's units, cities and territory from its own view (a stale one patched with the learner's on the
+    tiles the learner has explored, patch_stale_view), kills summed over the opponents, the best opponent score.
+    With one opponent view this is combat_states_from_views."""
+    if len(opponent_turns) <= 1:
+        return combat_states_from_views(learner_turn, opponent_turns[0] if opponent_turns else None, kills, tick,
+                                        stats, unit_ids)
+    stats = stats or UNIT_STATS
+    me = _side_records(learner_turn, 0, stats)
+    sides = []
+    for t in opponent_turns:
+        if getattr(t, "live", True) is False:
+            t = patch_stale_view(t, learner_turn)
+        sides.append(_side_records(t, 1, stats))
+    them = {"units": [u for sd in sides for u in sd["units"]], "cities": [c for sd in sides for c in sd["cities"]],
+            "tiles": [x for sd in sides for x in sd["tiles"]], "score": max(sd["score"] for sd in sides),
+            "seat": sides[0]["seat"], "kills_total": sum(int(kills.get(sd["seat"], 0)) for sd in sides)}
+    size = int(learner_turn.size)
+    out = []
+    for i, unit_id in enumerate(unit_ids):
+        if unit_id is None and i == 0:
+            a, b = me, them
+        else:
+            ids = unit_id or (lambda x, y: ab.unit_id_at(x, y, size))
+            a, b = _with_unit_ids(me, ids), _with_unit_ids(them, ids)
+        out.append(_assemble_state(a, b, kills, tick, size))
+    return out
+
+
 def _assemble_state(me: dict, them: dict, kills: Dict[int, int], tick: int, size: int) -> dict:
     tile_city = [[-1] * size for _ in range(size)]
     road = [[False] * size for _ in range(size)]
@@ -887,7 +998,8 @@ def _assemble_state(me: dict, them: dict, kills: Dict[int, int], tick: int, size
         "size": size, "tick": int(tick),
         "tribes": {"0": {"cities": len(me["cities"]), "score": me["score"], "kills": int(kills.get(me["seat"], 0))},
                    "1": {"cities": len(them["cities"]), "score": them["score"],
-                         "kills": int(kills.get(them["seat"], 0))}},
+                         "kills": int(them["kills_total"]) if "kills_total" in them
+                         else int(kills.get(them["seat"], 0))}},
         "units": me["units"] + them["units"], "cities": me["cities"] + them["cities"],
         "tileCity": tile_city, "road": road,
     }
@@ -895,7 +1007,26 @@ def _assemble_state(me: dict, them: dict, kills: Dict[int, int], tick: int, size
 
 def merge_views(learner_turn, opponent_turn) -> SimpleNamespace:
     """The learner's turn with the opponent's own view filled in where the learner cannot see (tiles it has not
-    explored, units hidden from it): the privileged critic's input. Never given to the actor."""
+    explored, units hidden from it): the privileged critic's input. Never given to the actor.
+
+    POLYVISION_ALL_OPPONENT_VIEWS=1 (nplayers): EngineGame.other_turn attaches the further opponents' views
+    (`extra_views`) and every seat's tribe (`seat_tribes`); each further view is merged in turn after the next seat's
+    (a tile the merged view already shows keeps what it shows), and the merged turn carries `reveal_seat_tribes`
+    (n_players.observation_block then names every opponent slot's tribe). Without them: exactly as before."""
+    merged = _merge_one_view(learner_turn, opponent_turn)
+    extra = getattr(opponent_turn, "extra_views", None)
+    tribes = getattr(opponent_turn, "seat_tribes", None)
+    if extra is None and tribes is None:
+        return merged
+    for v in extra or ():
+        merged = _merge_one_view(merged, v)
+    if tribes is not None:
+        merged.reveal_seat_tribes = dict(tribes)
+    return merged
+
+
+def _merge_one_view(learner_turn, opponent_turn) -> SimpleNamespace:
+    """merge_views for one opponent view (the function merge_views was before nplayers)."""
     names = list(learner_turn.names["tile_planes"])
     tiles = np.array(learner_turn.tiles, copy=True)
     other = np.asarray(opponent_turn.tiles)
@@ -2299,6 +2430,10 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             if prev is not None:
                 return [prev for _ in unit_ids]
         mine, theirs = (mover, other) if self.game.mover() == self.learner_seat else (other, mover)
+        extra = getattr(other, "extra_views", None)
+        if extra:  # POLYVISION_ALL_OPPONENT_VIEWS=1 (nplayers): every opponent is the enemy side
+            return combat_states_from_seat_views(mine, [theirs] + list(extra), self.game.kills,
+                                                 self.game.turns_ended[self.learner_seat], unit_ids=unit_ids)
         return combat_states_from_views(mine, theirs, self.game.kills, self.game.turns_ended[self.learner_seat],
                                         unit_ids=unit_ids)
 
@@ -2419,7 +2554,15 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             place = float(self.placements[self.learner_seat])
         else:
             place = 1.0 if outcome == "win" else float(n) if outcome == "loss" else (1.0 + n) / 2.0
-        return {"polybots_n_seats": n,
+        # every seat's place by its offset after the learner in turn order (0 = the learner): the seat heads'
+        # placement labels (nplayers, py_rl/cleanrl/cleanrl/seat_placement.py); info only, nothing reads it otherwise
+        if self._multi_seat() and self.placements is not None:
+            order = [self.learner_seat] + NP.seat_order(self.learner_seat, n)
+            by_offset = [float(self.placements[s]) for s in order]
+        else:  # two seats: the other seat holds the remaining place
+            by_offset = [place, float(n + 1) - place] if n == 2 else [place]
+        places = {f"polybots_place_off{k}": (by_offset[k] if k < len(by_offset) else 0.0) for k in range(4)}
+        return {**places, "polybots_n_seats": n,
                 "polybots_eliminated_seats": ",".join(str(s) for s in self.game.eliminated),
                 "polybots_eliminated_turns": ",".join(str(self.game.eliminated_turns.get(s, -1))
                                                       for s in self.game.eliminated),

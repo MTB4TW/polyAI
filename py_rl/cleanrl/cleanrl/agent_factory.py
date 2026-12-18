@@ -33,6 +33,7 @@ TRIBE_GUESS_ARCH_SUFFIX = "+tribe_guess"  # environment_contract.TRIBE_GUESS_ARC
 
 NSEAT_VALUE_ARCH_SUFFIX = "+nseat_value"  # spatial_any.NSEAT_VALUE_ARCH_SUFFIX (spatial_resnet_any only)
 FACTORED_SCORER_ARCH_SUFFIX = "+factored_scorer"  # spatial_any.FACTORED_SCORER_ARCH_SUFFIX (spatial_resnet_any only)
+SEAT_RANK_ARCH_SUFFIX = "+seat_rank"  # spatial_any.SEAT_RANK_ARCH_SUFFIX (spatial_resnet_any only; nplayers)
 
 
 def split_network_arch(network_arch: str):
@@ -59,7 +60,7 @@ def _make_policy(envs, *, network_arch="mlp", **kwargs):
         from py_rl.cleanrl.cleanrl.spatial_any import COORD_PLANES_ARCH_SUFFIX, SpatialAnyAgent
         from py_rl.cleanrl.cleanrl.strategy_z import STRATZ_ARCH_SUFFIX  # strategy z (stratz_v1)
         unknown = suffixes - {NSEAT_VALUE_ARCH_SUFFIX, FACTORED_SCORER_ARCH_SUFFIX, COORD_PLANES_ARCH_SUFFIX,
-                              STRATZ_ARCH_SUFFIX}
+                              STRATZ_ARCH_SUFFIX, SEAT_RANK_ARCH_SUFFIX}
         if unknown:
             raise ValueError(f"Unknown spatial_resnet_any suffix(es) {sorted(unknown)} in {network_arch}")
         if FACTORED_SCORER_ARCH_SUFFIX in suffixes:  # opt-in: "pick the source, then its action" (netobs)
@@ -68,6 +69,8 @@ def _make_policy(envs, *, network_arch="mlp", **kwargs):
             kwargs["coord_planes"] = True
         if STRATZ_ARCH_SUFFIX in suffixes:
             kwargs["strategy_z"] = True
+        if SEAT_RANK_ARCH_SUFFIX in suffixes:  # only when asked: the constructor (and its RNG draws) is otherwise as before
+            kwargs["seat_rank"] = True
         return SpatialAnyAgent(envs, opponent_tribe_guess=guess, nseat_value=NSEAT_VALUE_ARCH_SUFFIX in suffixes,
                                **kwargs)
     if guess:
