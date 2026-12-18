@@ -23,6 +23,16 @@ The build spec is docs/tribes-maps/DESIGN.md section 1. In short, econ11's compo
   scorer did; its catalog table is a non-persistent buffer, so it is never saved nor copied by --init-from;
 - slots scored in chunks of SCORER_CHUNK (512), so peak memory is bounded whatever the legal-action count.
 
+"+factored_scorer" (opt-in, docs/tribes-maps/changelog/netobs.md): the policy picks a source (the action's source tile,
+or one shared "no tile" group for tile-less actions), then an action of that source:
+log p(a) = log p(src(a)) + log p(a | src(a)), where p(src) is a softmax over the row's source groups from a small
+source scorer (state, the source tile's trunk features, the group's mean type embedding and its size) and p(a | src)
+a softmax of the usual per-action scorer within the group. The Categorical over the legal slots is that exact
+distribution (same slots, same order). In the PPO update (grad on, selected slot known) every per-action score is
+computed without autograd and only the selected action's group is re-scored with it, so training memory grows with
+the row's group count and its largest group, not with K: log_prob(selected) has its exact value and gradient; the
+entropy and the full logits have exact values, with the gradient through other groups' within-group terms omitted.
+
 With no padding, M = 1 everywhere, and every new parameter that feeds an existing path is zero, so a network
 warm-started from econ11 (init_from.apply_init_from) gives econ11's logits and value (tools/tests/
 test_spatial_any.py checks 1e-5 on real positions, unpadded and padded).
@@ -45,6 +55,7 @@ from py_rl.cleanrl.cleanrl.spatial_agent import DEFAULT_WIDTHS, layer_init
 
 ANY_ARCH = "spatial_resnet_any"
 NSEAT_VALUE_ARCH_SUFFIX = "+nseat_value"
+FACTORED_SCORER_ARCH_SUFFIX = "+factored_scorer"  # agent_factory.FACTORED_SCORER_ARCH_SUFFIX
 ANY_ARCH_VERSION = "spatial_resnet_any_v1"   # sidecar network_arch_version
 # The env appends three integer columns (type_id, src = x*H + y or -1, tgt or -1) to each legal row under
 # POLYVISION_ANY_SIZE=1 (DESIGN section 2); the network then reads them instead of deriving them.
@@ -131,6 +142,49 @@ def masked_pool3(x: torch.Tensor, mask: torch.Tensor, scale: torch.Tensor) -> to
     mx = x.masked_fill(m == 0, float("-inf")).amax(dim=(2, 3))
     mx = torch.where(torch.isfinite(mx), mx, torch.zeros_like(mx))
     return torch.cat([mean, scaled, mx], dim=1)
+
+
+def source_groups(src: torch.Tensor, valid: torch.Tensor, no_tile_key: int):
+    """Compact per-row source groups of the legal slots ("+factored_scorer").
+
+    src [B, K] (padded tile index, -1 for tile-less actions), valid [B, K] bool; every tile-less action shares the
+    group keyed `no_tile_key` (P * P). Returns (gidx [B, K]: each slot's group 0..S-1, invalid slots S (a dummy group),
+    group_key [B, S]: the group's tile or no_tile_key (-1 on padding groups), group_valid [B, S], counts [B, S]),
+    S = the batch's largest group count. Integer work only."""
+    B, K = src.shape
+    big = int(no_tile_key) + 1
+    key = torch.where(src >= 0, src, torch.full_like(src, int(no_tile_key)))
+    key = torch.where(valid, key, torch.full_like(key, big))
+    sk, order = key.sort(dim=1, stable=True)
+    first = torch.ones_like(sk, dtype=torch.bool)
+    first[:, 1:] = sk[:, 1:] != sk[:, :-1]
+    first &= sk < big
+    n_groups = first.sum(dim=1)
+    S = max(1, int(n_groups.max()))
+    cg = first.long().cumsum(dim=1) - 1
+    gidx = torch.empty_like(cg).scatter_(1, order, cg)
+    gidx = torch.where(valid, gidx, torch.full_like(gidx, S))
+    group_key = torch.full((B, S + 1), -1, dtype=sk.dtype, device=sk.device)
+    group_key.scatter_(1, torch.where(first, cg, torch.full_like(cg, S)), torch.where(first, sk, torch.full_like(sk, -1)))
+    group_key = group_key[:, :S]
+    group_valid = torch.arange(S, device=src.device).unsqueeze(0) < n_groups.unsqueeze(1)
+    counts = torch.zeros(B, S + 1, dtype=torch.long, device=src.device).scatter_add_(1, gidx, valid.long())[:, :S]
+    return gidx, group_key, group_valid, counts
+
+
+def group_log_softmax(scores: torch.Tensor, gidx: torch.Tensor, valid: torch.Tensor, n_groups: int) -> torch.Tensor:
+    """log softmax of `scores` [B, K] within each slot's group (gidx from source_groups; invalid slots -> 0).
+    Differentiable through scatter_add; the per-group max is a detached shift (it cancels in the gradient)."""
+    neg = torch.full_like(scores, float("-inf"))
+    s = torch.where(valid, scores, neg)
+    with torch.no_grad():
+        m = torch.full((scores.shape[0], n_groups + 1), float("-inf"), dtype=scores.dtype, device=scores.device)
+        m = m.scatter_reduce(1, gidx, s, reduce="amax", include_self=True)
+        m = torch.where(torch.isfinite(m), m, torch.zeros_like(m))
+    e = torch.exp(s - m.gather(1, gidx))
+    ssum = torch.zeros(scores.shape[0], n_groups + 1, dtype=scores.dtype, device=scores.device).scatter_add(1, gidx, e)
+    lse = torch.log(ssum.clamp_min(torch.finfo(scores.dtype).tiny)) + m
+    return torch.where(valid, scores - lse.gather(1, gidx), torch.zeros_like(scores))
 
 
 def _zero(layer):
@@ -294,7 +348,8 @@ class SpatialAnyAgent(nn.Module):
                  max_legal_actions: int = 256, legal_action_feature_dim: int = 47, spatial_channels: int | None = None,
                  scalar_dim: int | None = None, widths: dict | None = None, opponent_tribe_guess: bool = False,
                  nseat_value: bool = False, legal_int_columns: bool | None = None, board_size: int | None = None,
-                 scorer_chunk: int = SCORER_CHUNK, u_net: bool = True, any_size: bool | None = None):
+                 scorer_chunk: int = SCORER_CHUNK, u_net: bool = True, any_size: bool | None = None,
+                 factored_scorer: bool = False):
         super().__init__()
         from pol_env.Tribes.py import environment_contract as EC
 
@@ -402,6 +457,13 @@ class SpatialAnyAgent(nn.Module):
                                                     layer_init(nn.Linear(32, 32)), nn.Tanh())
         self.action_scorer = nn.Sequential(layer_init(nn.Linear(H + H + 32 + 2 * C, A)), nn.Tanh(),
                                            layer_init(nn.Linear(A, 1), std=0.01))
+        # "+factored_scorer": p(source) from [state H | source tile's trunk features C | mean type embedding of the
+        # group's actions H | log1p(group size) / 4 | no-tile flag], then the scorer above within the source
+        self.factored_scorer = bool(factored_scorer)
+        self.factored_exact_grad = False  # True: score every slot with autograd (memory grows with K again)
+        if self.factored_scorer:
+            self.source_scorer = nn.Sequential(layer_init(nn.Linear(H + C + H + 2, A)), nn.Tanh(),
+                                               layer_init(nn.Linear(A, 1), std=0.01))
 
     # --- state ----------------------------------------------------------------------------------------------------
     def opponent_slots(self, scalar_raw: torch.Tensor):
@@ -433,6 +495,25 @@ class SpatialAnyAgent(nn.Module):
         self.last_opponent_present = present
         guess = torch.softmax(logits[:, 0].float(), dim=-1).to(pre.dtype).detach()
         return rest(pre + self.tribe_guess_input(guess))
+
+    def obs_norm_spec(self) -> dict:
+        """obs_normalization.ChannelObsNormalizer's layout for this network (--norm-obs under any-size): the mask plane
+        (the last plane) and every scalar read by value stay raw: W/30, H/30, area/900, n_seats/4 and each opponent
+        slot's seat one-hot and alive flag (opponent_present thresholds the seat flags)."""
+        from pol_env.Tribes.py import environment_contract as EC
+
+        raw = []
+        if self.size_scalar_index is not None:
+            raw += [self.size_scalar_index + j for j in range(EC.ANY_SIZE_N_SEATS_OFFSET + 1)]
+        if self.n_seats_index is not None:
+            raw.append(self.n_seats_index)
+        if self.opponent_slice is not None:
+            for k in range(EC.OPPONENT_SLOTS):
+                base = self.opponent_slice[0] + k * EC.OPPONENT_SLOT_DIM
+                raw += [base + EC.OPP_SEAT_OFFSET + j for j in range(3)] + [base + EC.OPP_ALIVE_OFFSET]
+        return {"channels": self.spatial_channels, "scalar_dim": self.scalar_dim,
+                "mask_channel": self.spatial_channels - 1 if self.any_size else None,
+                "raw_scalars": sorted(set(int(i) for i in raw))}
 
     def pad_of(self, x) -> int:
         """The padded board side P of a batch (any-size: from its width; otherwise board_size)."""
@@ -542,8 +623,69 @@ class SpatialAnyAgent(nn.Module):
             msg += f"; tensors saved to {path}"
         return msg
 
+    def _slot_scores(self, h, flat, type_id, features, src, tgt, step):
+        """The per-action scorer over [B, K] slots, in chunks of `step` -> [B, K]."""
+        K = int(type_id.shape[1])
+        parts = []
+        for k0 in range(0, K, step):
+            sl = slice(k0, min(K, k0 + step))
+            kc = sl.stop - sl.start
+            x = torch.cat([h.unsqueeze(1).expand(-1, kc, -1), self.action_type_embedding(type_id[:, sl]),
+                           self.action_feature_encoder(features[:, sl]), self._gather(flat, src[:, sl]),
+                           self._gather(flat, tgt[:, sl])], dim=-1)
+            parts.append(self.action_scorer(x).squeeze(-1))
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+
+    def _source_log_probs(self, h, flat, type_id, src, valid, pad):
+        """("+factored_scorer") (log p(source) of each slot's group [B, K], gidx [B, K], group count S)."""
+        gidx, gkey, gvalid, counts = source_groups(src, valid, pad * pad)
+        B, S = gkey.shape
+        H = h.shape[-1]
+        # mean type embedding per group as (group x type counts) @ embedding table: autograd keeps the [B, S, types]
+        # count matrix, not a [B, K, H] embedding per slot (invalid slots sit in the dummy group S, dropped)
+        W = self.action_type_embedding.weight
+        T = W.shape[0]
+        with torch.no_grad():
+            cnt = torch.zeros(B, (S + 1) * T, dtype=W.dtype, device=h.device).scatter_add_(
+                1, gidx * T + type_id, valid.to(W.dtype))[:, : S * T].view(B, S, T)
+            cnt = cnt / counts.clamp_min(1).unsqueeze(-1).to(W.dtype)
+        pooled = torch.matmul(cnt, W).to(h.dtype)
+        tile = torch.where(gvalid & (gkey < pad * pad), gkey, torch.full_like(gkey, -1))
+        no_tile = (gvalid & (gkey == pad * pad)).to(h.dtype).unsqueeze(-1)
+        size = (torch.log1p(counts.to(h.dtype)) / 4.0).unsqueeze(-1)
+        x = torch.cat([h.unsqueeze(1).expand(-1, S, -1), self._gather(flat, tile), pooled, size, no_tile], dim=-1)
+        g = self.source_scorer(x).squeeze(-1)
+        lpg = torch.log_softmax(g.masked_fill(~gvalid, float("-inf")), dim=-1)
+        lpg = torch.where(gvalid, lpg, torch.zeros_like(lpg))
+        lpg = torch.cat([lpg, lpg.new_zeros(B, 1)], dim=1)
+        return lpg.gather(1, gidx), gidx, S
+
+    def _factored_logits(self, h, flat, type_id, features, src, tgt, valid, pad, step, selected_slot=None):
+        """("+factored_scorer") log p(a) = log p(src(a)) + log p(a | src(a)) over the legal slots [B, K]."""
+        lp_src, gidx, S = self._source_log_probs(h, flat, type_id, src, valid, pad)
+        if not (torch.is_grad_enabled() and selected_slot is not None) or self.factored_exact_grad:
+            cond = self._slot_scores(h, flat, type_id, features, src, tgt, step)
+        else:
+            # the PPO update: every score without autograd, then the selected action's group again with it
+            B, K = type_id.shape
+            with torch.no_grad():
+                cond_det = self._slot_scores(h.detach(), flat.detach(), type_id, features, src, tgt, step)
+            sel_g = gidx.gather(1, selected_slot.long().view(-1, 1))
+            in_sel = (gidx == sel_g) & valid
+            n_sel = in_sel.sum(dim=1)
+            ks = max(1, int(n_sel.max()))
+            idx = (~in_sel).long().sort(dim=1, stable=True)[1][:, :ks]
+            ok = torch.arange(ks, device=idx.device).unsqueeze(0) < n_sel.unsqueeze(1)
+            fidx = idx.unsqueeze(-1).expand(-1, -1, features.shape[-1])
+            sc = self._slot_scores(h, flat, type_id.gather(1, idx), features.gather(1, fidx), src.gather(1, idx),
+                                   tgt.gather(1, idx), step)
+            base = torch.cat([cond_det.to(sc.dtype), sc.new_zeros(B, 1)], dim=1)
+            cond = base.scatter(1, torch.where(ok, idx, torch.full_like(idx, K)),
+                                torch.where(ok, sc, torch.zeros_like(sc)))[:, :K]
+        return lp_src + group_log_softmax(cond, gidx, valid, S)
+
     def _distribution(self, h, grid, legal_global_ids, legal_action_valid_mask, legal_action_features,
-                      board_hw=None, chunk=None):
+                      board_hw=None, chunk=None, selected_slot=None):
         valid = legal_action_valid_mask.bool()
         if not valid.any(dim=-1).all():
             raise ValueError("Each policy decision requires at least one valid legal action")
@@ -557,17 +699,11 @@ class SpatialAnyAgent(nn.Module):
         pad = int(grid.shape[2])
         src, tgt = self._padded_tiles(src, board_hw, pad), self._padded_tiles(tgt, board_hw, pad)
         flat = grid.flatten(2).transpose(1, 2)
-        K = int(valid.shape[1])
         step = self.scorer_chunk if chunk is None else max(1, int(chunk))
-        parts = []
-        for k0 in range(0, K, step):
-            sl = slice(k0, min(K, k0 + step))
-            kc = sl.stop - sl.start
-            x = torch.cat([h.unsqueeze(1).expand(-1, kc, -1), self.action_type_embedding(type_id[:, sl]),
-                           self.action_feature_encoder(features[:, sl]), self._gather(flat, src[:, sl]),
-                           self._gather(flat, tgt[:, sl])], dim=-1)
-            parts.append(self.action_scorer(x).squeeze(-1))
-        logits = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+        if self.factored_scorer:
+            logits = self._factored_logits(h, flat, type_id, features, src, tgt, valid, pad, step, selected_slot)
+        else:
+            logits = self._slot_scores(h, flat, type_id, features, src, tgt, step)
         return Categorical(logits=logits.float().masked_fill(~valid, -1e8))
 
     def _board_hw(self, x, board_hw):
@@ -590,7 +726,7 @@ class SpatialAnyAgent(nn.Module):
         value = self.value_from(combined, self.scalars_of(x))
         legal_ids = legal_global_ids.long()
         probs = self._distribution(h, grid, legal_global_ids, legal_action_valid_mask, legal_action_features,
-                                   board_hw=board_hw)
+                                   board_hw=board_hw, selected_slot=selected_slot)
         selected_slot = probs.sample() if selected_slot is None else selected_slot.long()
         if selected_slot.ndim != 1:
             selected_slot = selected_slot.view(-1)

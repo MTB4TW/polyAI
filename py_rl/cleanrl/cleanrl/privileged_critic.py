@@ -108,7 +108,7 @@ def zero_actor_pbx_weights(critic, layout) -> float:
         removed += float(lin[:, s0:s1].abs().sum())
         lin[:, s0:s1] = 0.0
     norm = getattr(critic, "obs_normalizer", None)
-    if norm is not None:  # --norm-obs: the block's statistics are degenerate (always zero, var ~0): start them at 0/1
+    if norm is not None and getattr(norm, "mean", None) is not None:  # --norm-obs (per index): the block's statistics are degenerate (always zero, var ~0): start them at 0/1
         for lo, hi in actor_pbx_ranges(layout):
             norm.mean[lo:hi] = 0.0
             norm.var[lo:hi] = 1.0
@@ -265,8 +265,11 @@ class PrivilegedCritic(nn.Module):
     shape, with its own encoder so the policy's encoder is trained by the policy loss alone)."""
 
     def __init__(self, obs_dim: int, *, norm_obs: bool = False, hidden_channels: int = 64, value_norm: bool = True,
-                 value_norm_beta: float = 0.1, value_norm_min_std: float = 1.0, trunk: str = "resnet"):
+                 value_norm_beta: float = 0.1, value_norm_min_std: float = 1.0, trunk: str = "resnet",
+                 obs_norm: str = "per_index"):
         super().__init__()
+        if obs_norm not in ("per_index", "channel"):
+            raise ValueError(f"privileged critic obs_norm {obs_norm!r}: per_index or channel")
         if trunk not in ("resnet", ANY_TRUNK):
             raise ValueError(f"privileged critic trunk {trunk!r}: resnet or {ANY_TRUNK}")
         self.trunk = trunk
@@ -293,7 +296,16 @@ class PrivilegedCritic(nn.Module):
         self.spatial_channels = channels
         self.spatial_dim = spatial_dim
         self.hidden_channels = int(hidden_channels)
-        self.obs_normalizer = RunningObsNormalizer(self.obs_dim) if norm_obs else None
+        self.obs_norm = obs_norm
+        if norm_obs and obs_norm == "channel":
+            # --norm-obs under POLYVISION_ANY_SIZE=1 (netobs): per-channel statistics over real tiles, the mask plane
+            # raw (it is read from the raw observation anyway); size-free like the trunk
+            if not self.any_size:
+                raise ValueError("the per-channel observation normaliser needs the any-size observation")
+            from py_rl.cleanrl.cleanrl.obs_normalization import ChannelObsNormalizer
+            self.obs_normalizer = ChannelObsNormalizer(channels, scalar_dim, mask_channel=channels - 1)
+        else:
+            self.obs_normalizer = RunningObsNormalizer(self.obs_dim) if norm_obs else None
         # Value normalisation (PopArt, van Hasselt et al. 2016): the network predicts standardised returns and
         # V = mean + std * output. Without it the head has to emit raw returns (about -25 to +100 in combat) from
         # unit-scale activations, which drives its tanh layers into saturation and the critic goes flat.
@@ -329,6 +341,8 @@ class PrivilegedCritic(nn.Module):
                "value_norm_min_std": self.value_norm_min_std}
         if self.trunk != "resnet":
             out["trunk"] = self.trunk
+        if self.obs_norm != "per_index":
+            out["obs_norm"] = self.obs_norm
         return out
 
     @staticmethod
