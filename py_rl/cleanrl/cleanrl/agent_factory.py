@@ -45,10 +45,12 @@ def _make_policy(envs, *, network_arch="mlp", **kwargs):
     base = network_arch.split("+")[0]
     if base == "spatial_resnet_any":  # CHANGELOG 183: any size, any number of opponents, size-free actions
         suffixes = {"+" + p for p in network_arch.split("+")[1:]}
-        unknown = suffixes - {NSEAT_VALUE_ARCH_SUFFIX}
+        from py_rl.cleanrl.cleanrl.spatial_any import COORD_PLANES_ARCH_SUFFIX, SpatialAnyAgent
+        unknown = suffixes - {NSEAT_VALUE_ARCH_SUFFIX, COORD_PLANES_ARCH_SUFFIX}
         if unknown:
             raise ValueError(f"Unknown spatial_resnet_any suffix(es) {sorted(unknown)} in {network_arch}")
-        from py_rl.cleanrl.cleanrl.spatial_any import SpatialAnyAgent
+        if COORD_PLANES_ARCH_SUFFIX in suffixes:  # opt-in (sizecurr); absent: unchanged
+            kwargs["coord_planes"] = True
         return SpatialAnyAgent(envs, opponent_tribe_guess=guess, nseat_value=NSEAT_VALUE_ARCH_SUFFIX in suffixes,
                                **kwargs)
     if guess:

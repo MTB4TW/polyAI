@@ -390,6 +390,14 @@ def apply_init_from(agent: torch.nn.Module, path: str, *, target_meta: dict, net
     if source_guess and not target_guess:
         raise InitFromError(f"--init-from: checkpoint network_arch={source_arch} has the opponent-tribe guess head; "
                             f"this run ({network_arch}) would drop it")
+    # spatial_resnet_any's "+coord_planes_v1" (sizecurr) may be added (its stem conv starts at zero), never dropped
+    from py_rl.cleanrl.cleanrl.spatial_any import COORD_PLANES_ARCH_SUFFIX, has_coord_planes
+    source_coord, target_coord = has_coord_planes(source_base), has_coord_planes(target_base)
+    if source_coord and not target_coord:
+        raise InitFromError(f"--init-from: checkpoint network_arch={source_arch} has {COORD_PLANES_ARCH_SUFFIX}; "
+                            f"this run ({network_arch}) would drop it")
+    source_base = source_base.replace(COORD_PLANES_ARCH_SUFFIX, "")
+    target_base = target_base.replace(COORD_PLANES_ARCH_SUFFIX, "")
     # spatial_resnet_any's "+nseat_value" head may be added (it is used only with more than two seats), never dropped
     source_nseat, target_nseat = source_base.endswith(NSEAT_VALUE_ARCH_SUFFIX), target_base.endswith(NSEAT_VALUE_ARCH_SUFFIX)
     if source_nseat and not target_nseat:
