@@ -5,12 +5,22 @@ def make_agent(envs, *, network_arch="mlp", observation_normalization=None, **kw
     observation_normalization: None (default, every checkpoint before 053) or
     obs_normalization.OBS_NORMALIZATION_VERSION, which wraps the policy in ObsNormalizedAgent so the
     normalisation statistics are part of the state_dict. Pass the value recorded in the checkpoint
-    sidecar (see obs_normalization.observation_normalization_from_metadata).
+    sidecar (see obs_normalization.observation_normalization_from_metadata). CHANNEL_OBS_NORMALIZATION_VERSION
+    (spatial_resnet_any only) uses the per-channel, mask-aware ChannelObsNormalizer laid out by the network's
+    obs_norm_spec().
     """
     agent = _make_policy(envs, network_arch=network_arch, **kwargs)
     if observation_normalization is None:
         return agent
-    from py_rl.cleanrl.cleanrl.obs_normalization import OBS_NORMALIZATION_VERSION, ObsNormalizedAgent
+    from py_rl.cleanrl.cleanrl.obs_normalization import (CHANNEL_OBS_NORMALIZATION_VERSION, OBS_NORMALIZATION_VERSION,
+                                                         ChannelObsNormalizer, ObsNormalizedAgent)
+    if observation_normalization == CHANNEL_OBS_NORMALIZATION_VERSION:
+        # per-channel statistics over real tiles (size-free); the network names what must stay raw
+        spec = getattr(agent, "obs_norm_spec", None)
+        if spec is None:
+            raise ValueError(f"{CHANNEL_OBS_NORMALIZATION_VERSION} needs a network that declares its observation "
+                             f"layout (spatial_resnet_any), not {network_arch}")
+        return ObsNormalizedAgent(agent, 0, normalizer=ChannelObsNormalizer(**spec()))
     if observation_normalization != OBS_NORMALIZATION_VERSION:
         raise ValueError(f"Unknown observation normalisation: {observation_normalization!r}")
     import numpy as np
@@ -22,6 +32,7 @@ TRIBE_GUESS_ARCH_SUFFIX = "+tribe_guess"  # environment_contract.TRIBE_GUESS_ARC
 
 
 NSEAT_VALUE_ARCH_SUFFIX = "+nseat_value"  # spatial_any.NSEAT_VALUE_ARCH_SUFFIX (spatial_resnet_any only)
+FACTORED_SCORER_ARCH_SUFFIX = "+factored_scorer"  # spatial_any.FACTORED_SCORER_ARCH_SUFFIX (spatial_resnet_any only)
 
 
 def split_network_arch(network_arch: str):
@@ -45,10 +56,12 @@ def _make_policy(envs, *, network_arch="mlp", **kwargs):
     base = network_arch.split("+")[0]
     if base == "spatial_resnet_any":  # CHANGELOG 183: any size, any number of opponents, size-free actions
         suffixes = {"+" + p for p in network_arch.split("+")[1:]}
-        unknown = suffixes - {NSEAT_VALUE_ARCH_SUFFIX}
+        unknown = suffixes - {NSEAT_VALUE_ARCH_SUFFIX, FACTORED_SCORER_ARCH_SUFFIX}
         if unknown:
             raise ValueError(f"Unknown spatial_resnet_any suffix(es) {sorted(unknown)} in {network_arch}")
         from py_rl.cleanrl.cleanrl.spatial_any import SpatialAnyAgent
+        if FACTORED_SCORER_ARCH_SUFFIX in suffixes:  # opt-in: "pick the source, then its action" (netobs)
+            kwargs["factored_scorer"] = True
         return SpatialAnyAgent(envs, opponent_tribe_guess=guess, nseat_value=NSEAT_VALUE_ARCH_SUFFIX in suffixes,
                                **kwargs)
     if guess:

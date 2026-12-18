@@ -396,12 +396,15 @@ class ReviewRegressionTest(unittest.TestCase):
         finally:
             spec.Spec._CACHE.pop(17, None)
 
-    def test_ragged_refuses_norm_obs_and_ppo_refuses_any_size(self):
+    def test_ragged_norm_obs_is_per_channel_and_ppo_refuses_any_size(self):
+        # netobs: --norm-obs under any-size is no longer refused; it selects the per-channel normaliser, which never
+        # rescales the mask plane or the size scalars (tools/tests/test_netobs.py)
         from py_rl.cleanrl.cleanrl import ppo_ragged
+        from py_rl.cleanrl.cleanrl.obs_normalization import observation_normalization_for
         with _clean_env(self._env()):
-            with self.assertRaisesRegex(SystemExit, "norm-obs"):
-                ppo_ragged.build_args(["--network-arch", "spatial_resnet_any", "--actor-mode", "legal_features",
-                                       "--norm-obs"])
+            args = ppo_ragged.build_args(["--network-arch", "spatial_resnet_any", "--actor-mode", "legal_features",
+                                          "--norm-obs"])
+            self.assertEqual(observation_normalization_for(args.norm_obs), "per_channel_masked_v1")
         src = open(os.path.join(os.path.dirname(__file__), "..", "..", "py_rl", "cleanrl", "cleanrl", "ppo.py")).read()
         self.assertIn("POLYVISION_ANY_SIZE=1 is supported by ppo_batched.py --scheduler ragged only", src)
 

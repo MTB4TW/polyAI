@@ -390,6 +390,14 @@ def apply_init_from(agent: torch.nn.Module, path: str, *, target_meta: dict, net
     if source_guess and not target_guess:
         raise InitFromError(f"--init-from: checkpoint network_arch={source_arch} has the opponent-tribe guess head; "
                             f"this run ({network_arch}) would drop it")
+    # "+factored_scorer" (netobs) may be added: the per-action scorer is copied and becomes the within-source scorer,
+    # the source scorer starts fresh (so the distribution changes: not function-preserving). Never dropped.
+    from py_rl.cleanrl.cleanrl.agent_factory import FACTORED_SCORER_ARCH_SUFFIX as _FS
+    source_fs, target_fs = _FS in source_base, _FS in target_base
+    if source_fs and not target_fs:
+        raise InitFromError(f"--init-from: checkpoint network_arch={source_arch} has the {_FS} head; "
+                            f"this run ({network_arch}) would drop it")
+    source_base, target_base = source_base.replace(_FS, "", 1), target_base.replace(_FS, "", 1)
     # spatial_resnet_any's "+nseat_value" head may be added (it is used only with more than two seats), never dropped
     source_nseat, target_nseat = source_base.endswith(NSEAT_VALUE_ARCH_SUFFIX), target_base.endswith(NSEAT_VALUE_ARCH_SUFFIX)
     if source_nseat and not target_nseat:

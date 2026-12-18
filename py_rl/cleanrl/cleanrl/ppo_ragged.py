@@ -138,10 +138,11 @@ def build_args(ppo_argv):
             raise SystemExit("POLYVISION_ANY_SIZE=1 needs --network-arch spatial_resnet_any (the any-size observation "
                              "and integer legal columns)")
         if bool(getattr(args, "norm_obs", False)):
-            # the network reads the board mask plane and the true (W, H) from the raw observation; a running
-            # normaliser would rescale them (CHANGELOG 184 review)
-            raise SystemExit("POLYVISION_ANY_SIZE=1 does not support --norm-obs (the board mask plane and the "
-                             "board-size scalars must reach the network unnormalised)")
+            # the network reads the board mask plane and the true (W, H) from the raw observation, so a per-index
+            # normaliser is out (CHANGELOG 184 review); --norm-obs selects the per-channel one over real tiles, which
+            # passes those through raw (obs_normalization.ChannelObsNormalizer, netobs)
+            print("[ANY] --norm-obs: per-channel statistics over real board tiles (per_channel_masked_v1); the mask "
+                  "plane, board-size and seat scalars stay raw", flush=True)
         if not any(a == "--legal-action-feature-dim" or a.startswith("--legal-action-feature-dim=") for a in ppo_argv):
             args.legal_action_feature_dim = int(args.legal_action_feature_dim) + len(ANY_SIZE_LEGAL_INT_COLUMNS)
             from pol_env.Tribes.py.environment_contract import RELATIVE_FEATURE_DIM, resolve_relative_features
@@ -367,7 +368,7 @@ def interface_meta(args, infos, obs_space, act_space) -> dict:
     """ppo.py's action_interface_meta (same keys, same values) from the slots' reset infos."""
     import gymnasium as gym
 
-    from py_rl.cleanrl.cleanrl.obs_normalization import OBS_NORMALIZATION_VERSION
+    from py_rl.cleanrl.cleanrl.obs_normalization import observation_normalization_for
 
     meta = {
         "actor_mode": args.actor_mode, "network_arch": args.network_arch, "vector_autoreset_mode": "SameStep",
@@ -379,7 +380,7 @@ def interface_meta(args, infos, obs_space, act_space) -> dict:
         "legal_action_feature_dim": int(args.legal_action_feature_dim), "legal_action_feature_version": None,
     }
     if args.norm_obs:
-        meta["observation_normalization"] = OBS_NORMALIZATION_VERSION
+        meta["observation_normalization"] = observation_normalization_for(True)
     # The values exactly as ppo.py reads them: per-env infos batched by gymnasium's VectorEnv._add_info (numbers
     # become numpy scalars, which the sidecar writer stores with default=str), then ppo._extract_vector_field.
     from py_rl.cleanrl.cleanrl.ppo import _extract_vector_field
@@ -849,7 +850,7 @@ def main(ppo_argv, opts):
                                                       decoupled_meta, params_digest, snapshot_due, wait_through)
     from py_rl.cleanrl.cleanrl.batched_sampler import GumbelSampler, TorchRowPolicy
     from py_rl.cleanrl.cleanrl.init_from import apply_init_from, format_report, load_checkpoint
-    from py_rl.cleanrl.cleanrl.obs_normalization import OBS_NORMALIZATION_VERSION
+    from py_rl.cleanrl.cleanrl.obs_normalization import CHANNEL_OBS_NORMALIZATION_VERSION, observation_normalization_for
     from py_rl.cleanrl.cleanrl.privileged_critic import privileged_critic_path
     from py_rl.cleanrl.cleanrl.ppo_update import RECOMPUTE_MODES, UpdateBatch, UpdateState, run_ppo_update
     from py_rl.cleanrl.cleanrl import training_records
@@ -983,7 +984,7 @@ def main(ppo_argv, opts):
     spaces = SimpleNamespace(single_observation_space=obs_space, single_action_space=act_space)
     agent = make_agent(spaces, network_arch=args.network_arch, actor_mode=args.actor_mode,
                        max_legal_actions=args.max_legal_actions, legal_action_feature_dim=args.legal_action_feature_dim,
-                       observation_normalization=OBS_NORMALIZATION_VERSION if args.norm_obs else None).to(device)
+                       observation_normalization=observation_normalization_for(args.norm_obs)).to(device)
     privileged_critic, guard, pc_loaded = None, None, False
     if args.privileged_critic:
         from py_rl.cleanrl.cleanrl.privileged_critic import (ACTOR_PBX_ENV_VAR, ACTOR_PBX_SUFFIX,
@@ -995,9 +996,11 @@ def main(ppo_argv, opts):
         from py_rl.cleanrl.cleanrl.spatial_agent import BOARD_HEIGHT, BOARD_WIDTH
         from py_rl.cleanrl.cleanrl.spatial_any import parse_any_arch
         any_trunk = parse_any_arch(args.network_arch)[0]  # CHANGELOG 183: the critic gets the policy's any-size trunk
+        channel_norm = observation_normalization_for(args.norm_obs) == CHANNEL_OBS_NORMALIZATION_VERSION
         privileged_critic = PrivilegedCritic(int(np.prod(obs_space.shape)), norm_obs=bool(args.norm_obs),
                                              value_norm=bool(args.privileged_critic_value_norm),
-                                             **({"trunk": "any"} if any_trunk else {})).to(device)
+                                             **({"trunk": "any"} if any_trunk else {}),
+                                             **({"obs_norm": "channel"} if channel_norm else {})).to(device)
         guard = FlatCriticGuard(int(args.privileged_critic_flat_patience))
         actor_pbx_on = os.environ.get(ACTOR_PBX_ENV_VAR, "").strip() not in ("", "0")
         if args.init_from:
