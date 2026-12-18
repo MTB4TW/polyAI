@@ -144,7 +144,7 @@ def _drop_flag(argv, flag):
     return argv
 
 
-NEW_MODEL_KEYS = ("arch", "sizes", "full_game", "seats", "tribe_inputs", "runs_dir", "extra")
+NEW_MODEL_KEYS = ("arch", "sizes", "full_game", "seats", "tribe_inputs", "runs_dir", "extra", "size_curriculum")
 
 
 def new_model_overlay(a, argv, env, root: Path):
@@ -165,7 +165,14 @@ def new_model_overlay(a, argv, env, root: Path):
 
         mix = AS.parse_sizes(a.sizes)
         shards = int(_flag_value(argv, "--shards") or 1)
-        if shards < len(mix):
+        if a.size_curriculum:  # sizecurr: shards take turns at the sizes, so fewer shards than sizes is fine
+            from pol_env.Tribes.py import size_curriculum as SC
+            if a.size_curriculum not in SC.MODES:
+                raise SystemExit(f"--size-curriculum {a.size_curriculum!r}: expected one of {SC.MODES}")
+            if len(mix) < 2:
+                raise SystemExit("--size-curriculum needs --sizes with at least two sizes")
+            env[SC.CURRICULUM_ENV_VAR] = a.size_curriculum
+        elif shards < len(mix):
             raise SystemExit(f"--sizes {a.sizes}: {len(mix)} sizes need shards >= {len(mix)} (one engine Batch per "
                              f"size); this role's shape has {shards}")
         env["POLYVISION_ANY_SIZE"] = "1"
@@ -175,6 +182,8 @@ def new_model_overlay(a, argv, env, root: Path):
         env["POLYVISION_COMBAT_LEAGUE_GLOB"] = LR_pool_glob(root)
         env.pop("POLYVISION_COMBAT_LEAGUE_ANCESTOR", None)
         argv = _set_flag(argv, "--snapshot-batch", "batch1")
+    if a.size_curriculum and not a.sizes:
+        raise SystemExit("--size-curriculum needs --sizes (POLYVISION_ANY_SIZE=1)")
     if a.full_game:
         env["POLYVISION_FULL_GAME"] = "1"
         env["POLYVISION_POLYBOTS_MONUMENTS"] = "1"  # enable_full_game refuses without it
@@ -222,6 +231,7 @@ def build_all(a):
 def shown_env(env: dict) -> dict:
     keep = ("POLYVISION_LEAGUE", "POLYVISION_COMBAT_LEAGUE", "POLYVISION_SNAPSHOT_POOL", "POLYVISION_POLYBOTS_LEARNER",
             "POLYVISION_POLYBOTS_OPPONENT_TRIBES", "POLYVISION_ANY_SIZE", "POLYVISION_POLYBOTS_SIZES",
+            "POLYVISION_SIZE_CURRICULUM",
             "POLYVISION_FULL_GAME", "POLYVISION_N_PLAYERS", "POLYVISION_POLYBOTS_SEATS", "POLYVISION_TRIBE_INPUTS",
             "POLYVISION_RUNS_DIR", "POLYVISION_COMBAT_REWARD_SHAPING_SCALE",
             "POLYVISION_COMBAT_REWARD_TURN_PENALTY", "POLYVISION_COMBAT_REWARD_EARLY_WIN",
@@ -261,6 +271,10 @@ def parse_args(argv=None):
     # the new model (CHANGELOG 191): all off by default
     p.add_argument("--arch", help="--network-arch for every role (e.g. spatial_resnet_any)")
     p.add_argument("--sizes", help="POLYVISION_ANY_SIZE=1 with this size mix, e.g. 11,14:2,16")
+    p.add_argument("--size-curriculum", choices=("rotate", "weak"),
+                   help="POLYVISION_SIZE_CURRICULUM: shards take turns at the sizes (rotate: the --sizes weights over "
+                        "time; weak: weights lean toward sizes with a weak recent score). Knobs: "
+                        "POLYVISION_SIZE_CURRICULUM_* (pol_env/Tribes/py/size_curriculum.py)")
     p.add_argument("--full-game", action="store_true", help="POLYVISION_FULL_GAME=1")
     p.add_argument("--seats", help="POLYVISION_N_PLAYERS=1 with this seat mix, e.g. 2:3,3,4")
     p.add_argument("--tribe-inputs", action="store_true", help="POLYVISION_TRIBE_INPUTS=1")

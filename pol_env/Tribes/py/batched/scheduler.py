@@ -502,11 +502,12 @@ class RaggedScheduler(_RaggedRows):
 
 # --- multi-shard ragged scheduling ----------------------------------------------------------------------------------
 
-def build_ragged_machine(G: int, offset: int = 0, spec: Optional[dict] = None):
+def build_ragged_machine(G: int, offset: int = 0, spec: Optional[dict] = None, encoder=None):
     """A slot-machine shard of G slots for the ragged scheduler (in process, or in a shard process). spec: the
     ppo_batched options (champion_batch, snapshot_batch, snapshot_pool, engine_workers), `privileged` (bool),
     `kernels` (default: POLYVISION_BATCHED_KERNELS) and `league_seed` (seed slot offset + k's CombatLeague with
-    LegacyRng(league_seed).league_rng(offset + k); default: unseeded, as the legacy env). Returns (machine,
+    LegacyRng(league_seed).league_rng(offset + k); default: unseeded, as the legacy env). `encoder`: a base encoder
+    to reuse (a shard resized by the size curriculum keeps its one JVM wrapper); None starts one. Returns (machine,
     encoder)."""
     from pol_env.Tribes.py.batched import slot_machine as SM
     from pol_env.Tribes.py.batched.vector_env import isolated_global_rngs
@@ -529,7 +530,8 @@ def build_ragged_machine(G: int, offset: int = 0, spec: Optional[dict] = None):
         machine, encoder = SM.build_shard(int(G), workers=int(spec.get("engine_workers", 1)), leagues=leagues,
                                           privileged_obs=spec.get("privileged"), modes=modes, deciders=deciders,
                                           snapshot_pool=bool(spec.get("snapshot_pool")),
-                                          kernels=spec.get("kernels"), board_size=spec.get("board_size"))
+                                          kernels=spec.get("kernels"), board_size=spec.get("board_size"),
+                                          encoder=encoder)
     return machine, encoder
 
 
@@ -597,6 +599,7 @@ def _ragged_shard_main(pipe, shard: int, G: int, offset: int, obs_name: str, pri
                                   int(spec["pipeline"]))
             return
         announced = np.zeros(G, dtype=bool)
+        n_resizes = 0
 
         def payload():
             out = []
@@ -648,6 +651,16 @@ def _ragged_shard_main(pipe, shard: int, G: int, offset: int, obs_name: str, pri
                 pipe.send(("ok", core.state()))
             elif cmd == "shaping_scale":  # CHANGELOG 159: only sent between collects (no reply in flight)
                 pipe.send(("ok", set_slots_shaping_scale(machine, data)))
+            elif cmd == "resize":  # POLYVISION_SIZE_CURRICULUM (sizecurr): only sent between collects; a reset follows
+                n_resizes += 1
+                st = core.state()
+                machine, core, spec = _resize_shard(machine, _encoder, G, offset, spec, int(data), n_resizes,
+                                                    old_core=core)
+                if int(np.prod(machine.slots[0].observation_space.shape)) != int(obs_dim):
+                    raise RuntimeError(f"resized shard: observation shape {machine.slots[0].observation_space.shape} "
+                                       f"!= ({obs_dim},)")
+                announced[:] = False
+                pipe.send(("ok", st))
             elif cmd == "stats":
                 from pol_env.Tribes.py.batched.shards import _opponent_path_stats   # read-only counters
                 pipe.send(("ok", {**dict(core.stats), "machine": dict(machine.stats),
@@ -664,6 +677,46 @@ def _ragged_shard_main(pipe, shard: int, G: int, offset: int, obs_name: str, pri
             pipe.send(("error", traceback.format_exc()))
         except Exception:
             pass
+
+
+def _resize_shard(machine, encoder, G: int, offset: int, spec: dict, size: int, n_resizes: int, old_core=None):
+    """POLYVISION_SIZE_CURRICULUM (pol_env/Tribes/py/size_curriculum.py): a new engine Batch and slot envs of board
+    side `size` for this shard, on the same base encoder (no JVM start). The old games are dropped (the trainer resets
+    the slots next, with episode counters after the old ones). The slot leagues' PFSP win-rate table is carried over
+    when they share one (CombatLeague.share_stats); the league RNG streams move on (league_seed + n * 1000003).
+    The tick counters (core and machine stats) continue from the old ones, so the trainer's per-rollout deltas stay
+    right. Returns (machine, core, spec)."""
+    import gc
+
+    old = [getattr(env, "league", None) for env in machine.slots]
+    old_mstats = dict(getattr(machine, "stats", {}) or {})
+    old_cstats = dict(old_core.stats) if old_core is not None else None
+    spec = dict(spec, board_size=int(size))
+    if spec.get("league_seed") is not None:
+        spec["league_seed"] = int(spec["league_seed"]) + 1_000_003 * int(n_resizes)
+    observe_min = float(spec.get("observe_min", 0.0))
+    machine = None
+    gc.collect()  # the old engine Batch (the caller still holds its core until this returns)
+    machine, _enc = build_ragged_machine(G, offset, spec, encoder=encoder)
+    keep = next((lg for lg in old if lg is not None), None)
+    if keep is not None:
+        for env in machine.slots:
+            lg = getattr(env, "league", None)
+            if lg is None:
+                continue
+            try:
+                lg.share_stats(keep)
+            except ValueError:  # leagues that keep one table per slot (no mix, no role): nothing to carry
+                break
+    del old, keep
+    core = _RaggedSlots(machine, observe_min=observe_min)
+    for dst, src in ((getattr(machine, "stats", None), old_mstats), (core.stats, old_cstats)):
+        if dst is None or not src:
+            continue
+        for k, v in src.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and isinstance(dst.get(k, 0), (int, float)):
+                dst[k] = dst.get(k, 0) + v
+    return machine, core, spec
 
 
 def _pipelined_shard_loop(pipe, core, machine, mine, mine_p, shm_o, shm_p, offset: int, G: int, lanes: int) -> None:
@@ -809,7 +862,7 @@ class ShardedRaggedScheduler(_RaggedRows):
 
     def __init__(self, num_slots: int, shards: int, spec: Optional[dict] = None, legal_trim: int = 32,
                  max_legal: int = 512, priv: bool = False, feat_dim: Optional[int] = None, store=None,
-                 context: str = "spawn"):
+                 context: str = "spawn", board_sizes: Optional[List[int]] = None):
         import multiprocessing as mp
         from multiprocessing import shared_memory
 
@@ -830,7 +883,14 @@ class ShardedRaggedScheduler(_RaggedRows):
         ctx = mp.get_context(context)
         self._pipes, self._procs = [], []
         self.closed = False
-        self.board_sizes = shard_board_sizes(self.S)  # None per shard unless POLYVISION_ANY_SIZE=1 (CHANGELOG 184)
+        if board_sizes is None:
+            self.board_sizes = shard_board_sizes(self.S)  # None per shard unless POLYVISION_ANY_SIZE=1 (CHANGELOG 184)
+        else:  # POLYVISION_SIZE_CURRICULUM (size_curriculum.py): its first per-shard split (may skip sizes)
+            from pol_env.Tribes.py.environment_contract import resolve_any_size
+            if not resolve_any_size() or len(board_sizes) != self.S:
+                raise ValueError(f"board_sizes {board_sizes} need POLYVISION_ANY_SIZE=1 and one size per shard "
+                                 f"({self.S})")
+            self.board_sizes = [int(x) for x in board_sizes]
         for s in range(self.S):
             a, b = ctx.Pipe()
             spec_s = spec if self.board_sizes[s] is None else dict(spec, board_size=int(self.board_sizes[s]))
@@ -993,6 +1053,37 @@ class ShardedRaggedScheduler(_RaggedRows):
         st = [self._recv(s) for s in range(self.S)]
         return {"episode": np.concatenate([x["episode"] for x in st]),
                 "decision": np.concatenate([x["decision"] for x in st])}
+
+    def resize_shards(self, sizes: List[int], seed: Optional[int] = None) -> List[int]:
+        """POLYVISION_SIZE_CURRICULUM (size_curriculum.py): give shard s board side sizes[s]. Each shard whose size
+        changes rebuilds its engine Batch and slot envs (same JVM wrapper) and starts new games in every slot, with
+        episode counters after its old ones (no sampler key is reused); its unfinished games end without a result.
+        Only valid between collects (every slot at a learner decision, no row open, no reply in flight), and not
+        under --ragged-pipeline. Returns the shards resized."""
+        if type(self) is not ShardedRaggedScheduler:
+            raise RuntimeError("resize_shards: not supported under --ragged-pipeline")
+        if self.board_sizes[0] is None:
+            raise RuntimeError("resize_shards needs POLYVISION_ANY_SIZE=1")
+        if (self.open_row >= 0).any():
+            raise RuntimeError("resize_shards: rows are open (only between collects)")
+        sizes = [int(x) for x in sizes]
+        if len(sizes) != self.S:
+            raise ValueError(f"{len(sizes)} sizes for {self.S} shards")
+        changed = [s for s in range(self.S) if sizes[s] != int(self.board_sizes[s])]
+        for s in changed:
+            self._pipes[s].send(("resize", sizes[s]))
+        states = {s: self._recv(s) for s in changed}
+        for s in changed:
+            base = np.asarray(states[s]["episode"], dtype=np.int64).reshape(self.Gs) + 1
+            seeds = [None if seed is None else int(seed) + s * self.Gs + k for k in range(self.Gs)]
+            self._pipes[s].send(("reset", (seeds, None, base)))
+        for s in changed:
+            self.waiting[s] = []  # the old games' ready slots
+            self._ingest(s, self._recv(s))
+            self.board_sizes[s] = sizes[s]
+        if changed:
+            self._state_cache = self._fetch_state()
+        return changed
 
     def set_shaping_scale(self, scale: float) -> int:
         """Every slot of every shard uses `scale` as its reward's shaping scale from its next step (CHANGELOG 159).

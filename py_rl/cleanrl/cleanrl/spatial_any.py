@@ -21,7 +21,11 @@ The build spec is docs/tribes-maps/DESIGN.md section 1. In short, econ11's compo
   161 features, never from the global id. Until the env provides them (`legal_int_columns=False`, today's env),
   `derive_legal_columns` computes them from the 11x11 global id and feature columns 43:47, exactly as econ11's
   scorer did; its catalog table is a non-persistent buffer, so it is never saved nor copied by --init-from;
-- slots scored in chunks of SCORER_CHUNK (512), so peak memory is bounded whatever the legal-action count.
+- slots scored in chunks of SCORER_CHUNK (512), so peak memory is bounded whatever the legal-action count;
+- "+coord_planes_v1" (opt-in, docs/tribes-maps/changelog/sizecurr.md): three coordinate planes computed from the mask
+  (x / (W - 1), y / (H - 1), tiles to the nearest board edge / 15, zero on padding) through a zero-initialised 3x3
+  conv added to the stem's pre-activation (CoordConv, Liu et al. 2018). They add no information (they are a function
+  of the mask the network already reads), only direct access to absolute position; see `coord_planes`.
 
 "+factored_scorer" (opt-in, docs/tribes-maps/changelog/netobs.md): the policy picks a source (the action's source tile,
 or one shared "no tile" group for tile-less actions), then an action of that source:
@@ -57,6 +61,9 @@ ANY_ARCH = "spatial_resnet_any"
 NSEAT_VALUE_ARCH_SUFFIX = "+nseat_value"
 FACTORED_SCORER_ARCH_SUFFIX = "+factored_scorer"  # agent_factory.FACTORED_SCORER_ARCH_SUFFIX
 ANY_ARCH_VERSION = "spatial_resnet_any_v1"   # sidecar network_arch_version
+COORD_PLANES_ARCH_SUFFIX = "+coord_planes_v1"  # opt-in coordinate planes (sizecurr); absent: the trunk is unchanged
+COORD_PLANES = ("x_rel", "y_rel", "edge_distance")
+COORD_EDGE_SCALE = 15.0  # tiles to the nearest edge / 15 (at most 14.5 / 15 on a 30x30 board)
 # The env appends three integer columns (type_id, src = x*H + y or -1, tgt or -1) to each legal row under
 # POLYVISION_ANY_SIZE=1 (DESIGN section 2); the network then reads them instead of deriving them.
 ANY_SIZE_ENV_VAR = "POLYVISION_ANY_SIZE"
@@ -80,6 +87,11 @@ def parse_any_arch(network_arch: str):
     parts = str(network_arch).split("+")
     suffixes = {"+" + p for p in parts[1:]}
     return parts[0] == ANY_ARCH, NSEAT_VALUE_ARCH_SUFFIX in suffixes, TRIBE_GUESS_ARCH_SUFFIX in suffixes
+
+
+def has_coord_planes(network_arch: str) -> bool:
+    """Whether a network_arch string carries COORD_PLANES_ARCH_SUFFIX (any position among the suffixes)."""
+    return COORD_PLANES_ARCH_SUFFIX in {"+" + p for p in str(network_arch).split("+")[1:]}
 
 
 def legal_int_columns_default(environ=None) -> bool:
@@ -131,6 +143,29 @@ def board_mask(batch: int, p_x: int, p_y: int, board_hw=None, device=None, dtype
     xs = torch.arange(p_x, device=device).unsqueeze(0) < hw[:, 0:1]
     ys = torch.arange(p_y, device=device).unsqueeze(0) < hw[:, 1:2]
     return (xs.unsqueeze(2) & ys.unsqueeze(1)).unsqueeze(1).to(dtype)
+
+
+def coord_planes(mask: torch.Tensor) -> torch.Tensor:
+    """[B, 1, X, Y] board mask -> [B, 3, X, Y]: x / (W - 1), y / (H - 1) and min(x, y, W-1-x, H-1-y) / 15 on board
+    tiles, 0 on padding (W, H: the mask's extent along x and y; the board sits in the top-left corner).
+
+    What they add: nothing the observation lacks (W and H are in the size scalars and the mask is a stem input). A
+    3x3 conv stack is translation-equivariant, so a tile can only infer where it is from edges inside its receptive
+    field (about 7 tiles through the full-size blocks, about 18 with the U level, by DESIGN's estimate), by counting
+    tiles through many nonlinear layers; and the global-pooling biases pool without position. These planes give the
+    position directly at the first layer, so pooled features can carry 'where' (CoordConv). Whether that helps play
+    is unmeasured."""
+    m = mask.to(torch.float32)
+    B, _, X, Y = m.shape
+    W = m.amax(dim=3).sum(dim=2).view(B, 1, 1, 1)  # board columns along x
+    H = m.amax(dim=2).sum(dim=2).view(B, 1, 1, 1)
+    xs = torch.arange(X, device=m.device, dtype=torch.float32).view(1, 1, X, 1)
+    ys = torch.arange(Y, device=m.device, dtype=torch.float32).view(1, 1, 1, Y)
+    w1, h1 = (W - 1.0).clamp_min(1.0), (H - 1.0).clamp_min(1.0)
+    cx = (xs / w1).expand(B, 1, X, Y)
+    cy = (ys / h1).expand(B, 1, X, Y)
+    edge = torch.minimum(torch.minimum(xs, ys), torch.minimum(W - 1.0 - xs, H - 1.0 - ys)) / COORD_EDGE_SCALE
+    return (torch.cat([cx, cy, edge.expand(B, 1, X, Y)], dim=1) * m).to(mask.dtype)
 
 
 def masked_pool3(x: torch.Tensor, mask: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -230,11 +265,13 @@ class AnySpatialTrunk(nn.Module):
     SpatialResNetBackbone (head.0 reads 3C pooled values instead of C), plus res{i}.gpb and u_*."""
 
     def __init__(self, in_channels: int, hidden_channels: int = 64, out_dim: int = 128, blocks: int = 3,
-                 u_net: bool = True):
+                 u_net: bool = True, coord: bool = False):
         super().__init__()
         C = int(hidden_channels)
         self.hidden_channels = C
         self.stem = nn.Sequential(layer_init(nn.Conv2d(in_channels, C, kernel_size=3, padding=1)), nn.ReLU(inplace=True))
+        # "+coord_planes_v1": built only when asked (no parameter, no RNG draw otherwise); zero-initialised
+        self.coord_stem = _zero(nn.Conv2d(len(COORD_PLANES), C, kernel_size=3, padding=1)) if coord else None
         self.blocks = int(blocks)
         for i in range(1, self.blocks + 1):
             setattr(self, f"res{i}", MaskedResBlock(C))
@@ -263,7 +300,10 @@ class AnySpatialTrunk(nn.Module):
         scale = size_scale(mask.sum(dim=(1, 2, 3)))
         # the input is masked too, so nothing stored on padding reaches the board's edge tiles through the stem's 3x3
         # window (x * 1 == x exactly: unpadded rows are unchanged)
-        out = self.stem(x * mask) * mask
+        if self.coord_stem is None:
+            out = self.stem(x * mask) * mask
+        else:
+            out = F.relu(self.stem[0](x * mask) + self.coord_stem(coord_planes(mask))) * mask
         for i in range(1, self.blocks + 1):
             out = getattr(self, f"res{i}")(out, mask, scale)
         if self.u_net:
@@ -349,7 +389,7 @@ class SpatialAnyAgent(nn.Module):
                  scalar_dim: int | None = None, widths: dict | None = None, opponent_tribe_guess: bool = False,
                  nseat_value: bool = False, legal_int_columns: bool | None = None, board_size: int | None = None,
                  scorer_chunk: int = SCORER_CHUNK, u_net: bool = True, any_size: bool | None = None,
-                 factored_scorer: bool = False):
+                 factored_scorer: bool = False, coord_planes: bool = False):
         super().__init__()
         from pol_env.Tribes.py import environment_contract as EC
 
@@ -410,7 +450,8 @@ class SpatialAnyAgent(nn.Module):
         self.n_seats_index = None if seats is None else int(seats) - s0
 
         C, S, H, A = w["channels"], w["spatial"], w["state"], w["scorer"]
-        self.spatial_backbone = AnySpatialTrunk(channels, C, S, w["blocks"], u_net=u_net)
+        self.coord_planes = bool(coord_planes)
+        self.spatial_backbone = AnySpatialTrunk(channels, C, S, w["blocks"], u_net=u_net, coord=self.coord_planes)
         self.scalar_backbone = nn.Sequential(layer_init(nn.Linear(scalar_dim, 64)), nn.ReLU(inplace=True),
                                              layer_init(nn.Linear(64, 64)), nn.ReLU(inplace=True))
         self.opponent_encoder = OpponentSetEncoder(EC.OPPONENT_SLOT_DIM, 32, 64)

@@ -616,7 +616,11 @@ def build_scheduler(args, opts, legal_trim: int):
     """(scheduler, encoder or None): RaggedScheduler over one in-process shard, or ShardedRaggedScheduler over
     --shards processes."""
     from pol_env.Tribes.py.batched.scheduler import RaggedScheduler, ShardedRaggedScheduler
+    from pol_env.Tribes.py.size_curriculum import build_scheduler_with_curriculum
 
+    sched = build_scheduler_with_curriculum(args, opts, legal_trim, shard_spec(args, opts))  # sizecurr; None: off
+    if sched is not None:
+        return sched, None
     S = int(opts.get("shards", 1) or 1)
     K = int(opts.get("pipeline", 1) or 1)
     if K > 1:  # --ragged-pipeline K: K lanes per shard process (also with --shards 1)
@@ -977,6 +981,10 @@ def main(ppo_argv, opts):
         reset_seed = args.seed + start_it * 7919  # as ppo.py: a resumed run does not replay its first games
     sched.reset(seed=reset_seed)
     reset_infos = sched.settle()
+    size_cur = None  # POLYVISION_SIZE_CURRICULUM (size_curriculum.py); None: nothing changes
+    if getattr(sched, "size_curriculum", None) is not None:
+        from pol_env.Tribes.py.size_curriculum import CurriculumDriver
+        size_cur = CurriculumDriver(sched.size_curriculum, sched, args.seed, run_dir)
     obs_space, act_space = sched.observation_space, sched.action_space
     print(f"[RAGGED] {int(opts.get('shards', 1) or 1)} shard(s) built and reset in {time.perf_counter() - t0:.1f}s",
           flush=True)
@@ -1062,6 +1070,8 @@ def main(ppo_argv, opts):
         from pol_env.Tribes.py import any_size as AS
         meta["supported_sizes"] = AS.supported_sizes(AS.size_mix())
         meta["any_size_padded_size"] = AS.pad_size(AS.size_mix())
+    if size_cur is not None:  # informational: the curriculum changes which sizes are played, not the interface
+        meta["training_size_curriculum"] = {"mode": size_cur.cur.mode, "bounds": [size_cur.cur.lo, size_cur.cur.hi]}
     if privileged_critic is not None:
         from py_rl.cleanrl.cleanrl.privileged_critic import ANY_TRUNK, ANY_TRUNK_SUFFIX
         meta["privileged_critic"] = PRIVILEGED_CRITIC_VERSION + (ACTOR_PBX_SUFFIX if getattr(
@@ -1860,6 +1870,9 @@ def main(ppo_argv, opts):
                 n_set = sched.set_shaping_scale(shaping_now)
                 print(f"[SHAPING] it={it} step={global_step} scale={shaping_now:.6g} slots={n_set}", flush=True)
                 shaping_sent = shaping_now
+        if size_cur is not None:  # rollout boundary: every slot at a learner decision, no row open
+            cut = size_cur.before_rollout(it)
+            ep_ret[cut], ep_len[cut] = 0.0, 0  # their games ended without a result
         cpu0 = time.thread_time()
         batch = sched.collect(policy, B_target)
         if role_cfg is not None and batch.final_infos:
@@ -2018,6 +2031,8 @@ def main(ppo_argv, opts):
             for name, value in elo_log.scalars().items():
                 writer.add_scalar(name, value, rollout_step)
             elo_log.save(elo_path)
+        if size_cur is not None:
+            size_cur.after_rollout(batch.final_infos, writer, rollout_step)
         elapsed = time.perf_counter() - t_start
         sps = int(global_step / max(elapsed, 1e-9))
         sps_now = int(B / max(time.perf_counter() - t_it, 1e-9))
