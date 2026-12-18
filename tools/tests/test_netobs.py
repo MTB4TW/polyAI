@@ -356,6 +356,28 @@ class FactoredScorerTest(unittest.TestCase):
         self.assertGreater(float(grads[False]["source_scorer.0.weight"].abs().sum()), 0.0)
         self.assertGreater(float(grads[False]["action_scorer.0.weight"].abs().sum()), 0.0)
 
+    def test_whole_distribution_losses_get_exact_gradients(self):
+        """The anchor KL / kickstart CE differentiate every slot's log p (return_distribution=True): their gradient
+        must equal the exact path's, not the selected-group shortcut's (which drops other groups' within-group terms)."""
+        ag, x, legal = self._setup(B=3, K=200, n_src=25)
+        valid = legal["legal_action_valid_mask"]
+        with torch.no_grad():
+            d = ag.get_action_distribution(x, **legal)
+            sel = d.sample()
+            target = torch.softmax(torch.randn(d.logits.shape, generator=torch.Generator().manual_seed(7),
+                                               dtype=torch.float64).masked_fill(~valid, float("-inf")), -1)
+        grads = {}
+        for exact in (False, True):
+            ag.zero_grad()
+            ag.factored_exact_grad = exact
+            *_, dist = ag.get_action_and_value(x, selected_slot=sel, return_distribution=True, **legal)
+            logp = torch.log_softmax(dist.logits.double(), -1)
+            (-(target * torch.where(valid, logp, torch.zeros_like(logp))).sum()).backward()  # CE to a soft target
+            grads[exact] = {n: p.grad.clone() for n, p in ag.named_parameters() if p.grad is not None}
+        ag.factored_exact_grad = False
+        for n in grads[True]:
+            torch.testing.assert_close(grads[False][n], grads[True][n], rtol=1e-5, atol=1e-6, msg=n)
+
     @staticmethod
     def _saved_bytes(ag, x, legal, sel):
         seen = {}

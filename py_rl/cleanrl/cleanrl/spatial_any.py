@@ -869,8 +869,11 @@ class SpatialAnyAgent(nn.Module):
         h, combined, grid = self.encode_state(x, return_grid=True, board_hw=board_hw, strategy_z=z)
         value = self.value_from(combined, self.scalars_of(x))
         legal_ids = legal_global_ids.long()
+        # "+factored_scorer": the selected-group shortcut gives exact gradients for log_prob(selected) only; a caller
+        # that takes the whole distribution (the anchor KL, the kickstart cross-entropy) differentiates every slot's
+        # log p, so it gets the exact path (every slot scored with autograd)
         probs = self._distribution(h, grid, legal_global_ids, legal_action_valid_mask, legal_action_features,
-                                   board_hw=board_hw, selected_slot=selected_slot)
+                                   board_hw=board_hw, selected_slot=None if return_distribution else selected_slot)
         selected_slot = probs.sample() if selected_slot is None else selected_slot.long()
         if selected_slot.ndim != 1:
             selected_slot = selected_slot.view(-1)
