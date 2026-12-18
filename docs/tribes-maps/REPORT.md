@@ -29,7 +29,7 @@ Each part was written by one agent from the code and the build reports, then che
    - the tribe guess learned (pre-contact accuracy 34% → 48%, post-contact 25% → 63%).
 
    Then it crashed on "legal action type id outside the network's 101 types", in the new network's scorer, during the old-logprob recompute in `ppo_update.py` (a trainer path that econ11 runs also use). It is not fixed yet. I added a diagnostic dump and resumed the run from step 300k to catch it in the act (§A4).
-7. **Not everything we discussed was built.** §A3 is the honest audit. The main gaps:
+7. **Not everything we discussed was built.** §A3 is the honest audit. *(Dec 18: the second overnight built almost all of the gaps listed here, opt-in and untrained; see §A3, §A5 and `OVERNIGHT-2026-12-18.md`. Still open: live views of every opponent need an engine change; the full game's overflow planes outside the full game; per-game sizes inside one shard.)* The main gaps on Dec 17 were:
    - the 9-city cap removed for everyone (full game only, for now);
    - a size curriculum;
    - shaped-reward scaling by map size;
@@ -105,29 +105,36 @@ The same per-opponent summaries feed the tribe-guess head, so the guesses are pe
 
 **Legend:** ✅ built and tested · 🟡 partly built (what's missing is named) · ❌ not built (deferred).
 
+**Update, Dec 18 2026 (second overnight).** Nine builder branches and two review passes closed most of the gaps below.
+Every new item is opt-in and off by default; with every flag off, behaviour and checkpoints are bit-identical to
+6272e6de (tested). The CHANGELOG numbers are 197-220 in `CHANGELOG.md`; the two review passes are still fragments in
+`docs/tribes-maps/changelog/` (`review-ml.md`, `review-flags-contracts.md`), waiting to be numbered. Rows changed by
+this update say **(Dec 18)**. The plain-language summary is `docs/tribes-maps/OVERNIGHT-2026-12-18.md`. Nothing new
+has been trained or evaluated at scale: every number in the update is a diagnostic from tests or tiny CPU smokes.
+
 ### Tribes and the league
 
 | Item | Status | Notes |
 |---|---|---|
 | One shared main network (not 64 specialists) | ✅ | One `spatial_resnet_any` for all 12 tribes, tribe identity as input. Part 1a |
 | Our tribe as input; opponent's tribe once seen; terrain clues | ✅ | 50 scalars (`+tribe_inputs_v3`): own one-hot, opponent one-hot after first contact, met, score, 16 climate-seen flags. The "terrain likelihood" is learned by the guess head from the flags, not hand-computed. Flags beat board shares 84% vs 29% in an offline probe. Part 1a §1a.1 |
-| Opponent tribe-guess head + aux loss | ✅ | Per-slot head, labels from the privileged view, balanced pre/post contact. Learned in the real run (pre-contact 34%→48%). **Fixed this morning:** under `ANY_SIZE` the loss read the wrong columns (CHANGELOG 192, commit 6c708130). Only slot 0's guess is trained in multi-seat games |
-| Special tribes (Aquarion, Elyrion, Polaris, Cymanti) | 🟡 | No separate network: a 16-wide one-hot times the first layer *is* a learned per-tribe embedding. Their units, techs, terrain (ice, wetland, mangrove) and abilities (freeze, boost, explode, swarm…) come in via `FULL_GAME`. Warm-start equality is tested on special-tribe batches. No training on them yet. Part 1a §1a.6, Part 3 |
+| Opponent tribe-guess head + aux loss | ✅ | Per-slot head, labels from the privileged view, balanced pre/post contact. Learned in the real run (pre-contact 34%→48%). Fixed under `ANY_SIZE` (CHANGELOG 192). **(Dec 18)** Every opponent slot can now be trained, not only slot 0: `--opponent-tribe-aux-all-slots` (CHANGELOG 218) |
+| Special tribes (Aquarion, Elyrion, Polaris, Cymanti) | 🟡 | No separate network: a 16-wide one-hot times the first layer *is* a learned per-tribe embedding. Their units, techs, terrain and abilities come in via `FULL_GAME`. **(Dec 18)** DISEMBARK and FREEZE_AREA now have real-position coverage (CHANGELOG 198). Still missing: any training on special tribes, and BOOST, which the engine never offered in about 200k steered decisions (which unit enables it can't be found without rule data, which I did not read) |
 | League engine: main / main exploiter / league exploiter | ✅ | `league_roles.py`, `ExploiterCycle`, launcher `--roles`. AlphaStar-style matchmaking: PFSP 0.5 / verify 0.15 / self 0.35 for main. Part 1b |
 | Shared main exploiter starts **from main** (the old one won 0 of 5,612) | ✅ | Resets to `main/latest` every cycle and trains against a frozen copy of the current main |
 | Snapshots exported into the pool mid-run | ✅ | Main publishes every 250k steps (seen in the real run: `main_250245`); exploiters publish when they reach the 0.7 rolling win rate (after 200 games) or after 1M steps in the cycle, whichever comes first |
 | Exploiter reward = win/loss only, no shaping | ✅ | `OUTCOME_ONLY_REWARD_ENV` for exploiter roles |
 | Novelty only in games not lost | ✅ | kNN distance over game fingerprints, paid only when score ≥ gate: 1.0 for the main exploiter (wins only), 0.5 for the league exploiter (wins and timeouts). β = 0.1, at most 0.3 vs +60 for a win |
 | Several exploiters / restarts / past copies / moderate entropy | ✅ | Each cycle adds a new exploiter to the pool. The league exploiter resets with p = 0.25. Main plays past `main_*` copies. ent-coef 0.01 |
-| Fingerprint **measurement** | 🟡 | Fingerprints are logged, and per-pairing win rates and archive size go to TensorBoard. No population-diversity *metric* yet (a DvD/log-det over fingerprints would be the next step) |
-| 12×12 pairing table | ✅ | `PairingTable` is a 16×16 grid over all tribe ids. `PairingSampler` samples only the configured tribe lists (12×12 with the standard tribes), with weak-cell weights (main) or 20-60% band weights (exploiters), ε-uniform mixing and a floor for unvisited cells. It also picks the seat count the same way (TensorBoard `league/pair_win_rate/<a>_v_<b>`) |
-| Pairing grouped by starting tech (~8×8) | ❌ | Not built |
-| Hand the pairing table back to main with each snapshot | ❌ | Not built. The table is also per shard and not persisted |
-| Strategy-target z conditioning | ❌ | Deferred, as agreed ("later") |
+| Fingerprint **measurement** / population diversity | ✅ **(Dec 18)** | DvD-style log-det of an RBF kernel over each member's mean fingerprint, plus mean distances, logged as `league/diversity/*` (`POLYVISION_LEAGUE_DIVERSITY_EVERY`, launcher `--diversity-every`; offline `tools/batched/league_diversity.py`). CHANGELOG 204. At the default bandwidth 1.0 the kernel is nearly all ones; use 0.1-0.3 |
+| 12×12 pairing table | ✅ | `PairingTable` is a 16×16 grid over all tribe ids. `PairingSampler` samples only the configured tribe lists, with weak-cell weights (main) or 20-60% band weights (exploiters), ε-uniform mixing and a floor for unvisited cells; it also picks the seat count |
+| Pairing grouped by starting tech (~8×8) | ✅ **(Dec 18)** | `POLYVISION_LEAGUE_PAIRING_GROUPS=branch\|start_tech` (launcher `--pairing-groups`). Groups come from our own tech tables, not rules data: `branch` gives 9 groups over 16 tribes (6 over the 12 standard ones). The sampler draws a group cell, then a tribe inside each group; the table stays per tribe. CHANGELOG 201 |
+| Hand the pairing table back to main with each snapshot | ✅ **(Dec 18)** | Tables are saved (`pairing_table_v1`), merged over shards and reloaded on restart (`POLYVISION_LEAGUE_PAIRING_SHARED`); each exploiter writes its per-cycle table vs main beside its pool snapshot, and main's shards add the newest 4 at weight 0.5 as pseudo-games (`POLYVISION_LEAGUE_PAIRING_HANDBACK`). Launcher `--pairing-persist`. CHANGELOG 200. Limits: hand-back files never expire; games vs an old main snapshot count as vs main |
+| Strategy-target z conditioning | ✅ **(Dec 18)**, untrained | `spatial_resnet_any+stratz_v1` with `POLYVISION_STRATZ=1`: z = first 3 techs plus roads/giants/cities at turn N, sampled per game from a bank of our own non-lost games (25% free z), zero-initialised input layer, optional pseudo-reward. Launcher `--stratz-coef`. CHANGELOG 215, plus a review fix (the bank no longer mixes turn-N and end-of-game targets, `review-ml.md`). No training run or evaluation yet; the privileged critic does not see z |
 | LR main: warmup → constant, manual halvings, KL guard, anneal off | ✅ | `--lr-warmup-updates`, `--no-anneal-lr`, `--lr-scale` for halvings on resume, `--target-kl 0.02` |
-| LR exploiters: warmup + decay per cycle | ✅ | `cycle_lr` in `league_roles`: warmup, then linear decay to `--exploiter-lr-floor` (0.1×) inside each cycle, restarting every cycle (optional `--lr-cycle-decay`). With no role, the default schedule (`lr_at`) reproduces the old anneal bit for bit |
-| Higher-LR group for new parameters | ✅ (use ≤1×) | `param_groups.py`, `--new-param-lr-mult/--new-param-lr-updates`. **Smoke: 3× gave KL 1.1 on update 1**, so I ran 1×, and that was stable (KL about 0.03). The window doesn't restart per exploiter cycle |
-| Exploiter reset also resets the critic | ❌ | Resets the actor weights + Adam state only |
+| LR exploiters: warmup + decay per cycle | ✅ | `cycle_lr` in `league_roles`: warmup, then linear decay to `--exploiter-lr-floor` (0.1×) inside each cycle, restarting every cycle |
+| Higher-LR group for new parameters | ✅ (use ≤1×) | `param_groups.py`, `--new-param-lr-mult/--new-param-lr-updates`. **Smoke: 3× gave KL 1.1 on update 1**, so use 1×. **(Dec 18)** The window can restart per exploiter cycle: `POLYVISION_LEAGUE_NEW_PARAM_LR_PER_CYCLE=cycle\|reset` (launcher `--new-param-lr-per-cycle`), CHANGELOG 203 |
+| Exploiter reset also resets the critic | ✅ **(Dec 18)** | `POLYVISION_LEAGUE_RESET_CRITIC=1` (launcher `--reset-critic`): value heads come from the exploiter's own start weights, the privileged critic is reloaded from a start file saved at first launch (so `--resume` resets to the same weights), Adam is cleared. CHANGELOG 202 (and 220 for `+seat_rank`) |
 
 ### Maps
 
@@ -136,20 +143,21 @@ The same per-opponent summaries feed the tribe-guess head, so the guesses are pe
 | Board size read per batch | ✅ | P read from the observation width. Masks per row |
 | Action-type table not baked into the checkpoint; env supplies type + coordinates | ✅ | Integer legal columns `(type_id, src, tgt)`. Q1 above |
 | Integer coordinates | ✅ | via src/tgt |
-| Relative features (e.g. distance to capital) | 🟡 | The existing per-action features carry distances. No new relative features were added |
-| Edge planes + mask plane | 🟡 | Mask plane ✅. No separate edge planes: edges come from the mask and the conv's zero padding |
-| Per-channel obs normalisation | ❌ | Not built. `--norm-obs` is refused under any-size, because it would rescale the mask and size scalars |
+| Relative features (e.g. distance to capital) | ✅ **(Dec 18)** | `POLYVISION_RELATIVE_FEATURES=1` (`+relative_features_v1`): 7 legal-row columns (flags, Chebyshev distance of source/target to our capital and to the nearest seen enemy city, divided by side − 1). Fog-limited; warm start from econ11 unchanged to 1e-5. CHANGELOG 209 |
+| Edge planes + mask plane | ✅ **(Dec 18)** | Mask plane, plus optional coordinate planes in the network (`spatial_resnet_any+coord_planes_v1`: x, y, distance to edge, zero-initialised conv). They add no information, only direct access to position; whether they help is unmeasured. CHANGELOG 214 |
+| Per-channel obs normalisation | ✅ **(Dec 18)**, with a limit | `--norm-obs` under any-size now means `per_channel_masked_v1`: statistics per plane channel over real tiles only, size scalars and the mask pass through raw. CHANGELOG 211. Limit: an unnormalised checkpoint such as econ11 cannot warm-start a normalised run (making the stem absorb each statistics update is not exact at board edges, so it was not built) |
 | Masked mean + max pooling | ✅ | Plus KataGo's size-scaled mean. Invariant to padding at 11/14/16/30 (exact in float64) |
 | Board-wide summary fed back to every tile | ✅ | Global pooling bias in every residual block (KataGo) |
-| One shrink-and-grow (U) | ✅ | Stride-2 conv 64→128; two 128-channel masked residual blocks at half size; nearest-neighbour upsample + zero-init 3×3 conv; crop; add; mask max-pooled. The trunk costs about 1.7-1.8× the U-less trunk's conv MACs (1.83× at 11×11) |
+| One shrink-and-grow (U) | ✅ | Stride-2 conv 64→128; two 128-channel masked residual blocks at half size; nearest-neighbour upsample + zero-init 3×3 conv; crop; add |
 | Board size and player count as scalars | ✅ | 15 any-size scalars |
-| Group games by size | 🟡 | One size per shard (engine_fast runs one size per batch), not sampled per game |
-| Scale shaped rewards by map size | ❌ | Only the per-turn decision cap (200 → `200·area/121`) and three observation scalars scale |
-| Size curriculum toward weak sizes | 🟡 | The tracker logs per-size and per-seat-count win rates, and the pairing sampler leans toward weak seat counts. Sizes are a fixed weighted mix per shard, so no automatic size curriculum yet |
-| 9-city cap removed | 🟡 | Under `FULL_GAME`, cities 10+ are drawn on overflow planes and **their actions stay legal**. Without the flag it is unchanged |
+| Group games by size | 🟡 | Still one size per shard: one `engine_fast.Batch` holds one board side, so per-game sizes need an engine change (a padded Batch) or several Batches per shard. **(Dec 18)** Shards can now change size between rollouts (`resize_shards`, no JVM restart), so any weighted mix works with any shard count (CHANGELOG 213) |
+| Scale shaped rewards by map size | ✅ **(Dec 18)** | `POLYVISION_AREA_SHAPING=1` (or an exponent): count-based potential weights × (121/area)^α; outcome and per-step events unchanged; exactly 1.0 at 11×11. Training reward only, no contract. CHANGELOG 206 |
+| Size curriculum toward weak sizes | ✅ **(Dec 18)**, per shard-period | `POLYVISION_SIZE_CURRICULUM=rotate\|weak` (launcher `--size-curriculum`): a deficit scheduler resizes shards between rollouts; `weak` leans toward sizes with low recent score, within [0.5, 2]×. CHANGELOG 213 plus a logging fix (`review-ml.md`). Costs: a resized shard's unfinished games end without a result; `--resume` restarts the curriculum from the configured mix |
+| 9-city cap removed | 🟡 | Under `FULL_GAME`, cities 10+ are drawn on overflow planes and their actions stay legal. **(Dec 18)** Outside the full game, `POLYVISION_UNCAPPED_CITIES=1` (`+uncapped_cities_v1`) keeps every city's actions and counts all cities in the per-area scalar (CHANGELOG 207); with it, batched slots take the legacy path (CHANGELOG 220). Not done outside the full game: the two overflow planes (a new observation block; use `FULL_GAME` for that) |
 | Privileged critic and ppo_ragged size-free | ✅ | |
-| Contract bump | ✅ | `+any_size_v1` (and one per switch) |
-| Episode caps scale with size | ❌ | 1000 decisions / 3000 engine actions are unchanged. This is the biggest blocker for 20×20+ |
+| Fast (vectorised) kernels at sizes other than 11×11 | ✅ **(Dec 18)** | `POLYVISION_BATCHED_ANY_SIZE_VEC=1`: the batched kernels take the side from the tile count. Bit-identical to the legacy path in lockstep at 11, 14, 16; about 1.8× the legacy speed at 14×14 (diagnostic, 32 slots). CHANGELOG 199. Still 11-only: `unit_safety` and the legacy `ObsSliceKernel` (not pipeline components) |
+| Contract bump | ✅ | `+any_size_v1` and one suffix per switch; all suffixes distinct (test in CHANGELOG 220) |
+| Episode caps scale with size | ✅ **(Dec 18)** | `POLYVISION_SCALE_EPISODE_CAPS=1` (`+episode_caps_v1`): decisions × area/121 × turns/horizon, engine actions also × seats/2, never below the configured values (20×20 2 seats: 3,306 / 9,917). CHANGELOG 205 |
 
 ### Full game, server commands, N players
 
@@ -157,20 +165,20 @@ The same per-opponent summaries feed the tribe-guess head, so the guesses are pe
 |---|---|---|
 | Fishing mask bug | ✅ | Fixed under `FULL_GAME` |
 | Clear / grow forest | ✅ | Translator branches added |
-| Water: naval units, Upgrade, Disembark, starfish, bridges, techs 25/26/44 | ✅ (some untested) | New raw-id families. DISEMBARK / FREEZE_AREA / BOOST have code but no asserted real-position coverage |
-| Peace / embassy / Diplomacy tech; Resign excluded | ✅ | Plus a new DECLINE_PEACE. Infiltrate stays dead: the engine has no Infiltrate move, so the catalog's INFILTRATE block is never legal on polybots |
-| Temple 18/19, monuments 23-26 naming | 🟡 | Carried as raw ids. The name pairing can't be verified without Midjiwan data, which I did not read |
-| Server commands Stay / 32 / 33 / 37 | ✅ (separate branch) | `fix/kevin-binfmt-pending` (0a883ca4): the pending-queue parser now reads 661/661 files. Stay (21) is documented as an AI-only hold. 32/33/37 never occur in our 82 games and are refused, not guessed. **Not on the live bot yet** |
-| Limits: 512 legal | ✅ | Q2 above |
+| Water: naval units, Upgrade, Disembark, starfish, bridges, techs 25/26/44 | ✅ **(Dec 18)**, BOOST excepted | DISEMBARK and FREEZE_AREA are now covered on real engine positions, and `full_game_move` has a branch audit at sizes 11/14/16/30; one KeyError fix when a turn lacks the `opponent` column (CHANGELOG 198). BOOST: never offered by the engine, so only synthetic rows are tested |
+| Peace / embassy / Diplomacy tech; Resign excluded | ✅ | Plus DECLINE_PEACE. Infiltrate stays dead: the engine has no Infiltrate move |
+| Temple 18/19, monuments 23-26 naming | ✅ **(Dec 18)**, one condition open | Checked from engine behaviour alone (where and when each Build id is offered): 17-20 match the four temples, 24/25/26 match Tower of Wisdom / Grand Bazar / Emperor's Tomb, 23 needs Meditation (Altar of Peace). The current mapping agrees, nothing changed. Open: the peace part of 23's condition. CHANGELOG 198 |
+| Server commands Stay / 32 / 33 / 37 | ✅ (separate branch) | `fix/kevin-binfmt-pending` (0a883ca4). **Not on the live bot yet**; not part of this update |
+| Limits: 512 legal | ✅ | Q2 above. **(Dec 18)** The factorised scorer exists now: `spatial_resnet_any+factored_scorer` (source, then action) keeps update memory bounded by the largest source group instead of K (diagnostic: +0.3 MB vs +13.6 MB from K = 512 to 4096). CHANGELOG 212, plus a review fix: with a teacher/anchor loss it takes the exact path (memory grows with K again there). Warm-starting it does not preserve econ11's function |
 | Limits: 200 decisions/turn | ✅ | Scales with area under any-size |
-| Limits: "nothing expressible" | ✅ | The guard is kept; far fewer moves are untranslatable under `FULL_GAME` |
-| Limits: 20-turn horizon | 🟡 | Still 20 and in the version string. The new unclipped turn scalars mean the net *can* represent longer games |
+| Limits: "nothing expressible" | ✅ | The guard is kept |
+| Limits: 20-turn horizon | ✅ **(Dec 18)** | `POLYVISION_GAME_TURNS=N\|side\|table` (`+game_turns_v1`) sets the game length separately from the horizon (side: 16×16 → 29 turns). CHANGELOG 208. The value is not in the version string, so evaluating needs the flag set by hand (a pending review fix, `review-flags-contracts.md`, makes a checkpoint with this suffix refuse to load without the flag) |
 | N players: 2-4 seats | ✅ | engine_fast's maximum is 4 |
 | Per-opponent inputs | ✅ | 3 slots × 40 + the DeepSets encoder (Q4) |
-| Placement reward | ✅ | 1st = the win weight, last = the loss weight, linear in between on each side (v ∈ [−1, 1]: v·w_win if v ≥ 0, else −v·w_loss); ties share the mean place |
-| Per-seat value head | 🟡 | `+nseat_value` exists. No placement cross-entropy, and it is bypassed when the privileged critic is on |
-| Reward / privileged critic see all opponents | ❌ | The engine's `other_views` returns only the next seat |
-| Evaluator: other sizes / N players | ❌ | `evaluate_polybots.py` is 1v1. `ANY_SIZE` must be set by hand to evaluate an any-size checkpoint. The 12-tribe evaluator lives on `exp/kevin-allfeat-f3` and isn't ported here yet |
+| Placement reward | ✅ | Linear in the place between the win and loss weights; ties share the mean place |
+| Per-seat value head | ✅ **(Dec 18)** | Placement cross-entropy: `--seat-placement-coef C` with `+nseat_value` and/or the new `+seat_rank` ranking head (CHANGELOG 216). The heads now train under `--privileged-critic` too, as auxiliary heads (CHANGELOG 217); the baseline there remains the privileged critic |
+| Reward / privileged critic see all opponents | 🟡 **(Dec 18)** | `POLYVISION_ALL_OPPONENT_VIEWS=1` (critic suffix `+all_opp_views_v1`, CHANGELOG 219): the reward's enemy side and the privileged critic cover every opponent. But engine 0.2.0 still returns only the next seat's live view, so the other seats' views are stale (their last own view) patched with what we have explored. A live view needs `Batch.seat_views` in the engine: the Rust patch is written in `docs/tribes-maps/engine-seat-views.md`, not built or tested (no Rust build here) |
+| Evaluator: other sizes / N players | ✅ **(Dec 18)** | `tools/evaluate_polybots.py`: `--learner-tribe T... \| all` (12-tribe sweep), `ANY_SIZE` from the sidecar, `--size 8\|11-30`, `--n-seats 2-4` with placements. CHANGELOG 197. Only this evaluator reads `ANY_SIZE` from the sidecar; league snapshot loading is unchanged |
 | 14×14 human games | — | Not used. They need your permission (and Kenzim's, for theirs) |
 
 ---
@@ -234,12 +242,22 @@ The 100k/200k/300k checkpoints are in `runs/PolybotsCombat-v0__league_tribes12_m
 
 ## A5. What I'd do next, in order
 
-1. **Pick where to train.** This Mac's GPU silently drops work (§A4), so use the CPU, turn off automatic graphics switching, or use a cloud GPU. Then continue the run from its 400k checkpoint.
-2. **Port the 12-tribe evaluator** from `exp/kevin-allfeat-f3`, teach it `ANY_SIZE` from the checkpoint sidecar, and run the same 12 × 400-game sweep on the 300k+ checkpoint. That is the real test of whether tribe inputs help the non-Oumaji tribes (econ11: 2.2% pooled).
-3. **Cheap gaps:** scale the episode caps with area × seats; remove the 9-city cap outside the full game (behind a version bump); hand the pairing table back with snapshots; reset the critic on exploiter reset.
-4. **Then a real league:** main + main exploiter on MPS (max 2) + league exploiter on CPU, 11×11 only, for a few million steps. Add 14/16 only after (2) shows the tribe work pays off, because non-11 sizes take the slow path until the vec kernels are generalised.
-5. **Deferred research items:** strategy-z conditioning, placement cross-entropy for the seat head, a factorised unit→target scorer for huge action counts, a population-diversity metric.
-6. **Live bot:** merge `fix/kevin-binfmt-pending` and restart the bot (econ11 unchanged).
+*Updated Dec 18 2026. Struck-through items were built on the second overnight (details in §A3 and
+`docs/tribes-maps/OVERNIGHT-2026-12-18.md`). All of it is code and tests only: nothing new has been trained or
+evaluated at scale.*
+
+1. **Pick where to train.** This Mac's GPU silently drops work (§A4), so use the CPU, turn off automatic graphics switching, or use a cloud GPU. Then continue the run from its 400k checkpoint. `--fault-recovery` and `tools/batched/resume_loop.py` (CHANGELOG 195/196) exist but have not yet run on this GPU. **Still open; this is the blocker for everything below.**
+2. ~~**Port the 12-tribe evaluator** from `exp/kevin-allfeat-f3` and teach it `ANY_SIZE` from the sidecar~~ (built, CHANGELOG 197). **Still to do:** run the 12 × 400-game sweep (`--learner-tribe all`, dev seeds only) on the 300k+ checkpoint. That is the real test of whether tribe inputs help the non-Oumaji tribes (econ11: 2.2% pooled). The only number so far is a 4-game smoke (0/4 vs the champion), which says nothing.
+3. ~~**Cheap gaps:** scale the episode caps; remove the 9-city cap outside the full game; hand the pairing table back with snapshots; reset the critic on exploiter reset~~ (built, CHANGELOG 205, 207, 200, 202). The overflow planes outside the full game were not added (use `FULL_GAME`).
+4. **Then a real league:** main + main exploiter + league exploiter, 11×11 first, for a few million steps, with the new league options on (`--pairing-persist --pairing-groups branch --reset-critic --diversity-every N`, diversity bandwidth about 0.2). Non-11 sizes no longer need the slow path (`POLYVISION_BATCHED_ANY_SIZE_VEC=1`, CHANGELOG 199) and can be mixed with `--size-curriculum` plus `POLYVISION_SCALE_EPISODE_CAPS`, `POLYVISION_AREA_SHAPING` and `POLYVISION_GAME_TURNS=side`, but add them only after (2) shows the tribe work pays off.
+5. ~~**Deferred research items:** strategy-z conditioning, placement cross-entropy for the seat head, a factorised unit→target scorer, a population-diversity metric~~ (built, CHANGELOG 215, 216/217, 212, 204). **Each is untested in a real training run.** The first ones worth an A/B, once (4) runs: `+seat_rank` with `--seat-placement-coef` for N-seat games, and strategy z on main.
+6. **Still not built, and what each needs:**
+   - live views of every opponent: build and test the engine's `Batch.seat_views` (Rust patch in `docs/tribes-maps/engine-seat-views.md`); until then `POLYVISION_ALL_OPPONENT_VIEWS` uses stale, patched views;
+   - games of several sizes inside one shard: an engine `Batch` that holds several board sides (or several Batches per shard);
+   - BOOST coverage and the peace part of monument 23's condition: only answerable from the engine source or rules data, which I did not read;
+   - per-channel normalisation that keeps econ11's warm-start function (not exact at board edges);
+   - training on special tribes at all.
+7. **Live bot:** merge `fix/kevin-binfmt-pending` and restart the bot (econ11 unchanged).
 
 ## A6. Branches and state
 
@@ -248,6 +266,7 @@ The 100k/200k/300k checkpoints are in `runs/PolybotsCombat-v0__league_tribes12_m
 | `exp/kevin-econ-12tribes` | `.worktrees/tribes12` | Everything in this report, including the merged league roles and the 12-tribe sweep folders | No |
 | `exp/kevin-league-roles` | merged into the above | League roles (CHANGELOG 190/191) | No |
 | `fix/kevin-binfmt-pending` | `.worktrees/cmdfix` | Live-bot parser for pending engine actions | No |
+| `tribes12/{evaluator,fullgame,veckernel,league,mapsenv,netobs,sizecurr,stratz,nplayers}` | merged into `exp/kevin-econ-12tribes` (Dec 18) | The second overnight's builders (CHANGELOG 197-220) plus two review passes; see `OVERNIGHT-2026-12-18.md` | No |
 
 The live bot was not touched: still econ11 on `polyAI-wt-f3`, watched by the cron.
 
