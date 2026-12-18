@@ -939,6 +939,27 @@ def load_combat_reward_weights(environ=None) -> dict:
     return TribesGymWrapper._load_combat_reward_weights(environ)
 
 
+STRATZ_TURN_ENV_VAR = "POLYVISION_STRATZ_TURN"
+
+
+def stratz_turn_of_environ(environ=None) -> int:
+    """POLYVISION_STRATZ_TURN (strategy z, stratz_v1): the learner turn at which the fingerprint takes its counts;
+    0 (default) records nothing new."""
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(STRATZ_TURN_ENV_VAR, "") or "").strip()
+    return max(0, int(float(raw))) if raw else 0
+
+
+def stratz_counts(state: dict, turn: int) -> dict:
+    """Strategy z's game statistics (league_fp_byturn_* info fields): our roads in territory, giants and cities in
+    `state` (learner = tribe 0), and the learner turn they were taken at."""
+    from pol_env.Tribes.py import combat_shaping
+
+    mine = combat_shaping.totals(state or {}, "0").get("0", {})
+    return {"league_fp_byturn_roads": float(mine.get("roads", 0)), "league_fp_byturn_giants": float(mine.get("giants", 0)),
+            "league_fp_byturn_cities": float(mine.get("numCities", 0)), "league_fp_byturn_turn": float(turn)}
+
+
 def econ_end_stats(state: dict, view=None, counts: Optional[dict] = None) -> dict:
     """Per-game economy stats for W&B (CHANGELOG 178), as combat_end_raw_* keys, so CombatMetrics logs each as
     combat_end_raw/<key>_last100 and _ema. From the end state (learner = tribe 0): cities, roads in territory,
@@ -1845,6 +1866,9 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         self.league_fingerprint = (str(os.environ.get("POLYVISION_LEAGUE_FINGERPRINT", "0")).strip() not in ("", "0")
                                    or bool(str(os.environ.get("POLYVISION_LEAGUE_ROLE", "") or "").strip()))
         self._fp = None
+        # strategy z (stratz_v1): with POLYVISION_STRATZ_TURN=N > 0 the fingerprint also records our roads, giants
+        # and cities when the learner's turn N starts (info only; 0 / unset: no new fields)
+        self.stratz_turn = stratz_turn_of_environ()
 
     def any_size_context(self):
         """(seats in this game, map preset) for the any-size scalars (AnySizeEncoder; CHANGELOG 184)."""
@@ -2047,6 +2071,8 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             if t not in fp["tech_turn"]:
                 fp["tech_turn"][t] = int(turn)
                 fp["tech_order"].append(t)
+        if getattr(self, "stratz_turn", 0) > 0 and "byturn" not in fp and int(turn) >= self.stratz_turn:
+            fp["byturn"] = stratz_counts(self._state, int(turn))  # strategy z: the counts as turn N starts
 
     def _fingerprint_info(self, mine: list) -> dict:
         """Info-only fields for league_roles.fingerprint: the full unit mix alive at the end, units trained, first
@@ -2062,6 +2088,8 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             out[f"league_fp_tech_turn_{t}"] = float(turn)
         out["league_fp_tech_order"] = ",".join(fp["tech_order"])
         out["league_fp_end_turn"] = float(self.game.turns_ended.get(self.learner_seat, 0))
+        if getattr(self, "stratz_turn", 0) > 0:  # a game over before turn N: its end counts
+            out.update(fp.get("byturn") or stratz_counts(self._state, int(out["league_fp_end_turn"])))
         return out
 
     def set_shaping_scale(self, scale: float) -> float:
