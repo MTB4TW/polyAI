@@ -151,26 +151,26 @@ class TorchRowPolicy:
 
     def _act_guarded(self, obs, ids, valid, feats, keys):
         """--fault-recovery: _upload_and_run, checked; retried on the device, then on the CPU."""
-        from py_rl.cleanrl.cleanrl.fault_recovery import cpu_clone
+        from py_rl.cleanrl.cleanrl.fault_recovery import FAULT_ERRORS, cpu_clone
 
         err = None
         for k in range(2):
             try:
                 out = self._upload_and_run(self.agent, self.device, obs, ids, valid, feats, keys)
-                bad = _act_outputs_bad(out)
+                bad = _act_outputs_bad(out, ids, valid)
                 if bad is None:
                     if k:
                         self.fault.bump("inference_retry")
                     return out
                 err = bad
-            except (RuntimeError, ValueError) as e:
+            except FAULT_ERRORS as e:
                 err = repr(e)
             print(f"[FAULT] rollout forward failed on {self.device} (attempt {k + 1}): {err}", flush=True)
         if self.device.type == "cpu":
             raise RuntimeError(f"rollout forward failed twice on the CPU: {err}")
         out = self._upload_and_run(cpu_clone(self.agent), torch.device("cpu"), obs, ids, valid, feats, keys,
                                    pin=False)
-        bad = _act_outputs_bad(out)
+        bad = _act_outputs_bad(out, ids, valid)
         if bad is not None:
             raise RuntimeError(f"rollout forward failed on the device twice and on the CPU: {bad}")
         self.fault.bump("inference_retry")
@@ -202,8 +202,10 @@ class TorchRowPolicy:
                 out.value.float().cpu().numpy())
 
 
-def _act_outputs_bad(out):
-    """(slot, gid, logprob, value) numpy outputs: None if plausible, else what is wrong."""
+def _act_outputs_bad(out, ids=None, valid=None):
+    """(slot, gid, logprob, value) numpy outputs: None if plausible, else what is wrong. With the host legal rows
+    (ids, valid: [rows, K]), the chosen slot must be a valid one and map to the returned global id, so a glitched
+    forward can never send an illegal action to the games."""
     slot, gid, logp, value = out
     if not np.isfinite(logp).all():
         return "non-finite log-probability"
@@ -211,8 +213,19 @@ def _act_outputs_bad(out):
         return f"log-probability above 0 ({float(logp.max()):.4g})"
     if not np.isfinite(value).all():
         return "non-finite value"
-    if (np.asarray(slot) < 0).any():
+    slot = np.asarray(slot).astype(np.int64).reshape(-1)
+    if (slot < 0).any():
         return "negative slot"
+    if ids is not None and valid is not None:
+        ids_a, valid_a = np.asarray(ids), np.asarray(valid)
+        if ids_a.ndim == 2 and valid_a.shape == ids_a.shape and ids_a.shape[0] == slot.shape[0]:
+            if (slot >= ids_a.shape[1]).any():
+                return "slot past the legal width"
+            r = np.arange(slot.shape[0])
+            if not bool(valid_a[r, slot].astype(bool).all()):
+                return "slot points to an invalid legal slot"
+            if not np.array_equal(ids_a[r, slot].astype(np.int64), np.asarray(gid).astype(np.int64).reshape(-1)):
+                return "slot does not map to the returned global id"
     return None
 
 

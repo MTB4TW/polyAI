@@ -242,6 +242,106 @@ class UpdateRecoveryTest(unittest.TestCase):
         _run(self.agent, self.args, self.inp, fault=fr2, logprobs=bad)
         self.assertEqual(fr2.consecutive_dropped, 1)
 
+    def test_index_error_in_update_restored(self):
+        """An IndexError (garbage ids indexing out of range on the CPU) inside the epochs is a fault too."""
+        import torch
+
+        class IdxAdam(torch.optim.Adam):
+            k = 0
+
+            def step(self, *a, **kw):
+                r = super().step(*a, **kw)
+                IdxAdam.k += 1
+                if IdxAdam.k == 2:
+                    raise IndexError("index 1099511627776 is out of bounds (injected)")
+                return r
+
+        fr = self._fr()
+        ag, logs, st = _run(self.agent, self.args, self.inp, fault=fr, opt_cls=IdxAdam)
+        _same_params(self, self.agent, ag)
+        self.assertEqual(fr.counts["param_restore"], 1)
+        self.assertEqual(logs["fault/update_skipped"], 1.0)
+
+    def test_restore_brings_back_side_state(self):
+        """The grad scaler, the flat-critic guard counter and the critic re-init count are part of the last-good copy."""
+        import types
+
+        import torch
+
+        from py_rl.cleanrl.cleanrl.fault_recovery import FaultRecovery
+
+        class Scaler:
+            def __init__(self):
+                self.s = {"scale": 1024.0}
+
+            def state_dict(self):
+                return dict(self.s)
+
+            def load_state_dict(self, d):
+                self.s = dict(d)
+
+        net = torch.nn.Linear(3, 2)
+        opt = torch.optim.Adam(net.parameters(), lr=1e-3)
+        guard = types.SimpleNamespace(flat_updates=2)
+        st = types.SimpleNamespace(agent=net, optimizer=opt, privileged_critic=None, grad_scaler=Scaler(),
+                                   privileged_critic_guard=guard, privileged_critic_reinits=1)
+        fr = FaultRecovery()
+        fr.remember(st)
+        net(torch.ones(1, 3)).sum().backward()
+        opt.step()
+        st.grad_scaler.s["scale"] = 0.5
+        guard.flat_updates, st.privileged_critic_reinits = 7, 3
+        opt.param_groups[0]["lr"] = 5e-4
+        fr.restore(st)
+        self.assertEqual(st.grad_scaler.s["scale"], 1024.0)
+        self.assertEqual(guard.flat_updates, 2)
+        self.assertEqual(st.privileged_critic_reinits, 1)
+        self.assertEqual(len(opt.state), 0)
+        self.assertEqual(opt.param_groups[0]["lr"], 5e-4)
+
+    def test_restore_that_does_not_land_aborts(self):
+        """A restore whose device copy is dropped (read back differs) must not be taken as done."""
+        import types
+
+        import torch
+
+        from py_rl.cleanrl.cleanrl.fault_recovery import FaultAbort, FaultRecovery
+
+        net = torch.nn.Linear(3, 2)
+        opt = torch.optim.Adam(net.parameters(), lr=1e-3)
+        st = types.SimpleNamespace(agent=net, optimizer=opt, privileged_critic=None, grad_scaler=None)
+        fr = FaultRecovery()
+        fr.remember(st)
+        with torch.no_grad():
+            net.weight.add_(1.0)
+        net.load_state_dict = lambda sd, *a, **k: None  # the copy to the device "dropped"
+        with self.assertRaises(FaultAbort):
+            fr.restore(st)
+
+    def test_inconsistent_snapshot_keeps_previous(self):
+        import types
+
+        import torch
+
+        from py_rl.cleanrl.cleanrl.fault_recovery import FaultAbort, FaultRecovery
+
+        net = torch.nn.Linear(3, 2)
+        opt = torch.optim.Adam(net.parameters(), lr=1e-3)
+        st = types.SimpleNamespace(agent=net, optimizer=opt, privileged_critic=None, grad_scaler=None)
+        fr = FaultRecovery()
+        fr._matches = lambda state, good: False
+        with self.assertRaises(FaultAbort):  # no consistent first copy: nothing to fall back to
+            fr.remember(st)
+        fr2 = FaultRecovery()
+        fr2.remember(st)
+        w0 = net.weight.detach().clone()
+        with torch.no_grad():
+            net.weight.add_(1.0)
+        fr2._matches = lambda state, good: False
+        fr2.remember(st)  # read back differently twice: the previous copy stays
+        self.assertEqual(fr2.counts["snapshot_mismatch"], 1)
+        self.assertTrue(torch.equal(fr2._good["agent"]["weight"], w0))
+
     def test_grouped_mode_drops(self):
         agent, args, inp = _inputs(mode="grouped")
         from py_rl.cleanrl.cleanrl.fault_recovery import FaultRecovery
@@ -330,6 +430,17 @@ class RolloutRetryTest(unittest.TestCase):
                 np.testing.assert_array_equal(r, g)
             self.assertEqual(fr.counts["inference_retry"], 1, mode)
 
+    def test_outputs_check_legal_slots(self):
+        from py_rl.cleanrl.cleanrl.batched_sampler import _act_outputs_bad
+        ids = np.array([[5, 9, 0], [7, 8, 0]])
+        valid = np.array([[True, True, False], [True, False, False]])
+        lp, v = np.array([-0.1, -0.2], np.float32), np.zeros(2, np.float32)
+        self.assertIsNone(_act_outputs_bad((np.array([1, 0]), np.array([9, 7]), lp, v), ids, valid))
+        self.assertIn("invalid", _act_outputs_bad((np.array([1, 1]), np.array([9, 8]), lp, v), ids, valid))
+        self.assertIn("global id", _act_outputs_bad((np.array([1, 0]), np.array([9, 8]), lp, v), ids, valid))
+        self.assertIn("width", _act_outputs_bad((np.array([3, 0]), np.array([9, 7]), lp, v), ids, valid))
+        self.assertIsNone(_act_outputs_bad((np.array([3, 0]), np.array([9, 7]), lp, v)))  # no rows: not checked
+
     def test_off_unchanged(self):
         agent, _b, _p = TRU._rollout(seed=30032, B_target=8)
         obs, legal, keys = self._rows()
@@ -362,6 +473,41 @@ class ResumeLoopTest(unittest.TestCase):
                          ["--fault-recovery", "--total-timesteps", "9"])
         self.assertEqual(RL.split_argv(["--run", "r", "--", "--name", "n", "--", "--x"]),
                          (["--run", "r"], ["--name", "n", "--", "--x"]))
+
+    def test_bundle_with_nonfinite_adam_skipped(self):
+        import torch
+
+        from tools.batched import resume_loop as RL
+        with tempfile.TemporaryDirectory() as d:
+            for step, val in ((100, 1.0), (200, float("nan"))):
+                p = Path(d) / f"model_checkpoint_{step}.cleanrl_model"
+                torch.save({"w": torch.ones(3)}, p)
+                torch.save({"optimizer": {"state": {0: {"exp_avg": torch.full((3,), val)}}}}, str(p) + ".resume.pt")
+            self.assertEqual(RL.newest_valid_checkpoint(d)[1], 100)
+            (Path(d) / "model_checkpoint_100.cleanrl_model.resume.pt").write_bytes(b"cut short")
+            self.assertEqual(RL.newest_valid_checkpoint(d), (None, None))
+
+    def test_loop_gives_up_without_progress(self):
+        """A trainer that keeps crashing before its next checkpoint: the loop stops after --max-no-progress."""
+        import torch
+
+        from tools.batched import resume_loop as RL
+        with tempfile.TemporaryDirectory() as d:
+            run = (Path(d) / "run").resolve()
+            run.mkdir()
+            p = run / "model_checkpoint_50.cleanrl_model"
+            torch.save({"w": torch.ones(2)}, p)
+            torch.save({}, str(p) + ".resume.pt")
+            fake = Path(d) / "crash.py"
+            fake.write_text("import sys\nsys.exit(1)\n")
+            log = Path(d) / "loop.log"
+            rc = RL.main(["--trainer", "--delay", "0", "--max-restarts", "20", "--max-no-progress", "2",
+                          "--log", str(log), "--", str(fake), "--resume", str(run), "--total-timesteps", "100"])
+            self.assertEqual(rc, 1)
+            text = log.read_text()
+            self.assertIn("without a newer checkpoint", text)
+            self.assertIn("restart 2/20", text)
+            self.assertNotIn("restart 3/20", text)
 
     def test_loop_restarts_from_checkpoint(self):
         """--trainer mode with a fake trainer: it saves a checkpoint and crashes, then is resumed and finishes."""
@@ -399,6 +545,40 @@ class ResumeLoopTest(unittest.TestCase):
             text = log.read_text()
             self.assertIn("restart 1/2", text)
             self.assertIn("trainer finished", text)
+
+
+class TrainerEndToEndTest(unittest.TestCase):
+    """Opt-in like the other trainer gates (POLYVISION_RUN_BATCHED_EQUIV=1, a JDK, runs/init/allfeat_1m): the real
+    ragged trainer (--async-update, CPU) with --fault-recovery on a clean run is bitwise the run without it (weights,
+    critic, resume bundles, scalars), and prints its fault counters."""
+
+    def test_flag_on_clean_run_is_bitwise_same(self):
+        import os
+        import subprocess
+
+        import test_ragged_async as TRA
+        if not (TRA.RUN and TRA.INIT.exists()):
+            self.skipTest("opt-in: POLYVISION_RUN_BATCHED_EQUIV=1 and the allfeat 1M checkpoint")
+        from tools.batched.train_equivalence import compare_runs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outs = {}
+            for name, extra in (("fr_off", ()), ("fr_on", ("--fault-recovery",))):
+                p = subprocess.run(TRA._cmd(name, extra=extra), cwd=tmp, env=TRA._environ(), capture_output=True,
+                                   text=True)
+                self.assertEqual(p.returncode, 0, p.stdout[-3000:] + p.stderr[-3000:])
+                self.assertNotIn("Traceback", p.stdout + p.stderr)
+                outs[name] = (p.stdout, TRA._run_dir(tmp, name))
+            out_on = outs["fr_on"][0]
+            self.assertIn("[FAULT] --fault-recovery on", out_on)
+            self.assertIn("faults=retry:0,drop:0,restore:0,infer:0", out_on)
+            self.assertNotIn("faults=", outs["fr_off"][0])
+            n, diffs = compare_runs(outs["fr_on"][1], outs["fr_off"][1], verbose=False, ignore_tags=r"^fault/")
+            diffs = [d for d in diffs if "fault" not in d]  # the flag itself (bundle args) and its counters
+            self.assertEqual(diffs, [], "\n".join(diffs[:20]))
+            self.assertGreaterEqual(n, 100)
+            ckpts = sorted(os.listdir(outs["fr_on"][1]))
+            self.assertTrue(any(c.endswith(".resume.pt") for c in ckpts), ckpts)
 
 
 if __name__ == "__main__":

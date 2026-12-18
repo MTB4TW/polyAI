@@ -455,7 +455,7 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
 def _run_ppo_update_guarded(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
     """--fault-recovery (fault_recovery.py): the update, skipped and rolled back to the last-good copy when its batch
     is dropped, when it raises, or when it leaves non-finite losses, parameters or optimizer state."""
-    from py_rl.cleanrl.cleanrl.fault_recovery import BatchDropped, logs_finite
+    from py_rl.cleanrl.cleanrl.fault_recovery import FAULT_ERRORS, BatchDropped, logs_finite
 
     fr = state.fault
     if not fr.has_good():  # the first update: the weights it starts from (init or resume) are the last good ones
@@ -472,7 +472,7 @@ def _run_ppo_update_guarded(state: UpdateState, batch: UpdateBatch, args) -> Upd
         stats = _run_ppo_update_body(state, batch, args)
     except BatchDropped as e:
         return skipped(f"it={batch.it}: {e}")
-    except (RuntimeError, ValueError) as e:  # a fault inside the epochs: optimizer steps may already be applied
+    except FAULT_ERRORS as e:  # a fault inside the epochs: optimizer steps may already be applied
         return skipped(f"it={batch.it}: the update raised {e!r}", restore_counter=True)
     bad = logs_finite(stats.logs)
     if bad:
@@ -492,7 +492,7 @@ def _legacy_recompute_guarded(fr, net, b_obs, legal_fn, sel, stored, n_real, arg
     retried once (fault/recompute_retry), dropping the batch if it fails again. Returns the recomputed logprobs."""
     import os
 
-    from py_rl.cleanrl.cleanrl.fault_recovery import BatchDropped, cpu_clone
+    from py_rl.cleanrl.cleanrl.fault_recovery import FAULT_ERRORS, BatchDropped, cpu_clone
 
     tol = float(args.old_logprob_recompute_tol)
     step = max(1, int(args.minibatch_size))
@@ -524,7 +524,7 @@ def _legacy_recompute_guarded(fr, net, b_obs, legal_fn, sel, stored, n_real, arg
     def attempt(m, ci, to_cpu=False):
         try:
             return run_chunk(m, ci, to_cpu), None
-        except (RuntimeError, ValueError) as e:
+        except FAULT_ERRORS as e:
             return None, e
 
     results, bad = [], []
@@ -800,7 +800,7 @@ def _run_ppo_update_body(state: UpdateState, batch: UpdateBatch, args) -> Update
                     def _recompute(*a_, **k_):  # --fault-recovery: a raise drops the batch
                         try:
                             return recompute_old_logprobs(*a_, **k_)
-                        except (RuntimeError, ValueError) as e:
+                        except (RuntimeError, ValueError, IndexError) as e:
                             raise _Invariant(f"grouped old-logprob recompute raised {e!r}") from e
                 recomputed = _recompute(
                     behaviour_net,

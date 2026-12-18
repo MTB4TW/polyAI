@@ -39,10 +39,28 @@ checkpoint that has a resume bundle and finite weights (`--resume <file>`), up t
 POLYVISION_DEBUG_DUMP_DIR. Exit 0, exit 3 (STOP file / SIGTERM) and a signal to the loop (forwarded to the trainer)
 end it. `launch_league.py` only gained `parse_args` (same arguments).
 
+Review hardening (same entry, before any push):
+- The last-good copy also holds the grad scaler's state, the flat-critic guard counter and the critic re-init count.
+  Taking it reads the device state back a second time and compares exactly (a dropped device->host copy keeps the
+  previous copy, `fault/snapshot_mismatch`); a restore is read back and compared too, retried once, else FaultAbort
+  (a restore that silently did not land would otherwise train on the faulty weights). An exploiter's league reset
+  drops the copy, so a later restore cannot bring back the pre-reset weights.
+- IndexError (garbage ids indexing out of range on the CPU) counts as a fault like RuntimeError / ValueError.
+- `cpu_clone` also moves plain tensor attributes, so the CPU check cannot fail on a device mismatch.
+- Rollout forwards: the chosen slot must be a valid legal slot and map to the returned global id (host rows), so a
+  glitched forward never sends an illegal action to the games; else retried as above.
+- Checkpoints with non-finite Adam state are refused too; resume_loop also loads the resume bundle and skips one that
+  is unreadable or holds non-finite Adam state, and gives up after `--max-no-progress` (5) restarts in a row from the
+  same checkpoint (a crash that recurs before the next save: run with a `--save-frequency` well under the crash
+  interval, e.g. 20000).
+
 What it cannot catch: a dropped write that leaves finite but wrong weights after an update that passed every check,
-and hard aborts (a Metal assertion kills the process; resume_loop restarts it). No contract change: checkpoints are
-unchanged. Tests: `tools/tests/test_fault_recovery.py` (CPU; injected corrupt logprobs, glitched recomputes, NaN
-parameters, flaky rollout forwards, the resume loop's checkpoint choice).
+finite but wrong rollout data outside the log-probabilities (rewards, values, critic inputs), and hard aborts (a Metal
+assertion kills the process; resume_loop restarts it). No contract change: checkpoints are unchanged. Tests:
+`tools/tests/test_fault_recovery.py` (CPU; injected corrupt logprobs, glitched recomputes, NaN parameters, IndexError,
+dropped restores and snapshots, flaky rollout forwards and illegal slots, the resume loop's checkpoint choice and
+no-progress stop; opt-in with POLYVISION_RUN_BATCHED_EQUIV=1: the real trainer with the flag on a clean run is bitwise
+the run without it).
 
 ## [Phase2-Any_Type_Table_MPS-194] - (2026-12-17)
 

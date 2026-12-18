@@ -4,7 +4,7 @@
 (docs/tribes-maps/REPORT.md A4): with the trainer's --fault-recovery most faults are absorbed in-process, and the rest
 end the process, which this loop restarts in a fresh one.
 
-    nice -n 15 PYTHONPATH=... .venv/bin/python tools/batched/resume_loop.py [--run RUN_DIR] [--fault-recovery] \\
+    PYTHONPATH=... nice -n 15 .venv/bin/python tools/batched/resume_loop.py [--run RUN_DIR] [--fault-recovery] \\
         [--max-restarts 20] [--delay 30] [--dump-dir DIR] [--log FILE] [--dry-run] \\
         -- <tools/batched/launch_league.py arguments for exactly one role> [-- trainer flags]
 
@@ -14,7 +14,8 @@ end the process, which this loop restarts in a fresh one.
 - --run RUN_DIR: resume that run from the start. Without it the first attempt starts fresh (--init-from) and the run
   folder is learned from the trainer's `checkpoint_saved=` lines; a crash before the first checkpoint restarts fresh.
 - Each restart drops --init-from and passes --resume <newest model_checkpoint_N.cleanrl_model whose weights (and
-  privileged critic) are all finite and that has a resume bundle>, after --delay seconds, up to --max-restarts times.
+  privileged critic) are all finite and whose resume bundle loads with finite Adam state>, after --delay seconds, up
+  to --max-restarts times; --max-no-progress (5) restarts in a row from the same checkpoint end the loop (exit 1).
 - Exit 0 (finished) or 3 (resume.EXIT_STOPPED_EARLY: a STOP file or SIGTERM) ends the loop; so does SIGTERM/SIGINT to
   the loop itself, which is forwarded to the trainer (it saves a checkpoint on SIGTERM).
 - --fault-recovery adds the trainer's --fault-recovery (and --fault-max-dropped-batches with --max-dropped).
@@ -65,6 +66,13 @@ def checkpoint_finite(path: str) -> bool:
             for v in sd.values():
                 if torch.is_tensor(v) and v.is_floating_point() and not bool(torch.isfinite(v).all()):
                     return False
+        # the resume bundle (written last, atomically, by the trainer itself; loaded as resume.load_resume_bundle
+        # does): readable, and its Adam state finite
+        bundle = torch.load(path + ".resume.pt", map_location="cpu", weights_only=False)
+        for st in (bundle.get("optimizer") or {}).get("state", {}).values():
+            for v in st.values():
+                if torch.is_tensor(v) and v.is_floating_point() and not bool(torch.isfinite(v).all()):
+                    return False
         return True
     except Exception as e:  # unreadable (e.g. cut short by the crash): not valid
         print(f"[RESUME_LOOP] {path}: unreadable ({e!r})", flush=True)
@@ -81,7 +89,7 @@ def newest_valid_checkpoint(run_dir: str):
     for step, p in sorted(found, reverse=True):
         if checkpoint_finite(p):
             return p, step
-        print(f"[RESUME_LOOP] skipping {p}: non-finite or unreadable weights", flush=True)
+        print(f"[RESUME_LOOP] skipping {p}: non-finite or unreadable weights / resume bundle", flush=True)
     return None, None
 
 
@@ -204,11 +212,19 @@ class Loop:
         signal.signal(signal.SIGTERM, self._on_signal)
         signal.signal(signal.SIGINT, self._on_signal)
         restarts = 0
+        last_step, no_progress = None, 0
         while True:
             argv, step = self.command()
             if step is not None and step >= int(self.a.steps):
                 self.say(f"newest checkpoint is at step {step} >= --steps {self.a.steps}: done")
                 return 0
+            if restarts:  # a restart that resumes from the same checkpoint as the last one made no progress
+                no_progress = no_progress + 1 if step == last_step else 0
+                if self.loop.max_no_progress and no_progress >= self.loop.max_no_progress:
+                    self.say(f"{no_progress} restarts in a row without a newer checkpoint (still at step {step}): "
+                             "giving up (a crash that recurs before the next save; save more often or look at it)")
+                    return 1
+            last_step = step
             self.say(("resuming from step %d" % step if step is not None else "starting fresh")
                      + f" (restart {restarts}/{self.loop.max_restarts}); ARGV tail {argv[-4:]}")
             rc = self.run_once(argv)
@@ -236,6 +252,8 @@ def parse_loop_args(argv):
     p.add_argument("--run", help="the run folder to resume from the start (default: start fresh, then resume)")
     p.add_argument("--max-restarts", type=int, default=20)
     p.add_argument("--delay", type=float, default=30.0, help="seconds before each restart")
+    p.add_argument("--max-no-progress", type=int, default=5,
+                   help="give up after this many restarts in a row that resume from the same checkpoint (0: never)")
     p.add_argument("--fault-recovery", action="store_true", help="pass --fault-recovery to the trainer")
     p.add_argument("--max-dropped", type=int, default=5, help="--fault-max-dropped-batches for the trainer")
     p.add_argument("--dump-dir", help="POLYVISION_DEBUG_DUMP_DIR for the trainer")

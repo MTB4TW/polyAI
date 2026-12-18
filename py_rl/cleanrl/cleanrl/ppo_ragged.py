@@ -1364,13 +1364,16 @@ def main(ppo_argv, opts):
     policy.device_turn = device_turn  # each rollout forward takes the device (MPS --async-update only)
     policy.fault = fault  # --fault-recovery: rollout forwards retried (None: unchanged)
 
-    def checkpoint_finite(agent_sd, critic_sd=None) -> bool:
-        """--fault-recovery: False (and counted) when a checkpoint would hold non-finite weights; True without it."""
+    def checkpoint_finite(agent_sd, critic_sd=None, optimizer_sd=None) -> bool:
+        """--fault-recovery: False (and counted) when a checkpoint would hold non-finite weights or Adam state; True
+        without it."""
         if fault is None:
             return True
         from py_rl.cleanrl.cleanrl.fault_recovery import tensors_finite
 
         ts = list(agent_sd.values()) + (list(critic_sd.values()) if critic_sd is not None else [])
+        if optimizer_sd is not None:
+            ts += [v for st in optimizer_sd.get("state", {}).values() for v in st.values()]
         if tensors_finite(ts):
             return True
         fault.bump("checkpoint_refused")
@@ -1418,7 +1421,7 @@ def main(ppo_argv, opts):
 
     def save_snapshot(path, snap, reason="periodic"):
         """save() from a take_snapshot() state (the scheduler counters are the main thread's, as in save())."""
-        if not checkpoint_finite(snap["agent"], snap.get("critic")):
+        if not checkpoint_finite(snap["agent"], snap.get("critic"), snap.get("optimizer")):
             return
         extras = resume_extras(snap)
         torch.save(snap["agent"], path)
@@ -1435,7 +1438,8 @@ def main(ppo_argv, opts):
 
     def save(path, completed_it, step, reason="periodic"):
         if not checkpoint_finite(agent.state_dict(),
-                                 privileged_critic.state_dict() if privileged_critic is not None else None):
+                                 privileged_critic.state_dict() if privileged_critic is not None else None,
+                                 optimizer.state_dict() if fault is not None else None):
             return
         extras = resume_extras()  # first: a failure here must not leave new weights beside an older bundle
         torch.save(agent.state_dict(), path)
@@ -1755,6 +1759,8 @@ def main(ppo_argv, opts):
                 LR.reset_optimizer_state(optimizer)
                 if policy_net is not agent:
                     policy_net.load_state_dict(agent.state_dict())  # the acting copy (and this version's behaviour)
+            if fault is not None:  # --fault-recovery: the last-good copy predates the reset; the next update retakes it
+                fault.forget()
             msg += f"; reset to {src}, Adam state cleared"
         print(msg + f"; cycle {role_cycle.cycle} starts", flush=True)
         writer.add_scalar("league_role/published", 1.0, step_k)
