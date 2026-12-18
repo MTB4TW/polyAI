@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Optional, Sequence, Tuple
 
 import numpy as np
@@ -127,34 +128,59 @@ assert tuple(DIPLOMACY_UNIT_TYPES) == ("CLOAK", "DAGGER")
 assert tuple(UNIT_STATUS_CHANNELS) == ("unit_hp_fraction", "unit_hp_absolute", "unit_veteran", "unit_can_move",
                                        "unit_can_attack")
 
-TRANSPOSE = spec.TRANSPOSE           # obs cell x*11+y -> engine tile y*11+x (its own inverse)
-CELL_X = np.arange(NT, dtype=np.int64) // BOARD   # obs cell -> x
-CELL_Y = np.arange(NT, dtype=np.int64) % BOARD    # obs cell -> y
+def _layout(side: int) -> SimpleNamespace:
+    """The base block layout of one board side (veckernel): plane channel offsets inside [0, PLANES_END), scalar
+    offsets inside the base scalars, the coordinate tables. `layout(11)` holds the module constants below."""
+    sp = spec.Spec(side)
+    nt = sp.nt
+    B_ = sp.blocks
+    scal = sp.base_scalars
+    L = SimpleNamespace(
+        BOARD=sp.board, NT=nt, TRANSPOSE=sp.transpose,                      # obs cell x*n+y -> engine tile y*n+x
+        CELL_X=np.arange(nt, dtype=np.int64) // sp.board,                   # obs cell -> x
+        CELL_Y=np.arange(nt, dtype=np.int64) % sp.board,                    # obs cell -> y
+        PLANES_END=B_["unit_status"].stop, N_PLANES=B_["unit_status"].stop // nt,
+        CH_TERRAIN=B_["terrain"].start // nt, CH_UNIT=B_["unit_types"].start // nt,
+        CH_TERR=B_["city_territory"].start // nt, CH_HOME=B_["unit_home_city"].start // nt,
+        CH_ROAD=B_["road"].start // nt, CH_BLD=B_["buildings"].start // nt, CH_RES=B_["resource"].start // nt,
+        CH_DIP=B_["diplomacy_units"].start // nt, CH_STATUS=B_["unit_status"].start // nt,
+        SCAL=scal, N_SCAL=scal.stop - scal.start,
+        S_LEGACY=B_["legacy_scalars"].start - scal.start, S_ECON=B_["economy_scalars"].start - scal.start,
+        S_TECH=B_["tech_vector"].start - scal.start, S_CITY=B_["city_block"].start - scal.start,
+        S_DIPLO=B_["diplomacy_scalars"].start - scal.start, OBS_DIM=sp.obs_dim)
+    L.PEACE_TRIBE1 = L.S_DIPLO + len(DIPLOMACY_TECHNOLOGIES) + 1 * len(DIPLOMACY_RELATION_FEATURES) \
+        + DIPLOMACY_RELATION_FEATURES.index("peace")
+    assert L.PLANES_END == sp.pbx_obs.start and L.N_PLANES == 59 and scal.stop == sp.pbx_scalars.start
+    assert B_["diplomacy_scalars"].stop == scal.stop
+    return L
 
-# --- the base block layout (plane channel offsets inside [0, 7139), scalar offsets inside [22022, 22183)) ---------
+
+_LAYOUTS = {}
+
+
+def layout(side: int) -> SimpleNamespace:
+    side = int(side)
+    L = _LAYOUTS.get(side)
+    if L is None:
+        L = _LAYOUTS[side] = _layout(side)
+    return L
+
+
+# --- the base block layout of the 11x11 board (plane channel offsets inside [0, 7139), scalar offsets inside
+# [22022, 22183)); any other side: layout(side)
+_L11 = layout(BOARD)
+TRANSPOSE = spec.TRANSPOSE           # obs cell x*11+y -> engine tile y*11+x (its own inverse)
+CELL_X, CELL_Y = _L11.CELL_X, _L11.CELL_Y
 _B = spec.OBS_BLOCKS
-PLANES_END = _B["unit_status"].stop                  # 7139
-N_PLANES = PLANES_END // NT                          # 59
-CH_TERRAIN = _B["terrain"].start // NT
-CH_UNIT = _B["unit_types"].start // NT
-CH_TERR = _B["city_territory"].start // NT
-CH_HOME = _B["unit_home_city"].start // NT
-CH_ROAD = _B["road"].start // NT
-CH_BLD = _B["buildings"].start // NT
-CH_RES = _B["resource"].start // NT
-CH_DIP = _B["diplomacy_units"].start // NT
-CH_STATUS = _B["unit_status"].start // NT
+PLANES_END = _L11.PLANES_END                         # 7139
+N_PLANES = _L11.N_PLANES                             # 59
+CH_TERRAIN, CH_UNIT, CH_TERR, CH_HOME = _L11.CH_TERRAIN, _L11.CH_UNIT, _L11.CH_TERR, _L11.CH_HOME
+CH_ROAD, CH_BLD, CH_RES, CH_DIP, CH_STATUS = _L11.CH_ROAD, _L11.CH_BLD, _L11.CH_RES, _L11.CH_DIP, _L11.CH_STATUS
 SCAL = spec.BASE_SCALARS                             # slice(22022, 22183)
-N_SCAL = SCAL.stop - SCAL.start                      # 161
-S_LEGACY = _B["legacy_scalars"].start - SCAL.start
-S_ECON = _B["economy_scalars"].start - SCAL.start
-S_TECH = _B["tech_vector"].start - SCAL.start
-S_CITY = _B["city_block"].start - SCAL.start
-S_DIPLO = _B["diplomacy_scalars"].start - SCAL.start
-assert PLANES_END == spec.PBX_OBS.start and N_PLANES == 59 and SCAL.stop == spec.PBX_SCALARS.start
-assert _B["diplomacy_scalars"].stop == SCAL.stop
-_PEACE_TRIBE1 = S_DIPLO + len(DIPLOMACY_TECHNOLOGIES) + 1 * len(DIPLOMACY_RELATION_FEATURES) \
-    + DIPLOMACY_RELATION_FEATURES.index("peace")
+N_SCAL = _L11.N_SCAL                                 # 161
+S_LEGACY, S_ECON, S_TECH, S_CITY, S_DIPLO = _L11.S_LEGACY, _L11.S_ECON, _L11.S_TECH, _L11.S_CITY, _L11.S_DIPLO
+assert SCAL == _L11.SCAL and np.array_equal(TRANSPOSE, _L11.TRANSPOSE)
+_PEACE_TRIBE1 = _L11.PEACE_TRIBE1
 assert DIPLOMACY_MAX_TRIBES >= 2
 
 
@@ -195,10 +221,11 @@ def default_config() -> BaseObsConfig:
 
 def gather_planes(tiles: np.ndarray, sel: np.ndarray) -> np.ndarray:
     """int16 [g, len(_READ), 121] in observation cell order, from engine tiles [G,29,121]."""
+    L = layout(spec.side_of(np.shape(tiles)[-1]))
     t = np.asarray(tiles)[sel][:, READ_PLANES]            # [g, R, 121] engine order (y*11+x)
     g, r = t.shape[:2]
-    # [y][x] -> [x][y]: the same permutation as t[..., TRANSPOSE], as a strided copy
-    return np.ascontiguousarray(t.reshape(g, r, BOARD, BOARD).swapaxes(2, 3)).reshape(g, r, NT)
+    # [y][x] -> [x][y]: the same permutation as t[..., L.TRANSPOSE], as a strided copy
+    return np.ascontiguousarray(t.reshape(g, r, L.BOARD, L.BOARD).swapaxes(2, 3)).reshape(g, r, L.NT)
 
 
 def _rowsel(arr2d: np.ndarray, idx: np.ndarray) -> np.ndarray:
@@ -224,6 +251,7 @@ def compute(T: np.ndarray, me: np.ndarray, stars: np.ndarray, players: np.ndarra
 
     Board-wide masks are [g,121] arrays; units, cities and ruled tiles are handled as flat lists of (row, cell)
     from np.nonzero (row-major, so a row's cities come in ascending cell order: their slot order)."""
+    L = layout(spec.side_of(T.shape[-1]))
     g = T.shape[0]
     ok = np.ones(g, dtype=bool)
     me64 = me.astype(np.int64)
@@ -236,7 +264,7 @@ def compute(T: np.ndarray, me: np.ndarray, stars: np.ndarray, players: np.ndarra
 
     # translate: terrain / city / village masks
     is_city_imp = E & (imp == ab.IMPROVEMENT_CITY)
-    city = is_city_imp & (owner > 0) & ((rul < 0) | (rul == TRANSPOSE[None, :]))
+    city = is_city_imp & (owner > 0) & ((rul < 0) | (rul == L.TRANSPOSE[None, :]))
     village = is_city_imp & ~city
     terr = np.where(E, _apply(TERRAIN_LUT, T[:, R_TERR], ab.OUR_PLAIN), ab.OUR_FOG)
     terr[village] = ab.OUR_VILLAGE
@@ -248,10 +276,10 @@ def compute(T: np.ndarray, me: np.ndarray, stars: np.ndarray, players: np.ndarra
     if has_res.any():
         res = np.where(has_res, _apply(RESOURCE_LUT, r_raw, -1), res)
 
-    P = np.zeros((g, N_PLANES, NT), dtype=np.float32)
-    P[:, CH_TERRAIN] = terr
-    P[:, CH_ROAD] = E & (T[:, R_ROAD] > 0)
-    P[:, CH_RES] = np.clip((res + 1.0) / 8.0, 0.0, 1.0)      # float64, as exact as the wrapper's float32; fog -> 0
+    P = np.zeros((g, L.N_PLANES, L.NT), dtype=np.float32)
+    P[:, L.CH_TERRAIN] = terr
+    P[:, L.CH_ROAD] = E & (T[:, R_ROAD] > 0)
+    P[:, L.CH_RES] = np.clip((res + 1.0) / 8.0, 0.0, 1.0)      # float64, as exact as the wrapper's float32; fog -> 0
     other_imp = rest & (imp > 0) & (imp != ab.IMPROVEMENT_CITY) & (imp != ab.IMPROVEMENT_RUIN)
     gi, ci = np.nonzero(other_imp)
     if len(gi):
@@ -259,7 +287,7 @@ def compute(T: np.ndarray, me: np.ndarray, stars: np.ndarray, players: np.ndarra
         b = lut[np.clip(imp[gi, ci].astype(np.int64), 0, len(lut) - 1)]
         b = np.where(imp[gi, ci] < len(lut), b, -1)
         k = b >= 0
-        P[gi[k], CH_BLD + b[k], ci[k]] = 1.0
+        P[gi[k], L.CH_BLD + b[k], ci[k]] = 1.0
 
     # cities of the viewer: (row, cell) in slot order
     city_own = city & (owner == meC)
@@ -268,27 +296,27 @@ def compute(T: np.ndarray, me: np.ndarray, stars: np.ndarray, players: np.ndarra
     ok &= n_own <= MAX_OWNED_CITIES
     starts = np.concatenate(([0], np.cumsum(n_own)[:-1]))
     cslot = np.arange(len(cg)) - starts[cg]
-    slot_grid = np.full((g, NT), -1, dtype=np.int64)
+    slot_grid = np.full((g, L.NT), -1, dtype=np.int64)
     slot_grid[cg, cc] = cslot
 
     # territory (cityID board): explored owned tiles ruled by a known city
     gr, cr = np.nonzero(E & (owner > 0) & (rul >= 0))
     if len(gr):
         rv = rul[gr, cr].astype(np.int64)
-        off = rv >= NT
+        off = rv >= L.NT
         if off.any():
             ok[gr[off]] = False
-        ro = TRANSPOSE[np.minimum(rv, NT - 1)]
+        ro = L.TRANSPOSE[np.minimum(rv, L.NT - 1)]
         known = city[gr, ro]
         sl = slot_grid[gr, ro]
         mine = known & (sl >= 0)
-        P[gr[mine], CH_TERR + np.minimum(sl[mine], MAX_OWNED_CITIES - 1), cr[mine]] = 1.0
+        P[gr[mine], L.CH_TERR + np.minimum(sl[mine], MAX_OWNED_CITIES - 1), cr[mine]] = 1.0
         theirs = known & (sl < 0)
-        P[gr[theirs], CH_TERR, cr[theirs]] = -1.0
+        P[gr[theirs], L.CH_TERR, cr[theirs]] = -1.0
 
     # units: (row, cell) of every visible unit
     ug, uc = np.nonzero(E & (T[:, R_KIND] > 0))
-    supported = np.zeros((g, NT), dtype=np.int64)
+    supported = np.zeros((g, L.NT), dtype=np.int64)
     kills = np.zeros(g, dtype=np.int64)
     if len(ug):
         kind = T[ug, R_KIND, uc].astype(np.int64)
@@ -298,34 +326,34 @@ def compute(T: np.ndarray, me: np.ndarray, stars: np.ndarray, players: np.ndarra
         own = T[ug, R_UOWN, uc].astype(np.int64) == me64[ug]
         sign = np.where(own, 1.0, -1.0)
         t = ukey < NUM_UNIT_TYPE_CHANNELS
-        P[ug[t], CH_UNIT + ukey[t], uc[t]] = sign[t]
+        P[ug[t], L.CH_UNIT + ukey[t], uc[t]] = sign[t]
         for k, key in enumerate((CLOAK_KEY, DAGGER_KEY)):
             d = ukey == key
-            P[ug[d], CH_DIP + k, uc[d]] = sign[d]
+            P[ug[d], L.CH_DIP + k, uc[d]] = sign[d]
         vet = T[ug, R_VET, uc] == 1
         hp = np.maximum(1, T[ug, R_HP, uc].astype(np.int64)).astype(np.float64)
         maxhp = np.maximum(1, np.where(inside, MAXHP_LUT[kc], 10) + np.where(vet, ab.VETERAN_EXTRA_HEALTH, 0))
         attacked = own & (T[ug, R_ATK, uc] == 1)
         moved = own & (T[ug, R_MOVED, uc] == 1)
-        P[ug, CH_STATUS + 0, uc] = np.minimum(hp / maxhp.astype(np.float64), 1.0)
-        P[ug, CH_STATUS + 1, uc] = hp / UNIT_STATUS_HP_SCALE
-        P[ug, CH_STATUS + 2, uc] = vet
-        P[ug, CH_STATUS + 3, uc] = own & ~moved & ~attacked      # status FRESH
-        P[ug, CH_STATUS + 4, uc] = own & ~attacked               # status FRESH or MOVED
+        P[ug, L.CH_STATUS + 0, uc] = np.minimum(hp / maxhp.astype(np.float64), 1.0)
+        P[ug, L.CH_STATUS + 1, uc] = hp / UNIT_STATUS_HP_SCALE
+        P[ug, L.CH_STATUS + 2, uc] = vet
+        P[ug, L.CH_STATUS + 3, uc] = own & ~moved & ~attacked      # status FRESH
+        P[ug, L.CH_STATUS + 4, uc] = own & ~attacked               # status FRESH or MOVED
         kills = np.bincount(ug, weights=np.where(own, np.maximum(0, T[ug, R_KILLS, uc].astype(np.int64)), 0),
                             minlength=g).astype(np.int64)
         home = T[ug, R_HOME, uc].astype(np.int64)
-        hv = own & (home >= 0) & (home < NT)
+        hv = own & (home >= 0) & (home < L.NT)
         if hv.any():
             hg, hc = ug[hv], uc[hv]
-            ho = TRANSPOSE[home[hv]]
+            ho = L.TRANSPOSE[home[hv]]
             hs = slot_grid[hg, ho]
             k = hs >= 0
-            P[hg[k], CH_HOME + np.minimum(hs[k], MAX_OWNED_CITIES - 1), hc[k]] = 1.0
+            P[hg[k], L.CH_HOME + np.minimum(hs[k], MAX_OWNED_CITIES - 1), hc[k]] = 1.0
             np.add.at(supported, (hg[k], ho[k]), 1)
 
     # --- scalars (float64, cast once) -------------------------------------------------------------------------
-    S = np.zeros((g, N_SCAL), dtype=np.float64)
+    S = np.zeros((g, L.N_SCAL), dtype=np.float64)
     seat = players[:, :, 0].astype(np.int64)
     is_me = seat == meC
     ok &= is_me.any(axis=1)
@@ -337,12 +365,12 @@ def compute(T: np.ndarray, me: np.ndarray, stars: np.ndarray, players: np.ndarra
     tc = turns.astype(np.float64)
     n_f = n_own.astype(np.float64)
     sc = cfg.legacy_scales
-    S[:, S_LEGACY + 0] = stars_f / sc[0]
-    S[:, S_LEGACY + 1] = score / sc[1]
-    S[:, S_LEGACY + 2] = n_f / sc[2]
-    S[:, S_LEGACY + 3] = kills.astype(np.float64) / sc[3]
-    S[:, S_LEGACY + 4] = tc / sc[4]
-    S[:, S_LEGACY + 5] = 0.0 / sc[5]                      # activeTribeID is 0
+    S[:, L.S_LEGACY + 0] = stars_f / sc[0]
+    S[:, L.S_LEGACY + 1] = score / sc[1]
+    S[:, L.S_LEGACY + 2] = n_f / sc[2]
+    S[:, L.S_LEGACY + 3] = kills.astype(np.float64) / sc[3]
+    S[:, L.S_LEGACY + 4] = tc / sc[4]
+    S[:, L.S_LEGACY + 5] = 0.0 / sc[5]                      # activeTribeID is 0
 
     # per-city arrays [g, 9] in slot order (one spare column so a > 9 city row, ok False, does not index out)
     C = MAX_OWNED_CITIES + 1
@@ -380,20 +408,20 @@ def compute(T: np.ndarray, me: np.ndarray, stars: np.ndarray, players: np.ndarra
     econ[:, 9] = prog.max(axis=1)
     econ[:, 10] = n_ready / np.maximum(1, n_own)
     econ[:, 11] = n_ready > 0
-    S[:, S_ECON:S_ECON + 12] = np.clip(econ, 0.0, 1.0)
+    S[:, L.S_ECON:L.S_ECON + 12] = np.clip(econ, 0.0, 1.0)
 
     # techs: translate's researched flags (OUR_TECH_ORDER), read back through the wrapper's vocabulary
     tv = tech.astype(np.int64)
     tidx = np.where((tv >= 0) & (tv < len(TECH_LUT)), TECH_LUT[np.clip(tv, 0, len(TECH_LUT) - 1)], -1)
     researched = np.zeros((g, len(ab.OUR_TECH_ORDER) + 1), dtype=bool)
     researched[np.arange(g)[:, None], np.where(tidx >= 0, tidx, len(ab.OUR_TECH_ORDER))] = True
-    S[:, S_TECH:S_TECH + len(TECHNOLOGY_ORDER)] = researched[:, TECH_ORDER_IDX]
+    S[:, L.S_TECH:L.S_TECH + len(TECHNOLOGY_ORDER)] = researched[:, TECH_ORDER_IDX]
 
     # city slots
     blk = np.zeros((g, MAX_OWNED_CITIES, CITY_SLOT_FEATURE_DIM), dtype=np.float64)
     blk[:, :, 0] = 1.0
-    blk[:, :, 1] = CELL_X[c_cell] / float(max(1, BOARD - 1))
-    blk[:, :, 2] = CELL_Y[c_cell] / float(max(1, BOARD - 1))
+    blk[:, :, 1] = L.CELL_X[c_cell] / float(max(1, L.BOARD - 1))
+    blk[:, :, 2] = L.CELL_Y[c_cell] / float(max(1, L.BOARD - 1))
     blk[:, :, 3] = c_lvl
     blk[:, :, 4] = c_pop
     blk[:, :, 5] = need
@@ -402,11 +430,11 @@ def compute(T: np.ndarray, me: np.ndarray, stars: np.ndarray, players: np.ndarra
     blk[:, :, 8] = c_lvl + 1                                    # unit capacity
     blk[:, :, 9] = c_cap
     blk[~present] = 0.0
-    S[:, S_CITY:S_CITY + MAX_OWNED_CITIES * CITY_SLOT_FEATURE_DIM] = blk.reshape(g, -1)
+    S[:, L.S_CITY:L.S_CITY + MAX_OWNED_CITIES * CITY_SLOT_FEATURE_DIM] = blk.reshape(g, -1)
 
     # diplomacy: DIPLOMACY researched, then only (tribe 1, peace) can be set
-    S[:, S_DIPLO:S_DIPLO + len(DIPLOMACY_TECHNOLOGIES)] = researched[:, DIPLOMACY_TECH_IDX]
-    S[:, _PEACE_TRIBE1] = peace
+    S[:, L.S_DIPLO:L.S_DIPLO + len(DIPLOMACY_TECHNOLOGIES)] = researched[:, DIPLOMACY_TECH_IDX]
+    S[:, L.PEACE_TRIBE1] = peace
 
     return P, S.astype(np.float32), ok
 
@@ -415,6 +443,8 @@ def _write(out: np.ndarray, rows: np.ndarray, P: np.ndarray, S: np.ndarray) -> N
     g = len(rows)
     if g == 0:
         return
+    L = layout(spec.side_of(P.shape[-1]))
+    PLANES_END, SCAL = L.PLANES_END, L.SCAL
     if g == 1 or (rows[-1] - rows[0] == g - 1 and np.all(np.diff(rows) == 1)):
         r = slice(int(rows[0]), int(rows[0]) + g)
         out[r, :PLANES_END] = P.reshape(g, -1)
@@ -496,8 +526,9 @@ def slot_turn(ta, i: int, names: dict, tiles: Optional[np.ndarray] = None):
     """The EngineGame.turn() look-alike of slot i (what translate reads; no moves)."""
     from types import SimpleNamespace
 
-    return SimpleNamespace(game=f"slot{i}", seat=int(ta.scalars[i][0]), size=BOARD,
-                           tiles=(ta.tiles if tiles is None else tiles)[i], scalars=ta.scalars[i],
+    tl = (ta.tiles if tiles is None else tiles)[i]
+    return SimpleNamespace(game=f"slot{i}", seat=int(ta.scalars[i][0]), size=spec.side_of(np.shape(tl)[-1]),
+                           tiles=tl, scalars=ta.scalars[i],
                            players=ta.players[i], tech=ta.tech[i],
                            moves=np.zeros((0, len(names["move_fields"])), dtype=np.int32),
                            previews=np.zeros((0, 4), dtype=np.int16), names=names)
@@ -511,11 +542,12 @@ def legacy_vector(encoder, turn, turns_ended: int) -> np.ndarray:
     return np.asarray(encoder.array(tr.obs, int(turns_ended)), dtype=np.float32)
 
 
-def base_columns() -> np.ndarray:
-    """Bool mask [22423] of the columns base_obs writes."""
-    m = np.zeros(OBS_DIM, dtype=bool)
-    m[:PLANES_END] = True
-    m[SCAL] = True
+def base_columns(side: int = BOARD) -> np.ndarray:
+    """Bool mask [22423] (at 11x11; the side's observation width otherwise) of the columns base_obs writes."""
+    L = layout(side)
+    m = np.zeros(L.OBS_DIM, dtype=bool)
+    m[:L.PLANES_END] = True
+    m[L.SCAL] = True
     return m
 
 
@@ -532,10 +564,11 @@ class BaseObsLegacy:
         names = _names_of(ctx)
         turns = viewer_turns(ctx, sel)
         rows = out.rows(sel)
+        L = layout(spec.side_of(np.shape(ctx.tick.tiles)[-1]))
         for k, i in enumerate(sel.tolist()):
             v = legacy_vector(enc, slot_turn(ctx.tick, i, names), int(turns[k]))
-            out.obs[rows[k], :PLANES_END] = v[:PLANES_END]
-            out.obs[rows[k], SCAL] = v[SCAL]
+            out.obs[rows[k], :L.PLANES_END] = v[:L.PLANES_END]
+            out.obs[rows[k], L.SCAL] = v[L.SCAL]
         return np.ones(len(sel), dtype=bool)
 
 

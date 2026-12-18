@@ -41,6 +41,15 @@ TRIBE_SCALARS = slice(OBS_DIM, OBS_DIM + TRIBE_DIM)
 OBS_DIM_TRIBE = OBS_DIM + TRIBE_DIM
 
 
+def side_of(n_tiles: int) -> int:
+    """The board side of a flat tile axis of n_tiles = side * side values (raises otherwise)."""
+    n = int(n_tiles)
+    side = int(round(n ** 0.5))
+    if side * side != n or side < 1:
+        raise ValueError(f"a board of {n} tiles is not square")
+    return side
+
+
 def obs_dim(tribe_inputs: bool = False) -> int:
     """The batched observation width without / with the tribe inputs."""
     return OBS_DIM_TRIBE if tribe_inputs else OBS_DIM
@@ -58,8 +67,9 @@ def obs_dim_from_env(environ=None) -> int:
 
 class Spec:
     """The size-dependent constants of the coach-v1 interface for one board side (CHANGELOG 184, any board size).
-    `Spec(11)` equals the module constants (BOARD, NT, OBS_DIM, TRANSPOSE). The vec kernels are certified at 11x11
-    only; at another size the slots take the legacy path (batched/wiring.py logs it)."""
+    `Spec(11)` equals the module constants (BOARD, NT, OBS_DIM, TRANSPOSE, the block slices). The vec kernels run
+    at 11x11 by default; at another side they run only with POLYVISION_BATCHED_ANY_SIZE_VEC=1 (veckernel), else the
+    slots take the legacy path (batched/wiring.py logs it)."""
 
     _CACHE: Dict[int, "Spec"] = {}
 
@@ -78,6 +88,18 @@ class Spec:
         self.transpose = (xy % size) * size + xy // size   # obs cell x*n+y -> engine tile y*n+x
         self.transpose.setflags(write=False)
         self.coord_scale = float(max(1, size - 1))         # legal feature coordinates: x / (side - 1)
+        # the observation blocks of this side's wrapper layout (veckernel: the vec kernels at any side); Spec(11)'s
+        # equal the module constants OBS_BLOCKS / PBX_OBS / BASE_SCALARS / PBX_SCALARS / TRIBE_SCALARS
+        self.blocks = {}
+        for name, fld, _is_spatial in _BLOCK_FIELDS:
+            a, b = int(getattr(self.layout, f"{fld}_start")), int(getattr(self.layout, f"{fld}_end"))
+            if b > a:
+                self.blocks[name] = slice(a, b)
+        self.pbx_obs = self.blocks["pbx_planes"]
+        self.base_scalars = slice(self.blocks["legacy_scalars"].start, self.blocks["diplomacy_scalars"].stop)
+        self.pbx_scalars = self.blocks["pbx_scalars"]
+        self.tribe_scalars = slice(self.obs_dim, self.obs_dim + TRIBE_DIM)
+        self.base_planes = slice(0, self.pbx_obs.start)
         cls._CACHE[size] = self
         return self
 

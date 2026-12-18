@@ -282,8 +282,13 @@ class BatchedSpecTest(unittest.TestCase):
                                  POLYVISION_TRIBE_INPUTS="1")):
                 self.assertEqual(spec.obs_dim_from_env(), s14.any_obs_dim(True))
             from pol_env.Tribes.py.batched.kernels import legal_features as LF
+            # veckernel: the kernel takes any square board (its side's tables); a non-square one is refused
             ta = SimpleNamespace(tiles=np.zeros((1, 29, 196), np.int16), defence=None, scalars=np.zeros((1, 3)))
-            with self.assertRaisesRegex(ValueError, "legacy path"):
+            feats, ok = LF.compute(ta, np.array([0]), np.array([0, 0]), np.zeros(0), np.zeros(0), None)
+            self.assertEqual(feats.shape, (0, LF.N_COLS))
+            self.assertTrue(ok.all())
+            ta = SimpleNamespace(tiles=np.zeros((1, 29, 195), np.int16), defence=None, scalars=np.zeros((1, 3)))
+            with self.assertRaisesRegex(ValueError, "not square"):
                 LF.compute(ta, np.array([0]), np.array([0, 1]), np.array([0]), np.array([0]), None)
             from pol_env.Tribes.py.batched.scheduler import shard_board_sizes
             self.assertEqual(shard_board_sizes(2), [None, None])

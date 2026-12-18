@@ -72,6 +72,13 @@ OBS_PLANES = slice(spec.PBX_OBS.start + _P0 * AREA, spec.PBX_OBS.start + (_P0 + 
 OBS_SCALARS = slice(spec.PBX_SCALARS.start + _S0, spec.PBX_SCALARS.start + _S0 + N_SCALARS)
 LEGAL_COLS = slice(spec.LEGAL_PBX.start + _L0, spec.LEGAL_PBX.start + _L0 + N_LEGAL)
 
+
+def _obs_slices(side: int):
+    """(OBS_PLANES, OBS_SCALARS) on a side x side board (veckernel); the module's are the 11x11 ones."""
+    sp = spec.Spec(side)
+    return (slice(sp.pbx_obs.start + _P0 * sp.nt, sp.pbx_obs.start + (_P0 + N_PLANES) * sp.nt),
+            slice(sp.pbx_scalars.start + _S0, sp.pbx_scalars.start + _S0 + N_SCALARS))
+
 # --- our legal types, in translate_moves' branch order -------------------------------------------------------------
 
 TYPES = ("END_TURN", "MOVE", "CONVERT", "ATTACK", "DISBAND", "HEAL_OTHERS", "BREAK_PEACE", "BUILD_ROAD", "DESTROY",
@@ -157,8 +164,9 @@ _LOG_TABLE = np.array([min(math.log1p(n) / A.LEGAL_LOG_SCALE, A.CLIP) for n in r
 # --- board tables (engine tile order e = y * SIZE + x) --------------------------------------------------------------
 
 
-def _neighbours(radius: int) -> np.ndarray:
+def _neighbours(radius: int, SIZE: int = SIZE) -> np.ndarray:
     """[AREA, (2r+1)^2] engine tiles within Chebyshev `radius` of each tile (itself included), -1 off the board."""
+    AREA = SIZE * SIZE
     out = np.full((AREA, (2 * radius + 1) ** 2), -1, np.int64)
     for e in range(AREA):
         y, x = divmod(e, SIZE)
@@ -241,14 +249,40 @@ def _box(mask: np.ndarray, radius: int) -> np.ndarray:
     """[g, AREA] 0/1 -> int64 count over each tile's Chebyshev `radius` neighbourhood (off-board tiles count 0).
     A float32 product with the 0/1 neighbourhood matrix: every partial sum is an integer <= 25, so it is exact in
     any summation order (the BLAS may raise spurious floating-point flags, as at actions.py:331; they are ignored)."""
+    near = _board(spec.side_of(mask.shape[-1])).NEAR[radius]   # the board side's (veckernel)
     with np.errstate(all="ignore"):
-        return (mask.astype(np.float32) @ _NEAR[radius]).astype(np.int64)
+        return (mask.astype(np.float32) @ near).astype(np.int64)
 
 
 _AXIS = np.arange(SIZE)
 _NEAR = {r: (_DIST <= r).astype(np.float32) for r in (1, 2)}       # symmetric 0/1 neighbourhood matrices
 _AD8 = np.abs(_AXIS[:, None] - _AXIS[None, :]).astype(np.int8)   # |a - b| on one axis
 _FAR8 = 100
+_BOARDS = {}
+
+
+def _board(side: int) -> SimpleNamespace:
+    """The board tables above for one side (veckernel), cached; `_board(11)` holds the module's own arrays."""
+    side = int(side)
+    hit = _BOARDS.get(side)
+    if hit is not None:
+        return hit
+    if side == SIZE:
+        hit = SimpleNamespace(SIZE=SIZE, AREA=AREA, NB1=_NB1, DIST=_DIST, TR=_TR, TILE=_TILE, NEAR=_NEAR, AD8=_AD8)
+    else:
+        if side > 120:
+            raise ValueError(f"pbx.actions: a {side}x{side} board (int8 row distances need side <= 120)")
+        area = side * side
+        ey, ex = np.divmod(np.arange(area), side)
+        dist = np.maximum(np.abs(ex[:, None] - ex[None, :]), np.abs(ey[:, None] - ey[None, :])).astype(np.int16)
+        axis = np.arange(side)
+        hit = SimpleNamespace(SIZE=side, AREA=area, NB1=_neighbours(1, side), DIST=dist,
+                              TR=np.asarray(spec.Spec(side).transpose, dtype=np.int64),
+                              TILE=np.arange(area, dtype=np.int64),
+                              NEAR={r: (dist <= r).astype(np.float32) for r in (1, 2)},
+                              AD8=np.abs(axis[:, None] - axis[None, :]).astype(np.int8))
+    _BOARDS[side] = hit
+    return hit
 
 
 def _row_distance(sets: np.ndarray) -> np.ndarray:
@@ -257,6 +291,7 @@ def _row_distance(sets: np.ndarray) -> np.ndarray:
     _FAR8 + 1; only differences of two distances of the same set are used, and an empty set gives _FAR8 at both
     ends (difference 0, as legacy's 1000 - 1000)."""
     n, s = sets.shape[:2]
+    SIZE = spec.side_of(sets.shape[2])
     f = np.where(sets, np.int8(0), np.int8(_FAR8)).reshape(n, s, SIZE, SIZE)
     one = np.int8(1)
     for x in range(1, SIZE):
@@ -269,13 +304,14 @@ def _row_distance(sets: np.ndarray) -> np.ndarray:
 def _nearest_at(row: np.ndarray, which: np.ndarray, tile: np.ndarray) -> np.ndarray:
     """Chebyshev distance from engine `tile` to the nearest member of each set of slot `which` (int64[Q, S]), exact:
     min over rows qy of max(|py - qy|, the row distance at px); _FAR8 for an empty set."""
-    py, px = np.divmod(tile, SIZE)
+    bd = _board(row.shape[1])
+    py, px = np.divmod(tile, bd.SIZE)
     vals = row[which, px]                                              # [Q, S, 11 (qy)]
-    return np.maximum(_AD8[py][:, None, :], vals).min(axis=2).astype(np.int64)
+    return np.maximum(bd.AD8[py][:, None, :], vals).min(axis=2).astype(np.int64)
 
 
-def _distinct_per_slot(slot: np.ndarray, tile: np.ndarray, g: int) -> np.ndarray:
-    """int64[g]: the number of distinct tiles per slot."""
+def _distinct_per_slot(slot: np.ndarray, tile: np.ndarray, g: int, AREA: int = AREA) -> np.ndarray:
+    """int64[g]: the number of distinct tiles per slot (AREA: the board's tile count)."""
     hit = np.zeros(g * AREA, bool)
     hit[slot * AREA + tile] = True
     return hit.reshape(g, AREA).sum(axis=1)
@@ -290,6 +326,9 @@ def compute_arrays(tiles, scalars, moves_off, moves, sel, names) -> PbxActions:
     KD = {str(k): int(v) for k, v in names["kinds"].items()}
 
     tiles = np.asarray(tiles)
+    # the board side (veckernel): its own tables; on the coach board the module's 11x11 ones
+    bd = _board(spec.side_of(tiles.shape[-1]))
+    SIZE, AREA, _DIST, _NB1, _TILE, _TR = bd.SIZE, bd.AREA, bd.DIST, bd.NB1, bd.TILE, bd.TR
     if tiles.shape[1:] != (len(P), AREA):
         raise ValueError(f"tiles of shape {tiles.shape[1:]}, expected {(len(P), AREA)}")
     used = [P[n] for n in _USED_PLANES]
@@ -496,7 +535,7 @@ def compute_arrays(tiles, scalars, moves_off, moves, sel, names) -> PbxActions:
     mi = np.flatnonzero(is_mv)
     if len(mi):
         ms, mse, mde = sl[mi], s_e[mi], d_e[mi]
-        move_srcs = _distinct_per_slot(ms, mse, g)
+        move_srcs = _distinct_per_slot(ms, mse, g, AREA)
         feats[mi, LI["move_dist"]] = _DIST[mse, mde] * (1.0 / A.DIST_SCALE)
         unexplored = ~explored
         sets = np.stack((enemy_units | enemy_city, enemy_city, village, ruin, unexplored), axis=1)   # [g, 5, AREA]
@@ -539,9 +578,9 @@ def compute_arrays(tiles, scalars, moves_off, moves, sel, names) -> PbxActions:
     for t, col, scale in _TYPE_COUNT:
         S[:, col] = np.minimum(counts[:, t] / scale, A.CLIP)
     S[:, SI["units_can_move"]] = np.minimum(move_srcs / A.UNIT_SCALE, A.CLIP)
-    att_src = _distinct_per_slot(sl[is_att], s_e[is_att], g)
+    att_src = _distinct_per_slot(sl[is_att], s_e[is_att], g, AREA)
     S[:, SI["units_can_attack"]] = np.minimum(att_src / A.UNIT_SCALE, A.CLIP)
-    cap_src = _distinct_per_slot(sl[cap], s_e[cap], g)
+    cap_src = _distinct_per_slot(sl[cap], s_e[cap], g, AREA)
     S[:, SI["units_can_capture"]] = np.minimum(cap_src / A.UNIT_SCALE, A.CLIP)
     S[:, SI["n_levelup_growth"]] = np.minimum(n_levelup / A.TILE_COUNT_SCALE, A.CLIP)
     S[:, SI["max_growth_gain"]] = np.minimum(max_gain / A.POP_SCALE, A.CLIP)
@@ -574,7 +613,8 @@ def slot_turn(ctx, slot: int):
     t, names = ctx.tick, ctx_names(ctx)
     a, b = int(t.moves_off[slot]), int(t.moves_off[slot + 1])
     prev = getattr(t, "previews", None)
-    return SimpleNamespace(game=f"slot{int(slot)}", seat=int(t.scalars[slot][0]), size=SIZE,
+    return SimpleNamespace(game=f"slot{int(slot)}", seat=int(t.scalars[slot][0]),
+                           size=spec.side_of(np.shape(t.tiles)[-1]),
                            tiles=np.asarray(t.tiles[slot]), scalars=np.asarray(t.scalars[slot]),
                            players=np.asarray(t.players[slot]) if getattr(t, "players", None) is not None else None,
                            tech=np.asarray(t.tech[slot]) if getattr(t, "tech", None) is not None else None,
@@ -603,6 +643,7 @@ class VecKernel:
         res = compute_batch(ctx, sel)
         ok = res.ok.copy()
         rows = out.rows(sel)
+        OBS_PLANES, OBS_SCALARS = _obs_slices(res.planes.shape[-1])
         if out.obs is not None:
             out.obs[rows, OBS_PLANES] = res.planes.reshape(len(sel), -1)
             out.obs[rows, OBS_SCALARS] = res.scalars
@@ -627,6 +668,7 @@ class LegacyKernel:
     def __call__(self, ctx, sel, out) -> np.ndarray:
         sel = np.asarray(sel, dtype=np.int64)
         rows = out.rows(sel)
+        OBS_PLANES, OBS_SCALARS = _obs_slices(spec.side_of(np.shape(ctx.tick.tiles)[-1]))
         for slot, r in zip(sel.tolist(), rows.tolist()):
             planes, scalars, legal, arena = legacy_turn(slot_turn(ctx, slot))
             if out.obs is not None:

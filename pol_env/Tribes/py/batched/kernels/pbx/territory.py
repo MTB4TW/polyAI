@@ -20,9 +20,22 @@ from pol_env.Tribes.py.polybots_extra import territory as TT
 GROUP = "territory"
 N, SIZE = C.N, C.SIZE
 _C = len(TT.PLANES)
-_FX = (np.arange(N) % SIZE).astype(np.int64)
-_FY = (np.arange(N) // SIZE).astype(np.int64)
-_CHEB = np.maximum(np.abs(_FX[:, None] - _FX[None, :]), np.abs(_FY[:, None] - _FY[None, :])).astype(np.int64)
+_GEOM = {}
+
+
+def _geom(side: int):
+    """(_FX, _FY, _CHEB) of one board side (veckernel), cached; the module's are the 11x11 ones."""
+    hit = _GEOM.get(side)
+    if hit is None:
+        n = side * side
+        fx = (np.arange(n) % side).astype(np.int64)
+        fy = (np.arange(n) // side).astype(np.int64)
+        cheb = np.maximum(np.abs(fx[:, None] - fx[None, :]), np.abs(fy[:, None] - fy[None, :])).astype(np.int64)
+        hit = _GEOM[side] = (fx, fy, cheb)
+    return hit
+
+
+_FX, _FY, _CHEB = _geom(SIZE)
 _FAR = 1 << 20
 COVER = {"slots": 0, "enemy_territory": 0, "enemy_climate": 0, "effects": 0, "ruin_hint": 0, "unseen_city": 0,
          "ref_capital": 0, "ref_own": 0, "ref_units": 0, "ref_centre": 0, "move_rows": 0, "mountain_rows": 0,
@@ -31,7 +44,7 @@ COVER = {"slots": 0, "enemy_territory": 0, "enemy_climate": 0, "effects": 0, "ru
 
 def _dilate(m: np.ndarray) -> np.ndarray:
     """[g, SIZE, SIZE] bool -> its 3x3 dilation (separable: rows, then columns)."""
-    g = m.shape[0]
+    g, SIZE = m.shape[0], m.shape[1]
     p = np.zeros((g, SIZE + 2, SIZE + 2), bool)
     p[:, 1:-1, 1:-1] = m
     r = p[:, :-2] | p[:, 1:-1] | p[:, 2:]
@@ -40,7 +53,8 @@ def _dilate(m: np.ndarray) -> np.ndarray:
 
 def _cheb_distance(mask: np.ndarray) -> np.ndarray:
     """int64 [g, N]: chebyshev distance to the nearest True tile of the slot (_FAR where the slot has none)."""
-    g = mask.shape[0]
+    g, N = mask.shape[0], mask.shape[1]
+    SIZE = C.spec.side_of(N)
     reach = mask.reshape(g, SIZE, SIZE)
     d = np.where(reach, 0, _FAR).astype(np.int64)
     for k in range(1, SIZE):
@@ -59,6 +73,8 @@ def _cnt(n: np.ndarray, k: int) -> np.ndarray:
 
 def compute_batch(inp: C.PbxInputs):
     g = inp.g
+    N, SIZE = inp.N, inp.side           # the board side (veckernel); 121 / 11 on the coach board
+    _FX, _FY, _CHEB = _geom(SIZE)
     me = inp.me[:, None]
     scale = float(max(1, SIZE - 1))
     B = np.zeros((g, _C, N), bool)

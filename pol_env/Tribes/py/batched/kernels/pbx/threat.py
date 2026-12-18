@@ -59,7 +59,8 @@ import numpy as np
 
 from pol_env.Tribes.py.batched import kernels as K
 from pol_env.Tribes.py.batched import spec
-from pol_env.Tribes.py.batched.kernels import bitboard as bb
+from pol_env.Tribes.py.batched.kernels import bitboard as BB
+from pol_env.Tribes.py.batched.kernels import bitboard as bb  # the 11x11 functions; any side: BB.boards(side)
 from pol_env.Tribes.py.polybots_extra import threat as TH
 
 NAME = "pbx.threat"
@@ -172,6 +173,9 @@ def _names(names: Optional[dict]) -> _Names:
 def _board(ta, sel: np.ndarray, nm: _Names) -> SimpleNamespace:
     tiles = np.asarray(ta.tiles)
     g = len(sel)
+    side = spec.side_of(tiles.shape[-1])   # the board side (veckernel): its own bitboards; 11 on the coach board
+    NT = side * side
+    bb = BB.boards(side)
     full = g == len(tiles) and bool((sel == np.arange(g)).all())
 
     def plane(name):
@@ -198,7 +202,7 @@ def _board(ta, sel: np.ndarray, nm: _Names) -> SimpleNamespace:
     owner_pos, kind_pos, uown_pos, cap_pos = pos(owner), pos(ukind), pos(uowner), pos(cap)
     rul_self = ((ruling == np.arange(NT)) | ((ruling >= -_BIG) & (ruling <= -1))) & ex
 
-    B = SimpleNamespace(g=g, me=me, ex=ex, ukind=ukind.astype(np.int64))
+    B = SimpleNamespace(g=g, me=me, ex=ex, ukind=ukind.astype(np.int64), side=side, bb=bb)
     B.water = t_sh | t_oc
     B.mountain = t_mo
     B.forest = t_fo | t_ma
@@ -255,12 +259,13 @@ def _reach(B, enemy_side: bool, climb: Optional[np.ndarray] = None):
     """Board.reach for every slot: (stands uint64[g, U, 2], covers uint64[g, U, 2], tiles int64[g, U], valid
     bool[g, U]). Padded units have empty boards."""
     g = B.g
+    bb = B.bb                              # the board side's bitboards (veckernel)
     if enemy_side:
         side_m, side_b, opp_b = B.enemy, B.enemy_b, B.own_b
         zoc = bb.where(B.zoc_on, B.own_zoc_b, bb.ZERO)
         road = B.roadlike_b & ~B.owner_me_b
         climb = np.ones(g, bool) if climb is None else np.asarray(climb, bool)
-        known = np.broadcast_to(bb.BOARD, (g, 2))
+        known = np.broadcast_to(bb.BOARD, (g, bb.LANES))
     else:
         side_m, side_b, opp_b = B.own, B.own_b, B.enemy_b
         zoc = bb.where(B.zoc_on, B.enemy_zoc_b, bb.ZERO)
@@ -270,7 +275,7 @@ def _reach(B, enemy_side: bool, climb: Optional[np.ndarray] = None):
     tiles, valid = _units(side_m)
     U = tiles.shape[1]
     if U == 0:
-        z = np.zeros((g, 0, 2), np.uint64)
+        z = np.zeros((g, 0, bb.LANES), np.uint64)
         return z, z, tiles, valid
     land = bb.BOARD & ~B.water_b
     pass_land = (land | B.port_b) & ~opp_b & known
@@ -289,7 +294,7 @@ def _reach(B, enemy_side: bool, climb: Optional[np.ndarray] = None):
     passable = bb.where(on_water, pass_water[:, None], pass_land[:, None])
     stop = bb.where(on_water, stop_water[:, None], stop_land[:, None])
     rd = bb.where(on_water, bb.ZERO, road_land[:, None])
-    zoc_u = np.broadcast_to(zoc[:, None], (g, U, 2))
+    zoc_u = np.broadcast_to(zoc[:, None], (g, U, bb.LANES))
     budget = np.where(valid, 2 * move, 0)
     reached = src.copy()
     cont = [src]
@@ -346,6 +351,7 @@ def _classify(ta, sel, nm: _Names, B):
     k, s, t, o = mv[:, nm.mk], mv[:, nm.ms], mv[:, nm.mt], mv[:, nm.mo]
     R = len(k)
     g = len(sel)
+    NT = B.side * B.side                   # the board side (veckernel)
     bad_tile = (s >= NT) | (t >= NT)
     br = np.where((k >= 0) & (k < len(nm.branch)), nm.branch[np.clip(k, 0, len(nm.branch) - 1)], 0)
     sg, tg = s >= 0, t >= 0
@@ -404,10 +410,12 @@ def _classify(ta, sel, nm: _Names, B):
 _RESIDUE: dict = {}
 
 
-def _residue_pattern(n: int):
+def _residue_pattern(n: int, NT: int = NT):
     """(bool[n], bool[n]): for a legal list of n actions, the columns where the legacy `_LEGAL_MAP @ x` leaves the
-    fused multiply-add residue in feature 13 / 14 when both distances are 3 (see the module docstring)."""
-    r = _RESIDUE.get(n)
+    fused multiply-add residue in feature 13 / 14 when both distances are 3 (see the module docstring). NT: the
+    board's tile count (the legacy operand is [N_ROWS, NT]; 121 on the coach board)."""
+    key = n if NT == 121 else (n, NT)
+    r = _RESIDUE.get(key)
     if r is None:
         # the legacy expressions, so the operand has the legacy shape, dtype and memory layout (the gathers below
         # give a non-C-contiguous operand, and Accelerate picks its kernel by layout as well as by size)
@@ -426,7 +434,7 @@ def _residue_pattern(n: int):
             want = np.float32(np.float64(_THIRD) * 3 - np.float64(np.float32(np.float64(_THIRD) * 3)))
             if not np.all((v == 0) | (v == want)):
                 raise RuntimeError("pbx.threat: this BLAS sums _LEGAL_MAP differently from the residue model")
-        _RESIDUE[n] = r
+        _RESIDUE[key] = r
         COVER["probe_N"] += 1
     return r
 
@@ -445,7 +453,8 @@ def _third_feature(d: np.ndarray, s: np.ndarray, residue: np.ndarray) -> np.ndar
 def _box_counts(mask: np.ndarray, radii) -> list:
     """[g, 121] bool -> per radius r: int32 [g, 121], the set tiles within Chebyshev distance r (off-board 0), from
     one summed-area table."""
-    g = mask.shape[0]
+    g, NT = mask.shape[0], mask.shape[1]
+    SIZE = spec.side_of(NT)
     R = max(radii)
     w = SIZE + 2 * R
     integ = np.zeros((g, w + 1, w + 1), np.int32)
@@ -473,8 +482,11 @@ def compute_batch(ta, sel, rows=None, names: Optional[dict] = None, rows_pos=Non
     g = len(sel)
     tiles_all = np.asarray(ta.tiles)
     ok = np.ones(g, bool)
-    if tiles_all.ndim != 3 or tiles_all.shape[2] != NT:
-        raise ValueError(f"pbx.threat vec: board of {tiles_all.shape[-1]} tiles (this kernel is for {SIZE}x{SIZE})")
+    if tiles_all.ndim != 3:
+        raise ValueError(f"pbx.threat vec: tiles of shape {tiles_all.shape}")
+    SIZE = spec.side_of(tiles_all.shape[2])   # the board side (veckernel); 11 on the coach board
+    NT = SIZE * SIZE
+    bb = BB.boards(SIZE)
     B = _board(ta, sel, nm)
     rws = np.arange(g)[:, None]
     COVER["slots"] += g
@@ -663,7 +675,7 @@ def compute_batch(ta, sel, rows=None, names: Optional[dict] = None, rows_pos=Non
         nr = cl.n_legal[rp]
         for n in np.unique(nr[~unexpressed]).tolist():
             m = (nr == n) & ~unexpressed
-            p13, p14 = _residue_pattern(int(n))
+            p13, p14 = _residue_pattern(int(n), NT)
             res13[m], res14[m] = p13[jr[m]], p14[jr[m]]
         col[:, 13] = _third_feature(fd[:, 19], fs[:, 19], res13)
         col[:, 14] = _third_feature(fd[:, 20], fs[:, 20], res14)
@@ -700,7 +712,7 @@ class ThreatVecKernel:
         extras = getattr(ctx, "extras", None) or {}
         planes, scalars, legal, ok = compute_batch(ctx.tick, sel, rows=raw, rows_pos=pos,
                                                    names=extras.get("engine_names"))
-        C.write_outputs(GROUP, out, out_rows, fidx, planes, scalars, legal)
+        C.write_outputs(GROUP, out, out_rows, fidx, planes, scalars, legal, planes.shape[-1])
         return ok
 
 

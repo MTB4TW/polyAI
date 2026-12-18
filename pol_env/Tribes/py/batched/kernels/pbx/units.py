@@ -63,6 +63,7 @@ N_PLANES = len(U.PLANES)
 N_SCALARS = len(U.SCALARS)
 N_LEGAL = len(U.LEGAL)
 _ROW_PAD = 122            # float64 rows of 976 bytes: every row of a fresh [g, 122] array is 16-byte aligned
+# (_row_pad(NT) for another board side)
 _DYADIC = float(2.0 ** 40)
 
 # Where the group lands in the learner's arrays (units is the first polybots_extra group).
@@ -70,6 +71,19 @@ PLANE_OFF, SCALAR_OFF, LEGAL_OFF = 0, 0, 0
 OBS_PLANES = slice(spec.PBX_OBS.start + PLANE_OFF * NT, spec.PBX_OBS.start + (PLANE_OFF + N_PLANES) * NT)
 OBS_SCALARS = slice(spec.PBX_SCALARS.start + SCALAR_OFF, spec.PBX_SCALARS.start + SCALAR_OFF + N_SCALARS)
 FEAT_COLS = slice(spec.LEGAL_PBX.start + LEGAL_OFF, spec.LEGAL_PBX.start + LEGAL_OFF + N_LEGAL)
+
+
+def _obs_slices(side: int):
+    """(OBS_PLANES, OBS_SCALARS) on a side x side board (veckernel); the module's are the 11x11 ones."""
+    sp = spec.Spec(side)
+    return (slice(sp.pbx_obs.start + PLANE_OFF * sp.nt, sp.pbx_obs.start + (PLANE_OFF + N_PLANES) * sp.nt),
+            slice(sp.pbx_scalars.start + SCALAR_OFF, sp.pbx_scalars.start + SCALAR_OFF + N_SCALARS))
+
+
+def _row_pad(nt: int) -> int:
+    """The float64 row length of the padded per-tile arrays: the smallest even length above nt (122 at 11x11), so
+    every row of a fresh [g, pad] array is 16-byte aligned as the legacy's own arrays are."""
+    return nt + 1 + (nt + 1) % 2
 
 _TILE_NAMES = ("explored", "unit_kind", "unit_owner", "unit_health", "unit_veteran", "unit_passenger", "unit_kills",
                "unit_effects", "improvement", "owner")
@@ -180,7 +194,7 @@ def _neighbour_count(m: np.ndarray) -> np.ndarray:
 
 def _masked_dot(x: np.ndarray, mask: np.ndarray) -> np.ndarray:
     """float64[g]: the legacy `float(x[i] @ mask[i])` for each row (x float64 [g, >=121], mask bool [g, 121])."""
-    x121 = x[:, :NT]
+    x121 = x[:, :mask.shape[1]]          # the board's NT tiles (121 at 11x11)
     v = np.where(mask, x121, 0.0)
     nz = np.count_nonzero(v, axis=1)
     sc = v * _DYADIC
@@ -202,9 +216,13 @@ def compute_batch(ctx, sel, bank=None) -> Tuple[np.ndarray, np.ndarray, np.ndarr
 
     # --- per-tile inputs, [g, k, 121] in [x][y] order (the legacy Planes' flat order) ----------------------------
     tiles = np.asarray(tick.tiles)[sel]
-    if tiles.shape[1:] != (tiles.shape[1], NT):
-        raise ValueError(f"{NAME}: tiles of shape {tiles.shape}; this kernel is for {SIZE}x{SIZE} boards")
-    tl = tiles[:, nm.planes][:, :, spec.TRANSPOSE]
+    if tiles.ndim != 3:
+        raise ValueError(f"{NAME}: tiles of shape {tiles.shape}")
+    SIZE = spec.side_of(tiles.shape[2])  # the board side (veckernel); 11 on the coach board
+    NT = SIZE * SIZE
+    TRANSPOSE = spec.Spec(SIZE).transpose
+    _ROW_PAD = _row_pad(NT)
+    tl = tiles[:, nm.planes][:, :, TRANSPOSE]
     p_explored, p_kind, p_owner, p_health, p_vet, p_pass, p_kills, p_effects = (tl[:, i] for i in range(8))
     p_improvement, p_tile_owner = tl[:, 8], tl[:, 9]
     me = np.asarray(tick.scalars)[sel, nm.viewer].astype(np.int64)[:, None]
@@ -258,8 +276,8 @@ def compute_batch(ctx, sel, bank=None) -> Tuple[np.ndarray, np.ndarray, np.ndarr
     if bad_tile.any():
         ok[np.unique(seg[bad_tile])] = False
         unit_row &= ~bad_tile
-    src_t = spec.TRANSPOSE[np.where(unit_row, m_src, 0)]
-    dst_t = spec.TRANSPOSE[np.where(unit_row & nm.need_dst[kind_ix], m_dst, 0)]
+    src_t = TRANSPOSE[np.where(unit_row, m_src, 0)]
+    dst_t = TRANSPOSE[np.where(unit_row & nm.need_dst[kind_ix], m_dst, 0)]
     att_row = unit_row & (code == U._C_ATTACK)
 
     # n_legal > 0 is known when a row translate_moves surely expresses exists (EndTurn, BreakPeace, a unit row, a
@@ -454,6 +472,7 @@ class UnitsVecKernel:
             idx = None
         planes, scalars, legal, ok = compute_batch(sub_ctx, sel)
         w = np.flatnonzero(ok)
+        OBS_PLANES, OBS_SCALARS = _obs_slices(spec.side_of(np.shape(ctx.tick.tiles)[-1]))
         if out.obs is not None and len(w):
             out.obs[rows[w], OBS_PLANES] = planes[w].reshape(len(w), -1)
             out.obs[rows[w], OBS_SCALARS] = scalars[w]

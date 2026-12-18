@@ -71,6 +71,8 @@ def _neighbour_sum(a: np.ndarray) -> np.ndarray:
 
 def compute_batch(inp: C.PbxInputs):
     g = inp.g
+    N, SIZE = inp.N, inp.side           # the board side (veckernel); 121 / 11 on the coach board
+    _TILE = np.arange(N, dtype=np.int64)
     me = inp.me[:, None]
     explored = inp.plane("explored") == 1
     hidden = ~explored

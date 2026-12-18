@@ -36,7 +36,8 @@ COVER = {"slots": 0, "memory": 0, "ghost_rows": 0, "damaged": 0, "damage_sum_leg
 
 def _near(ghost: np.ndarray) -> np.ndarray:
     """max over the 3x3 neighbourhood (zero padded) of [n, N] xy planes."""
-    n = ghost.shape[0]
+    n, N = ghost.shape[0], ghost.shape[1]
+    SIZE = C.spec.side_of(N)
     p = np.zeros((n, SIZE + 2, SIZE + 2), np.float32)
     p[:, 1:-1, 1:-1] = ghost.reshape(n, SIZE, SIZE)
     out = ghost.reshape(n, SIZE, SIZE).copy()
@@ -48,6 +49,7 @@ def _near(ghost: np.ndarray) -> np.ndarray:
 
 def compute_batch(inp: C.PbxInputs):
     g = inp.g
+    N, SIZE = inp.N, inp.side           # the board side (veckernel); 121 / 11 on the coach board
     planes = np.zeros((g, _NP, N), np.float32)
     scalars = np.zeros((g, _NS), np.float32)
     lg = np.zeros((inp.R, _NL), np.float32)
@@ -82,7 +84,7 @@ def compute_batch(inp: C.PbxInputs):
                 x, y, mv, t0 = gh[:, j, 0], gh[:, j, 1], gh[:, j, 2], gh[:, j, 3]
                 age = t - t0
                 r = np.minimum(M.GHOST_MAX_RADIUS, mv * (age + 1))
-                box = MB.BOX[np.clip(x * SIZE + y, 0, N - 1), np.clip(r, 0, M.GHOST_MAX_RADIUS)]
+                box = MB.geom(SIZE).BOX[np.clip(x * SIZE + y, 0, N - 1), np.clip(r, 0, M.GHOST_MAX_RADIUS)]
                 val = np.power(M.SEEN_DECAY, age.astype(np.float64)).astype(np.float32)
                 np.maximum(ghost, np.where(box & unexplored & act[:, None], val[:, None], np.float32(0.0)),
                            out=ghost)

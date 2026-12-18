@@ -89,10 +89,11 @@ def privileged(ta, other, sel: np.ndarray, out: np.ndarray, turns: np.ndarray, r
         r = slice(int(rows[0]), int(rows[0]) + g)
     else:
         r = rows
-    out[r, :B.PLANES_END] = P.reshape(g, -1)
-    out[r, spec.PBX_OBS] = 0.0
-    out[r, B.SCAL] = S
-    out[r, spec.PBX_SCALARS] = 0.0
+    sp = spec.Spec(spec.side_of(P.shape[-1]))      # the board side (veckernel; spec.Spec(11): the module slices)
+    out[r, :sp.pbx_obs.start] = P.reshape(g, -1)
+    out[r, sp.pbx_obs] = 0.0
+    out[r, sp.base_scalars] = S
+    out[r, sp.pbx_scalars] = 0.0
     return ok
 
 
@@ -130,7 +131,8 @@ def legacy_privileged_vector(encoder, learner_turn, other_turn, turns_ended: int
 def slot_other_turn(other, i: int, names: dict):
     from types import SimpleNamespace
 
-    return SimpleNamespace(game=f"slot{i}", seat=int(other.scalars[i][0]), size=B.BOARD, tiles=other.tiles[i],
+    return SimpleNamespace(game=f"slot{i}", seat=int(other.scalars[i][0]), size=spec.side_of(np.shape(other.tiles[i])[-1]),
+                           tiles=other.tiles[i],
                            scalars=other.scalars[i], players=other.players[i], tech=other.tech[i],
                            moves=np.zeros((0, len(names["move_fields"])), dtype=np.int32),
                            previews=np.zeros((0, 4), dtype=np.int16), names=names)
