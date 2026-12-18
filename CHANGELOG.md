@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Fault_Recovery_MPS_Segfault-196] - (2026-12-17)
+
+Fix for the opt-in `--fault-recovery` (CHANGELOG 195); nothing changes without the flag.
+- On this Mac's MPS GPU the first real run with `--fault-recovery` segfaulted within a minute, every time, inside the
+  AMD Metal driver (`amdMtl_RsrcMemMove`, from `torch.stack` -> MPS `cat`). The caller was
+  `fault_recovery.tensors_finite` via `FaultRecovery.state_finite` after the first update. It stacked the
+  finiteness flags of the parameters (MPS) together with Adam's `step` counters (0-dim CPU tensors); a stack of
+  mixed CPU scalars and MPS tensors crashes the driver (reproduced standalone with 300 CPU scalars + MPS tensors).
+- `tensors_finite` no longer stacks: it AND-s the flags per device and reads each device's result back once. Same
+  answer, no cross-device copy. The CPU tests were blind to this (every tensor on one device).
+
 ## [Phase2-Fault_Recovery-195] - (2026-12-17)
 
 Opt-in recovery from transient GPU faults, so a long ragged run survives them and a corrupted update never reaches the

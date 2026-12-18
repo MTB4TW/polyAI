@@ -45,11 +45,20 @@ class FaultAbort(Exception):
 
 
 def tensors_finite(tensors) -> bool:
-    """True when every floating-point tensor is finite (one device sync)."""
+    """True when every floating-point tensor is finite (one sync per device).
+
+    No torch.stack: Adam's `step` counters are 0-dim CPU tensors next to MPS parameters, and stacking a mix of CPU
+    scalars and MPS tensors segfaults this Mac's AMD Metal driver (amdMtl_RsrcMemMove; CHANGELOG 196). The flags are
+    AND-ed per device instead and read back once per device."""
     ts = [t.detach() for t in tensors if torch.is_tensor(t) and t.is_floating_point() and t.numel() > 0]
     if not ts:
         return True
-    return bool(torch.stack([torch.isfinite(t).all() for t in ts]).all().item())
+    acc = {}
+    for t in ts:
+        f = torch.isfinite(t).all()
+        prev = acc.get(f.device)
+        acc[f.device] = f if prev is None else torch.logical_and(prev, f)
+    return all(bool(v.item()) for v in acc.values())
 
 
 def optimizer_tensors(optimizer):
