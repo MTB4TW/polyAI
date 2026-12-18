@@ -50,6 +50,19 @@ Settings (environment variables, read by the wrapper in combat mode):
   POLYVISION_LEAGUE_PAIRING                   1: a PairingSampler picks the tribes (and size / seat count) of each
                                               game toward weak cells of a 16x16 learner x opponent tribe table
                                               (main) or toward cells at 20-60% (exploiters); default off
+  POLYVISION_LEAGUE_PAIRING_GROUPS            with PAIRING: sample groups of tribes by their starting tech
+                                              ("branch": the root of the starting tech's tree branch, ~8 groups over
+                                              16 tribes; "start_tech": the exact starting tech), then a tribe
+                                              uniformly inside the group; the table stays per tribe. Default off
+  POLYVISION_LEAGUE_PAIRING_SHARED            with PAIRING: a pairing table file the trainer keeps (its table
+                                              merged over every shard, persisted across restarts); every shard
+                                              rebases its table on it when it changes. Default off
+  POLYVISION_LEAGUE_PAIRING_HANDBACK          with PAIRING: ':'-separated globs of exploiter snapshots' pairing
+                                              files (pool/mexp_c<k>.pairing.json); their games against main, seen
+                                              from main's side, join main's cell statistics at
+                                              _HANDBACK_WEIGHT (default 0.5) per game, newest _HANDBACK_MAX (4) files.
+                                              Default off
+  POLYVISION_LEAGUE_PAIRING_RELOAD_EVERY      games between checks of the two files above (default 20)
 
 League mix (POLYVISION_COMBAT_LEAGUE_MIX="SELF,PFSP,VERIFY"; AlphaStar's main agent, one draw u ~ U(0,1) per game):
 - u < PFSP: PFSP branch. "All historical players" = every own checkpoint in SELF_DIR (not capped by MAX_SELF or
@@ -209,9 +222,22 @@ def _tribe_index(t) -> int:
     return t - TRIBE_IDS[0]
 
 
+PAIRING_TABLE_VERSION = "pairing_table_v1"  # the JSON file format of a saved PairingTable (to_dict / from_dict)
+PAIRING_FILE_SUFFIX = ".pairing.json"       # beside a checkpoint: <model>.cleanrl_model.pairing.json; in the pool
+#                                             <name>.pairing.json (an exploiter's games against main, for main)
+LEAGUE_PAIRING_GROUPS_ENV_VAR = "POLYVISION_LEAGUE_PAIRING_GROUPS"
+LEAGUE_PAIRING_SHARED_ENV_VAR = "POLYVISION_LEAGUE_PAIRING_SHARED"
+LEAGUE_PAIRING_HANDBACK_ENV_VAR = "POLYVISION_LEAGUE_PAIRING_HANDBACK"
+PAIRING_GROUP_MODES = ("branch", "start_tech")
+
+
 class PairingTable:
     """Learner scores by (learner tribe, opponent tribe) on a 16 x 16 grid, by board size and by seat count.
-    Scores are 1 win, 0.5 timeout, 0 loss; rates are smoothed (score + 1) / (games + 2)."""
+    Scores are 1 win, 0.5 timeout, 0 loss; rates are smoothed (score + 1) / (games + 2).
+
+    Optional (CHANGELOG league): `delta` (a PairingTable or None) also receives every record, so a table can be
+    rebased on a merged table (`rebase`) without losing the games recorded since; `to_dict` / `from_dict` / `merge`
+    save, load and add tables."""
 
     def __init__(self):
         n = len(TRIBE_IDS)
@@ -219,6 +245,7 @@ class PairingTable:
         self.score = np.zeros((n, n), dtype=np.float64)
         self.size: Dict[int, List[float]] = {}
         self.seats: Dict[int, List[float]] = {}
+        self.delta: Optional["PairingTable"] = None
 
     def record(self, learner: int, opponents, score: float, size: Optional[int] = None,
                seats: Optional[int] = None) -> None:
@@ -237,6 +264,8 @@ class PairingTable:
             c = self.seats.setdefault(int(seats), [0.0, 0.0])
             c[0] += 1.0
             c[1] += score
+        if self.delta is not None:
+            self.delta.record(learner, opponents, score, size=size, seats=seats)
 
     def rate(self, learner: int, opponent: int) -> float:
         i, j = _tribe_index(learner), _tribe_index(opponent)
@@ -256,6 +285,230 @@ class PairingTable:
     def seats_rate(self, seats: int) -> float:
         return self._rate(self.seats.get(int(seats)))
 
+    # -- saving, merging, rebasing (CHANGELOG league) ------------------------------------------------------------
+    @property
+    def total_games(self) -> float:
+        return float(self.games.sum())
+
+    def to_dict(self) -> dict:
+        return {"version": PAIRING_TABLE_VERSION, "tribe_ids": list(TRIBE_IDS),
+                "games": self.games.tolist(), "score": self.score.tolist(),
+                "size": {str(k): list(v) for k, v in sorted(self.size.items())},
+                "seats": {str(k): list(v) for k, v in sorted(self.seats.items())}}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "PairingTable":
+        if not isinstance(d, dict) or d.get("version") != PAIRING_TABLE_VERSION:
+            raise ValueError(f"pairing table: expected version {PAIRING_TABLE_VERSION}, got "
+                             f"{d.get('version') if isinstance(d, dict) else type(d).__name__!r}")
+        if [int(x) for x in d.get("tribe_ids", [])] != list(TRIBE_IDS):
+            raise ValueError("pairing table: tribe ids differ from this code's TRIBE_IDS")
+        t = cls()
+        n = len(TRIBE_IDS)
+        g, s = np.asarray(d["games"], dtype=np.float64), np.asarray(d["score"], dtype=np.float64)
+        if g.shape != (n, n) or s.shape != (n, n):
+            raise ValueError(f"pairing table: expected {n} x {n} arrays")
+        t.games, t.score = g, s
+        t.size = {int(k): [float(v[0]), float(v[1])] for k, v in (d.get("size") or {}).items()}
+        t.seats = {int(k): [float(v[0]), float(v[1])] for k, v in (d.get("seats") or {}).items()}
+        return t
+
+    def merge(self, other: "PairingTable", weight: float = 1.0) -> "PairingTable":
+        """Add `other`'s games and scores (times `weight`) to this table, in place; returns self."""
+        w = float(weight)
+        self.games += w * other.games
+        self.score += w * other.score
+        for mine, theirs in ((self.size, other.size), (self.seats, other.seats)):
+            for k, (g, s) in theirs.items():
+                c = mine.setdefault(int(k), [0.0, 0.0])
+                c[0] += w * g
+                c[1] += w * s
+        return self
+
+    def copy(self) -> "PairingTable":
+        t = PairingTable()
+        return t.merge(self)
+
+    def rebase(self, base: "PairingTable") -> None:
+        """In place (other slot leagues of the process hold this object): this table becomes `base` plus the games
+        recorded since the last rebase (`delta`, which then starts again empty)."""
+        delta = self.delta if self.delta is not None else PairingTable()
+        self.games = base.games.copy()
+        self.score = base.score.copy()
+        self.size = {k: list(v) for k, v in base.size.items()}
+        self.seats = {k: list(v) for k, v in base.seats.items()}
+        self.merge(delta)
+        self.delta = PairingTable()
+
+    def opponent_view(self) -> "PairingTable":
+        """The same games seen from the other side: cell (b, a) holds the games of cell (a, b) and the complement of
+        their scores (games - score). Size and seat marginals are left out (they describe the learner)."""
+        t = PairingTable()
+        t.games = self.games.T.copy()
+        t.score = (self.games - self.score).T.copy()
+        return t
+
+
+def save_pairing_table(path: str, table: PairingTable, extra: Optional[dict] = None) -> str:
+    """Write the table as JSON to a temporary name and move it into place (a reader never sees half a file)."""
+    import json
+
+    d = table.to_dict()
+    if extra:
+        d.update({k: v for k, v in extra.items() if k not in d})
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    tmp = f"{path}.tmp{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f, sort_keys=True)
+    os.replace(tmp, path)
+    return path
+
+
+def load_pairing_table(path: str) -> Optional[PairingTable]:
+    """The table saved at `path`, or None when the file is missing, unreadable or of another version."""
+    import json
+
+    try:
+        with open(path, encoding="utf-8") as f:
+            return PairingTable.from_dict(json.load(f))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def merge_pairing_tables(paths: Sequence[str], weight: float = 1.0, opponent_view: bool = False) -> PairingTable:
+    """The sum of the readable tables at `paths` (each times `weight`; seen from the opponent's side when asked)."""
+    out = PairingTable()
+    for p in paths:
+        t = load_pairing_table(p)
+        if t is not None:
+            out.merge(t.opponent_view() if opponent_view else t, weight)
+    return out
+
+
+def tribe_groups(mode: str = "branch") -> Dict[int, str]:
+    """Tribe id -> group label by its starting tech (POLYVISION_LEAGUE_PAIRING_GROUPS), from our own tables in
+    polybots_extra/opponent.py (TRIBE_START_TECH, TECH_PARENT: arena tech ids, checked against the engine by
+    tools/tests/test_polybots_extra_opponent.py). 'start_tech': the starting tech itself; 'branch': the root of its
+    branch of the standard tree (climbing, fishing, hunting, organization, riding). A starting tech outside our order
+    (the special tribes' own techs) stays a raw id ("tech<id>", its own group); no starting tech is "none".
+    The 16 tribes give 9 'branch' groups (climbing 3, organization 4, hunting 2, riding 2, fishing 1, none 1, and
+    three special-tribe techs); the 12 standard tribes give 6."""
+    from pol_env.Tribes.py.polybots_extra import opponent as op
+
+    if mode not in PAIRING_GROUP_MODES:
+        raise ValueError(f"pairing groups {mode!r}: expected one of {PAIRING_GROUP_MODES}")
+    names = {int(v): k[2:].lower() for k, v in vars(op).items()
+             if k.startswith("T_") and isinstance(v, int) and not isinstance(v, bool)}
+    out: Dict[int, str] = {}
+    for tribe in TRIBE_IDS:
+        tech = int(op.TRIBE_START_TECH.get(tribe, 0) or 0)
+        if tech == 0:
+            out[tribe] = "none"
+            continue
+        if tech not in names:
+            out[tribe] = f"tech{tech}"
+            continue
+        if mode == "branch":
+            seen = set()
+            while tech in op.TECH_PARENT and tech not in seen:
+                seen.add(tech)
+                tech = int(op.TECH_PARENT[tech])
+        out[tribe] = names.get(tech, f"tech{tech}")
+    return out
+
+
+def _group_lists(tribes: Sequence[int], groups: Dict[int, str]):
+    """(labels, members) of the groups present in `tribes`, in first-appearance order."""
+    labels: List[str] = []
+    members: Dict[str, List[int]] = {}
+    for t in tribes:
+        g = groups.get(int(t), f"tribe{int(t)}")
+        if g not in members:
+            labels.append(g)
+            members[g] = []
+        members[g].append(int(t))
+    return labels, members
+
+
+class PairingSync:
+    """Shard side of a persisted / handed-back pairing table (CHANGELOG league; every part opt-in).
+    - shared_path (POLYVISION_LEAGUE_PAIRING_SHARED): the trainer's table, merged over every shard and kept across
+      restarts; when the file changes the shard's table is rebased on it (PairingTable.rebase: the file plus the
+      shard's own games since the last rebase).
+    - handback globs (POLYVISION_LEAGUE_PAIRING_HANDBACK): the newest `handback_max` exploiter pairing files; their
+      games against main, seen from main's side (opponent_view), times `handback_weight`, are `prior`: pseudo-games
+      the sampler adds to each cell's own games and scores. So main plays more of the matchups an exploiter won.
+    Files are checked every `reload_every` samples (the first sample checks)."""
+
+    def __init__(self, shared_path: Optional[str] = None, handback_globs: Sequence[str] = (),
+                 handback_weight: float = 0.5, handback_max: int = 4, reload_every: int = 20):
+        self.shared_path = os.path.abspath(shared_path) if shared_path else None
+        self.handback_globs = [g for g in handback_globs if g]
+        self.handback_weight = float(handback_weight)
+        self.handback_max = int(handback_max)
+        self.reload_every = max(1, int(reload_every))
+        if self.handback_weight < 0:
+            raise ValueError("POLYVISION_LEAGUE_PAIRING_HANDBACK_WEIGHT must be >= 0")
+        self.prior: Optional[PairingTable] = None
+        self.prior_files: List[str] = []
+        self._calls = 10**9
+        self._shared_sig = None
+        self._prior_sig = None
+        self.rebases = 0
+
+    @staticmethod
+    def _sig(path):
+        try:
+            st = os.stat(path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def handback_files(self) -> List[str]:
+        files = {p for g in self.handback_globs for p in glob.glob(g)}
+        files = sorted(files, key=lambda p: (os.path.getmtime(p) if os.path.exists(p) else 0.0, p))
+        return files[-self.handback_max:] if self.handback_max > 0 else files
+
+    def maybe_sync(self, table: PairingTable, force: bool = False) -> bool:
+        """Check the files (every reload_every calls); returns True when the table or prior changed."""
+        self._calls += 1
+        if not force and self._calls < self.reload_every:
+            return False
+        self._calls = 0
+        changed = False
+        if self.shared_path:
+            sig = self._sig(self.shared_path)
+            if sig is not None and sig != self._shared_sig:
+                base = load_pairing_table(self.shared_path)
+                if base is not None:
+                    table.rebase(base)
+                    self._shared_sig = sig
+                    self.rebases += 1
+                    changed = True
+            elif table.delta is None:
+                table.delta = PairingTable()
+        if self.handback_globs:
+            files = self.handback_files()
+            sig = tuple((p, self._sig(p)) for p in files)
+            if sig != self._prior_sig:
+                self.prior = merge_pairing_tables(files, self.handback_weight, opponent_view=True) if files else None
+                self.prior_files = files
+                self._prior_sig = sig
+                changed = True
+        return changed
+
+    @classmethod
+    def from_env(cls, environ=None) -> Optional["PairingSync"]:
+        environ = os.environ if environ is None else environ
+        shared = str(environ.get(LEAGUE_PAIRING_SHARED_ENV_VAR, "") or "").strip()
+        hb = [g for g in str(environ.get(LEAGUE_PAIRING_HANDBACK_ENV_VAR, "") or "").split(":") if g.strip()]
+        if not shared and not hb:
+            return None
+        return cls(shared or None, hb,
+                   handback_weight=float(environ.get("POLYVISION_LEAGUE_PAIRING_HANDBACK_WEIGHT", "0.5") or 0.5),
+                   handback_max=int(environ.get("POLYVISION_LEAGUE_PAIRING_HANDBACK_MAX", "4") or 4),
+                   reload_every=int(environ.get("POLYVISION_LEAGUE_PAIRING_RELOAD_EVERY", "20") or 20))
+
 
 class PairingSampler:
     """Chooses each game's learner tribe, opponent tribes, board size and seat count from the allowed lists.
@@ -263,17 +516,25 @@ class PairingSampler:
     pairings are played most; mode 'band' (exploiters): weight 1 for cells in [band_lo, band_hi] (where an exploiter
     learns fastest), out_weight otherwise. Cells with fewer than min_games games weigh 1 (the floor for unvisited
     cells), and a share eps of the probability is spread uniformly. Size and seats are chosen the same way from
-    their own marginal rates."""
+    their own marginal rates.
+
+    Opt-in (CHANGELOG league): `groups` (tribe -> label, tribe_groups()) samples a cell of groups (its games and
+    scores summed over the allowed tribes in both groups), then a tribe uniformly inside each group; `sync`
+    (PairingSync) rebases the table on the trainer's merged file and adds the exploiters' handed-back games as
+    pseudo-games. With neither, sampling is exactly as before."""
 
     def __init__(self, table: Optional[PairingTable] = None, mode: str = "weak", power: float = 2.0, eps: float = 0.1,
                  min_games: int = 5, band=(0.2, 0.6), out_weight: float = 0.2,
-                 rng: Optional[np.random.Generator] = None):
+                 rng: Optional[np.random.Generator] = None, groups: Optional[Dict[int, str]] = None,
+                 sync: Optional[PairingSync] = None):
         if mode not in ("weak", "band"):
             raise ValueError(f"pairing mode {mode!r}: expected weak or band")
         self.table = table if table is not None else PairingTable()
         self.mode, self.power, self.eps = mode, float(power), float(eps)
         self.min_games, self.band, self.out_weight = int(min_games), tuple(band), float(out_weight)
         self.rng = rng if rng is not None else np.random.default_rng()
+        self.groups = dict(groups) if groups else None
+        self.sync = sync
 
     @classmethod
     def from_env(cls, environ=None, rng=None, role: Optional[str] = None) -> Optional["PairingSampler"]:
@@ -283,8 +544,11 @@ class PairingSampler:
         mode = str(environ.get("POLYVISION_LEAGUE_PAIRING_MODE", "") or "").strip().lower()
         if not mode:
             mode = "band" if role in LEAGUE_EXPLOITER_ROLES else "weak"
+        gmode = str(environ.get(LEAGUE_PAIRING_GROUPS_ENV_VAR, "") or "").strip().lower()
+        groups = tribe_groups(gmode) if gmode not in ("", "0", "off", "none") else None
         return cls(mode=mode, eps=float(environ.get("POLYVISION_LEAGUE_PAIRING_EPS", "0.1")),
-                   min_games=int(environ.get("POLYVISION_LEAGUE_PAIRING_MIN_GAMES", "5")), rng=rng)
+                   min_games=int(environ.get("POLYVISION_LEAGUE_PAIRING_MIN_GAMES", "5")), rng=rng, groups=groups,
+                   sync=PairingSync.from_env(environ))
 
     def weight(self, rate: float, games: float) -> float:
         if games < self.min_games:
@@ -299,11 +563,40 @@ class PairingSampler:
         w = w / w.sum() if w.sum() > 1e-12 else np.full(n, 1.0 / n)
         return (1.0 - self.eps) * w + self.eps / n
 
+    def _prior(self) -> Optional[PairingTable]:
+        return self.sync.prior if self.sync is not None else None
+
+    def cell_stats(self, learners, opponents):
+        """(rate, games) summed over every (learner, opponent) tribe pair given, own games plus handed-back ones."""
+        t, pr = self.table, self._prior()
+        g = s = 0.0
+        for a in learners:
+            for b in opponents:
+                i, j = _tribe_index(a), _tribe_index(b)
+                g += t.games[i, j]
+                s += t.score[i, j]
+                if pr is not None:
+                    g += pr.games[i, j]
+                    s += pr.score[i, j]
+        return (s + 1.0) / (g + 2.0), g
+
+    def _cell_weight(self, a, b) -> float:
+        if self._prior() is None:  # exactly the original arithmetic
+            t = self.table
+            return self.weight(t.rate(a, b), t.cell_games(a, b))
+        return self.weight(*self.cell_stats((a,), (b,)))
+
     def cell_probs(self, learner_tribes, opponent_tribes) -> np.ndarray:
         """Probabilities over (learner, opponent) cells, row-major over the two lists."""
-        t = self.table
-        w = [self.weight(t.rate(a, b), t.cell_games(a, b)) for a in learner_tribes for b in opponent_tribes]
+        w = [self._cell_weight(a, b) for a in learner_tribes for b in opponent_tribes]
         return self.probs(w)
+
+    def group_probs(self, learner_tribes, opponent_tribes):
+        """With groups: (learner group labels, opponent group labels, members, probabilities row-major)."""
+        lg, lm = _group_lists(learner_tribes, self.groups)
+        og, om = _group_lists(opponent_tribes, self.groups)
+        w = [self.weight(*self.cell_stats(lm[a], om[b])) for a in lg for b in og]
+        return lg, og, {**{("l", k): v for k, v in lm.items()}, **{("o", k): v for k, v in om.items()}}, self.probs(w)
 
     def _pick(self, values, rate_fn, games_fn):
         values = list(values)
@@ -312,13 +605,21 @@ class PairingSampler:
         p = self.probs([self.weight(rate_fn(v), games_fn(v)) for v in values])
         return values[int(self.rng.choice(len(values), p=p))]
 
+    def _uniform(self, values):
+        values = list(values)
+        return values[0] if len(values) == 1 else values[int(self.rng.choice(len(values)))]
+
     def sample(self, learner_tribes, opponent_tribes, sizes=(11,), seats=(2,), seat_lists=None) -> dict:
         """seat_lists (N players, CHANGELOG 191): the tribe list of each extra opponent k = 2, 3 (default:
         opponent_tribes for every one)."""
         learner_tribes, opponent_tribes = [int(x) for x in learner_tribes], [int(x) for x in opponent_tribes]
+        if self.sync is not None:
+            self.sync.maybe_sync(self.table)
         t = self.table
         n_seats = int(self._pick(seats, t.seats_rate, lambda s: t.seats.get(int(s), [0.0])[0]))
         size = int(self._pick(sizes, t.size_rate, lambda s: t.size.get(int(s), [0.0])[0]))
+        if self.groups is not None:
+            return self._sample_grouped(learner_tribes, opponent_tribes, size, n_seats, seat_lists)
         p = self.cell_probs(learner_tribes, opponent_tribes)
         k = int(self.rng.choice(len(p), p=p))
         mine = learner_tribes[k // len(opponent_tribes)]
@@ -326,9 +627,25 @@ class PairingSampler:
         for k in range(n_seats - 2):  # further opponents: by the same weights, given our tribe
             lst = [int(x) for x in seat_lists[k]] if seat_lists is not None and k < len(seat_lists) and \
                 len(seat_lists[k]) else opponent_tribes
-            row = self.probs([self.weight(t.rate(mine, b), t.cell_games(mine, b)) for b in lst])
+            row = self.probs([self._cell_weight(mine, b) for b in lst])
             theirs.append(lst[int(self.rng.choice(len(row), p=row))])
         return {"learner_tribe": mine, "opponent_tribes": theirs, "size": size, "seats": n_seats}
+
+    def _sample_grouped(self, learner_tribes, opponent_tribes, size, n_seats, seat_lists) -> dict:
+        lg, og, members, p = self.group_probs(learner_tribes, opponent_tribes)
+        k = int(self.rng.choice(len(p), p=p))
+        my_group, their_group = lg[k // len(og)], og[k % len(og)]
+        mine = self._uniform(members[("l", my_group)])
+        theirs = [self._uniform(members[("o", their_group)])]
+        mates = members[("l", my_group)]
+        for k in range(n_seats - 2):  # further opponents: a group by the same weights given our group, then a tribe
+            lst = [int(x) for x in seat_lists[k]] if seat_lists is not None and k < len(seat_lists) and \
+                len(seat_lists[k]) else opponent_tribes
+            sg, sm = _group_lists(lst, self.groups)
+            row = self.probs([self.weight(*self.cell_stats(mates, sm[g])) for g in sg])
+            theirs.append(self._uniform(sm[sg[int(self.rng.choice(len(row), p=row))]]))
+        return {"learner_tribe": mine, "opponent_tribes": theirs, "size": size, "seats": n_seats,
+                "learner_group": my_group, "opponent_group": their_group}
 
 
 class ScriptedOpponent:
@@ -863,6 +1180,8 @@ class CombatLeague:
         self.target_results = other.target_results
         if self.pairing is not None and other.pairing is not None:
             self.pairing.table = other.pairing.table
+            if other.pairing.sync is not None:  # one set of file checks per process (CHANGELOG league)
+                self.pairing.sync = other.pairing.sync
 
     def own_checkpoints(self) -> List[str]:
         """The learner's own usable checkpoints in self_dir, oldest first."""
@@ -1241,6 +1560,81 @@ def _tribe_labels() -> Dict[int, str]:
 TRIBE_LABELS = _tribe_labels()
 
 
+def pair_record_from_info(row: dict, outcome: Optional[str] = None):
+    """(learner tribe, opponent tribes, score, size or None, seats) of a finished pairing game's end info, or None
+    (not a role / pairing game, or tribes outside 2..17). N players (CHANGELOG 191): the placement score against
+    every opponent tribe. `outcome` defaults to the info's combat_outcome (anything but win / loss is a timeout)."""
+    if not isinstance(row, dict):
+        return None
+    lt, ot = row.get("polybots_learner_tribe"), row.get("polybots_opponent_tribe")
+    if lt is None or ot is None or "league_pair_seats" not in row:  # only games of a role / pairing run
+        return None
+    try:
+        lt, ot = int(lt), int(ot)
+        if lt not in TRIBE_IDS or ot not in TRIBE_IDS:
+            return None
+    except (TypeError, ValueError):
+        return None
+    if outcome is None:
+        won = int(float(row.get("combat_league_learner_won", 0.0)) > 0.5)
+        outcome = str(row.get("combat_outcome") or ("win" if won else "loss"))
+        if outcome not in ("win", "loss"):
+            outcome = "timeout"
+    score = float(row["combat_league_score"]) if "combat_league_score" in row else (
+        1.0 if outcome == "win" else 0.0 if outcome == "loss" else 0.5)
+    size = row.get("league_pair_size")
+    size = int(size) if size is not None else None
+    seats = int(row.get("league_pair_seats", 2) or 2)
+    opps = [ot]
+    if seats > 2:
+        score = float(row.get("league_pair_score", score))
+        raw = str(row.get("league_pair_opponent_tribes", "") or "")
+        try:
+            opps = [int(x) for x in raw.split(",") if x.strip()] or [ot]
+        except ValueError:
+            opps = [ot]
+        opps = [o for o in opps if o in TRIBE_IDS] or [ot]
+    return lt, opps, score, size, seats
+
+
+class PairingPersistence:
+    """Trainer side of POLYVISION_LEAGUE_PAIRING_SHARED (CHANGELOG league): the trainer's pairing table (its
+    LeagueStatsTracker.pairs, which sees the finished games of every shard, so it is the shards' tables merged) is
+    loaded at start (from the resumed checkpoint's <model>.pairing.json, else from the shared file), written to the
+    shared file after every rollout (the shards rebase on it, PairingSync), and beside every checkpoint. None when
+    the variable is unset."""
+
+    def __init__(self, path: str):
+        self.path = os.path.abspath(path)
+        self.writes = 0
+
+    @classmethod
+    def from_env(cls, environ=None) -> Optional["PairingPersistence"]:
+        environ = os.environ if environ is None else environ
+        if str(environ.get(LEAGUE_PAIRING_ENV_VAR, "0") or "0").strip() in ("", "0"):
+            return None
+        path = str(environ.get(LEAGUE_PAIRING_SHARED_ENV_VAR, "") or "").strip()
+        return cls(path) if path else None
+
+    def load_into(self, table: PairingTable, resume_checkpoint: Optional[str] = None) -> Optional[str]:
+        """Replace `table`'s contents with the saved table; returns the file used (None: nothing saved yet)."""
+        for p in ([resume_checkpoint + PAIRING_FILE_SUFFIX] if resume_checkpoint else []) + [self.path]:
+            t = load_pairing_table(p)
+            if t is not None:
+                table.rebase(t)
+                table.delta = None
+                return p
+        return None
+
+    def write(self, table: PairingTable, extra: Optional[dict] = None) -> str:
+        self.writes += 1
+        return save_pairing_table(self.path, table, extra)
+
+    @staticmethod
+    def save_beside(model_path: str, table: PairingTable, extra: Optional[dict] = None) -> str:
+        return save_pairing_table(model_path + PAIRING_FILE_SUFFIX, table, extra)
+
+
 class LeagueStatsTracker:
     """Per-opponent picks and learner results, aggregated over every env worker from end-of-game infos.
 
@@ -1283,29 +1677,10 @@ class LeagueStatsTracker:
         return True
 
     def _add_pair(self, row: dict, won: int, outcome: str) -> None:
-        lt, ot = row.get("polybots_learner_tribe"), row.get("polybots_opponent_tribe")
-        if lt is None or ot is None or "league_pair_seats" not in row:  # only games of a role / pairing run
+        rec = pair_record_from_info(row, outcome)
+        if rec is None:
             return
-        try:
-            lt, ot = int(lt), int(ot)
-            if lt not in TRIBE_IDS or ot not in TRIBE_IDS:
-                return
-        except (TypeError, ValueError):
-            return
-        score = float(row["combat_league_score"]) if "combat_league_score" in row else (
-            1.0 if outcome == "win" else 0.0 if outcome == "loss" else 0.5)
-        size = row.get("league_pair_size")
-        size = int(size) if size is not None else None
-        seats = int(row.get("league_pair_seats", 2) or 2)
-        opps = [ot]
-        if seats > 2:  # N players (CHANGELOG 191): the placement score against every opponent tribe
-            score = float(row.get("league_pair_score", score))
-            raw = str(row.get("league_pair_opponent_tribes", "") or "")
-            try:
-                opps = [int(x) for x in raw.split(",") if x.strip()] or [ot]
-            except ValueError:
-                opps = [ot]
-            opps = [o for o in opps if o in TRIBE_IDS] or [ot]
+        lt, opps, score, size, seats = rec
         self.pairs.record(lt, opps, score, size=size, seats=seats)
         for o in opps:
             self.recent_pairs.append((lt, o, size, seats, score))

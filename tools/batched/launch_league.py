@@ -22,6 +22,16 @@ The new model (CHANGELOG 191; every option off by default, the commands above un
 - --full-game (POLYVISION_FULL_GAME=1), --seats 2:3,3,4 (POLYVISION_N_PLAYERS=1 + the seat mix; needs --sizes),
   --tribe-inputs (POLYVISION_TRIBE_INPUTS=1). The pairing sampler then picks each game's tribes and seat count.
 - --runs-dir DIR: POLYVISION_RUNS_DIR (the run folders' parent; default runs/). Trainer flags go after --.
+
+League extensions (CHANGELOG league; every option off by default, the commands above unchanged):
+- --pairing-persist: each role keeps its pairing table in <root>/pairing/<role>.json (merged over its shards, kept
+  across restarts, beside every checkpoint and snapshot); each exploiter snapshot carries <name>.pairing.json with
+  its games against main in that cycle, and main adds them (seen from its side) to its own cells.
+- --pairing-groups branch|start_tech: the pairing sampler draws groups of tribes by starting tech, then a tribe.
+- --reset-critic: an exploiter reset also puts the value heads and the privileged critic back to the start.
+- --new-param-lr-per-cycle cycle|reset: the exploiters' new-parameter LR window restarts per cycle (with
+  --new-param-lr-updates after --).
+- --diversity-every N: main logs league/diversity/* over the fingerprint files every N rollouts.
 Training seeds are 1,000,001 and up (one per role). --dry-run prints each command and its league settings and exits;
 otherwise each role starts in the background with its log in <root>/logs/<role>.log and its pid in <root>/pids.json.
 """
@@ -62,8 +72,9 @@ def role_command(a, role: str, root: Path, seed: int):
     from tools.batched import launch_lever_run as L
 
     argv, env = L.build(lever_ns(a, role, seed))
-    cfg = LR.RoleConfig(role=role, root=str(root))
+    cfg = LR.RoleConfig(role=role, root=str(root), pairing_persist=bool(getattr(a, "pairing_persist", False)))
     env.update(cfg.league_environ())
+    env.update(league_extension_env(a, role))
     pool = cfg.pool_glob("*")
     env["POLYVISION_COMBAT_LEAGUE_GLOB"] = f"{pool}:{Path(a.init).resolve()}"
     env["POLYVISION_SNAPSHOT_POOL_MAX"] = str(a.snapshot_pool_max)
@@ -95,6 +106,21 @@ def role_command(a, role: str, root: Path, seed: int):
     i = argv.index("--total-timesteps")
     argv = argv[:i] + flags + argv[i:]
     return argv, env
+
+
+def league_extension_env(a, role: str) -> dict:
+    """The CHANGELOG league options' variables for one role (empty with none of them)."""
+    env = {}
+    if getattr(a, "pairing_groups", None):
+        env["POLYVISION_LEAGUE_PAIRING_GROUPS"] = a.pairing_groups
+    if role != "main":
+        if getattr(a, "reset_critic", False):
+            env["POLYVISION_LEAGUE_RESET_CRITIC"] = "1"
+        if getattr(a, "new_param_lr_per_cycle", None):
+            env["POLYVISION_LEAGUE_NEW_PARAM_LR_PER_CYCLE"] = a.new_param_lr_per_cycle
+    elif int(getattr(a, "diversity_every", 0) or 0) > 0:
+        env["POLYVISION_LEAGUE_DIVERSITY_EVERY"] = str(int(a.diversity_every))
+    return env
 
 
 def _flag_value(argv, flag):
@@ -239,6 +265,15 @@ def main(argv=None):
     p.add_argument("--tribe-inputs", action="store_true", help="POLYVISION_TRIBE_INPUTS=1")
     p.add_argument("--runs-dir", help="parent folder of the run folders (POLYVISION_RUNS_DIR; default runs/)")
     p.add_argument("--cpu", action="store_true", help="every role on the CPU (smoke tests)")
+    # league extensions (CHANGELOG league): all off by default
+    p.add_argument("--pairing-persist", action="store_true",
+                   help="persist / merge each role's pairing table and hand exploiter tables back to main")
+    p.add_argument("--pairing-groups", choices=("branch", "start_tech"),
+                   help="pairing sampler over groups of tribes by starting tech")
+    p.add_argument("--reset-critic", action="store_true", help="exploiter resets also reset the critic")
+    p.add_argument("--new-param-lr-per-cycle", choices=("cycle", "reset"),
+                   help="exploiters: restart the --new-param-lr-updates window per cycle")
+    p.add_argument("--diversity-every", type=int, default=0, help="main: league/diversity/* every N rollouts")
     p.add_argument("extra", nargs=argparse.REMAINDER, help="after --: more trainer flags for every role")
     a = p.parse_args(argv)
     a.extra = [x for x in a.extra if x != "--"]
