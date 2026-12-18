@@ -27,7 +27,7 @@ Settings (environment variables; nothing here runs unless POLYVISION_LEAGUE_ROLE
                                         exploiter 0.5 = wins and timeouts)
   POLYVISION_LEAGUE_ARCHIVE_MAX         fingerprints kept in the archive (newest; default 5000)
   POLYVISION_LEAGUE_ARCHIVE_RELOAD      rollouts between archive reloads (default 10)
-Opt-in, all off by default (CHANGELOG league):
+Opt-in, all off by default (CHANGELOG 200-204):
   POLYVISION_LEAGUE_RESET_CRITIC        exploiters, 1: a reset also puts the critic back to the exploiter's start: the
                                         network's value heads (critic.*, seat_value_head.*) come from the start
                                         weights instead of main's latest, and the privileged critic (when the run has
@@ -224,7 +224,7 @@ class RoleConfig:
             env["POLYVISION_COMBAT_LEAGUE_TARGET_HISTORY_GLOB"] = self.pool_glob("main_*")
         if self.role == "main":
             env["POLYVISION_COMBAT_LEAGUE_EXPLOITER_GLOB"] = self.pool_glob("mexp_*")
-        if self.pairing_persist:  # CHANGELOG league (opt-in)
+        if self.pairing_persist:  # CHANGELOG 200-204 (opt-in)
             env["POLYVISION_LEAGUE_PAIRING_PERSIST"] = "1"
             env["POLYVISION_LEAGUE_PAIRING_SHARED"] = self.pairing_path
             if self.role == "main":
@@ -239,7 +239,7 @@ class RoleConfig:
         return {"version": LEAGUE_ROLES_VERSION, "role": self.role, "root": self.root}
 
     def extensions(self) -> dict:
-        """The CHANGELOG league options that are on (empty with all of them off): a sidecar record."""
+        """The CHANGELOG 200-204 options that are on (empty with all of them off): a sidecar record."""
         out = {}
         if self.reset_critic:
             out["reset_critic"] = True
@@ -622,13 +622,14 @@ def reset_optimizer_state(optimizer) -> None:
     optimizer.state.clear()
 
 
-# --- critic reset (POLYVISION_LEAGUE_RESET_CRITIC, CHANGELOG league) ----------------------------------------------
+# --- critic reset (POLYVISION_LEAGUE_RESET_CRITIC, CHANGELOG 200-204) ----------------------------------------------
 
 def is_value_head_key(name: str) -> bool:
     """A state-dict key of the network's own value estimate: the `critic` head (any nesting, as ppo_ragged's
-    non-critic parameter split) and spatial_resnet_any's `seat_value_head` (+nseat_value)."""
+    non-critic parameter split) and spatial_resnet_any's `seat_value_head` (+nseat_value) and `seat_rank_head`
+    (+seat_rank, CHANGELOG 216: its expected placement reward is the value above two seats)."""
     dotted = "." + str(name)
-    return ".critic." in dotted or ".seat_value_head." in dotted
+    return ".critic." in dotted or ".seat_value_head." in dotted or ".seat_rank_head." in dotted
 
 
 def with_start_value_heads(new_sd: dict, start_sd: dict) -> Tuple[dict, int]:
@@ -643,7 +644,7 @@ def with_start_value_heads(new_sd: dict, start_sd: dict) -> Tuple[dict, int]:
     return out, n
 
 
-# --- pairing hand-back (POLYVISION_LEAGUE_PAIRING_PERSIST, CHANGELOG league) ----------------------------------------
+# --- pairing hand-back (POLYVISION_LEAGUE_PAIRING_PERSIST, CHANGELOG 200-204) ----------------------------------------
 
 _MAIN_LABEL_RE = re.compile(r"(^|/)(main_\d+|latest)$")
 
@@ -678,7 +679,7 @@ def observe_handback(table, final_infos: Iterable, role: str) -> int:
     return n
 
 
-# --- population diversity over the fingerprint archive (CHANGELOG league) ---------------------------------------------
+# --- population diversity over the fingerprint archive (CHANGELOG 200-204) ---------------------------------------------
 
 def _standardised(X: np.ndarray) -> np.ndarray:
     """NoveltyArchive's space: per-feature mean and std (floored at 1) over X, divided by sqrt(dim) so a Euclidean

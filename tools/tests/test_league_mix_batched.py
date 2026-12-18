@@ -21,8 +21,30 @@ from unittest import mock
 import numpy as np
 import torch
 
-os.environ.setdefault("POLYVISION_COMBAT_MODE", "1")
-os.environ.setdefault("POLYVISION_ENGINE", "polybots")
+# combat env for the imports and this module's tests only: set at import, restored right after the imports and again
+# after the module's tests, so it no longer leaks into the other modules pytest collects in the same process
+_COMBAT_ENV = {"POLYVISION_COMBAT_MODE": "1", "POLYVISION_ENGINE": "polybots"}
+_SAVED_ENV = {k: os.environ.get(k) for k in _COMBAT_ENV}
+
+
+def _restore_env():
+    for k, v in _SAVED_ENV.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
+
+def setUpModule():
+    for k, v in _COMBAT_ENV.items():
+        os.environ.setdefault(k, v)
+
+
+def tearDownModule():
+    _restore_env()
+
+
+setUpModule()
 
 from pol_env.Tribes.py import combat_selfplay as S  # noqa: E402
 from pol_env.Tribes.py import polybots_env as pe  # noqa: E402
@@ -30,6 +52,8 @@ from py_rl.cleanrl.cleanrl import ppo_ragged as ppo_mod  # noqa: E402
 from py_rl.cleanrl.cleanrl.ppo_ragged import write_latest_weights  # noqa: E402
 from tools.tests.polybots_fakes import FakeBatch, FakeEncoder, FakeEngine  # noqa: E402
 from tools.tests.test_polybots_env import gid_of, weights  # noqa: E402
+
+_restore_env()
 
 MIX = "0.35,0.50,0.15"
 

@@ -23,7 +23,7 @@ The new model (CHANGELOG 191; every option off by default, the commands above un
   --tribe-inputs (POLYVISION_TRIBE_INPUTS=1). The pairing sampler then picks each game's tribes and seat count.
 - --runs-dir DIR: POLYVISION_RUNS_DIR (the run folders' parent; default runs/). Trainer flags go after --.
 
-League extensions (CHANGELOG league; every option off by default, the commands above unchanged):
+League extensions (CHANGELOG 200-204; every option off by default, the commands above unchanged):
 - --pairing-persist: each role keeps its pairing table in <root>/pairing/<role>.json (merged over its shards, kept
   across restarts, beside every checkpoint and snapshot); each exploiter snapshot carries <name>.pairing.json with
   its games against main in that cycle, and main adds them (seen from its side) to its own cells.
@@ -109,7 +109,7 @@ def role_command(a, role: str, root: Path, seed: int):
 
 
 def league_extension_env(a, role: str) -> dict:
-    """The CHANGELOG league options' variables for one role (empty with none of them)."""
+    """The CHANGELOG 200-204 options' variables for one role (empty with none of them)."""
     env = {}
     if getattr(a, "pairing_groups", None):
         env["POLYVISION_LEAGUE_PAIRING_GROUPS"] = a.pairing_groups
@@ -294,7 +294,7 @@ def parse_args(argv=None):
     p.add_argument("--stratz-turn", type=int, help="POLYVISION_STRATZ_TURN: the turn of z's counts (default 10)")
     p.add_argument("--runs-dir", help="parent folder of the run folders (POLYVISION_RUNS_DIR; default runs/)")
     p.add_argument("--cpu", action="store_true", help="every role on the CPU (smoke tests)")
-    # league extensions (CHANGELOG league): all off by default
+    # league extensions (CHANGELOG 200-204): all off by default
     p.add_argument("--pairing-persist", action="store_true",
                    help="persist / merge each role's pairing table and hand exploiter tables back to main")
     p.add_argument("--pairing-groups", choices=("branch", "start_tech"),

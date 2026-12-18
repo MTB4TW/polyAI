@@ -1,5 +1,5 @@
 """nplayers: the per-seat heads' placement loss, the tribe guess on every opponent slot, and every opponent on the
-training side (docs/tribes-maps/changelog/nplayers.md).
+training side (CHANGELOG 216-219).
 
 Pure (no engine, no JVM):
 - seat_placement: labels from final infos (N-player keys and the 2-seat outcome fallback), soft ranking / winner

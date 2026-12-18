@@ -26,12 +26,12 @@ The build spec is docs/tribes-maps/DESIGN.md section 1. In short, econ11's compo
   `derive_legal_columns` computes them from the 11x11 global id and feature columns 43:47, exactly as econ11's
   scorer did; its catalog table is a non-persistent buffer, so it is never saved nor copied by --init-from;
 - slots scored in chunks of SCORER_CHUNK (512), so peak memory is bounded whatever the legal-action count;
-- "+coord_planes_v1" (opt-in, docs/tribes-maps/changelog/sizecurr.md): three coordinate planes computed from the mask
+- "+coord_planes_v1" (opt-in, CHANGELOG 213-214): three coordinate planes computed from the mask
   (x / (W - 1), y / (H - 1), tiles to the nearest board edge / 15, zero on padding) through a zero-initialised 3x3
   conv added to the stem's pre-activation (CoordConv, Liu et al. 2018). They add no information (they are a function
   of the mask the network already reads), only direct access to absolute position; see `coord_planes`.
 
-"+factored_scorer" (opt-in, docs/tribes-maps/changelog/netobs.md): the policy picks a source (the action's source tile,
+"+factored_scorer" (opt-in, CHANGELOG 211-212): the policy picks a source (the action's source tile,
 or one shared "no tile" group for tile-less actions), then an action of that source:
 log p(a) = log p(src(a)) + log p(a | src(a)), where p(src) is a softmax over the row's source groups from a small
 source scorer (state, the source tile's trunk features, the group's mean type embedding and its size) and p(a | src)

@@ -1,4 +1,4 @@
-"""Map-scaled environment settings (pol_env/Tribes/py/map_scaling.py, docs/tribes-maps/changelog/mapsenv.md).
+"""Map-scaled environment settings (pol_env/Tribes/py/map_scaling.py, CHANGELOG 205-210).
 
 Pure tests (no engine, no JVM): the flags and their contract (all off by default, any-size combat only, version
 suffixes), the episode-cap / game-length / shaping formulas, PolybotsConfig with every flag off equal to before, the

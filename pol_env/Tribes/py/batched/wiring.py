@@ -266,12 +266,23 @@ def _n_players_on() -> bool:
     return bool(resolve_n_players())
 
 
+def _uncapped_cities_on() -> bool:
+    # POLYVISION_UNCAPPED_CITIES (mapsenv) keeps cities 10+ outside the full game; the vec kernels were certified on
+    # the 9-city cap only, so such slots take the legacy path (as the full game does). Unset: False, nothing changes.
+    if not str(os.environ.get("POLYVISION_UNCAPPED_CITIES", "") or "").strip():
+        return False
+    from pol_env.Tribes.py.environment_contract import resolve_uncapped_cities
+    return bool(resolve_uncapped_cities())
+
+
 def wrapper_eligible(w) -> bool:
     """The coach-v1 layout the vec kernels were certified on (plus, opt-in, the 50 tribe inputs after it). A board
     side other than 11: only with POLYVISION_BATCHED_ANY_SIZE_VEC=1 (veckernel), the same layout at that side."""
     try:
         side = wrapper_side(w)
         if side != spec.BOARD and not any_size_vec_enabled():
+            return False
+        if _uncapped_cities_on():
             return False
         tribe = bool(getattr(w, "TRIBE_INPUTS", False))
         return (bool(getattr(w, "POLYBOTS_EXTRA", False)) and bool(getattr(w, "UNIT_STATUS", False))

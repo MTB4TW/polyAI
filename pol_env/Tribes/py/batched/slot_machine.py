@@ -60,10 +60,12 @@ _CLASSES: Dict[str, type] = {}
 ORACLE_SOURCE_SHA256: Dict[str, str] = {
     "reset": "aeaa975d40f44d9b53f937419203b1fbca9fc3a9eb938937470e53260b0034cb",  # CHANGELOG 161 (league mix)
     # CHANGELOG 186 (seat hooks, learner out) + 190 (league pairing, fingerprints) + 191 (pairing picks the seat
-    # count): every addition is off by default (unchanged streams)
-    "_start_game": "7c0f9d729a2b8c7fdbe476ce09d05239bfc6fbf588713ff4f0766d403ed8dd65",
+    # count) + 205 (per-game engine action limit, mirrored in SlotEnv): every addition is off by default (unchanged
+    # streams)
+    "_start_game": "031cac8be69f270e60bd87670b44fe80289036610ae32a634531289d8169e728",
     "step": "87c85e40f4538684c31224e3fe073e7e07dca6ae406f8f2961eb2118782f4d4c",
-    "_play_opponent": "dc8f83586c074fdb94c812711221a67728c788be202b371aec1ad546bdf18524",  # CHANGELOG 186: per seat
+    # CHANGELOG 186: per seat; 208: turn_limit (= max_turns unless POLYVISION_GAME_TURNS), mirrored in SlotEnv
+    "_play_opponent": "a64520bd3b2dfce88766c509030af6bc3caf3d4151deb6368e5bb18c05c9f6f0",
     # re-expressed by the kernel wiring (SlotEnv._observe_gen, SlotEnv._info; batched/wiring.py)
     "_observe": "a06882950cbc593ff793e0de078e45d99789d86930a0f2613752b7187714d9f6",  # CHANGELOG 182: game_tribes
     "_info": "ae7e254d092798e10d6f355aeffeee87515cf80ae52cab18c54c36de0e6341e1",  # CHANGELOG 182: revealOpponentTribe

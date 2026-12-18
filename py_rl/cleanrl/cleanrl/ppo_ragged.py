@@ -1243,7 +1243,7 @@ def main(ppo_argv, opts):
         from py_rl.cleanrl.cleanrl import league_roles as LR
         # informational (CHANGELOG 190): roles change rewards and info, not what a checkpoint sees
         meta["training_league_role"] = dict(role_cfg.meta(), suffix=LR.LEAGUE_ROLES_VERSION_SUFFIX)
-        if role_cfg.extensions():  # CHANGELOG league (informational; only when one of its options is on)
+        if role_cfg.extensions():  # CHANGELOG 200-204 (informational; only when one of its options is on)
             meta["training_league_role"]["extensions"] = role_cfg.extensions()
         if role_cfg.exploiter:
             role_cycle = LR.ExploiterCycle(role_cfg, start_step=start_step, rng=np.random.default_rng(args.seed + 17))
@@ -1353,14 +1353,14 @@ def main(ppo_argv, opts):
             if not os.path.isfile(role_reset_path):
                 torch.save({k: v.detach().to("cpu") for k, v in agent.state_dict().items()}, role_reset_path)
             role_archive = LR.NoveltyArchive(role_cfg.novelty_k, role_cfg.archive_max)
-            if role_cfg.reset_critic and privileged_critic is not None:  # CHANGELOG league: the critic's start
+            if role_cfg.reset_critic and privileged_critic is not None:  # CHANGELOG 200-204: the critic's start
                 role_critic_reset_path = os.path.join(run_dir, LR.CRITIC_RESET_STATE_NAME)
                 if not os.path.isfile(role_critic_reset_path):
                     torch.save({k: v.detach().to("cpu") for k, v in privileged_critic.state_dict().items()},
                                role_critic_reset_path)
         else:
             role_fp_main = os.path.join(role_cfg.fingerprints_dir, "main.jsonl")
-    # pairing table persistence (CHANGELOG league; opt-in POLYVISION_LEAGUE_PAIRING_SHARED): the trainer's table (every
+    # pairing table persistence (CHANGELOG 200-204; opt-in POLYVISION_LEAGUE_PAIRING_SHARED): the trainer's table (every
     # shard's games) is loaded from the resumed checkpoint or the shared file, written there after every rollout (the
     # shards rebase on it) and beside every checkpoint; an exploiter also keeps its games against main of the cycle
     pairing_persist = role_handback = None
@@ -1471,7 +1471,7 @@ def main(ppo_argv, opts):
             out["new_param_names"] = list(new_param_names)
         if role_cycle is not None:
             out["league_role"] = role_cycle.state()
-        if role_handback is not None:  # CHANGELOG league: this cycle's games against main so far
+        if role_handback is not None:  # CHANGELOG 200-204: this cycle's games against main so far
             out["league_pairing_handback"] = role_handback.to_dict()
         if privileged_critic is not None:
             out["privileged_critic_flat_updates"] = int(guard.flat_updates if snap is None else snap["flat_updates"])
@@ -1510,7 +1510,7 @@ def main(ppo_argv, opts):
         torch.save(snap["agent"], path)
         if privileged_critic is not None:
             torch.save(snap["critic"], privileged_critic_path(path))
-        if pairing_persist is not None:  # CHANGELOG league: the table as the main thread holds it now
+        if pairing_persist is not None:  # CHANGELOG 200-204: the table as the main thread holds it now
             pairing_persist.save_beside(path, league_log.tracker.pairs)
         with open(path + ".action_interface.json", "w", encoding="utf-8") as f:
             json.dump(dict(meta, **wallclock.sidecar_fields()), f, indent=2, sort_keys=True, default=str)
@@ -1530,7 +1530,7 @@ def main(ppo_argv, opts):
         torch.save(agent.state_dict(), path)
         if privileged_critic is not None:
             torch.save(privileged_critic.state_dict(), privileged_critic_path(path))
-        if pairing_persist is not None:  # CHANGELOG league
+        if pairing_persist is not None:  # CHANGELOG 200-204
             pairing_persist.save_beside(path, league_log.tracker.pairs)
         with open(path + ".action_interface.json", "w", encoding="utf-8") as f:
             json.dump(dict(meta, **wallclock.sidecar_fields()), f, indent=2, sort_keys=True, default=str)
@@ -1811,14 +1811,14 @@ def main(ppo_argv, opts):
         exploiter, with reset_prob for the league exploiter) the weights reset, Adam's state is cleared and the acting
         copy takes the reset weights at once."""
         if role_cfg.diversity_every > 0 and (it_k - start_it - 1) % role_cfg.diversity_every == 0:
-            for k_, v_ in LR.league_diversity(role_cfg).items():  # CHANGELOG league: league/diversity/*
+            for k_, v_ in LR.league_diversity(role_cfg).items():  # CHANGELOG 200-204: league/diversity/*
                 writer.add_scalar(k_, v_, step_k)
         if role_cycle is None:
             if step_k >= role_next_publish[0]:
                 with on_device():
                     p_ = LR.publish(policy_net.state_dict(), dict(meta, league_published={"step": int(step_k)}),
                                     role_cfg.pool_dir, role_cfg.name_for(step_k, 0))
-                if pairing_persist is not None:  # CHANGELOG league: main's table at this snapshot (a record)
+                if pairing_persist is not None:  # CHANGELOG 200-204: main's table at this snapshot (a record)
                     pairing_persist.save_beside(p_, league_log.tracker.pairs, {"kind": "main", "step": int(step_k)})
                 print(f"[LEAGUE] main published {p_}", flush=True)
                 while role_next_publish[0] <= step_k:
@@ -1842,7 +1842,7 @@ def main(ppo_argv, opts):
             p_ = LR.publish(agent.state_dict(), dict(meta, league_published={"step": int(step_k), "cycle": name,
                                                                              "reason": reason, "win_rate": rate}),
                             role_cfg.pool_dir, name)
-        if role_handback is not None:  # CHANGELOG league: this cycle's games against main, for main to read back
+        if role_handback is not None:  # CHANGELOG 200-204: this cycle's games against main, for main to read back
             pairing_persist.save_beside(p_, role_handback, {"kind": "vs_main", "role": role_cfg.role, "cycle": name})
             role_handback.rebase(PairingTable())
             role_handback.delta = None
@@ -1851,7 +1851,7 @@ def main(ppo_argv, opts):
         if reset:
             src, sd = role_reset_weights()
             n_vh = 0
-            if role_cfg.reset_critic:  # CHANGELOG league: the value heads come from the exploiter's start
+            if role_cfg.reset_critic:  # CHANGELOG 200-204: the value heads come from the exploiter's start
                 sd, n_vh = LR.with_start_value_heads(sd, torch.load(role_reset_path, map_location="cpu",
                                                                     weights_only=True))
             with on_device():
@@ -2063,7 +2063,7 @@ def main(ppo_argv, opts):
                   f"opponent={league_log.fmt(league_log.opponents)}", flush=True)
             for name, value in league_log.tracker.scalars().items():
                 writer.add_scalar(name, value, rollout_step)
-            if pairing_persist is not None:  # CHANGELOG league: the merged table for the shards and a restart
+            if pairing_persist is not None:  # CHANGELOG 200-204: the merged table for the shards and a restart
                 if role_handback is not None:
                     LR.observe_handback(role_handback, batch.final_infos, role_cfg.role)
                 try:

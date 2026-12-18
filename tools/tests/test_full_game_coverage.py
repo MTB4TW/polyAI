@@ -14,7 +14,7 @@ Engine tests (engine_fast; skipped otherwise):
   canonicalises to that tile's id of its family, decodes back to it, and the engine's own result of playing it acts on
   that tile (Disembark turns the boat on that tile into its passenger; FreezeArea freezes tiles next to it);
 - BOOST: the engine never offered it in about 200k steered decisions over all 16 tribes (every tech researched and
-  every trainable unit trained; see docs/tribes-maps/changelog/fullgame.md). Its translation is checked on a real
+  every trainable unit trained; see CHANGELOG 198). Its translation is checked on a real
   position with an engine-shaped Boost row appended (the move format the engine uses for every unit-tile ability:
   source = the unit's tile, target / option -1), and on any real position where the engine does offer it;
 - the whole legal set of every visited position canonicalises to distinct ids with the same canonicaliser

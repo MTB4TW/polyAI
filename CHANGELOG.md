@@ -2,6 +2,946 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Tribes12_Merge-220] - (2026-12-17)
+
+**The tribes12 builder branches merged together** (evaluator, fullgame, veckernel, league, mapsenv, netobs, sizecurr,
+stratz, nplayers; CHANGELOG 197-219).
+
+What: `spatial_resnet_any` takes any combination of its optional suffixes (`+nseat_value`, `+factored_scorer`,
+`+coord_planes_v1`, `+stratz_v1`, `+seat_rank`, in any order; `agent_factory._make_policy`), and `--init-from` strips
+and guards each of them (added: allowed; dropped: refused). The new constructor keywords (`factored_scorer`,
+`coord_planes`, `strategy_z`, `seat_rank`) are keyword-only in practice and default off; each new module is built only
+when asked, so the plain arch draws the same initial weights as before. `ragged_update_host` keeps both the stratz
+observation augmentation and the seat-placement targets; the trainer sets up `--fault-recovery` (CHANGELOG 195) and
+the stratz anchor strip one after the other. The launcher's `NEW_MODEL_KEYS` holds `size_curriculum`, `stratz_coef`
+and `stratz_turn`.
+
+Batched vec kernels: under `POLYVISION_UNCAPPED_CITIES=1` (CHANGELOG 207) every slot takes the legacy observation path
+(`wiring.wrapper_eligible`), as the full game already does: the vec kernels (CHANGELOG 199) were certified on the
+9-city cap only, and nobody has checked them for parity with the uncapped translation. Unset: nothing changes.
+
+League critic reset (`POLYVISION_LEAGUE_RESET_CRITIC`, CHANGELOG 202) with `+seat_rank` (CHANGELOG 216): `league_roles.is_value_head_key` also
+counts `seat_rank_head.*`, since above two seats the value is that head's expected placement reward; without
+`+seat_rank` the key set is unchanged.
+
+Test hygiene (no behaviour change): `tools/tests/test_league_mix_batched.py` and
+`pol_env/Tribes/py/tests/test_batched_snapshot.py::ExactRouteTest` no longer leave `POLYVISION_COMBAT_MODE` /
+`POLYVISION_ENGINE` set for the modules collected after them (in the combined run the latter made
+`test_rules_version` and `test_combat_h2h::LiveTiny` fail; both pass alone). The slot machine's oracle source hashes
+for `_start_game` and `_play_opponent` are updated for CHANGELOG 205 / 208 (both additions are off by default).
+
+Contract: no new suffix. Every suffix in the codebase is distinct and none is a substring of another (they are matched
+with `in`). Tests: `tools/tests/test_merged_flags_compose.py` (CPU, no engine): suffix uniqueness; every map-scaled
+env flag with any-size, N players and all-opponent views folds into one version string, before `+rules_`, and does so
+idempotently; a network with every new head at once, 7 relative legal-feature columns and the z columns runs a forward pass
+and one PPO update (seat-placement loss on), and the update stays finite and moves the new heads; the same without z under the
+per-channel observation normaliser; with the flags off, no new module is built and the weights match a direct build bit for bit.
+
+## [Phase2-All_Opponent_Views-219] - (2026-12-17)
+
+**Every opponent on the training side (`POLYVISION_ALL_OPPONENT_VIEWS=1`)** (tribes12/nplayers)
+
+- **What.** The engine's `Batch.other_views()` returns only the seat after the mover, so with 3-4 seats the reward's
+  per-side state and the privileged critic's merged view described one opponent (REPORT §4.10 item 1).
+  - `EngineGame` keeps each seat's last fetched own view (only with the flag and more than two seats);
+    `other_turn()` attaches `extra_views` (every live seat other than the mover and the next seat, in turn order) and
+    `seat_tribes`. A further view is **live** from `Batch.seat_views` when the engine has it, else **stale** (the
+    seat's view at its last decision), and a stale view is patched with the learner's current view on every tile the
+    learner has explored (`patch_stale_view`; explored tiles stay visible in Polytopia).
+  - `merge_views` merges each further view after the next seat's and sets `reveal_seat_tribes`;
+    `n_players.observation_block` then names every opponent slot's tribe in the privileged observation (met flags
+    untouched). Nothing here reaches the actor's observation.
+  - Reward state (`_combat_states` → `combat_states_from_seat_views`): the enemy side (tribe 1) is every opponent:
+    units, cities and territory of all, kills summed, best opponent score. One opponent view: exactly
+    `combat_states_from_views`. No hashed oracle method (`slot_machine.ORACLE_SOURCE_SHA256`) was changed.
+  - Engine: polybots-engine 0.2.0 has no call for an arbitrary seat's view and its installed package was not
+    modified. `docs/tribes-maps/engine-seat-views.md` specifies `Batch.seat_views(seats)` and gives the Rust patch
+    (`view::write` for any seat, the function `other_view` already uses; no rule change, untested without a Rust
+    build); the Python side uses it automatically when present (`EngineGame._live_seat_view`,
+    `engine_batch._CachedBatch.seat_views`).
+- **Flags.** `POLYVISION_ALL_OPPONENT_VIEWS=1` (default off; needs `POLYVISION_N_PLAYERS=1`). Two-seat games are
+  unchanged with it on (no extra views, nothing kept), except that the privileged observation's slot 0 names the
+  opponent's tribe (the tribe block already did).
+- **Contract.** The privileged critic's version gains `+all_opp_views_v1`; a critic saved with it is refused by a run
+  without the flag (`check_all_opponent_views_source`); a one-opponent critic may warm-start an all-opponent run.
+  The actor's observation and the environment version are unchanged. The reward change is training-only.
+- **Known limits.** Stale views are stale on tiles the learner never explored; kills of one opponent on another count
+  as enemy kills (as before with the next seat); hidden units the learner's view does not show on explored tiles are
+  dropped from a patched view.
+- **Tests.** `AllOpponentViewsPureTest` (flag requirements and critic suffix, merge_views unchanged without the new
+  attributes and filling from every opponent, reward state with a stale patched view, kills summed, best score,
+  reveal only with the attribute) and `AllOpponentViewsEngineTest` (engine_fast, dev seeds 3-6: 3- and 4-seat games
+  carry further views never naming the mover or the next seat; flag off and 2 seats keep nothing).
+
+## [Phase2-Tribe_Guess_All_Slots-218] - (2026-12-17)
+
+**Opponent-tribe guess on every opponent slot (`--opponent-tribe-aux-all-slots`)** (tribes12/nplayers)
+
+- **What.** The guess head already ran per slot (`last_tribe_guess_slot_logits`) but only slot 0 was trained. With the
+  flag, slots 1.. join the balanced pre/post-contact cross-entropy: label = the slot's tribe one-hot in the privileged
+  observation's N-player slots, present where the policy observation has the slot, met from that slot's met flag.
+  Without `POLYVISION_ALL_OPPONENT_VIEWS=1` only met seats have labels (post-contact only); with it every seat's
+  tribe is revealed in the privileged slots (below), so pre-contact guesses train too. Slot 0's feedback into the
+  trunk is unchanged. New logs `tribe_guess/acc_slots12_{pre,post}contact`, `steps_slots12_*`; slot 0's existing
+  logs are unchanged.
+- **Flags.** `--opponent-tribe-aux-all-slots` (default off: the slot-0 loss exactly as before), needs
+  `--opponent-tribe-aux-coef > 0` and the N-player observation.
+- **Contract.** None (training-only loss).
+- **Tests.** `TribeGuessAllSlotsTest`: off equals the slot-0 loss bit for bit (slot logits ignored), on labels the
+  right slots and sends gradient to slots 1..; refused without the N-player layout. Smoke: slot 1-2 accuracies logged.
+
+## [Phase2-Seat_Heads_Privileged_Critic-217] - (2026-12-17)
+
+**Seat heads trained under the privileged critic** (tribes12/nplayers)
+
+- **What.** With `--privileged-critic`, the privileged critic's value replaces the policy's in GAE and the value loss,
+  so the seat heads were neither used nor trained (REPORT §4.10 4b). The placement loss above does not go through the
+  value loss: the heads train with any critic, and their predictions (win / ranking probabilities, expected placement
+  reward) are logged. Under the privileged critic they remain auxiliary (representation learning + diagnostics); the
+  baseline is the privileged critic, which now sees every opponent (below).
+- **Flags / contract.** None beyond `--seat-placement-coef`.
+- **Tests.** `SeatPlacementUpdateTest.test_privileged_critic_heads_frozen_without_and_trained_with_the_loss`: with a
+  privileged critic the seat heads stay bit-identical at coefficient 0 and move at coefficient > 0.
+
+## [Phase2-Seat_Placement_Loss-216] - (2026-12-17)
+
+**Placement cross-entropy for the per-seat heads (`--seat-placement-coef`, arch suffix `+seat_rank`)** (tribes12/nplayers)
+
+- **What.** The per-seat heads of `spatial_resnet_any` now get their own supervised target: the game's final ranking
+  (vector-valued multiplayer AlphaZero, Petosa & Balch 2019). New `py_rl/cleanrl/cleanrl/seat_placement.py`.
+  - `+nseat_value` (win head, one logit per seat): cross-entropy to the first-place marginal (one-hot on the winner;
+    uniform over the seats tied for first, e.g. every survivor of a timeout).
+  - New `+seat_rank` (ranking head, `seat_rank_head`, 4 seats x 4 places, softmax over places, last layer std 0.01):
+    per present seat, cross-entropy to its final place; m seats tied at mean place q share places
+    q-(m-1)/2 .. q+(m-1)/2 at 1/m each. With more than two seats the baseline becomes our seat's expected placement
+    reward `sum_p P_0(p) r_n(p)` (exact for the linear placement reward; `2 p_0 - 1` ignored 2nd vs 3rd);
+    two seats keep econ11's critic bit for bit. `seat_expected_rewards()` gives the whole vector value.
+  - Labels: the env writes every seat's place by offset into the end info (`polybots_place_off0..3`, with
+    `POLYVISION_N_PLAYERS=1`; info only). `ragged_update_host` gives each rollout row its own game's places (the k-th
+    game-ending row of a slot takes that slot's k-th final info, earlier rows of the game too); rows of games still
+    running at the rollout's end, padding rows and a slot whose counts disagree stay unlabelled (NaN) and are left out.
+    A Monte-Carlo target: nothing is bootstrapped. Without the N-player keys a final info is read as a 2-seat game
+    from `combat_outcome`.
+  - The loss is added as `C * (CE_win + CE_rank)`, read right after the minibatch forward, skipped in the critic
+    warm-up. Logged: `seat_placement/ce_win`, `ce_rank`, `win_acc`, `rank0_acc`, `brier_win0`, `exp_reward0_err`,
+    `rows_labelled_frac` (the accuracies are trivially 1 when every seat ties, as in short timeout games).
+- **Why.** The head learned only through the PPO value loss on V = 2p_0 - 1 (bounded, regressed onto returns in
+  reward units) and not at all under `--privileged-critic` (REPORT §4.10 item 4).
+- **Flags.** `--seat-placement-coef C` (default 0: off, nothing runs; ragged trainer only, ppo.py refuses it; needs
+  `+nseat_value` and/or `+seat_rank`). `+seat_rank` is opt-in; it is built after every other parameter, so the rest
+  of the network draws the same initial values as without it. `init_from`: may be added (fresh head), never dropped.
+- **Contract.** `+seat_rank` is a network_arch suffix recorded in the sidecar (a checkpoint with it is rejected by a
+  network without it). No environment-version change: the actor's observation is unchanged.
+- **Scale caveat (unchanged).** Without the privileged critic, a seat-head baseline in [-1, 1] still regresses onto
+  returns in reward units; use the privileged critic (usual) or `--norm-returns`.
+- **Tests.** `tools/tests/test_nplayers_seat_heads.py`: labels and tie targets, row labelling (several games per
+  slot, open game, mismatch), the ragged host's labels and padding, end-info places by offset, `+seat_rank`
+  parameters equal to `+nseat_value`'s for the same seed and 2-seat values bit-identical, the expected-reward value,
+  factory / init_from, coefficient 0 bit-identical with or without labels, coefficient > 0 trains the heads.
+  Smoke (diagnostic): ragged CPU run, 3-4 seats, 4-turn games, 669 steps, privileged critic + all-opponent views +
+  all-slot tribe guess: losses finite, 59-80% rows labelled per rollout.
+
+## [Phase2-Strategy_Z-215] - (2026-12-17)
+
+**Strategy-target z conditioning (stratz_v1)** (tribes12/stratz)
+
+AlphaStar-style strategy targets, built only from our own games (no human data). Everything is opt-in. With
+`POLYVISION_STRATZ` unset, every stream, info dict, fingerprint file, update input and checkpoint is as before.
+
+**What z is.** Each game gets a statistic z:
+- the first 3 techs researched, in order;
+- our roads (in territory), giants and cities when the learner's turn N starts. N comes from
+  `POLYVISION_STRATZ_TURN`, which the env reads. Without it, the game's end counts are used.
+
+**How z is sampled.** Each game draws its z when its first decision is taken, using the trainer's own RNG (the global
+streams are untouched):
+- with probability `POLYVISION_STRATZ_FREE_PROB` (0.25), the free z (all zeros);
+- otherwise a uniform draw from a bank of games scored >= `POLYVISION_STRATZ_BANK_MIN_SCORE` (0.5).
+
+**Where the bank comes from.** Games are read from:
+- league fingerprint files (the default when a league role is set: `<root>/fingerprints/*.jsonl`; old rows are
+  decoded from their fingerprint vector);
+- hand-written bank rows (`{"techs": [...], "roads", "giants", "cities"}`);
+- this run's own finished games (`<run>/stratz/games.jsonl`).
+
+`POLYVISION_STRATZ_SOURCES` overrides the globs. The bank reloads every `POLYVISION_STRATZ_RELOAD` (10) rollouts.
+
+**The vector (79 values).** `[active | 3 x 25 tech one-hots (league_roles.FP_TECHS) | roads/10 | giants/2 | cities/5]`.
+A tech outside FP_TECHS (a raw id) has no column.
+
+**The network.** `spatial_resnet_any+stratz_v1` (canonical order `spatial_resnet_any[+nseat_value]+stratz_v1+tribe_guess`)
+adds a zero-initialised `Linear(79 -> 64, bias=False)`, `stratz_input`, to the scalar branch's first layer. ppo_ragged
+appends z after each observation row in three places:
+- rollout forwards (`StratZRowPolicy`);
+- update inputs and bootstrap rows (`ragged_update_host`);
+- `UpdateState.obs_shape`, which grows to match.
+
+The env observation, `observation_dim` and the environment contract are unchanged. The agent recognises the z
+columns by the observation width. So evaluators, the arena bot and league opponents, which feed the env observation
+alone, play the free z, and that adds exactly 0. A `--teacher` anchor gets the rows without z
+(`strategy_z.stripped_anchor`, which keeps its boost groups).
+
+**Pseudo-reward.** `POLYVISION_STRATZ_COEF` (default 0: conditioning only) times match(game, z) is added to the
+game's last learner row before GAE. It is paid only for an active z, and only when the game's score >=
+`POLYVISION_STRATZ_GATE` (0.5: not lost), mirroring the novelty gate. match is in [0, 1]:
+- 0.5 x (1 - Levenshtein(our first 3 techs, z's) / len(z's techs));
+- plus 0.5 x the mean over roads / giants / cities of max(0, 1 - |diff| / tol), with tol = 5 / 2 / 3.
+
+TensorBoard logs `stratz/games_paid`, `bonus_sum`, `match_mean` (over active-z games), `active_games` and
+`bank_size`.
+
+**Contract.** The arch suffix `+stratz_v1` (sidecar `strategy_z`: version, dim, coef, gate, free share, sources).
+Code without this change rejects the checkpoint as an unknown `spatial_resnet_any` suffix rather than
+mis-evaluating it. `--init-from` may add `+stratz_v1` (the z layer stays at zero, listed as fresh, so it joins
+`--new-param-lr-mult`'s group) but never drop it.
+
+**Env and league.**
+- New info-only fields `league_fp_byturn_{roads,giants,cities,turn}` appear only with `POLYVISION_STRATZ_TURN > 0`
+  and the league fingerprint on. They are written from `_fingerprint_action` / `_fingerprint_info`, which are not
+  pinned SlotEnv oracle methods; the pins are unchanged.
+- `league_roles.append_fingerprints` adds a `stratz` key only when those fields are present, so the file is
+  byte-identical otherwise.
+
+**Launcher.** `launch_league.py --stratz-coef C [--stratz-turn N]` (needs `--arch ...+stratz_v1`):
+- every role gets `POLYVISION_STRATZ=1`, `POLYVISION_STRATZ_TURN=N` (default 10) and the fingerprint;
+- main gets coef C and the 0.25 free share;
+- the exploiters get coef 0 and free share 1, so they always play the free z, as AlphaStar's exploiters are not
+  conditioned.
+
+Without the flag the commands are unchanged.
+
+**Checks.** `POLYVISION_STRATZ=1` and `+stratz_v1` must go together. It requires spatial_resnet_any, refuses
+`--norm-obs`, and needs `POLYVISION_LEAGUE_FINGERPRINT=1` or a league role (for the tech order).
+
+**Limits.**
+- The privileged critic does not see z, so the critic estimates the value of a z-dependent reward without knowing
+  z.
+- No training run or evaluation has been made with it.
+
+**Tests.** `tools/tests/test_strategy_z.py` (23) covers:
+- warm-start equality bit for bit (atol 0) from `spatial_resnet_any+nseat_value` by `--init-from`, with no z, zero z,
+  random z and a real z;
+- with a trained z layer: no z or zero z still equals the plain network, a real z changes it, and the gradient
+  reaches the z layer;
+- any-size width detection at 11 and 16;
+- the statistic, vector, Levenshtein, match and gate (a loss and the free z pay 0);
+- the bank formats and score filter, and the fingerprint file byte-identical without the turn setting;
+- the runtime (one z per game, free share, global RNGs untouched, update / bootstrap rows, prune, the reward on each
+  game's last row, the slot skipped on mismatched counts);
+- `ragged_update_host` gaining z only with the runtime (every other input equal);
+- the env hooks recording only with the turn set;
+- the trainer checks, the anchor strip and the launcher flags.
+
+Existing suites give the same pass/fail set as the base commit 6272e6de: 17 related files, with the compiled Tribes
+classes linked in; the one remaining failure, `test_league_snapshot_plays_the_opponent_seat`, also fails on the base.
+
+**Smoke (CPU, diagnostic).** ppo_batched `--scheduler ragged`, 8 slots, 4 iterations, 4-turn games, from scratch,
+seed 1000001:
+- With `spatial_resnet_any+stratz_v1`, a 2-row hand bank and coef 1, it ran end to end with `recompute_max=0` on
+  every update, which shows the rollout and the update fed the same z.
+- 5-12 active-z games were paid per rollout, with mean match about 0.53. The bank grew from this run's own games.
+- The sidecar carries `strategy_z`, `observation_dim` stays 22423, and `stratz_input` moved off zero.
+- With the flags off, the same run on this branch and on 6272e6de gave bit-identical checkpoints, and sidecars equal
+  except the wall-clock fields.
+
+## [Phase2-Coord_Planes-214] - (2026-12-17)
+
+**Optional coordinate planes for `spatial_resnet_any` (`--network-arch spatial_resnet_any+coord_planes_v1`)** (tribes12/sizecurr)
+
+The A3 audit listed "edge planes" as partly built: edges came from the mask plane and the convs' zero padding.
+
+**Do coordinate planes add information? No.** They are a deterministic function of the mask, which is a stem input,
+and of the board size, which is in the size scalars. What they add is direct access to position:
+- A 3×3 conv stack is translation-equivariant, so a tile can locate itself only from edges inside its receptive
+  field: about 7 tiles through the full-size blocks, and about 18 with the U level (DESIGN's estimate, untested). Even
+  there it has to count tiles through many nonlinear layers, which CoordConv (Liu et al. 2018) shows plain convs do
+  poorly.
+- The global-pooling biases pool without position. With coordinates in the channels, a pooled feature can carry
+  "where", for example the location of the enemy capital broadcast to every tile.
+- The action scorer already gets each action's absolute source and target coordinates (legal feature columns
+  43:47), so the gain, if any, is in the trunk's state reading.
+
+Whether this helps play is **unmeasured**.
+
+**Why in the network, not the observation.** Since the planes carry no information, sending them through the env
+would only add `3 × P²` floats per row to the rollout store and shared memory. It would also touch the layout, the
+batched kernels and init_from's index map, and the planes could drift from the mask. Computing them from the mask in
+`AnySpatialTrunk` avoids all of that.
+
+**What it is.** `spatial_any.coord_planes(mask)` gives three planes, each 0 on padding:
+- `x / (W - 1)` and `y / (H - 1)` (relative to the board);
+- tiles to the nearest edge / 15 (absolute: two tiles from the edge means the same at every size).
+
+They go through `coord_stem`, a zero-initialised 3×3 conv (3 → 64, 1,792 parameters) added to the stem's
+pre-activation. At the start the network is therefore exactly the network without them, and it stays
+padding-invariant, because W and H are read from the mask per row.
+
+**Contract:** the arch suffix `+coord_planes_v1` is stored in the sidecar's `network_arch`, and every evaluator and
+league loader builds from that. Old code rejects the suffix (unknown `spatial_resnet_any` suffix), and a strict load
+into a network without it fails. `init_from` may add it (the new conv is kept fresh) and never drops it. Without the
+suffix the network is the base revision's bit for bit: same parameters from the same seed and same outputs, checked
+against the base revision's source. The privileged critic's any trunk does not get the planes.
+
+**Tests:** `tools/tests/test_coord_planes.py`:
+- plane values, including two sizes in one batch, and suffix parsing;
+- flag off is bit-identical to the base revision;
+- flag on: zero start is exact, the result is padding-invariant at 14 and 16 (float64, 1e-5), and a non-zero conv
+  changes the value;
+- factory suffixes, and the init_from add/drop rules.
+
+## [Phase2-Size_Curriculum-213] - (2026-12-17)
+
+**Size curriculum and time-shared shard sizes (`POLYVISION_SIZE_CURRICULUM=rotate|weak`)** (tribes12/sizecurr)
+
+Until now the board sizes of an any-size run were a fixed split, one size per shard (`any_size.assign_shard_sizes`).
+That had three limits. The weights the shard count could not split were rounded away: 2 shards with `11:3,14:1` play
+`[11, 14]`, which is 50/50. A mix needed at least as many shards as sizes. And nothing leaned toward the sizes the
+learner loses on, although the tracker logged per-size win rates (only for pairing games).
+
+**Why per game is not possible.** `engine_fast.Batch` takes the board side once, in its constructor
+(`Batch(games, size, ...)`; its docstring says "games slots of one board size"). Every per-tick array it returns is
+dense over that side (`views()` tiles are `int16[games, planes, size * size]`), and `reset` has no size argument.
+One engine Batch therefore cannot hold games of two sizes. Sampling a size per game inside a shard would need an
+engine change (a padded Batch), or several Batches per shard process with the slot machine and kernels taught to
+span them. Neither exists.
+
+**What was built instead (the closest feasible approximation).** A shard's size can now change between rollouts.
+- `ShardedRaggedScheduler.resize_shards(sizes, seed)` sends `("resize", size)` to each shard whose size changes. That
+  shard process rebuilds its engine Batch and slot envs at the new size (`scheduler._resize_shard`), reusing its one
+  JVM wrapper (`build_ragged_machine(..., encoder=)`, so no JVM restart). Its slots then start new games, with episode
+  counters after the old ones, so no sampler key is reused.
+- The league PFSP table carries over (`CombatLeague.share_stats`), and so do the tick counters (the trainer's
+  per-rollout deltas stay right). `resize_shards` is valid only between collects, and is refused under
+  `--ragged-pipeline`.
+- `pol_env/Tribes/py/size_curriculum.py` decides the sizes. A deficit scheduler gives each size `weight × shards`
+  shard-periods per rollout. Over time the realised shares follow the weights to within one shard-period: in the
+  test, 2 shards with `11:3,14:1` give 75/25. This also works with fewer shards than sizes, down to `--shards 1`,
+  since the trainer then uses the sharded scheduler with one shard process.
+  - `rotate`: the weights are the configured mix.
+  - `weak`: each size's weight is its configured weight times `clip(((1 - p_s) / mean_q(1 - p))^power, lo, hi)`.
+    Here `p_s` is the learner's score over that size's last `window` finished games, from every game and not only
+    pairing games: Laplace-smoothed, win 1, loss 0, timeout `TIMEOUT` (default 0.5), and in N-seat games the
+    placement score. The bounds default to [0.5, 2]. A size with fewer than `MIN_GAMES` recent games keeps 1.
+- Churn is bounded. A shard may move only after its slots finished `GAMES_PER_SLOT` games on average since it was
+  built (default 2, so at most about a quarter of its games are cut). At most `MAX_MOVES` shards move per rollout
+  boundary (default 1). The debt is clipped to ±shards, so a period without moves causes no burst later.
+- Logging: `size_curriculum/{weight,base_weight,multiplier,score,games,shards,realised_share}/<size>`, `resizes` and
+  `moves` go to TensorBoard/W&B. Each rollout also prints one `[SIZE_CURRICULUM]` line and writes
+  `<run dir>/size_curriculum.json`, and the sidecar records `training_size_curriculum` (informational).
+- Launcher: `tools/batched/launch_league.py --size-curriculum rotate|weak`. It needs `--sizes`, and with it fewer
+  shards than sizes is allowed.
+
+**Honest costs.**
+- A resized shard's unfinished games end without a result. Their last rows were bootstrapped from the post-drain
+  value, as at any rollout end, but there is no win/loss reward and no final info, and their late states go unseen.
+- The rebuilt shard's snapshot pool and champion start with empty caches.
+- `--resume` restarts the curriculum from the configured mix; its state is logged, not checkpointed.
+- `weak` treats a hopeless size like a hard one, capped at `hi`. It is not a learning-progress curriculum.
+
+**Flags:** `POLYVISION_SIZE_CURRICULUM` (0/unset = off), plus `_BOUNDS`, `_POWER`, `_WINDOW`, `_MIN_GAMES`,
+`_TIMEOUT`, `_GAMES_PER_SLOT` and `_MAX_MOVES`. It needs `POLYVISION_ANY_SIZE=1` and `--scheduler ragged`.
+
+**Contract:** none. Only sizes of the configured mix are ever played, and the padded size P is unchanged, so what a
+checkpoint sees and does is the same. Off, the trainer builds exactly the scheduler it built before: the new hook
+returns None and the `board_sizes` argument defaults to the old split.
+
+**Tests:**
+- `tools/tests/test_size_curriculum.py`, pure: mode switch, scores, deficit shares with 1 and 2 shards, bounded
+  debt, placement limits, the progress gate, weak multipliers within bounds, the launcher flag, and the off path
+  returning None.
+- Same file, real engine: 2 shards on 11+14, shard 0 resized 11→14 between collects. Its episode counters move on
+  while shard 1's stay, and the next rollout's rows are all 14×14.
+- Smoke (diagnostic, CPU, 4-turn games, seed 1000001, warm start econ11): 1 shard alternating 11 and 14 under
+  `weak`, and 2 shards under `rotate` with `+coord_planes_v1`, 10 updates each, end to end, checkpoint saved.
+
+## [Phase2-Factored_Scorer-212] - (2026-12-17)
+
+**Factorised "pick the source, then its action" scorer (`--network-arch spatial_resnet_any+factored_scorer`)** (tribes12/netobs)
+
+The per-action scorer's chunking (CHANGELOG 183) bounds inference memory only. Under autograd, every chunk's
+activations are kept for the backward pass, so PPO update memory grows with the legal-action count K (REPORT §2.9).
+The opt-in suffix `+factored_scorer` adds a factorised head to `spatial_resnet_any`:
+
+- log p(a) = log p(src(a)) + log p(a | src(a)). The source is the action's source tile. All tile-less actions share
+  one "no tile" group.
+- p(src) is a softmax over the row's source groups from a new `source_scorer`. Its input is the state h, the source
+  tile's trunk features, the group's mean action-type embedding (a group-by-type count matrix times the embedding
+  table), log1p(group size)/4 and a no-tile flag.
+- p(a | src) is the existing per-action scorer (`action_scorer`, unchanged inputs) with a softmax inside the group.
+- The `Categorical` returned is that exact distribution over the same legal slots in the same order. It is still
+  normalised over the legal set. Tests: exp(logits) sums to 1, and the decomposition is checked by brute force row by
+  row.
+- In the PPO update (grad on, selected slot given), every per-action score is computed without autograd. Only the
+  selected action's group is re-scored with autograd and spliced in. Training memory then grows with the row's group
+  count and its largest group, not with K. `log_prob(selected)` has its exact value and exact gradient (tested
+  against the all-autograd path, `factored_exact_grad = True`). The entropy and the full logits (the anchor KL) have
+  exact values. Their gradient through the other groups' within-group terms is left out; their gradient through
+  p(src) is kept. Rollouts and the old-logprob recompute run under no_grad and score everything.
+- Memory (diagnostic, synthetic, CPU, P = 30, 240 source tiles, B = 2): autograd's saved bytes per extra legal action
+  are about 47 for the factored head and about 1,900 for the full scorer. Going from K = 512 to 4096 adds about 0.3 MB
+  with the factored head and 13.6 MB with the full scorer.
+
+Flags: arch suffix `+factored_scorer`, in any order among `spatial_resnet_any`'s suffixes; put `+tribe_guess` last as
+usual. Off by default. Without the suffix, the scorer code path is bit-identical to 6272e6de: forward, entropy, value
+and every gradient compared with `torch.equal` against the base commit, and the state_dict keys are unchanged.
+
+Contract: the suffix is part of the sidecar's `network_arch`. Older code refuses it (`agent_factory`: unknown
+spatial_resnet_any suffix), and the `source_scorer.*` keys make `strict` loading fail both ways. `--init-from` may
+add the suffix: `action_scorer` is copied and `source_scorer` starts fresh, in `--new-param-lr-mult`'s group. That
+warm start does **not** preserve the function, because the fresh source scorer starts near uniform over the groups.
+Dropping the suffix is refused.
+
+Tests: `tools/tests/test_netobs.py` (FactoredScorerTest, including the saved-tensor memory scaling test;
+FlagsOffTest; RealMixedSizeTest: a ragged rollout on 11 + 14 boards, dev seed 5001, recomputes the stored logprobs on
+both paths, then runs one finite backward pass).
+
+## [Phase2-Channel_Obs_Norm-211] - (2026-12-17)
+
+**Per-channel observation normalisation under any-size (`--norm-obs` with `POLYVISION_ANY_SIZE=1`)** (tribes12/netobs)
+
+Until now `ppo_ragged` refused `--norm-obs` under any-size. The existing normaliser keeps one mean and variance per
+index of the flat observation, so it would also rescale the mask plane and the W/30, H/30 scalars that
+`spatial_resnet_any` reads by value. Its statistics also depend on the padded width. With `POLYVISION_ANY_SIZE=1`,
+`--norm-obs` now selects a new mode instead, `per_channel_masked_v1` (`obs_normalization.ChannelObsNormalizer`):
+
+- One running mean and variance per plane channel, merged over **real tiles only** (mask plane = 1), plus one per
+  scalar. Garbage on the padding is never counted. The statistics do not depend on the padded side P, so one
+  checkpoint's statistics serve every board size. Tested: the same board padded to 11, 14, 16 and 30 gives the same
+  normalised values, and spatial_resnet_any gives the same logits and value.
+- These pass through bit for bit and are never rescaled: the mask plane, W/30, H/30, area/900, n_seats/4, and each
+  opponent slot's seat one-hot and alive flag (`opponent_present` thresholds the seat flags). The network declares
+  this list itself (`SpatialAnyAgent.obs_norm_spec`). Normalised planes are multiplied by the mask, so padding stays
+  exactly 0, not -mean/std.
+- The statistics live in the checkpoint as `obs_normalizer.channel_{mean,var,count}`,
+  `obs_normalizer.scalar_{mean,var,count}`, and the exemption flags `channel_raw` / `scalar_raw`. Loading a
+  checkpoint whose exemptions differ from the network's raises an error instead of mis-normalising.
+- The statistics change only after each update (`ppo_update`'s existing `agent.obs_normalizer.update(b_obs[:n_real])`),
+  as for the per-index mode.
+- The privileged critic gets the same normaliser under any-size (`PrivilegedCritic(obs_norm="channel")`, with the mask
+  plane raw). It is kept by `reinitialize_critic` through `extra_init_kwargs`. The default `obs_norm="per_index"` is
+  unchanged.
+
+Flags: `--norm-obs` with `POLYVISION_ANY_SIZE=1` and `--network-arch spatial_resnet_any...`. This combination was
+refused before. With `--norm-obs` off, or without any-size, nothing changes: the per-index `running_mean_std_v1`
+behaves as before. Tests: `FlagsOffTest`, `test_privileged_critic_channel_normaliser`.
+
+Contract: the sidecar records `"observation_normalization": "per_channel_masked_v1"`. Older code rejects that value
+(`observation_normalization_from_metadata` raises on unknown values). The state_dict keys also differ, so a normalised
+checkpoint and a plain one never load into each other (`strict=True`). Every loader (league, arena bot, evaluators)
+already builds through `make_agent(observation_normalization=...)` from the sidecar, so they pick the mode up.
+
+Limits:
+- `--init-from` still needs the source and the run to agree on normalisation (init_from's existing rule). So an
+  unnormalised checkpoint such as econ11 cannot warm-start a `--norm-obs` run. Normalisation that keeps the warm
+  start's function would need the stem conv and the first scalar layer to absorb each statistics update. That is not
+  exact for a 3x3 conv at the board edge, so it was not built.
+- `POLYVISION_CRITIC_ACTOR_PBX` together with the channel normaliser does not reset the always-zero block's
+  statistics. The per-index reset in `zero_actor_pbx_weights` is skipped for this mode.
+
+Tests: `tools/tests/test_netobs.py` (ChannelNormalizerTest, AnySizeNormalizedAgentTest, RaggedArgsTest,
+RealMixedSizeTest). `tools/tests/test_any_size.py::test_ragged_norm_obs_is_per_channel_and_ppo_refuses_any_size`
+replaces the old refusal test.
+
+## [Phase2-Map_Scaled_Off_Identity-210] - (2026-12-17)
+
+**All map-scaled settings off: bit-identical; on at 11x11 / 2 seats: the same game** (tribes12/mapsenv)
+
+`tools/tests/test_map_scaling.py::RealMapScalingTest::test_same_game_at_11` plays the same seeded 11x11 game twice:
+- once with every new flag off;
+- once with all five on (caps, area shaping, uncapped cities, `GAME_TURNS=side`, relative features).
+
+The two runs give identical observations, legal ids, masks, wrapper features, integer columns and rewards at every
+step. Only the appended relative columns differ, and the versions, which differ by exactly the four suffixes.
+`ConfigTest.test_all_off_is_unchanged` checks that the config (caps, `game_turns`, `cap_base`, turn limit, action limit
+for 4 seats) is unchanged with the flags off. With the flags off no new code runs past a flag check. The existing suites
+(`test_any_size`, `test_arena_bot`, `test_full_game`, `test_n_players` and the golden traces) pass unchanged.
+
+## [Phase2-Relative_Features-209] - (2026-12-17)
+
+**Relative per-action features (`POLYVISION_RELATIVE_FEATURES=1`, `+relative_features_v1`)** (tribes12/mapsenv)
+
+The REPORT §A3 item "relative features (e.g. distance to capital)". Each legal row gains 7 columns, after the
+wrapper's features and before the three any-size integer columns:
+- `has_tile`, `has_capital`, `has_enemy_city`;
+- the Chebyshev distance of the row's source tile and of its target tile to our capital;
+- the same two distances to the nearest seen enemy city.
+
+Each distance is divided by side − 1, so it lies in [0, 1] at every board size. Polytopia moves in 8 directions, so
+Chebyshev is the move distance. Rows without such a tile, or with an unknown reference, get 0, and the flags tell
+those cases apart.
+
+The tiles come from the catalog decode of the row's global id (`map_scaling.action_tiles`), not from the integer
+columns, because the wrapper writes tile 0 for the extra families' coordinates. The references come from the
+translated, fog-limited observation (our capital; enemy cities on explored tiles), so nothing hidden is used.
+
+Code:
+- `map_scaling.relative_features`, called in `AnySizeEncoder.finish`.
+- The metadata's `legal_action_feature_dim` grows by 7, and `legal_action_feature_version` gains
+  `+relative_features_v1`.
+- `ppo_ragged.build_args` adds the 7 to `--legal-action-feature-dim` (a 3-line hunk next to the integer columns'
+  line).
+- `init_from` now grows `spatial_resnet_any`'s action-feature encoder (width = legal width − 3) by its prefix, with
+  the new columns at zero, so econ11 or any any-size checkpoint warm-starts with unchanged logits.
+
+Flags: opt-in, needs `POLYVISION_ANY_SIZE=1`. Contract: the environment version and the legal feature version both
+gain `+relative_features_v1`, because the change alters what the checkpoint sees. `checkpoint_interface` sets the
+flag back. Tests:
+- `RelativeFeatureTest`: hand-built 14x14 position with exact distances, padding, and no references.
+- `RaggedArgsTest`: width +7.
+- `RealMapScalingTest.test_same_game_at_11`: the other columns are identical, the new ones lie in [0, 1], the
+  capital flag is always set.
+- `test_econ11_warm_start_unchanged_with_relative_features`: econ11's logits are reproduced to 1e-5 on 11x11
+  positions with the relative columns present.
+
+## [Phase2-Game_Turns-208] - (2026-12-17)
+
+**Game length decoupled from the 20-turn horizon (`POLYVISION_GAME_TURNS=N | side | "11:20,16:30"`, `+game_turns_v1`)** (tribes12/mapsenv)
+
+`POLYVISION_MAX_TURNS` (default 20) sets three things together:
+- the game length;
+- the observation's turn scalars (`turn / N`, turns remaining) and the reward's `early_win` and
+  `capital_proximity_late`;
+- the version string (`combat_v5_scaled_scalars_horizon_N`).
+
+So a longer game meant a different observation, and an incompatible checkpoint, at every size.
+`POLYVISION_GAME_TURNS` now sets only the game length, in learner turns. The horizon keeps everything else, so the
+observation function and the version base are those of the horizon:
+- `N`: a fixed length;
+- `side`: max(horizon, round(horizon · side / 11)), linear in the side, since distances grow with the side. With a
+  horizon of 20 that gives 11 → 20, 14 → 25, 16 → 29, 20 → 36, 30 → 55;
+- a per-size table, where sizes not listed play the horizon.
+
+The maximum is 200 (engine_fast's round cap). Past the horizon, the clipped economy turn scalars stay at their end
+values, the legacy turn scalar goes past 1, and the any-size unclipped scalars (`turn/30`, `log1p(turn)/log 61`)
+keep counting. `early_win` is 0 past the horizon.
+
+Code:
+- `PolybotsConfig.game_turns` and the `turn_limit` property.
+- The three truncation checks (env `_turn_limit_reached`, env and slot-machine opponent loops) read `turn_limit`.
+- `tools/batched/eval_slots.py` already had the same split (`--max-turns` over the checkpoint's horizon) for evaluation.
+
+Flags: opt-in, needs `POLYVISION_ANY_SIZE=1`. Contract: the environment version gains `+game_turns_v1`, because the
+checkpoint sees turns past its horizon. The value itself is not in the version (one run can use several sizes), so
+evaluating such a checkpoint needs the flag set by hand. Tests: `FormulaTest.test_game_turns`,
+`ConfigTest.test_game_turns_and_caps`, `RealMapScalingTest.test_16_reports_scaled_settings` (16x16 → 29 turns, horizon
+20).
+
+## [Phase2-Uncapped_Cities-207] - (2026-12-17)
+
+**9-city cap removed outside the full game (`POLYVISION_UNCAPPED_CITIES=1`, `+uncapped_cities_v1`)** (tribes12/mapsenv)
+
+Without `POLYVISION_FULL_GAME`, translate's `_cap_owned_cities` hid our cities beyond `MAX_OWNED_CITIES` (9) and
+**dropped their actions**, so on big boards the bot could not train units in, level up or build around its 10th
+city onward. The full game already keeps those actions (CHANGELOG 185).
+
+With the flag:
+- `tools/arena_bot.translate` keeps the hidden cities' actions outside the full game too (new parameter
+  `uncapped_cities`, default from the flag).
+- Translate records our true city count as `tribes["0"]["ownCitiesTotal"]`, and only then, so the dict without the
+  flag stays exactly as before (golden traces).
+- `AnySizeEncoder` uses that count in the any-size `cities_per_area` scalar, which therefore no longer saturates at
+  9 cities.
+- The 9 city slots and the 9 territory / home-city planes are unchanged: cities 10+ stay out of the slots, as under
+  the full game.
+
+What is not done: the full game's two overflow planes (territory and home units of the hidden cities) are not added
+outside it. That would be a new observation block (layout, network stem, privileged critic, batched fallbacks) for
+a case the full game already covers. Use `POLYVISION_FULL_GAME=1` for it. The batched kernels already fall back to
+the legacy path for rows with more than 9 own cities (`base_obs.py:268`, `legal_features.py:356`), so those rows go
+through translate and get the flag.
+
+Flags: opt-in, needs `POLYVISION_ANY_SIZE=1`. It also works with `POLYVISION_FULL_GAME=1`, where the actions are kept
+already and only the count is new. Contract: the environment version gains `+uncapped_cities_v1`, because the change
+alters the legal set and a scalar. `checkpoint_interface` sets the flag back. Tests:
+`UncappedCitiesTranslateTest` (20x20 hand-built turn with 12 cities: flag off gives the same dict and the same 9
+SPAWNs as before, flag on gives 12 SPAWNs, the count, and otherwise the same dict; the scalar counts 12).
+
+## [Phase2-Area_Shaping-206] - (2026-12-17)
+
+**Shaping scaled by map size (`POLYVISION_AREA_SHAPING=1` or an exponent α in (0, 2])** (tribes12/mapsenv)
+
+The potential terms count things over the whole board: cities, score, kills, units, unit value, giants, territory
+tiles, roads, riders, per-unit capital proximity and zone-of-control tiles. Their typical size grows roughly with the
+board area. On a 20x20 board a 0.05-per-tile territory lead can be worth several times as much as on 11x11, while the
+win stays at +30, so on big boards the shaping drowns out the outcome.
+
+With the flag, each weight in `environment_contract.MAP_SCALED_SHAPING_TERMS` becomes w_k · (121 / (W·H))^α (α = 1
+for "1"). This is a per-area normalisation of the count-based potential terms. The scaled shaping is still
+potential-based, so it pays its terminal potential as before.
+
+Not scaled:
+- the outcome terms (win, loss, timeout, early_win, terminal_potential, turn_penalty);
+- every per-step event, because it rewards one action, whose size does not grow with the board;
+- `unit_types`, which is bounded by the number of unit kinds;
+- the parameters.
+
+At 11x11 the factor is exactly 1.0. `map_scaling.area_scaled_weights` returns the same dict when the flag is off, and
+a copy otherwise. It is applied once per env at its board size, in `PolybotsCombatEnv.__init__`, and so in every slot
+of a sized shard. It runs before the existing static `POLYVISION_COMBAT_REWARD_SHAPING_SCALE` and the dynamic
+`--shaping-scale-schedule`, which multiply on top.
+
+Flags: opt-in, needs `POLYVISION_ANY_SIZE=1`. Contract: none. It is a training reward only, so what a checkpoint
+sees and does is unchanged. Tests: `FormulaTest.test_area_shaping`, `RealMapScalingTest.test_16_reports_scaled_settings`
+(16x16: city weight × 121/256, win unchanged) and `test_same_game_at_11` (identical rewards at 11x11).
+
+## [Phase2-Scale_Episode_Caps-205] - (2026-12-17)
+
+**Episode caps scale with board area, seat count and game length (`POLYVISION_SCALE_EPISODE_CAPS=1`, `+episode_caps_v1`)** (tribes12/mapsenv)
+
+The two episode caps were fixed at 1000 learner decisions (`POLYVISION_POLYBOTS_MAX_DECISIONS`) and 3000 engine
+actions (`POLYVISION_POLYBOTS_ACTION_LIMIT`) at every board size and seat count. REPORT §3.8 calls this the biggest
+blocker for 20x20+ training: at 30x30 the per-turn cap is already 1488, more than the whole 1000-decision episode
+budget, and the action limit counts every seat's moves, so a 4-seat game uses it up about twice as fast as a 1v1.
+
+With the flag, the configured values become the 11x11 / 2-seat / horizon reference, and each game gets:
+- learner decision cap = round(MAX_DECISIONS · a · t);
+- engine action limit = round(ACTION_LIMIT · a · s(n) · t);
+- where a = max(1, W·H/121), s(n) = max(1, n/2) for the game's seat count n, and t = max(1, game turns / horizon)
+  (`POLYVISION_GAME_TURNS`, below).
+
+The learner cap does not scale with seats, because one learner's own turns do not get longer with more opponents. No
+cap goes below its configured value, so size 8 keeps the defaults. Examples:
+
+| board, seats | learner decisions | engine actions |
+|---|---|---|
+| 20x20, 2 seats | 3306 | 9917 |
+| 20x20, 4 seats | 3306 | 19835 |
+| 30x30, 2 seats | 7438 | 22314 |
+
+Code:
+- `pol_env/Tribes/py/map_scaling.py` (new): `apply_to_config` and `game_action_limit`.
+- `PolybotsConfig` gains `cap_base` (the configured caps, kept so `any_size.config_for_size` can re-apply them at
+  another size; `()` when off).
+- The env and the slot machine pass `_game_action_limit(tribes)` to `game.reset` in place of `cfg.action_limit`.
+
+Flags: opt-in, needs `POLYVISION_ANY_SIZE=1` (polybots combat), otherwise `ValueError`. Contract: the environment
+version gains `+episode_caps_v1`, because the change alters where games are truncated. `checkpoint_interface` sets
+the flag back from that suffix. Off: the config, the caps and the `game.reset` arguments are unchanged.
+Tests: `tools/tests/test_map_scaling.py` (`FormulaTest.test_caps`, `ConfigTest`, `RealMapScalingTest`).
+
+## [Phase2-League_Diversity-204] - (2026-12-17)
+
+**Population diversity over the fingerprint archive (league/diversity/*)** (tribes12/league)
+
+`POLYVISION_LEAGUE_DIVERSITY_EVERY=N` (rollouts; launcher `--diversity-every N` sets it on main) logs a population
+diversity measure to TensorBoard. `POLYVISION_LEAGUE_DIVERSITY_BANDWIDTH` sets the RBF length scale (default 1.0).
+`league_roles.diversity_metrics` / `league_diversity` read every `<root>/fingerprints/*.jsonl` (one league member per
+file: main, mexp_c0, lexp_c1, …; the newest 500 games of each). They standardise all the games together, in the
+novelty archive's space (per-feature z-score, std floored at 1, divided by √D), and take each member's mean
+fingerprint as its embedding. Following DvD (Parker-Holder et al. 2020), they log:
+
+- `population_logdet`: log det of the RBF kernel exp(−d²/2l²) over the member embeddings. It is ≤ 0: 0 means the
+  members are mutually far apart, very negative means near-duplicates. Needs ≥ 2 members.
+- `population_mean_distance`.
+- `games_logdet_per_game` and `games_mean_distance`: the same over up to 256 games (a fixed-seed sample), with the
+  log det divided by the number of games. It is comparable only at a fixed sample size, i.e. once the archive holds
+  256 games or more.
+- `games`, `population_members`.
+
+Offline: `tools/batched/league_diversity.py <root>` prints the same values as JSON, labelled diagnostic.
+
+- In the smoke, RMS distances between members were about 0.1 to 0.4. At l = 1 the kernel is then close to all ones,
+  so try `BANDWIDTH` 0.1 to 0.3 before reading much into the absolute level. The trend over time is what to watch.
+- Contract: none (logging only). Tests: `DiversityTests`. CPU smoke (diagnostic): `population_logdet` −4.7 → −9.6 as
+  members accumulated over 3 exploiter cycles.
+
+## [Phase2-League_New_Param_LR_Cycle-203] - (2026-12-17)
+
+**New-parameter LR window restarted per exploiter cycle** (tribes12/league)
+
+`POLYVISION_LEAGUE_NEW_PARAM_LR_PER_CYCLE=cycle|reset` (exploiters; launcher `--new-param-lr-per-cycle`). It needs
+`--new-param-lr-updates` (`league_role_setup` refuses it otherwise). The group's window used to count global updates,
+so it ran only in the first cycle (REPORT §A3, CHANGELOG 191).
+
+- `param_groups.restart_window(optimizer, update_index)` stores the window's start as a group key, `lr_mult_start`.
+  `set_learning_rate` counts the window from that key. A group key travels with `optimizer.state_dict()`, so a
+  resumed run keeps it. Without the key the window starts at update 0, exactly as before (tested).
+- `role_step` restarts the window at the next update: at every new cycle with `cycle`, or only after a reset with
+  `reset`.
+- Caveat (REPORT §8): mult 3 gave approx_kl 1.1 on the first update. After a main-exploiter reset the "new"
+  parameters are main's trained weights, not zeros, so use mult ≤ 1 here as well.
+- Contract: none. Tests: `NewParamWindowTests`.
+
+## [Phase2-League_Reset_Critic-202] - (2026-12-17)
+
+**Exploiter reset also resets the critic** (tribes12/league)
+
+`POLYVISION_LEAGUE_RESET_CRITIC=1` (exploiters; launcher `--reset-critic`). Before, a reset took the whole network
+from its source. For the main exploiter that source is main's latest weights, so the value head came from main,
+which is fit to main's *shaped* return. The privileged critic kept its weights from the previous cycle. Only Adam's
+state was cleared (REPORT §A3 "Exploiter reset also resets the critic ❌"). With the option on:
+
+- the network's value heads (`critic.*`, `seat_value_head.*`; `league_roles.is_value_head_key`) come from the
+  exploiter's own start weights (`league_reset_state.pt`) instead of from the reset source
+  (`with_start_value_heads`; the actor still comes from main);
+- the privileged critic is reloaded from `<run dir>/league_critic_reset_state.pt`, saved at the first start (so a
+  `--resume` resets to the same critic), and the flat-critic guard's counter restarts;
+- Adam's state is cleared for every parameter, as before.
+
+So every cycle starts its critic the way cycle 0 did. The log line says how many value-head tensors were replaced.
+
+- Contract: none (training only). Tests: `CriticResetTests`. CPU smoke (diagnostic): 3 resets, each "critic reset to
+  the start (6 value-head tensors, privileged critic)".
+
+## [Phase2-League_Pairing_Groups-201] - (2026-12-17)
+
+**League pairing grouped by starting tech** (tribes12/league)
+
+`POLYVISION_LEAGUE_PAIRING_GROUPS=branch|start_tech` (launcher `--pairing-groups`). `PairingSampler(groups=...)`
+first draws a cell of tribe *groups*, then a tribe uniformly inside each group. The group cell's games and scores
+are summed over the allowed tribes in both groups, so a 5-game floor is reached sooner than on 256 single cells
+(REPORT §A3 "Pairing grouped by starting tech ❌"). Extra seats in N-player games pick a group the same way, given
+our group. The table itself stays per tribe, so saved tables do not depend on the grouping.
+
+- `tribe_groups(mode)` takes the groups from our own tables in `polybots_extra/opponent.py` (`TRIBE_START_TECH`,
+  `TECH_PARENT`; arena tech ids checked against the engine by `test_polybots_extra_opponent.py`), not from rules data.
+  - `start_tech` groups tribes by their exact starting tech.
+  - `branch` groups them by the root of that tech's branch: climbing {Ai-Mo, Vengir, Xin-xi}, organization
+    {Imperius, Quetzali, Zebasi, Cymanti}, hunting {Bardur, Hoodrick}, riding {Oumaji, Yadakk}, fishing {Kickoo},
+    none {Luxidoor}.
+  - The special tribes' own starting techs (raw ids 45, 28, 30) stay raw ids and form their own groups.
+  - That gives 9 groups over the 16 tribes (the "~8x8" of the plan) and 6 over the 12 standard tribes.
+- Draws include `learner_group` / `opponent_group`. Without the variable, nothing changes.
+- Contract: none. Tests: `TribeGroupTests`. The CPU smoke ran with `branch`.
+
+## [Phase2-League_Pairing_Persist-200] - (2026-12-17)
+
+**League pairing table: persisted, merged over shards, handed back to main with each exploiter snapshot** (tribes12/league)
+
+Before this, every shard process kept its own in-memory `PairingTable`. Nothing saved it, a restart lost it, and
+main never learned at the matchup level where an exploiter had won (REPORT §A3 "Hand the pairing table back to main
+with each snapshot ❌", Part 1b §4). Everything below is opt-in. With the variables unset, sampling is bit for bit
+as before (golden draws recorded on 6272e6de are tested).
+
+- `PairingTable` (`pol_env/Tribes/py/combat_selfplay.py`) gains `to_dict` / `from_dict` (JSON format
+  `pairing_table_v1`), `merge`, `copy`, `opponent_view` (cell (b, a) holds cell (a, b)'s games with their score
+  complement), and `rebase` with an optional `delta` table. `rebase` replaces the contents in place, because every
+  slot league in a process holds the same object. Module helpers: `save_pairing_table` (temporary file then
+  `os.replace`), `load_pairing_table` (returns None for a missing, unreadable or other-version file),
+  `merge_pairing_tables`, and `pair_record_from_info`. The last one is the tracker's old `_add_pair` parsing, moved
+  out unchanged so the hand-back reuses it.
+- **Merged over shards and kept across restarts:** `POLYVISION_LEAGUE_PAIRING_SHARED=<file>`. The trainer's
+  `LeagueStatsTracker.pairs` already sees every shard's finished games, so it is the merged table.
+  `PairingPersistence` loads it at start: from the resumed checkpoint's `<model>.pairing.json` if there is one,
+  otherwise from the shared file. It writes the shared file after every rollout and `<model>.pairing.json` beside
+  every checkpoint. On the shard side, `PairingSync` checks the file every `POLYVISION_LEAGUE_PAIRING_RELOAD_EVERY`
+  samples (default 20). When the file has changed, the shard's table becomes the file plus the shard's own games
+  since its last rebase. A game finished between the trainer's write and the shard's reload is missing from that
+  shard's view until the next write, never counted twice. `share_stats` shares one `PairingSync` per process.
+- **Hand-back:** an exploiter keeps a per-cycle table of its games against main and writes it to
+  `pool/<name>.cleanrl_model.pairing.json` (`kind: vs_main`) when it publishes. Its games against main are the
+  `target` / `target_history` branches for the main exploiter, and opponents labelled `pool/main_<step>` or
+  `main/latest` for the league exploiter (`league_roles.observe_handback` / `is_main_opponent`). The per-cycle table
+  is saved in the resume bundle (`extras.league_pairing_handback`). Main's shards read the newest
+  `POLYVISION_LEAGUE_PAIRING_HANDBACK_MAX` (4) files matching `POLYVISION_LEAGUE_PAIRING_HANDBACK` (globs separated
+  by ':'), seen from main's side (`opponent_view`) and multiplied by `POLYVISION_LEAGUE_PAIRING_HANDBACK_WEIGHT`
+  (0.5). The sampler adds them to each cell's own games and scores as pseudo-games. Example (tested): main has won
+  every cell 10/10, but an exploiter beat it 40/40 at (Oumaji vs Bardur). That cell's smoothed rate drops from 0.92
+  to 0.34, and it takes more than 90% of the draws. Main's own pool snapshots also get a pairing file
+  (`kind: main`), as a record.
+- In "weak" mode an unvisited cell already has weight 1, the maximum. A hand-back therefore only matters for cells
+  main has played and won, which is the case it is meant for.
+- Launcher: `--pairing-persist` sets `POLYVISION_LEAGUE_PAIRING_PERSIST=1` (`RoleConfig.pairing_persist`). Each
+  role's table goes to `<root>/pairing/<role>.json`, and main gets the hand-back globs `pool/mexp_c*.pairing.json`
+  and `pool/lexp_c*.pairing.json`.
+- Limits: hand-back files never expire (main's own newer games in the cell outweigh them over time; `_MAX` caps
+  how many are read). A league exploiter's games against an *old* main snapshot count as games against main. For
+  N-player games, the complement `1 - placement score` is an approximation. A fresh start in an existing league
+  root continues from that root's saved tables, by design.
+- Contract: none. This changes which tribes are drawn, not what a checkpoint sees or does.
+  `training_league_role.extensions` records the option in the sidecar (only when it is on).
+- Tests: `tools/tests/test_league_extensions.py` (`PairingTableIOTests`, `PairingSyncTests`,
+  `PairingPersistenceTests`, `DefaultsUnchangedTests`). CPU smoke (diagnostic): a league-exploiter run wrote the
+  shared table and `pairing.json` files beside its checkpoints and its 3 pool snapshots, and a `--resume` loaded 24
+  games from the checkpoint's file. A main run with a hand-back file present ran to the end.
+
+## [Phase2-Batched_Any_Size_Vec-199] - (2026-12-17)
+
+**Batched vec kernels at any board size (opt-in `POLYVISION_BATCHED_ANY_SIZE_VEC=1`)** (tribes12/veckernel)
+
+What: the batched observation kernels (`pol_env/Tribes/py/batched/kernels/`: catalog, base_obs, legal_features,
+privileged, pbx.{units,cities,territory,terrain,threat,memory,opponent,actions}) assumed an 11x11 board through
+module constants. They now derive the side from the tile count and use per-side cached tables:
+`tables.for_side`, `base_obs.layout`, `spec.Spec(side)` block slices (new `side_of`, `Spec.blocks/pbx_obs/...`),
+`bitboard.Boards(side)` (ceil(n²/64) uint64 lanes; `boards(11)` returns the unchanged two-lane module),
+`memory_bank.geom(side)` / `MemoryBank(side=)`, and per-side neighbour/distance tables in units, cities,
+territory, opponent, actions and threat. The module-level 11x11 constants are kept and used at 11, so the 11x11 path
+runs the same code on the same arrays.
+
+Why: under `POLYVISION_ANY_SIZE=1` every non-11 shard (8, 12..30) fell back to the legacy per-slot path
+(REPORT §A5 item 4, Part 2 §2.10/2.11), which is about 2x slower per step.
+
+Flags: `POLYVISION_BATCHED_ANY_SIZE_VEC=1` makes non-11 wrappers eligible for the vec kernels in `wiring.py`
+(default off: non-11 shards stay on the legacy path exactly as before; bad values raise). Nothing in the
+compiled engine needed changing (engine_fast already serves any size).
+
+Contract: none. The vec kernels give bit-identical observations, rewards and infos to the legacy path at every
+size tested, so checkpoints see the same inputs whether or not the flag is on.
+
+Tests: `pol_env/Tribes/py/tests/test_batched_any_size_vec.py`:
+- `DigestTest`: sha256 of every kernel's output on the 8 stacked smoke golden traces (1322 states) equals the digest
+  computed on the base commit 6272e6de (11x11 bit identity).
+- `SizeTablesTest`, `BitboardTest` (`Boards` vs brute force at 8/14/16/30, `Boards(11)` vs the two-lane functions),
+  `OptInTest` (default off, eligibility per side, MemoryBank side mismatch raises).
+- `LockstepParityTest` (JVM, `POLYVISION_RUN_JAVA_TESTS=1`): vec and legacy envs in lockstep at 11, 14 and 16,
+  every slot on vec, observations/rewards/infos bitwise equal.
+- `tools/tests/test_any_size.py::test_spec_factory_and_kernel_side` updated (196 tiles now accepted; non-square
+  raises).
+Tools: `tools/batched/any_size_vec_parity.py` (lockstep parity + `--bench`), `tools/batched/veckernel_digest.py`.
+
+Diagnostic checks (dev seeds, rush opponent, econ11 interface, CPU): long lockstep parity, 8 slots x 400 steps,
+seed 5011: 11x11 56 episodes, 14x14 47 episodes, 16x16 40 episodes, no mismatch. Speed (diagnostic, 32 slots x 40 steps,
+2 rounds, seed 5001, median env steps/s legacy -> vec): 11x11 130.5 -> 239.2 (1.83x); 14x14 84.0 -> 154.5 (1.84x), all 32 slots on vec, 0 fallbacks.
+
+Not generalised (not pipeline components, still 11-only): `unit_safety`, `kernels/legacy.py` `ObsSliceKernel`.
+Limits: the catalog pair tables are built with a Python loop, O(NT²) per pair family (0.16 s at 11, 0.46 s at 16,
+once per shard); actions stores row distances as int8 (fine up to side 100); bitboards need side < 64.
+
+## [Phase2-Full_Game_Coverage-198] - (2026-12-17)
+
+**Full game: real-position coverage of DISEMBARK / FREEZE_AREA / BOOST, branch audit, naming checks** (tribes12/fullgame)
+
+What: new tests in `tools/tests/test_full_game_coverage.py`, plus one small fix in `tools/arena_bot.translate_moves`
+and comments in `tools/arena_bot.py`. All numbers are diagnostic and come from dev seeds 1-4 and 61-100.
+
+- **DISEMBARK and FREEZE_AREA on real positions.** Special-tribe games on water maps are steered: seat 1 prefers
+  research, training, upgrades and building, and seat 2 only ends its turns. The steering runs until the engine
+  has offered each move in 3 positions. For every offered move the test checks:
+  - it is translated onto the engine's source tile, where our unit stands;
+  - it canonicalises, through the wrapper's own canonicaliser, to that tile's id in its family;
+  - the id decodes back to that row and tile, encodes again, and the integer columns carry the tile;
+  - playing the move acts on that tile. Disembark turns the boat there (kinds 42, 43, 44) into its passenger on
+    the same tile and clears the passenger. FreezeArea turns only tiles next to the unit into ice (6).
+
+  These moves have target -1. The engine gives only the unit's tile, and the translator uses it.
+- **BOOST is never legal in engine play.** I steered about 200k decisions: all 16 tribes in mode 4 (Cymanti
+  also in modes 1-3), dry and water maps, every tech researched, every trainable unit trained about 3 times,
+  units gathered near the capital. The engine never offered Boost. Without the rule data (forbidden) or the engine source (outside the project
+  folder) I cannot tell which unit or condition enables it.
+
+  Instead, the test appends rows shaped like the engine's other unit abilities (source = our unit's tile;
+  target, option, opponent and price -1) to a real 14x14 Cymanti position. Those rows translate to BOOST on that
+  tile and pass the same round trip. The real moves in that position translate exactly as before. The
+  real-position steering also checks BOOST wherever the engine does offer it.
+- **Whole legal sets.** Every visited seat-1 position (seeds 81-84) canonicalises to distinct ids, so no two moves
+  share an id and none is silently dropped. Each tile family's tile is the engine's tile:
+  - the source for the unit abilities, UPGRADE and CLEAR_TILE_EFFECT;
+  - the target for DECOMPOSE, which `engine_fast.TABLE_SCHEMA` lists in its per-tile block;
+  - one of our cities for GAME_TRAIN.
+
+  These positions also produced GAME_TRAIN/BUILD/RESEARCH, UPGRADE, CLEAR_TILE_EFFECT, BREAK_ICE, SWARM and
+  DECOMPOSE. The test needs no JVM: the canonicaliser reads only the catalog.
+- **Branch audit of `full_game_move`** (pure tests, sizes 11/14/16/30), checked with the canonicaliser, decode and
+  integer-column round trips:
+  - tile choice: the source first, then the target (GAME_TRAIN uses the target first); no tile gives `_NO_FAMILY`;
+  - Upgrade and ClearTileEffect ids outside their families give `_NO_FAMILY`;
+  - Train, Research and Build: trainable, mapped and basic ids go to the ordinary branches; unmapped ids get raw-id
+    rows; ids outside the families give `_NO_FAMILY`;
+  - Build 10/14 canonicalises to the same id with and without a ruling city;
+  - per-seat offsets for every (me, opponent, seats) pattern up to 4 seats, with `_NO_FAMILY` for no seat or
+    our own seat; PeaceRequestResponse option 1 is accept and anything else is decline; negative prices give
+    star cost 0;
+  - every other kind is not handled by the full game.
+- **Fix:** under the full game, `translate_moves` read the move's `opponent` column unconditionally. A turn whose
+  `move_fields` lack that column raised a KeyError on the first move that reached the full-game branch. Now:
+  - the column is read only when present, as the N-player BreakPeace branch already did;
+  - without it, per-seat moves have no seat and are left out (noted in `unmapped`), and everything else
+    translates as before.
+
+  Every engine and arena format seen so far has the column, so no checkpoint or training run is affected.
+- **Temple and monument naming, engine-checked without rule data.** Base-tribe games, seat 1 builds and never
+  attacks, dev seeds 1-4:
+  - Build 17 / 18 / 19 / 20 are offered only on field / forest / water or ocean / mountain, which matches
+    TEMPLE / FOREST_TEMPLE / WATER_TEMPLE / MOUNTAIN_TEMPLE;
+  - 24 is offered only once no Research move is left, and first right after the last one (TOWER_OF_WISDOM);
+  - 25 is offered only with 5 or more cities connected to the capital, and first right after the fifth connects at
+    least once (GRAND_BAZAR);
+  - 26 is offered only with 100 or more stars (EMPERORS_TOMB);
+  - 23 is offered only with Meditation researched (ALTAR_OF_PEACE). Its peace condition is not isolated: seat 1
+    never attacks in these games.
+
+  The current mapping agrees with all of these, so no table changed. The names remain only labels of catalog rows.
+  The full game's own families (`GAME_BUILD/B<id>`, `fg_improvement_<id>`) and `winter_rewards`' monument terms
+  decide by raw id. The `arena_bot.py` comments record this evidence.
+
+Why: REPORT §A3 listed DISEMBARK / FREEZE_AREA / BOOST as "code but no asserted real-position coverage" and the
+temple / monument naming as unverifiable.
+
+Flags: none new. The fix is inside the `POLYVISION_FULL_GAME` branch and changes nothing when the column is
+present. With the full game off the column is never read; the test checks that translations with and without the
+column are identical.
+
+Contract: unchanged. No checkpoint sees or does anything different.
+
+Tests: `tools/tests/test_full_game_coverage.py` has 12 tests: 6 pure and 6 engine (skipped without engine_fast).
+They take about 95 s on CPU. `tools/tests/test_full_game.py` and `tools/tests/test_arena_bot.py` still pass.
+
+Open:
+- Which unit enables Boost.
+- The peace part of 23's condition.
+- `full_game.seat_count` falls back to the seats the view names when a turn has no `n_seats`. `EngineGame` sets
+  `n_seats` only for 3+ seats; live arena turns do not set it. In a 3-4 seat live game before everyone has been met,
+  the per-seat offsets could therefore be computed modulo too small a count. This is not reachable in training.
+
+## [Phase2-Polybots_Eval_Tribes_Sizes-197] - (2026-12-17)
+
+**Polybots evaluator: 12-tribe sweep, interface from the sidecar (any size), other board sizes and N seats** (tribes12/evaluator)
+
+`tools/evaluate_polybots.py` can now evaluate what the 12-tribe architecture trains. Everything new is opt-in. With the
+default options, the schedule, every episode row (except its wall-clock duration), the summary and the pairing are
+exactly what the evaluator gave before (checked against the pre-port module at 6272e6de).
+
+- **12 tribes** (ported from `exp/kevin-allfeat-f3`, plus the uncommitted `LEARNER_TRIBES` edit in `polyAI-wt-f3`).
+  `--learner-tribe` takes any of the 12 standard tribes (game ids 2, 4, 6-15, named from
+  `environment_contract.GAME_TRIBE_NAMES`, e.g. `aimo`, `xinxi`). It also takes several tribes, or `all`, which runs
+  the 12-tribe sweep in one folder; `summary.json` then adds `by_learner_tribe` (per tribe: games, win rate, per-opponent
+  summary). Each tribe's games keep the indices a single-tribe run gives them, so sweep rows pair game by game with the
+  36 single-tribe `tribesweep_*` folders. The special tribes (3, 5, 16, 17) are not offered.
+- **Interface from the checkpoint's sidecar.** Tribe inputs, full game and N-player inputs were already set from the
+  environment version (`polybots_env.use_checkpoint_interface`). Now `POLYVISION_ANY_SIZE` is set too:
+  - an `+any_size_v1` checkpoint is encoded with `any_size.AnySizeEncoder`. P is the larger of `--size` and the
+    sidecar's `any_size_padded_size`, and the context gives the any-size scalars the eval's seat count and map preset;
+  - `checkpoint_settings` checks everything before the engine or JVM starts, and refuses a hand-set
+    `POLYVISION_ANY_SIZE`, `POLYVISION_TRIBE_INPUTS`, `POLYVISION_N_PLAYERS` etc. that differs from the sidecar.
+  `polybots_env.checkpoint_interface` itself is unchanged, so league snapshots and training behave as before; the
+  CHANGELOG 184 known gap ("ANY_SIZE must be set by hand to evaluate") is closed for this evaluator only.
+- **Other board sizes.** `--size N` (8 or 11-30) is for any-size checkpoints. An 11x11 checkpoint is refused off
+  11x11, from its sidecar. Off 11x11 the per-turn decision cap follows the area (`any_size.decisions_per_turn`), as in
+  training. `config.json` records `any_size` (padded size, the training mix and whether `--size` is in it).
+- **N seats.** `--n-seats N` (2-4) plays N-seat games on the polybots engine:
+  - the learner plays each of `--seats` (default: every seat), and the opponent spec plays every other seat, each seat
+    with its own policy object;
+  - opponent k's tribe is the (seed - 1 + k)-th entry of `--opponent-tribes` (k = 0 is the 1v1 opponent's tribe);
+  - the game stops when the learner is eliminated (outcome `loss`);
+  - rows add `n_seats`, `extra_opponent_tribes`, `placement` (`n_players.placements`: eliminated seats last, the
+    winner first, survivors of a timeout share the places left), `placement_reward` (+1 first, -1 last),
+    `eliminated_seats` and `learner_eliminated`;
+  - summaries add mean placement, first- and last-place rates, mean placement reward and per-seat win rate/placement.
+    `paired.json` adds the paired placement difference.
+  The champion and kevinz bots are 1v1 only and are refused there. A checkpoint without N-player inputs may play N
+  seats (it sees every other seat as "the enemy"); `config.json` records `n_player_inputs`.
+- **Pairing.** `paired` keys games on opponent, seed, seat, map, learner tribe and seat count (`pair_key`; rows
+  without the last two are Bardur 1v1 rows). `--baseline` refuses a folder whose `config.json` played another board
+  size or seat count.
+
+Flags: `--learner-tribe T [T ...] | all`, `--size N`, `--n-seats N`, `--seats` (now 1-4). There is no contract or
+version change: the evaluator changes neither what a checkpoint sees nor what it does. Each checkpoint is encoded with
+its own recorded interface, and a mismatch is refused.
+
+Tests: `tools/tests/test_evaluate_polybots_tribes_sizes.py` covers the tribe table (equal to the f3 table), the sweep
+schedule, sidecar settings and refusals, N-seat schedule/placement/summary/pairing on a duck-typed N-seat game, and
+`FlagsOffBitIdenticalTest` (schedule, rows, summary, pairing and CLI defaults against the 6272e6de module, through
+`git show`). The existing `test_evaluate_polybots.py` is unchanged and passes.
+
+Smokes (polybots diagnostic, CPU, not canonical, run outside `outputs/evaluations/`):
+- the 12-tribe main run's 400k checkpoint (`model_checkpoint_400625`, tribe inputs set from its sidecar) vs
+  `champion_polybots`, dev seeds 5001-5004, seat 1: 0 wins in 4 games;
+- a 2-tribe sweep (aimo, vengir) vs rush;
+- 3-seat games vs rush and heuristic, with eliminations seen and placements written;
+- random-weight any-size checkpoints made for the smoke (never a result) at 14x14, and with N-player inputs at 16x16
+  with 3 seats, without hand-set env;
+- the refusals (`POLYVISION_ANY_SIZE=0` on an any-size checkpoint, and `--size 14` on the 11x11 checkpoint).
+
 ## [Phase2-Fault_Recovery_MPS_Segfault-196] - (2026-12-17)
 
 Fix for the opt-in `--fault-recovery` (CHANGELOG 195); nothing changes without the flag.

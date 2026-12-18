@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Population diversity of a league from its behaviour fingerprints (CHANGELOG league; diagnostic).
+"""Population diversity of a league from its behaviour fingerprints (CHANGELOG 200-204; diagnostic).
 
     .venv/bin/python tools/batched/league_diversity.py runs/league/NAME [--bandwidth 1.0] [--per-member 500]
 

@@ -1,4 +1,4 @@
-"""spatial_resnet_any "+coord_planes_v1" (opt-in coordinate planes; docs/tribes-maps/changelog/sizecurr.md).
+"""spatial_resnet_any "+coord_planes_v1" (opt-in coordinate planes; CHANGELOG 213-214).
 
 Synthetic (no checkpoint, no engine): the planes' values (x / (W - 1), y / (H - 1), edge distance / 15, zero on
 padding); flag off = the network of the base revision bit for bit (same parameters from the same seed, same outputs;

@@ -12,7 +12,7 @@ counts and the wall time of each side's steps (diagnostic, not canonical: dev ma
         --steps 60
 
 `--bench` times the step loop of each side alone (same actions, no comparison), for the speed table of
-docs/tribes-maps/changelog/veckernel.md.
+CHANGELOG 199.
 """
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-"""Board-size curriculum and time-shared shard sizes for any-size combat (docs/tribes-maps/changelog/sizecurr.md).
+"""Board-size curriculum and time-shared shard sizes for any-size combat (CHANGELOG 213-214).
 
 Opt-in: POLYVISION_SIZE_CURRICULUM=rotate|weak (needs POLYVISION_ANY_SIZE=1 and ppo_batched --scheduler ragged).
 Unset or 0: nothing here runs, the shards keep any_size.assign_shard_sizes' fixed split (unchanged).

@@ -235,7 +235,7 @@ class PairingTable:
     """Learner scores by (learner tribe, opponent tribe) on a 16 x 16 grid, by board size and by seat count.
     Scores are 1 win, 0.5 timeout, 0 loss; rates are smoothed (score + 1) / (games + 2).
 
-    Optional (CHANGELOG league): `delta` (a PairingTable or None) also receives every record, so a table can be
+    Optional (CHANGELOG 200-204): `delta` (a PairingTable or None) also receives every record, so a table can be
     rebased on a merged table (`rebase`) without losing the games recorded since; `to_dict` / `from_dict` / `merge`
     save, load and add tables."""
 
@@ -285,7 +285,7 @@ class PairingTable:
     def seats_rate(self, seats: int) -> float:
         return self._rate(self.seats.get(int(seats)))
 
-    # -- saving, merging, rebasing (CHANGELOG league) ------------------------------------------------------------
+    # -- saving, merging, rebasing (CHANGELOG 200-204) ------------------------------------------------------------
     @property
     def total_games(self) -> float:
         return float(self.games.sum())
@@ -431,7 +431,7 @@ def _group_lists(tribes: Sequence[int], groups: Dict[int, str]):
 
 
 class PairingSync:
-    """Shard side of a persisted / handed-back pairing table (CHANGELOG league; every part opt-in).
+    """Shard side of a persisted / handed-back pairing table (CHANGELOG 200-204; every part opt-in).
     - shared_path (POLYVISION_LEAGUE_PAIRING_SHARED): the trainer's table, merged over every shard and kept across
       restarts; when the file changes the shard's table is rebased on it (PairingTable.rebase: the file plus the
       shard's own games since the last rebase).
@@ -518,7 +518,7 @@ class PairingSampler:
     cells), and a share eps of the probability is spread uniformly. Size and seats are chosen the same way from
     their own marginal rates.
 
-    Opt-in (CHANGELOG league): `groups` (tribe -> label, tribe_groups()) samples a cell of groups (its games and
+    Opt-in (CHANGELOG 200-204): `groups` (tribe -> label, tribe_groups()) samples a cell of groups (its games and
     scores summed over the allowed tribes in both groups), then a tribe uniformly inside each group; `sync`
     (PairingSync) rebases the table on the trainer's merged file and adds the exploiters' handed-back games as
     pseudo-games. With neither, sampling is exactly as before."""
@@ -1180,7 +1180,7 @@ class CombatLeague:
         self.target_results = other.target_results
         if self.pairing is not None and other.pairing is not None:
             self.pairing.table = other.pairing.table
-            if other.pairing.sync is not None:  # one set of file checks per process (CHANGELOG league)
+            if other.pairing.sync is not None:  # one set of file checks per process (CHANGELOG 200-204)
                 self.pairing.sync = other.pairing.sync
 
     def own_checkpoints(self) -> List[str]:
@@ -1598,7 +1598,7 @@ def pair_record_from_info(row: dict, outcome: Optional[str] = None):
 
 
 class PairingPersistence:
-    """Trainer side of POLYVISION_LEAGUE_PAIRING_SHARED (CHANGELOG league): the trainer's pairing table (its
+    """Trainer side of POLYVISION_LEAGUE_PAIRING_SHARED (CHANGELOG 200-204): the trainer's pairing table (its
     LeagueStatsTracker.pairs, which sees the finished games of every shard, so it is the shards' tables merged) is
     loaded at start (from the resumed checkpoint's <model>.pairing.json, else from the shared file), written to the
     shared file after every rollout (the shards rebase on it, PairingSync), and beside every checkpoint. None when

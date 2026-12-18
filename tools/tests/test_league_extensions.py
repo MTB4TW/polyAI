@@ -1,4 +1,4 @@
-"""CHANGELOG league: the league extensions (every one opt-in, default off).
+"""CHANGELOG 200-204: the league extensions (every one opt-in, default off).
 
 (1) pairing tables saved / merged / rebased / handed back to main, (2) pairing grouped by starting tech, (3) the critic
 reset on an exploiter reset, (4) the new-parameter LR window restarted per cycle, (5) population diversity over the

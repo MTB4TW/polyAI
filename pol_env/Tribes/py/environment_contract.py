@@ -598,7 +598,7 @@ def n_players_version(version: str) -> str:
     return v[:i] + N_PLAYERS_VERSION_SUFFIX + v[i:]
 
 
-# Map-scaled environment settings (docs/tribes-maps/changelog/mapsenv.md; pol_env/Tribes/py/map_scaling.py). Each is
+# Map-scaled environment settings (CHANGELOG 205-210; pol_env/Tribes/py/map_scaling.py). Each is
 # opt-in, combat on polybots-engine with POLYVISION_ANY_SIZE=1 only, and off by default; with all of them off nothing
 # changes. Those that change what a checkpoint sees or does fold a suffix into the environment version (before the
 # wrapper-rules-off part or "+rules_"), so a checkpoint trained without them is rejected rather than mis-evaluated.

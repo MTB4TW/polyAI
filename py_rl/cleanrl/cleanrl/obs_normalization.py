@@ -30,7 +30,7 @@ import torch.nn as nn
 
 OBS_NORMALIZATION_VERSION = "running_mean_std_v1"
 # Per-channel, mask-aware statistics (opt-in --norm-obs under POLYVISION_ANY_SIZE=1 with spatial_resnet_any,
-# docs/tribes-maps/changelog/netobs.md): size-free, so one checkpoint's statistics serve every board size.
+# CHANGELOG 211-212): size-free, so one checkpoint's statistics serve every board size.
 CHANNEL_OBS_NORMALIZATION_VERSION = "per_channel_masked_v1"
 SIDECAR_FIELD = "observation_normalization"
 SUPPORTED_OBS_NORMALIZATIONS = (None, OBS_NORMALIZATION_VERSION, CHANNEL_OBS_NORMALIZATION_VERSION)

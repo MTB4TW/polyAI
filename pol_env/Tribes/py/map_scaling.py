@@ -1,4 +1,4 @@
-"""Environment settings that follow the board size and seat count (docs/tribes-maps/changelog/mapsenv.md).
+"""Environment settings that follow the board size and seat count (CHANGELOG 205-210).
 
 Every setting here is opt-in (environment_contract: POLYVISION_SCALE_EPISODE_CAPS, POLYVISION_AREA_SHAPING,
 POLYVISION_UNCAPPED_CITIES, POLYVISION_GAME_TURNS, POLYVISION_RELATIVE_FEATURES), needs POLYVISION_ANY_SIZE=1 (combat on

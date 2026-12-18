@@ -7,7 +7,7 @@ for a while. `build_optimizer` puts them in a second group at `mult` x the learn
 every group from the schedule's rate, the second at `mult` x for its first `updates` updates and at 1 x after.
 With one group (the default, no flag) `set_learning_rate` is exactly `param_groups[0]["lr"] = lr`.
 
-`restart_window` (CHANGELOG league, POLYVISION_LEAGUE_NEW_PARAM_LR_PER_CYCLE) moves the window's start: the second
+`restart_window` (CHANGELOG 200-204, POLYVISION_LEAGUE_NEW_PARAM_LR_PER_CYCLE) moves the window's start: the second
 group then runs at mult x for `updates` updates counted from that update index (an exploiter's new cycle). Without
 it the window starts at update 0, as before (the key is absent).
 """

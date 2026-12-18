@@ -1,5 +1,4 @@
-"""Board-size curriculum (POLYVISION_SIZE_CURRICULUM, pol_env/Tribes/py/size_curriculum.py; docs/tribes-maps/changelog/
-sizecurr.md).
+"""Board-size curriculum (POLYVISION_SIZE_CURRICULUM, pol_env/Tribes/py/size_curriculum.py; CHANGELOG 213).
 
 Pure tests (no engine): the mode switch and its requirements, game scores, the deficit scheduler (time shares follow
 the weights, also with fewer shards than sizes), the bounded weak-size multipliers, the placement (at most max_moves

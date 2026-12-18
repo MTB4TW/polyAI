@@ -35,6 +35,17 @@ def _engine_ok():
 
 class ExactRouteTest(unittest.TestCase):
     def test_e5_routes(self):
+        # combat env for this test only (it used to leak into later modules, e.g. test_rules_version)
+        saved = {k: os.environ.get(k) for k in ("POLYVISION_COMBAT_MODE", "POLYVISION_ENGINE")}
+
+        def _restore():
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        self.addCleanup(_restore)
         os.environ.setdefault("POLYVISION_COMBAT_MODE", "1")
         os.environ.setdefault("POLYVISION_ENGINE", "polybots")
         from pol_env.Tribes.py.batched.opponents.snapshot_pool import SnapshotPool
