@@ -81,6 +81,19 @@ class SchedulerTest(unittest.TestCase):
             share = cur.slot_rollouts / cur.slot_rollouts.sum()
             np.testing.assert_allclose(share, cur.base, atol=0.01, err_msg=str((mix, S)))
 
+    def test_realised_counts_are_the_rollouts_played(self):
+        """The trainer builds the shards with initial() and then calls plan() before every rollout, the first
+        included: slot_rollouts must count exactly the planned (played) rollouts, no phantom period for initial()."""
+        cur = SC.SizeCurriculum([(11, 3.0), (14, 1.0)], 2, slots_per_shard=4, games_per_slot=0.0, max_moves=2)
+        sizes = cur.initial()
+        self.assertEqual(int(cur.slot_rollouts.sum()), 0)
+        played = np.zeros(2, dtype=np.int64)
+        for _ in range(5):
+            sizes = cur.plan(sizes)
+            for x in sizes:
+                played[cur.sizes.index(x)] += 1
+        np.testing.assert_array_equal(cur.slot_rollouts, played)
+
     def test_deficit_debt_stays_bounded(self):
         debt = np.zeros(3)
         total = np.zeros(3)

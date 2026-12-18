@@ -205,7 +205,8 @@ class SizeCurriculum:
         for s, c in zip(self.sizes, counts):
             out += [s] * int(c)
         self.periods = 1
-        self._count(out)
+        # not counted in slot_rollouts: the trainer calls plan() before every rollout, the first included, and that
+        # call counts what the first rollout really plays (counting here too logged one phantom period)
         return out
 
     # -- results -------------------------------------------------------------------------------------------------------
