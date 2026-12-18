@@ -116,6 +116,14 @@ class Args:
     (network_arch gains "+tribe_guess") and trains it with this weight on the cross-entropy to the true tribe, read
     from the privileged observation (a training-only label). Its detached softmax feeds the policy, which can then
     act on a guess before first contact. 0 (default): no head, nothing changes"""
+    opponent_tribe_aux_all_slots: bool = False
+    """with --opponent-tribe-aux-coef on spatial_resnet_any and POLYVISION_N_PLAYERS=1 (nplayers): train the guess on
+    every opponent slot, not only slot 0 (labels from the privileged observation's opponent slots: every seat's tribe
+    with POLYVISION_ALL_OPPONENT_VIEWS=1, else met seats only). Off (default): slot 0 only, as before"""
+    seat_placement_coef: float = 0.0
+    """ragged trainer, network_arch spatial_resnet_any with "+nseat_value" and/or "+seat_rank" (nplayers): > 0 trains
+    the per-seat heads with this weight on the cross-entropy to each game's final ranking (seat_placement.py), so they
+    learn with or without --privileged-critic. 0 (default): nothing changes"""
     critic_warmup_steps: int = 0
     """train only the critic head for the first N environment steps (policy, shared trunk and teacher loss frozen);
     for warm starts with a fresh critic, so the policy is not pushed around by an untrained value estimate"""
@@ -2013,6 +2021,8 @@ if __name__ == "__main__":
         os.environ[TEACHER_ENV_VAR] = teacher_mode
         print(f"[TEACHER] mode={teacher_mode} coef={args.teacher_coef} decay_frac={args.teacher_decay_frac}")
     _configure_privileged_obs_and_tribe_guess(args, _combat_run)
+    if float(getattr(args, "seat_placement_coef", 0.0) or 0.0) > 0.0:
+        raise SystemExit("--seat-placement-coef needs the ragged trainer (ppo_batched --scheduler ragged)")
     from py_rl.cleanrl.cleanrl.shared_rows import ENV_VAR as SHM_PRIVILEGED_OBS_ENV_VAR
     # Spawned workers inherit os.environ; only --shm-privileged-obs turns this on.
     os.environ[SHM_PRIVILEGED_OBS_ENV_VAR] = "1" if (args.shm_privileged_obs and args.privileged_critic) else "0"

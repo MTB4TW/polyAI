@@ -554,6 +554,36 @@ def resolve_n_players(environ: Mapping[str, str] | None = None) -> bool:
     return True
 
 
+# All opponents on the training side (nplayers; opt-in POLYVISION_ALL_OPPONENT_VIEWS=1, needs POLYVISION_N_PLAYERS=1).
+# The engine's other_views gives the view of the next seat after the mover only, so with three or four seats the
+# privileged critic's merged view and the reward's per-side state described one opponent. With this flag:
+# - every further opponent's own view is merged into the privileged view as well (polybots_env.merge_views), and the
+#   privileged observation's opponent slots show every seat's tribe (the opponent-tribe guess's labels for slots 1-2);
+# - the reward's enemy side is every opponent: units, cities and territory of all of them, kills summed, the best
+#   opponent score (polybots_env._combat_states);
+# - a further seat's view is live when the engine can give any seat's view (Batch.seat_views, docs/tribes-maps/
+#   engine-seat-views.md; not in polybots-engine 0.2.0), else the seat's own view from its last decision, patched
+#   with the learner's own view on every tile the learner has explored (where the learner's view is current).
+# The actor's observation is unchanged (nothing here reaches it); the privileged critic's version gains the suffix,
+# so a critic trained on one-opponent views is not silently resumed on all-opponent views.
+ALL_OPPONENT_VIEWS_ENV_VAR = "POLYVISION_ALL_OPPONENT_VIEWS"
+ALL_OPPONENT_VIEWS_CRITIC_SUFFIX = "+all_opp_views_v1"
+
+
+def resolve_all_opponent_views(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether POLYVISION_ALL_OPPONENT_VIEWS=1 is set; it needs POLYVISION_N_PLAYERS=1 (otherwise an error)."""
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(ALL_OPPONENT_VIEWS_ENV_VAR, "") or "").strip().lower()
+    if raw in ("", "0", "false"):
+        return False
+    if raw not in ("1", "true"):
+        raise ValueError(f"{ALL_OPPONENT_VIEWS_ENV_VAR}={raw!r}: expected 0 or 1")
+    if not resolve_n_players(environ):
+        raise ValueError(f"{ALL_OPPONENT_VIEWS_ENV_VAR}=1 needs {N_PLAYERS_ENV_VAR}=1 (it concerns games of more "
+                         "than two seats)")
+    return True
+
+
 def n_players_of_version(environment_version) -> bool:
     return N_PLAYERS_VERSION_SUFFIX in str(environment_version or "")
 

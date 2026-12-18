@@ -214,6 +214,9 @@ def observation_block(turn, p, me: int, n_seats: Optional[int] = None, eliminate
             if seat > 0 and seat != int(me):
                 met[seat] = r
     tribe_index = {t: i for i, t in enumerate(EC.GAME_TRIBE_IDS)}
+    # the privileged view only (polybots_env.merge_views under POLYVISION_ALL_OPPONENT_VIEWS=1): every seat's tribe
+    # from the game's setup, met or not (the opponent-tribe guess's labels for every slot); never on an actor's turn
+    reveal = getattr(turn, "reveal_seat_tribes", None)
     for k in range(1, min(n, EC.OPPONENT_SLOTS + 1)):
         seat = (int(me) - 1 + k) % n + 1
         units = explored & (unit_kind > 0) & (unit_owner == seat)
@@ -230,6 +233,9 @@ def observation_block(turn, p, me: int, n_seats: Optional[int] = None, eliminate
             o[EC.OPP_SCORE_OFFSET] = max(0, int(row[fields.index("score")])) / EC.TRIBE_INPUTS_SCORE_SCALE
             if "relation" in fields:
                 o[EC.OPP_RELATION_OFFSET] = 1.0 if int(row[fields.index("relation")]) == RELATION_PEACE else 0.0
+        if reveal is not None and int(reveal.get(seat, -1)) in tribe_index:
+            o[EC.OPP_TRIBE_OFFSET:EC.OPP_TRIBE_OFFSET + EC.N_GAME_TRIBES] = 0.0
+            o[EC.OPP_TRIBE_OFFSET + tribe_index[int(reveal[seat])]] = 1.0
         o[EC.OPP_CITIES_OFFSET] = float((city_mask & (owner == seat)).sum()) / EC.OPP_CITIES_SCALE
         o[EC.OPP_SEAT_OFFSET + k - 1] = 1.0
         o[EC.OPP_ALIVE_OFFSET] = 0.0 if seat in gone else 1.0

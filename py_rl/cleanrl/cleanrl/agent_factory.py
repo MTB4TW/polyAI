@@ -22,6 +22,7 @@ TRIBE_GUESS_ARCH_SUFFIX = "+tribe_guess"  # environment_contract.TRIBE_GUESS_ARC
 
 
 NSEAT_VALUE_ARCH_SUFFIX = "+nseat_value"  # spatial_any.NSEAT_VALUE_ARCH_SUFFIX (spatial_resnet_any only)
+SEAT_RANK_ARCH_SUFFIX = "+seat_rank"  # spatial_any.SEAT_RANK_ARCH_SUFFIX (spatial_resnet_any only; nplayers)
 
 
 def split_network_arch(network_arch: str):
@@ -45,10 +46,12 @@ def _make_policy(envs, *, network_arch="mlp", **kwargs):
     base = network_arch.split("+")[0]
     if base == "spatial_resnet_any":  # CHANGELOG 183: any size, any number of opponents, size-free actions
         suffixes = {"+" + p for p in network_arch.split("+")[1:]}
-        unknown = suffixes - {NSEAT_VALUE_ARCH_SUFFIX}
+        unknown = suffixes - {NSEAT_VALUE_ARCH_SUFFIX, SEAT_RANK_ARCH_SUFFIX}
         if unknown:
             raise ValueError(f"Unknown spatial_resnet_any suffix(es) {sorted(unknown)} in {network_arch}")
         from py_rl.cleanrl.cleanrl.spatial_any import SpatialAnyAgent
+        if SEAT_RANK_ARCH_SUFFIX in suffixes:  # only when asked: the constructor (and its RNG draws) is otherwise as before
+            kwargs["seat_rank"] = True
         return SpatialAnyAgent(envs, opponent_tribe_guess=guess, nseat_value=NSEAT_VALUE_ARCH_SUFFIX in suffixes,
                                **kwargs)
     if guess:
