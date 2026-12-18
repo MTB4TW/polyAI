@@ -118,6 +118,8 @@ def config_for_size(config, size: int):
     import dataclasses
 
     c = dataclasses.replace(config, size=int(size), max_decisions_per_turn=decisions_per_turn(int(size)))
+    from pol_env.Tribes.py import map_scaling as MS  # the map-scaled caps / game length of that size (opt-in)
+    MS.apply_to_config(c)
     c.validate()
     return c
 
@@ -391,6 +393,10 @@ class AnySizeEncoder:
         # POLYVISION_N_PLAYERS=1 (CHANGELOG 186): the N-player block inserted after the (full game's) planes and
         # scalars before padding
         self.n_players = EC.resolve_n_players()
+        # map-scaled settings (pol_env/Tribes/py/map_scaling.py; off by default): the true own-city count in the
+        # cities_per_area scalar, and the relative per-action features before the integer legal columns
+        self.uncapped_cities = EC.resolve_uncapped_cities()
+        self.relative_features = EC.resolve_relative_features()
         if _inner is not None:
             self.inner = _inner
         else:
@@ -449,8 +455,11 @@ class AnySizeEncoder:
     def scalars(self, obs: dict, turns_ended: int) -> np.ndarray:
         n_seats, map_preset = self._context()
         tribe0 = (obs.get("tribes", {}) or {}).get("0", {}) if isinstance(obs, dict) else {}
+        cities = len(tribe0.get("citiesID", []) or [])
+        if self.uncapped_cities:  # POLYVISION_UNCAPPED_CITIES: all our cities, not just the 9 in the slots
+            cities = max(cities, int(tribe0.get(EC.UNCAPPED_CITIES_TOTAL_FIELD, cities) or 0))
         return any_size_scalars(self.size, self.size, n_seats, map_preset, turns_ended,
-                                cities=len(tribe0.get("citiesID", []) or []), score=float(tribe0.get("score", 0) or 0),
+                                cities=cities, score=float(tribe0.get("score", 0) or 0),
                                 kills=float(tribe0.get("nKills", 0) or 0))
 
     def finish_vec(self, vec, obs: dict, turns_ended: int) -> np.ndarray:
@@ -469,7 +478,12 @@ class AnySizeEncoder:
         ints = legal_int_columns(self.spec, enc.ids, enc.valid, enc.feats)
         if self.full_game:
             full_game_tiles(self.spec, enc.ids, enc.valid, ints)
-        feats = np.concatenate([np.asarray(enc.feats, dtype=np.float32), ints], axis=1)
+        if self.relative_features:  # POLYVISION_RELATIVE_FEATURES: between the wrapper's features and the ints
+            from pol_env.Tribes.py.map_scaling import relative_features
+            rel = relative_features(self.spec, enc.ids, enc.valid, obs)
+            feats = np.concatenate([np.asarray(enc.feats, dtype=np.float32), rel, ints], axis=1)
+        else:
+            feats = np.concatenate([np.asarray(enc.feats, dtype=np.float32), ints], axis=1)
         return Encoded(self.finish_vec(enc.vec, obs, turns_ended), enc.ids, enc.valid, feats, enc.id_to_raw,
                        enc.queued)
 
@@ -498,12 +512,17 @@ class AnySizeEncoder:
         meta["phase1_environment_version"] = any_size_version(meta["phase1_environment_version"])
         if self.n_players:  # CHANGELOG 186
             meta["phase1_environment_version"] = EC.n_players_version(meta["phase1_environment_version"])
+        from pol_env.Tribes.py.map_scaling import version_suffixes  # map-scaled settings: unchanged when all off
+        meta["phase1_environment_version"] = version_suffixes(meta["phase1_environment_version"])
+        rel = EC.RELATIVE_FEATURE_DIM if self.relative_features else 0
         meta.update({"map_width": self.pad, "map_height": self.pad,
                      "observation_dim": int(self.layout.expected_obs_dim),
                      "action_space_n": int(self.pad_catalog.total_size),
                      "action_catalog_fingerprint": self._pad_fingerprint,
-                     "legal_action_feature_dim": int(meta["legal_action_feature_dim"]) + len(EC.ANY_SIZE_LEGAL_INT_COLUMNS),
-                     "legal_action_feature_version": str(meta["legal_action_feature_version"]) + LEGAL_INT_VERSION_SUFFIX})
+                     "legal_action_feature_dim": int(meta["legal_action_feature_dim"]) + rel
+                     + len(EC.ANY_SIZE_LEGAL_INT_COLUMNS),
+                     "legal_action_feature_version": str(meta["legal_action_feature_version"]) + LEGAL_INT_VERSION_SUFFIX
+                     + (EC.RELATIVE_FEATURES_VERSION_SUFFIX if rel else "")})
         for k in ("global_action_space_n",):
             if k in meta:
                 meta[k] = int(self.pad_catalog.total_size)

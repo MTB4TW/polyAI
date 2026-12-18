@@ -291,7 +291,7 @@ def slot_env_class():
                 self.episode_info = {"polybots_map_seed": map_seed, "polybots_map": map_preset,
                                      "polybots_learner_tribe": mine, "polybots_opponent_tribe": theirs,
                                      "polybots_learner_seat": self.learner_seat}
-                self.game.reset(map_seed, tribes, map_preset, cfg.mode, cfg.action_limit)
+                self.game.reset(map_seed, tribes, map_preset, cfg.mode, self._game_action_limit(tribes))
                 if self.snapshot is not None:
                     self.snapshot.reseed(map_seed * 31 + 7)
                     self.opponent_seat_policy = pe.PolicySeat(self.opponent_encoder, self.snapshot.act,
@@ -396,7 +396,7 @@ def slot_env_class():
                 self.opp_dtt = 0
                 while self.game.playing() and self.game.mover() != self.learner_seat and not self._learner_out():
                     seat = self.game.mover()
-                    if self.game.turns_ended.get(seat, 0) >= self.config.max_turns:
+                    if self.game.turns_ended.get(seat, 0) >= self.config.turn_limit:
                         return
                     turn = self.game.turn()
                     policy = self._seat_policy(seat)

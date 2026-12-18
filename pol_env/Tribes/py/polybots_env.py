@@ -280,6 +280,14 @@ def checkpoint_interface(meta: Optional[dict]) -> dict:
         out[FULL_GAME_ENV_VAR] = "1"
     if n_players_of_version(version):  # CHANGELOG 186 (likewise)
         out[N_PLAYERS_ENV_VAR] = "1"
+    from pol_env.Tribes.py import environment_contract as EC
+    # map-scaled settings (map_scaling.py; likewise only when the version carries them). POLYVISION_GAME_TURNS has a
+    # value the version does not record (its suffix only says it was on): it must be given by hand.
+    for suffix, flag in ((EC.EPISODE_CAPS_VERSION_SUFFIX, EC.SCALE_EPISODE_CAPS_ENV_VAR),
+                         (EC.UNCAPPED_CITIES_VERSION_SUFFIX, EC.UNCAPPED_CITIES_ENV_VAR),
+                         (EC.RELATIVE_FEATURES_VERSION_SUFFIX, EC.RELATIVE_FEATURES_ENV_VAR)):
+        if suffix in version:
+            out[flag] = "1"
     return out
 
 
@@ -1623,6 +1631,16 @@ class PolybotsConfig:
     # opponent in turn order after the learner (empty: opponent_tribes). Unused without the flag.
     seats: tuple = ((2, 1.0),)
     seat_tribes: tuple = ()
+    # Map-scaled settings (pol_env/Tribes/py/map_scaling.py; all off by default, unused then): the game length in
+    # learner turns when POLYVISION_GAME_TURNS decouples it from the horizon max_turns (None: max_turns), and the
+    # configured (11x11) (max_decisions, action_limit) once POLYVISION_SCALE_EPISODE_CAPS has scaled them (() otherwise).
+    game_turns: Optional[int] = None
+    cap_base: tuple = ()
+
+    @property
+    def turn_limit(self) -> int:
+        """Learner turns before the game is truncated: game_turns, else the horizon max_turns."""
+        return int(self.game_turns) if self.game_turns else int(self.max_turns)
 
     @classmethod
     def from_environ(cls, environ=None) -> "PolybotsConfig":
@@ -1660,6 +1678,9 @@ class PolybotsConfig:
                     raise ValueError(f"{NP.EC.N_PLAYERS_SEAT_TRIBES_ENV_VAR}: opponent 1's list {first} differs from "
                                      f"POLYVISION_POLYBOTS_OPPONENT_TRIBES {tuple(c.opponent_tribes)}; leave it empty")
                 c.opponent_tribes = first
+        if any_size:  # map-scaled caps, game length (pol_env/Tribes/py/map_scaling.py; each opt-in, no-op when off)
+            from pol_env.Tribes.py import map_scaling as MS
+            MS.apply_to_config(c, e)
         c.validate()
         return c
 
@@ -1680,6 +1701,8 @@ class PolybotsConfig:
             raise ValueError("POLYVISION_POLYBOTS_IDS must be rules or adapter")
         if self.max_turns <= 0 or self.max_decisions <= 0:
             raise ValueError("POLYVISION_MAX_TURNS and POLYVISION_POLYBOTS_MAX_DECISIONS must be positive")
+        if self.game_turns is not None and not 1 <= int(self.game_turns) <= 200:
+            raise ValueError(f"game_turns={self.game_turns}: expected 1 to 200 (engine_fast's round cap)")
         if any(int(n) not in (2, 3, 4) for n, _ in self.seats):
             raise ValueError(f"seat counts {self.seats}: the engine plays 2 to 4 seats")
 
@@ -1795,6 +1818,9 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         self.batch = batch or make_batch(self.ef, self.config.size, rules=self.config.rules_path)
         self.game = EngineGame(self.batch, self.ef)
         weights = reward_weights or load_combat_reward_weights()
+        if self.any_size:  # POLYVISION_AREA_SHAPING (map_scaling.area_scaled_weights): the same dict when off
+            from pol_env.Tribes.py import map_scaling as MS
+            weights = MS.area_scaled_weights(weights, self.config.size)
         self.reward = CombatReward(weights, self.config.max_turns)
         if privileged_obs is None:
             privileged_obs = str(os.environ.get(PRIVILEGED_OBS_ENV_VAR, "0")).strip() not in ("", "0")
@@ -1908,7 +1934,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         tribes = self._setup_seats(learner_seat, mine, theirs, map_seed, options)  # sets learner_seat, opponent_seat
         self.episode_info = {"polybots_map_seed": map_seed, "polybots_map": map_preset, "polybots_learner_tribe": mine,
                              "polybots_opponent_tribe": theirs, "polybots_learner_seat": self.learner_seat}
-        self.game.reset(map_seed, tribes, map_preset, cfg.mode, cfg.action_limit)
+        self.game.reset(map_seed, tribes, map_preset, cfg.mode, self._game_action_limit(tribes))
         if self.snapshot is not None:
             self.snapshot.reseed(map_seed * 31 + 7)
             self.opponent_seat_policy = PolicySeat(self.opponent_encoder, self.snapshot.act,
@@ -2175,8 +2201,16 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         self.placements = NP.placements(self.game.seats, self.game.eliminated, winner)
         self.reward.pending_placement = NP.placement_reward(self.placements[self.learner_seat], len(self.game.seats))
 
+    def _game_action_limit(self, tribes) -> int:
+        """The engine action limit of a game of len(tribes) seats: config.action_limit, scaled by seats only under
+        POLYVISION_SCALE_EPISODE_CAPS=1 (map_scaling.game_action_limit)."""
+        if not self.config.cap_base:
+            return self.config.action_limit
+        from pol_env.Tribes.py import map_scaling as MS
+        return MS.game_action_limit(self.config, len(tribes))
+
     def _turn_limit_reached(self) -> bool:
-        return self.game.turns_ended.get(self.learner_seat, 0) >= self.config.max_turns
+        return self.game.turns_ended.get(self.learner_seat, 0) >= self.config.turn_limit
 
     def _outcome(self, terminated: bool) -> str:
         if self._multi_seat():  # N players (CHANGELOG 186): the placement reward, and a loss when we are out
@@ -2194,8 +2228,8 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         decisions_this_turn = 0
         while self.game.playing() and self.game.mover() != self.learner_seat and not self._learner_out():
             seat = self.game.mover()
-            if self.game.turns_ended.get(seat, 0) >= self.config.max_turns:
-                return  # each side plays at most max_turns turns; the learner's turn limit ends the game
+            if self.game.turns_ended.get(seat, 0) >= self.config.turn_limit:
+                return  # each side plays at most turn_limit turns; the learner's turn limit ends the game
             turn = self.game.turn()
             policy = self._seat_policy(seat)  # the opponent's policy; N players: this seat's
             if decisions_this_turn >= self.config.max_decisions_per_turn:

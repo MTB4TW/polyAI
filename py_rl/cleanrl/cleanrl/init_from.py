@@ -495,9 +495,14 @@ def apply_init_from(agent: torch.nn.Module, path: str, *, target_meta: dict, net
             elif index_map is not None and _remap_input_layer(key, sval, tval, src_layout, tgt_layout, index_map):
                 remapped.append(tkey)
             elif (feature_grows and key.endswith("action_feature_encoder.0.weight") and sval.dim() == 2
-                  and sval.shape[0] == tval.shape[0] and (sval.shape[1], tval.shape[1]) == (src_fdim, tgt_fdim)):
+                  and sval.shape[0] == tval.shape[0]
+                  and ((sval.shape[1], tval.shape[1]) == (src_fdim, tgt_fdim)
+                       # spatial_resnet_any's encoder reads the features before the 3 integer columns, so its width
+                       # is the legal width minus 3 (e.g. POLYVISION_RELATIVE_FEATURES appended before them)
+                       or (target_any and sval.shape[1] < tval.shape[1] <= tgt_fdim
+                           and tval.shape[1] - sval.shape[1] <= tgt_fdim - src_fdim))):
                 tval.zero_()
-                tval[:, :src_fdim] = sval  # the appended features start with zero weight
+                tval[:, :sval.shape[1]] = sval  # the appended features start with zero weight
                 extended.append(tkey)
             elif (key.endswith(ACTION_TYPE_TABLE_SUFFIX) and grows and sval.dim() == 2
                   and sval.shape[1] == tval.shape[1]):
