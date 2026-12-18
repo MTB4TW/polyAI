@@ -376,6 +376,23 @@ class HelpersTest(unittest.TestCase):
         self.assertTrue(tensors_finite(c.parameters()))
         self.assertTrue(tensors_finite([]))
 
+    def test_finite_mixed_devices(self):
+        """CHANGELOG 196: parameters on the device with Adam's 0-dim CPU `step` counters (a torch.stack of that mix
+        segfaulted the MPS driver). On a CPU-only machine both halves are CPU tensors; on a Mac with MPS the device
+        half is real."""
+        import torch
+
+        from py_rl.cleanrl.cleanrl.fault_recovery import tensors_finite
+        dev = "mps" if torch.backends.mps.is_available() else "cpu"
+        ts = [torch.randn(8, 8, device=dev) for _ in range(50)] + [torch.tensor(3.0) for _ in range(50)]
+        self.assertTrue(tensors_finite(ts))
+        ts[3][0, 0] = float("nan")
+        self.assertFalse(tensors_finite(ts))
+        ts[3][0, 0] = 1.0
+        self.assertTrue(tensors_finite(ts))
+        ts[-1] = torch.tensor(float("inf"))
+        self.assertFalse(tensors_finite(ts))
+
 
 class RolloutRetryTest(unittest.TestCase):
     def _policy(self, agent, fault):

@@ -547,8 +547,11 @@ def append_fingerprints(path: str, infos: Iterable) -> int:
     for item in infos:
         info = item[1] if isinstance(item, tuple) else item
         if isinstance(info, dict) and "combat_outcome" in info:
-            rows.append(json.dumps({"fp": [round(float(x), 4) for x in fingerprint(info)],
-                                    "score": game_score(info)}))
+            row = {"fp": [round(float(x), 4) for x in fingerprint(info)], "score": game_score(info)}
+            if "league_fp_byturn_turn" in info:  # strategy z (POLYVISION_STRATZ_TURN): the by-turn statistic too
+                from py_rl.cleanrl.cleanrl.strategy_z import game_stats
+                row["stratz"] = game_stats(info)
+            rows.append(json.dumps(row))
     if not rows:
         return 0
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)

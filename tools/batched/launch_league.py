@@ -144,7 +144,8 @@ def _drop_flag(argv, flag):
     return argv
 
 
-NEW_MODEL_KEYS = ("arch", "sizes", "full_game", "seats", "tribe_inputs", "runs_dir", "extra", "size_curriculum")
+NEW_MODEL_KEYS = ("arch", "sizes", "full_game", "seats", "tribe_inputs", "runs_dir", "extra", "size_curriculum",
+                  "stratz_coef", "stratz_turn")
 
 
 def new_model_overlay(a, argv, env, root: Path):
@@ -197,6 +198,15 @@ def new_model_overlay(a, argv, env, root: Path):
         env["POLYVISION_POLYBOTS_SEATS"] = a.seats
     if a.tribe_inputs:
         env["POLYVISION_TRIBE_INPUTS"] = "1"
+    if a.stratz_coef is not None:  # strategy z (stratz_v1): main is conditioned; the exploiters always get the free z
+        from py_rl.cleanrl.cleanrl.strategy_z import has_stratz_suffix
+        if not has_stratz_suffix(a.arch):
+            raise SystemExit("--stratz-coef (POLYVISION_STRATZ=1) needs --arch spatial_resnet_any...+stratz_v1")
+        main = env.get("POLYVISION_LEAGUE_ROLE") == "main"
+        env.update({"POLYVISION_STRATZ": "1", "POLYVISION_LEAGUE_FINGERPRINT": "1",
+                    "POLYVISION_STRATZ_TURN": str(int(a.stratz_turn if a.stratz_turn is not None else 10)),
+                    "POLYVISION_STRATZ_COEF": str(float(a.stratz_coef)) if main else "0",
+                    "POLYVISION_STRATZ_FREE_PROB": env.get("POLYVISION_STRATZ_FREE_PROB", "0.25") if main else "1"})
     if a.runs_dir:
         env["POLYVISION_RUNS_DIR"] = str(Path(a.runs_dir).resolve())
     if a.extra:
@@ -233,6 +243,7 @@ def shown_env(env: dict) -> dict:
             "POLYVISION_POLYBOTS_OPPONENT_TRIBES", "POLYVISION_ANY_SIZE", "POLYVISION_POLYBOTS_SIZES",
             "POLYVISION_SIZE_CURRICULUM",
             "POLYVISION_FULL_GAME", "POLYVISION_N_PLAYERS", "POLYVISION_POLYBOTS_SEATS", "POLYVISION_TRIBE_INPUTS",
+            "POLYVISION_STRATZ",
             "POLYVISION_RUNS_DIR", "POLYVISION_COMBAT_REWARD_SHAPING_SCALE",
             "POLYVISION_COMBAT_REWARD_TURN_PENALTY", "POLYVISION_COMBAT_REWARD_EARLY_WIN",
             "POLYVISION_COMBAT_REWARD_TERMINAL_POTENTIAL")
@@ -278,6 +289,9 @@ def parse_args(argv=None):
     p.add_argument("--full-game", action="store_true", help="POLYVISION_FULL_GAME=1")
     p.add_argument("--seats", help="POLYVISION_N_PLAYERS=1 with this seat mix, e.g. 2:3,3,4")
     p.add_argument("--tribe-inputs", action="store_true", help="POLYVISION_TRIBE_INPUTS=1")
+    p.add_argument("--stratz-coef", type=float, help="strategy z (stratz_v1; --arch ...+stratz_v1): main's "
+                   "pseudo-reward coefficient (0: conditioning only); the exploiters play the free z")
+    p.add_argument("--stratz-turn", type=int, help="POLYVISION_STRATZ_TURN: the turn of z's counts (default 10)")
     p.add_argument("--runs-dir", help="parent folder of the run folders (POLYVISION_RUNS_DIR; default runs/)")
     p.add_argument("--cpu", action="store_true", help="every role on the CPU (smoke tests)")
     # league extensions (CHANGELOG league): all off by default

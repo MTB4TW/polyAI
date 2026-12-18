@@ -36,6 +36,9 @@ distribution (same slots, same order). In the PPO update (grad on, selected slot
 computed without autograd and only the selected action's group is re-scored with it, so training memory grows with
 the row's group count and its largest group, not with K: log_prob(selected) has its exact value and gradient; the
 entropy and the full logits have exact values, with the gradient through other groups' within-group terms omitted.
+- "+stratz_v1" (strategy z, strategy_z.py): a strategy target z (STRATZ_DIM values) appended after the observation
+  by ppo_ragged is read through a zero-initialised Linear(z -> 64, bias=False) added to the scalar branch's first
+  layer; rows without the z columns (evaluators, the arena, league opponents) play the free z (nothing added).
 
 With no padding, M = 1 everywhere, and every new parameter that feeds an existing path is zero, so a network
 warm-started from econ11 (init_from.apply_init_from) gives econ11's logits and value (tools/tests/
@@ -389,7 +392,7 @@ class SpatialAnyAgent(nn.Module):
                  scalar_dim: int | None = None, widths: dict | None = None, opponent_tribe_guess: bool = False,
                  nseat_value: bool = False, legal_int_columns: bool | None = None, board_size: int | None = None,
                  scorer_chunk: int = SCORER_CHUNK, u_net: bool = True, any_size: bool | None = None,
-                 factored_scorer: bool = False, coord_planes: bool = False):
+                 factored_scorer: bool = False, coord_planes: bool = False, strategy_z: bool = False):
         super().__init__()
         from pol_env.Tribes.py import environment_contract as EC
 
@@ -470,6 +473,14 @@ class SpatialAnyAgent(nn.Module):
                                                   nn.ReLU(), _zero(nn.Linear(64, 16)))
             self.tribe_guess_input = _zero(nn.Linear(16, 64, bias=False))
 
+        # +stratz_v1: z enters beside the scalars, zero-initialised (a warm start computes the same function)
+        self.strategy_z_dim = 0
+        if strategy_z:
+            from py_rl.cleanrl.cleanrl.strategy_z import STRATZ_DIM
+            self.strategy_z_dim = int(STRATZ_DIM)
+            self.stratz_input = _zero(nn.Linear(self.strategy_z_dim, 64, bias=False))
+        self._z_of_width = {}  # observation width -> whether it carries the z columns
+
         combined_dim = S + 64
         self.state_fusion = nn.Sequential(layer_init(nn.Linear(combined_dim, H)), nn.Tanh())
         self.critic = nn.Sequential(layer_init(nn.Linear(combined_dim, A)), nn.Tanh(), layer_init(nn.Linear(A, A)),
@@ -519,12 +530,14 @@ class SpatialAnyAgent(nn.Module):
             o = opponent_slots_from_tribe_block(tribe, scalar_raw.shape[0], scalar_raw.device, scalar_raw.dtype)
         return o, opponent_present(o)
 
-    def scalar_embedding(self, spatial_emb, scalar_raw, o=None, present=None):
+    def scalar_embedding(self, spatial_emb, scalar_raw, o=None, present=None, strategy_z=None):
         if o is None:
             o, present = self.opponent_slots(scalar_raw)
         opp, phi = self.opponent_encoder(o, present)
         first, rest = self.scalar_backbone[0], self.scalar_backbone[1:]
         pre = first(scalar_raw) + opp
+        if strategy_z is not None:  # +stratz_v1 (None: the free z, nothing added)
+            pre = pre + self.stratz_input(strategy_z.to(pre.dtype))
         if not self.opponent_tribe_guess:
             return rest(pre)
         tribe_raw = scalar_raw[:, self.tribe_slice[0]:self.tribe_slice[1]]
@@ -555,6 +568,25 @@ class SpatialAnyAgent(nn.Module):
         return {"channels": self.spatial_channels, "scalar_dim": self.scalar_dim,
                 "mask_channel": self.spatial_channels - 1 if self.any_size else None,
                 "raw_scalars": sorted(set(int(i) for i in raw))}
+    def _env_width_ok(self, width: int) -> bool:
+        if not self.any_size:
+            return width == self.spatial_dim + self.scalar_dim
+        c = self.spatial_channels
+        p = int(round(max(0.0, (width - self.scalar_dim) / c) ** 0.5))
+        return p > 0 and c * p * p + self.scalar_dim == width
+
+    def split_z(self, x):
+        """(observation, z or None): +stratz_v1 rows carry STRATZ_DIM z columns after the observation (recognised by
+        the width, which no observation layout has: the planes' sizes differ by far more than STRATZ_DIM)."""
+        Z = self.strategy_z_dim
+        if not Z:
+            return x, None
+        width = int(x.shape[1])
+        has = self._z_of_width.get(width)
+        if has is None:
+            has = width > Z and self._env_width_ok(width - Z) and not self._env_width_ok(width)
+            self._z_of_width[width] = has
+        return (x[:, :-Z], x[:, -Z:]) if has else (x, None)
 
     def pad_of(self, x) -> int:
         """The padded board side P of a batch (any-size: from its width; otherwise board_size)."""
@@ -586,14 +618,17 @@ class SpatialAnyAgent(nn.Module):
         i = self.size_scalar_index
         return torch.round(scalar_raw[:, i:i + 2].float() * ANY_SIZE_SCALE).long()
 
-    def encode_state(self, x, return_grid=False, board_hw=None):
+    def encode_state(self, x, return_grid=False, board_hw=None, strategy_z=None):
+        if strategy_z is None:
+            x, strategy_z = self.split_z(x)
         planes, scalar_raw = self.split_obs(x)
         if self.any_size:  # the mask plane (the last plane) is M; the stem reads it too (zero weight at warm start)
             mask = planes[:, -1:]
         else:
             mask = board_mask(planes.shape[0], self.board_size, self.board_size, board_hw, planes.device, planes.dtype)
         spatial_emb, grid = self.spatial_backbone(planes, return_grid=True, mask=mask)
-        combined = torch.cat([spatial_emb, self.scalar_embedding(spatial_emb, scalar_raw)], dim=-1)
+        combined = torch.cat([spatial_emb, self.scalar_embedding(spatial_emb, scalar_raw, strategy_z=strategy_z)],
+                             dim=-1)
         h = self.state_fusion(combined)
         return (h, combined, grid) if return_grid else (h, combined)
 
@@ -622,7 +657,8 @@ class SpatialAnyAgent(nn.Module):
         return torch.where((n > 2).view(-1, 1), (2.0 * p - 1.0).to(v.dtype), v)
 
     def get_value(self, x, board_hw=None):
-        _, combined = self.encode_state(x, board_hw=board_hw)
+        x, z = self.split_z(x)
+        _, combined = self.encode_state(x, board_hw=board_hw, strategy_z=z)
         return self.value_from(combined, self.scalars_of(x))
 
     # --- actions --------------------------------------------------------------------------------------------------
@@ -754,16 +790,18 @@ class SpatialAnyAgent(nn.Module):
 
     def get_action_distribution(self, x, action_mask=None, legal_global_ids=None, legal_action_valid_mask=None,
                                 legal_action_features=None, board_hw=None):
+        x, z = self.split_z(x)
         board_hw = self._board_hw(x, board_hw)
-        h, _, grid = self.encode_state(x, return_grid=True, board_hw=board_hw)
+        h, _, grid = self.encode_state(x, return_grid=True, board_hw=board_hw, strategy_z=z)
         return self._distribution(h, grid, legal_global_ids, legal_action_valid_mask, legal_action_features,
                                   board_hw=board_hw)
 
     def get_action_and_value(self, x, action=None, action_mask=None, legal_global_ids=None,
                              legal_action_valid_mask=None, legal_action_features=None, selected_slot=None,
                              return_distribution=False, board_hw=None):
+        x, z = self.split_z(x)
         board_hw = self._board_hw(x, board_hw)
-        h, combined, grid = self.encode_state(x, return_grid=True, board_hw=board_hw)
+        h, combined, grid = self.encode_state(x, return_grid=True, board_hw=board_hw, strategy_z=z)
         value = self.value_from(combined, self.scalars_of(x))
         legal_ids = legal_global_ids.long()
         probs = self._distribution(h, grid, legal_global_ids, legal_action_valid_mask, legal_action_features,

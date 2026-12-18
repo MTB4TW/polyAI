@@ -156,6 +156,8 @@ def build_args(ppo_argv):
             if max(n for n, _ in NP.seat_mix()) > 2 and NSEAT_VALUE_ARCH_SUFFIX not in str(args.network_arch):
                 print(f"[N_PLAYERS] WARNING: games of more than two seats without {NSEAT_VALUE_ARCH_SUFFIX}: the "
                       "2-seat critic estimates their value")
+    from py_rl.cleanrl.cleanrl.strategy_z import check_trainer_args as _stratz_check
+    _stratz_check(args.network_arch, bool(getattr(args, "norm_obs", False)))  # strategy z: off unless POLYVISION_STRATZ=1
     any_legal_ceiling(args, ppo_argv)  # spatial_resnet_any only (CHANGELOG 183); nothing changes otherwise
     os.environ["POLYVISION_MAX_LEGAL_ACTIONS"] = str(int(getattr(args, "env_max_legal_actions", None)
                                                          or args.max_legal_actions))
@@ -713,6 +715,10 @@ def ragged_update_host(batch, args, legal_trim: int, dense_legal: bool = False, 
         h["boot_priv"] = merge_actor_pbx(h["boot_priv"], h["boot_obs"], pbx)
     h["ended"] = st.col("ended_turn")[order].copy()  # action == END_TURN_GLOBAL_ID, set by RolloutStore.append
     h["seg_off"], h["seg_slots"] = seg_off, seg_slots
+    sz = getattr(args, "stratz_runtime", None)
+    if sz is not None:  # strategy z (stratz_v1): each row's game target after its observation, and the bootstrap's
+        h["obs"] = sz.augment_update(h["obs"], st.col("slot")[order], st.col("episode")[order], n)
+        h["boot_obs"] = sz.augment_boot(h["boot_obs"], h["boot_done"])
     h["groups"] = col(st.col("forward_group_id")[order].astype(np.int64), -1)
     h["widths"] = col(np.minimum(st.col("group_width")[order].astype(np.int64), width), legal_trim or cap)
     return h
@@ -1066,6 +1072,17 @@ def main(ppo_argv, opts):
     if _parse_any(args.network_arch)[0]:
         meta["network_arch_version"] = ANY_ARCH_VERSION
         meta["legal_ceiling"] = int(args.max_legal_actions)
+    from py_rl.cleanrl.cleanrl import strategy_z as SZ
+    stratz = None
+    if SZ.stratz_enabled():  # strategy z (stratz_v1, strategy_z.py): one z per game, appended to the network's rows
+        stratz = SZ.StratZRuntime(SZ.StratZConfig.from_environ(
+            league_fingerprints_dir=role_cfg.fingerprints_dir if role_cfg is not None else None), seed=args.seed,
+            own_games_path=os.path.join(run_dir, "stratz", "games.jsonl"))
+        meta["strategy_z"] = stratz.cfg.describe()
+        args.stratz_runtime = stratz
+        print(f"[STRATZ] strategy z {SZ.STRATZ_VERSION}: {SZ.STRATZ_DIM} inputs, bank {stratz.reload()} games from "
+              f"{stratz.source_paths() or 'this run only'}, free z share {stratz.cfg.free_prob:g}, pseudo-reward coef "
+              f"{stratz.cfg.coef:g} (games scored >= {stratz.cfg.gate:g})", flush=True)
     if _any_size_mix_size_count():  # CHANGELOG 184: the board sizes this run trained on (geometry-exempt sidecar)
         from pol_env.Tribes.py import any_size as AS
         meta["supported_sizes"] = AS.supported_sizes(AS.size_mix())
@@ -1274,7 +1291,8 @@ def main(ppo_argv, opts):
             yield
         finally:
             device_turn.release()
-    state = UpdateState(agent=agent, optimizer=optimizer, device=device, obs_shape=obs_space.shape,
+    state = UpdateState(agent=agent, optimizer=optimizer, device=device,
+                        obs_shape=(int(np.prod(obs_space.shape)) + SZ.STRATZ_DIM,) if stratz else obs_space.shape,
                         action_shape=act_space.shape, action_n=act_space.n, legal_trim=legal_trim,
                         grad_scaler=scaler, update_autocast_dtype=autocast, non_critic_params=non_critic,
                         profiler=_Prof(), privileged_critic=privileged_critic, privileged_critic_guard=guard,
@@ -1288,6 +1306,8 @@ def main(ppo_argv, opts):
         state.fault = fault
         print(f"[FAULT] --fault-recovery on: CPU-verified recompute, last-good rollback, rollout retries, finite-only "
               f"checkpoints; stop after {fault.max_dropped} consecutive dropped batches", flush=True)
+    if stratz is not None and anchor_agent is not None:  # the anchor never saw z: its rows without the z columns
+        state.anchor_agent = SZ.stripped_anchor(anchor_agent)
 
     if resume_state is not None:
         agent.load_state_dict(torch.load(resume_checkpoint, map_location=device, weights_only=True))
@@ -1874,7 +1894,10 @@ def main(ppo_argv, opts):
             cut = size_cur.before_rollout(it)
             ep_ret[cut], ep_len[cut] = 0.0, 0  # their games ended without a result
         cpu0 = time.thread_time()
-        batch = sched.collect(policy, B_target)
+        batch = sched.collect(policy if stratz is None else stratz.wrap(policy), B_target)
+        if stratz is not None:  # strategy z: the pseudo-reward (before GAE), this run's games, the bank reload
+            for k, v in stratz.after_collect(batch.store, batch.final_infos).items():
+                writer.add_scalar(f"stratz/{k}", v, global_step)
         if role_cfg is not None and batch.final_infos:
             if role_cycle is None:  # main: its games' fingerprints, the exploiters' novelty archive
                 LR.append_fingerprints(role_fp_main, batch.final_infos)
@@ -1910,6 +1933,8 @@ def main(ppo_argv, opts):
                                                                                            pad_rows=update_rows,
                                                                                            own=async_update)
             legal_mb = legal_csr.nbytes() / 2**20
+        if stratz is not None:  # the finished games' z are in the update inputs now
+            stratz.prune()
         t_in = time.perf_counter() - t_in
         rollout_step = global_step + B
         a = copy.copy(args)

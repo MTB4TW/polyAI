@@ -385,8 +385,15 @@ def apply_init_from(agent: torch.nn.Module, path: str, *, target_meta: dict, net
     from py_rl.cleanrl.cleanrl.agent_factory import split_network_arch
 
     source_arch = str(source_meta.get("network_arch", "mlp"))
+    # strategy z (+stratz_v1, strategy_z.py) may be added: its input layer starts at zero. Never removed.
+    from py_rl.cleanrl.cleanrl.strategy_z import has_stratz_suffix, without_stratz_suffix
+    if has_stratz_suffix(source_arch) and not has_stratz_suffix(network_arch):
+        raise InitFromError(f"--init-from: checkpoint network_arch={source_arch} reads a strategy z; this run "
+                            f"({network_arch}) would drop it")
+    source_arch_cmp, network_arch_cmp = without_stratz_suffix(source_arch), without_stratz_suffix(network_arch)
     # The opponent-tribe guess head (+tribe_guess) may be added: it starts at zero and changes nothing. Never removed.
-    (source_base, source_guess), (target_base, target_guess) = split_network_arch(source_arch), split_network_arch(network_arch)
+    (source_base, source_guess), (target_base, target_guess) = (split_network_arch(source_arch_cmp),
+                                                                split_network_arch(network_arch_cmp))
     if source_guess and not target_guess:
         raise InitFromError(f"--init-from: checkpoint network_arch={source_arch} has the opponent-tribe guess head; "
                             f"this run ({network_arch}) would drop it")
