@@ -1,0 +1,36 @@
+{
+  "by_opponent": {
+    "champion_polybots": {
+      "cities_turn10_mean": 1.6625,
+      "city_levels_turn15_mean": 2.67,
+      "coach_games": 400,
+      "exposed_move_loss_rate": 0.5126903553299492,
+      "exposed_moves_per_game": 8.3725,
+      "exposed_units_per_end_turn": 1.0158787441356911,
+      "games": 400,
+      "giants_max_mean": 0.41,
+      "giants_per_game": 0.4425,
+      "loss_rate": 0.905,
+      "lost_after_exposed_move_per_game": 4.2925,
+      "lost_after_threatened_move_per_game": 5.215,
+      "mean_decisions": 272.9525,
+      "mean_learner_turns": 13.855,
+      "monuments_per_game": 0.6325,
+      "organization_researched_rate": 1.0,
+      "organization_turn_mean": 0.9475,
+      "stopped_rate": 0.0,
+      "threatened_move_loss_rate": 0.3553057400783512,
+      "threatened_moves_per_game": 14.6775,
+      "timeout_rate": 0.08,
+      "units_lost_enemy_turn_per_game": 10.61,
+      "units_lost_per_game": 12.3825,
+      "win_rate": 0.015,
+      "win_rate_seat1": 0.02,
+      "win_rate_seat2": 0.01
+    }
+  },
+  "finished": "2026-12-18T12:46:59.685251+00:00",
+  "games": 400,
+  "label": "polybots diagnostic (not canonical)",
+  "schema_version": "polybots_eval_v1"
+}

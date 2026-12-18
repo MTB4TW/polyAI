@@ -13,7 +13,7 @@ table in `REPORT.md` §A3 and the plan in §A5 are updated to match this file.
 - **Opt-in, off by default.** Every new behaviour is behind an environment variable, a trainer flag or a network-arch
   suffix. With all of them off, the code behaves bit for bit as at 6272e6de, the commit before tonight. This is
   tested per item (for example golden league sampler draws, the 11×11 kernel digests, the evaluator's defaults and
-  the plain network's weights all match that commit). The flags-and-contracts review (still uncommitted, see below)
+  the plain network's weights all match that commit). The flags-and-contracts review (CHANGELOG 222, see below)
   also compared initial weights, a two-epoch PPO update and real engine rollouts at 11×11, 16×16 and 3 seats against
   that commit.
 - **Old checkpoints are refused, not misread.** Anything that changes what a checkpoint sees or does adds its own
@@ -187,14 +187,53 @@ everything on: losses finite, 59-80% of rows labelled.
 
 - **Merge** (CHANGELOG 220): every network suffix combines with every other, all suffixes are distinct, and the
   merged flags compose (`test_merged_flags_compose.py`, 6 tests).
-- **ML review** (`docs/tribes-maps/changelog/review-ml.md`, not yet numbered), three fixes:
+- **ML review** (CHANGELOG 221), three fixes:
   - the factorised scorer gave biased gradients to the anchor KL and kickstart losses;
   - the strategy-z bank mixed turn-N and end-of-game targets;
   - the size curriculum logged a period that was never played.
-- **Flags and contracts review** (`docs/tribes-maps/changelog/review-flags-contracts.md`): **uncommitted while I
-  wrote this; its agent was still running its tests.** It makes `--resume` and `--init-from` refuse a map flag
+- **Flags and contracts review** (CHANGELOG 222, committed in 670e44f6 after its agent stopped before committing). It makes `--resume` and `--init-from` refuse a map flag
   turned on over a checkpoint without that flag's suffix, makes a `+game_turns_v1` checkpoint require
   `POLYVISION_GAME_TURNS`, and adds `test_tribes12_flags_off_contracts.py`, which checks bit-identity against 6272e6de.
+
+## The 12-tribe sweep of the Dec 17 run (diagnostic)
+
+The training run (league main role, `spatial_resnet_any+tribe_guess` warm-started from econ11, all 12 standard tribes,
+11×11) was resumed at 400k with `--fault-recovery` and finished at **1,501,151 steps at 01:43 PST** with no fault events
+(retry, drop, restore and inference retry all 0). Its final checkpoint was swept with the new evaluator: every
+standard tribe, `champion_polybots`, dev seeds 5001-5200 × 2 seats, 400 games per tribe, argmax. These are the same
+games as the econ11 and econ12 sweeps. Folders: `outputs/evaluations/tribesweep_t12m1500k_<tribe>_vs_champion_5001x200`.
+**Diagnostic, not canonical.**
+
+| Tribe | econ11 | econ12 | tribes12 1.5M | timeout (1.5M) |
+|---|---:|---:|---:|---:|
+| aimo | 0.020 | 0.003 | 0.015 | 0.080 |
+| bardur | 0.022 | 0.000 | 0.050 | 0.133 |
+| hoodrick | 0.028 | 0.028 | 0.030 | 0.215 |
+| imperius | 0.033 | 0.015 | 0.045 | 0.182 |
+| kickoo | 0.010 | 0.005 | 0.020 | 0.130 |
+| luxidoor | 0.028 | 0.015 | 0.025 | 0.230 |
+| **oumaji** | **0.510** | 0.395 | **0.270** | 0.220 |
+| quetzali | 0.018 | 0.013 | 0.035 | 0.205 |
+| vengir | 0.028 | 0.010 | 0.050 | 0.215 |
+| xinxi | 0.013 | 0.005 | 0.010 | 0.095 |
+| yadakk | 0.005 | 0.005 | 0.025 | 0.122 |
+| zebasi | 0.040 | 0.013 | 0.045 | 0.247 |
+| pooled, 11 non-Oumaji | 0.022 | 0.010 | 0.032 | |
+| pooled, all 12 | 0.063 | 0.042 | 0.052 | |
+
+Paired by game (same seed and seat), 95% interval:
+- against econ11: non-Oumaji **+1.0 ± 0.65 points** (n = 4,400); Oumaji **−24.0 ± 5.9 points** (n = 400);
+- against econ12: non-Oumaji +2.2 ± 0.6 points; Oumaji −12.5 ± 5.8 points.
+
+**What it means.** The tribe inputs and 12-tribe training buy a small, real gain for the 11 other tribes, which are
+still near zero (3%). They cost half of econ11's Oumaji win rate against the champion. Timeouts rose overall (830 of 4,800 games,
+17.3%, against econ11's 625, 13.0%), though not for every tribe (Oumaji 22.0% against 23.5%). Per tribe, each
+cell is 400 games, so differences of 1-2 points between single tribes are noise. Recorded in
+`docs/experiments.md` and `outputs/experiments/league_tribes12_main_v1_1500k_mac.json`.
+
+Likely causes, none tested: Oumaji is now 1/12 of the learner's games instead of all of them; the league opponents are
+not the champion; and the run did not use any of the new options (reset critic, pairing groups, size curriculum and
+so on).
 
 ## Still not built, and why
 
@@ -230,6 +269,13 @@ uncommitted changes (`polybots_env.py`, `ppo.py`, `ppo_ragged.py` and its new te
       (the reviewer's uncommitted test): the `mlp` weight digest differs only in the combined run, which points to the
       same kind of leaked variable. The test should clear `POLYVISION_*` before building the networks.
 
+**Morning rerun (Dec 18, after 670e44f6, same command, with a 12-process evaluation sharing the CPU):** 1,402 passed,
+54 failed, 287 skipped. 41 distinct failing ids; 38 on the baseline list. The reviewer's digest test now passes
+(it builds the networks in a fresh interpreter). The other 3 were `test_rules_version` ×2, caused by
+`POLYVISION_COMBAT_MODE`/`PHASE` leaked from earlier modules (the test now drops every `POLYVISION_*` it does not set
+and passes with those variables exported), and `test_polybots_extra_actions.py::test_speed`, a wall-clock test that the
+concurrent evaluation slowed.
+
 ## Branch and commit state
 
 - Branch `exp/kevin-econ-12tribes` in `.worktrees/tribes12`. **Nothing is pushed.**
@@ -239,9 +285,5 @@ uncommitted changes (`polybots_env.py`, `ppo.py`, `ppo_ragged.py` and its new te
 - Commits since the base 6272e6de, in order: the nine merges (e9120c12 … 3315c6e6); the merge follow-up 17cfe99d
   (CHANGELOG 197-220, compose test, merge fixes); the ML review f43d8130, e3f4fdaa, c5ffe10d, d3b19a3c; and the commit
   that adds this file and the `REPORT.md` update.
-- Uncommitted in the worktree when this file was written: the flags-and-contracts review (`polybots_env.py`, `ppo.py`,
-  `ppo_ragged.py`, `tools/tests/test_tribes12_flags_off_contracts.py`,
-  `docs/tribes-maps/changelog/review-flags-contracts.md`). It belongs to another agent and was left for it to commit.
-- Changelog fragments still to be numbered into `CHANGELOG.md`: `review-ml.md` and, once committed,
-  `review-flags-contracts.md`.
+- The flags-and-contracts review and the two changelog fragments are committed (670e44f6, CHANGELOG 221-222).
 - Untouched: the live bot (`polyAI-wt-f3`), `.worktrees/tribes12-run`, and the Dec 17 training run's checkpoints.

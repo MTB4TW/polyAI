@@ -1,0 +1,29 @@
+{
+  "name": "league_tribes12_main_v1_1500k_mac",
+  "engine": "polybots-engine 0.2.0 (rules version 124), POLYVISION_ENGINE=polybots",
+  "network_arch": "spatial_resnet_any+tribe_guess",
+  "trainer": "ppo_batched.py --scheduler ragged, league main role (tools/batched/launch_league.py, run tribes12_main_v1)",
+  "trained_timesteps": 1501151,
+  "seed": 1000001,
+  "init_from": "econ11 (kevin_lev_econ11_3, checkpoint 5002649) via runs/init/allfeat_1m, warm start into spatial_resnet_any+tribe_guess",
+  "learner_tribes": "12 standard tribes",
+  "board": "11x11, 2 seats, 20 turns",
+  "device": "Mac MPS (AMD Radeon Pro 5500M); resumed at 400625 with --fault-recovery (CHANGELOG 195-196), no fault events after the resume",
+  "submitted_by": "kevinlai (Claude agent, Mac)",
+  "git_commit": "85851492 (exp/kevin-tribes12-run) for the resumed part; 6272e6de lineage before it",
+  "model_path": "runs/PolybotsCombat-v0__league_tribes12_main_v1_main_3__1000001__1797518084/model_checkpoint_1501151.cleanrl_model (Kevin's Mac, worktree .worktrees/tribes12)",
+  "evaluation_ids": "tribesweep_t12m1500k_<tribe>_vs_champion_5001x200 (12 folders, one per learner tribe)",
+  "evaluation_protocol": "tools/evaluate_polybots.py --opponents champion_polybots --learner-tribe <tribe> --seed-start 5001 --seeds 200 --seed 42, both seats, argmax: 400 games per tribe, dev seeds only",
+  "evaluation_baselines": "tribesweep_e11_* (econ11 5002649) and tribesweep_e12_50_* (econ12), same seeds and protocol",
+  "label": "polybots diagnostic (not canonical)",
+  "results": {
+    "pooled_win_rate_12_tribes": 0.0517,
+    "pooled_win_rate_non_oumaji": 0.0318,
+    "oumaji_win_rate": 0.27,
+    "paired_vs_e11_non_oumaji": "+0.0098 (95% CI +/-0.0065, n=4400)",
+    "paired_vs_e11_oumaji": "-0.2400 (95% CI +/-0.0594, n=400)",
+    "paired_vs_e12_50_non_oumaji": "+0.0218 (95% CI +/-0.0059, n=4400)",
+    "paired_vs_e12_50_oumaji": "-0.1250 (95% CI +/-0.0575, n=400)"
+  },
+  "wandb_upload": 0
+}
