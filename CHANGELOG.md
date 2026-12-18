@@ -2,6 +2,68 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Map_Scaled_Interface_Checks-222] - (2026-12-18)
+
+**Map-scaled settings and all-opponent critics checked when a checkpoint's interface is taken (review fix)**
+
+What: `polybots_env.use_checkpoint_interface` now treats the map-scaled settings that fold a suffix into the
+environment version (POLYVISION_SCALE_EPISODE_CAPS, POLYVISION_UNCAPPED_CITIES, POLYVISION_RELATIVE_FEATURES,
+POLYVISION_GAME_TURNS; CHANGELOG 205-210) like the full game and N players: one given on over a checkpoint without its
+suffix is refused unless the caller lists it as growable (ppo.py --init-from lists all four), and a checkpoint with
+`+game_turns_v1` needs POLYVISION_GAME_TURNS given, since the sidecar does not record its value (a warm start may drop
+it). The ragged trainer's `--resume` now applies `check_all_opponent_views_source` as `--init-from` already did.
+
+Why: a `--resume` (the Spot launcher restarts with a clean environment) restored the episode-caps, uncapped-cities and
+relative-features flags from the version but silently dropped POLYVISION_GAME_TURNS and POLYVISION_ALL_OPPONENT_VIEWS,
+so the run continued with another game length, or with a critic trained on every opponent's view now fed one, and its
+next sidecar lost the suffix. Turning a map flag on at resume was likewise not refused. Evaluators were already safe
+(the learner's version check rejects the mismatch), but only after the JVM started; they now stop at the interface
+check.
+
+Flags: none new; nothing changes with every flag off.
+Contract: unchanged (no version string changes).
+Tests: tools/tests/test_tribes12_flags_off_contracts.py (also pins the default networks' initial weights to the digests
+6272e6de's code gives; the merged code was checked against that commit for bit-identical init, sampling, log-probs,
+values and a two-epoch PPO update, and for bit-identical real-engine rollouts at 11x11, 16x16, non-any-size and
+3 seats, diagnostic of the code only).
+
+Test hygiene (no behaviour change): the digest test builds the default networks in a fresh interpreter, since
+modules read `POLYVISION_*` at import time; `test_rules_version.py::RulesVersionWrapperTests` drops every `POLYVISION_*`
+variable it does not set, because several earlier test modules leave `POLYVISION_COMBAT_MODE` / `PHASE` set (in the
+combined suite the wrapper then asked for a two-player combat map pool).
+
+## [Phase2-Tribes12_ML_Review_Fixes-221] - (2026-12-18)
+
+**Review fixes: ML correctness of the tribes12 merge (factored scorer gradients, strategy-z bank, curriculum logging)**
+
+**What.** Three fixes from an adversarial review of everything merged after 6272e6de (CHANGELOG 197-220):
+
+- `+factored_scorer` (212): in the PPO update the head scores only the selected action's source group with
+  autograd, which gives `log_prob(selected)` its exact gradient and nothing more. The anchor KL (`--teacher
+  checkpoint:`) and the kickstart cross-entropy take the whole distribution (`return_distribution=True`) and
+  differentiate every slot's log p, so they silently lost the within-group terms of every other source group: their
+  values were exact, their gradients biased. `SpatialAnyAgent.get_action_and_value` now takes the exact path (every
+  slot scored with autograd) whenever the distribution is returned. Cost: with a teacher or anchor loss the
+  factored head's training memory grows with K again, as the plain scorer's does.
+- Strategy z (215): under `POLYVISION_STRATZ_TURN=N` a game's statistic holds its counts at turn N, but the bank also
+  took end-of-game counts (fingerprint vectors of any league file, this run's games without by-turn fields), so
+  many targets asked for end-of-game roads / cities at turn N: the count half of `match` was about 0 for them and the
+  z input mixed two scales. `load_bank(..., by_turn=)` keeps only targets of the run's kind (turn N with the setting,
+  the game's end without it; hand-written statistics either way), `append_games` records `by_turn`, and
+  `StratZRuntime` reads the kind from `POLYVISION_STRATZ_TURN`.
+- Size curriculum (213): `initial()` counted the first split in `slot_rollouts` and the trainer's `plan()` before
+  the first rollout counted it again, so `size_curriculum/realised_share/*` included a period that was never played.
+  Logging only.
+
+**Flags.** None new; every fix is inside an opt-in path (`+factored_scorer` with `--teacher`, `POLYVISION_STRATZ=1`,
+`POLYVISION_SIZE_CURRICULUM`). With those off nothing changes.
+
+**Contract.** Unchanged: no checkpoint sees or does anything different (the first fix changes gradients only).
+
+**Tests.** `test_netobs.FactoredScorerTest.test_whole_distribution_losses_get_exact_gradients` (fails before the fix),
+`test_strategy_z.BankTests.test_bank_keeps_only_targets_of_the_runs_count_kind`,
+`test_size_curriculum.SchedulerTest.test_realised_counts_are_the_rollouts_played`.
+
 ## [Phase2-Tribes12_Merge-220] - (2026-12-17)
 
 **The tribes12 builder branches merged together** (evaluator, fullgame, veckernel, league, mapsenv, netobs, sizecurr,

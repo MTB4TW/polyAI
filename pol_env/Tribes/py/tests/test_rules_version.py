@@ -138,6 +138,10 @@ class RulesVersionWrapperTests(unittest.TestCase):
         if rules is not None:
             env["POLYVISION_RULES"] = rules
         with mock.patch.dict(os.environ, env, clear=False):
+            # other test modules set POLYVISION_COMBAT_MODE / PHASE / ENGINE at import and never restore them; this
+            # Phase 1 test must not inherit them (in the combined suite they made the wrapper ask for combat maps)
+            for key in [k for k in os.environ if k.startswith("POLYVISION_") and k not in env]:
+                os.environ.pop(key)
             if rules is None:
                 os.environ.pop("POLYVISION_RULES", None)
             return TribesGymWrapper()

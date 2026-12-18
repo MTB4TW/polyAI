@@ -308,6 +308,31 @@ def _checkpoint_interface_base(version: str) -> dict:
             DIPLOMACY_TECH_ENV_VAR: "1" if diplomacy_tech_of_version(version) else "0"}
 
 
+def _check_map_scaled_interface(wanted: dict, environ, source: str, growable, version: str) -> None:
+    """The map-scaled settings (map_scaling.py, CHANGELOG 205-210) that fold a suffix into the environment version,
+    checked like the full game and N players: one given on (any value but "", 0, false, off) over a checkpoint
+    without its suffix is refused unless `growable` lists it (a warm start), so a resume or an evaluation cannot
+    silently run a checkpoint on settings it never trained with. POLYVISION_GAME_TURNS has a value the version does
+    not record: a checkpoint with +game_turns_v1 needs it given by hand (a warm start may drop it)."""
+    from pol_env.Tribes.py import environment_contract as EC
+
+    off = ("", "0", "false", "off")
+    for flag, suffix in ((EC.SCALE_EPISODE_CAPS_ENV_VAR, EC.EPISODE_CAPS_VERSION_SUFFIX),
+                         (EC.UNCAPPED_CITIES_ENV_VAR, EC.UNCAPPED_CITIES_VERSION_SUFFIX),
+                         (EC.RELATIVE_FEATURES_ENV_VAR, EC.RELATIVE_FEATURES_VERSION_SUFFIX),
+                         (EC.GAME_TURNS_ENV_VAR, EC.GAME_TURNS_VERSION_SUFFIX)):
+        given = str(environ.get(flag, "") or "").strip()
+        if flag in wanted or suffix in version:
+            if flag == EC.GAME_TURNS_ENV_VAR and given.lower() in off and not growable:
+                raise SystemExit(f"the {source} was trained with {flag} ({suffix}), whose value its sidecar does not "
+                                 f"record: set {flag} to the run's value")
+            continue
+        if given.lower() not in off:
+            if flag not in growable:
+                raise SystemExit(f"{flag}={given!r} differs from the {source}'s interface (no {suffix}); unset it")
+            print(f"[POLYBOTS] {flag}={given} added to the {source}'s interface")
+
+
 def use_checkpoint_interface(meta: Optional[dict], environ=None, source: str = "checkpoint", growable=()) -> dict:
     """Set the checkpoint's interface (`checkpoint_interface`) in `environ` (default os.environ), so the wrapper
     every worker starts encodes exactly what the checkpoint saw. A setting given explicitly with another value is
@@ -328,6 +353,8 @@ def use_checkpoint_interface(meta: Optional[dict], environ=None, source: str = "
             if flag not in growable:
                 raise SystemExit(f"{flag}={given!r} differs from the {source}'s interface ({what}); unset it")
             print(f"[POLYBOTS] {flag}=1 added to the {source}'s interface (new inputs start at zero weight)")
+    _check_map_scaled_interface(wanted, environ, source, growable,
+                                str((meta or {}).get("phase1_environment_version", "") or ""))
     for key, value in wanted.items():
         given = str(environ.get(key, "") or "").strip()
         same = given == value or (given in ("", "0", "none") and value in ("", "0"))

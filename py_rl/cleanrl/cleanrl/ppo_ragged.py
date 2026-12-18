@@ -1334,6 +1334,10 @@ def main(ppo_argv, opts):
             if not os.path.isfile(pc_path):
                 raise SystemExit(f"--resume: {pc_path} is missing")
             check_actor_pbx_source(resume_checkpoint, merging=bool(getattr(args, "critic_actor_pbx_ranges", None)))
+            from py_rl.cleanrl.cleanrl.privileged_critic import (all_opponent_views_suffix,
+                                                                 check_all_opponent_views_source)
+            # nplayers: a critic trained on every opponent's view is not resumed on one (a clean-env restart)
+            check_all_opponent_views_source(resume_checkpoint, on=bool(all_opponent_views_suffix()))
             privileged_critic.load_state_dict(torch.load(pc_path, map_location=device, weights_only=True))
         optimizer.load_state_dict(resume_state["optimizer"])
         extras = resume_state.get("extras") or {}

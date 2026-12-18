@@ -615,7 +615,10 @@ def _polybots_interface_from_init(args):
                                               DIPLOMACY_TECH_ENV_VAR,  # CHANGELOG 157
                                               TRIBE_INPUTS_ENV_VAR,  # CHANGELOG 182
                                               "POLYVISION_FULL_GAME",  # CHANGELOG 185
-                                              "POLYVISION_N_PLAYERS"))  # CHANGELOG 186
+                                              "POLYVISION_N_PLAYERS",  # CHANGELOG 186
+                                              # map-scaled settings (CHANGELOG 205-210): a warm start may add them
+                                              "POLYVISION_SCALE_EPISODE_CAPS", "POLYVISION_UNCAPPED_CITIES",
+                                              "POLYVISION_RELATIVE_FEATURES", "POLYVISION_GAME_TURNS"))
 
 
 def _configure_polybots_engine(args):
