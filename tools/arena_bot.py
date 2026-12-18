@@ -93,6 +93,11 @@ IMPROVEMENT_TO_BUILDING = {8: "PORT", 21: "MINE", 22: "FORGE", 5: "FARM", 6: "WI
 # engine conditions: 23 meditation + peace (Altar of Peace), 24 every tech (Tower of Wisdom), 25 roads + 5 connected
 # cities (Grand Bazaar), 26 trade + 100 stars (Emperor's Tomb). A fresh fine-tune would learn any fixed one-to-one
 # order; this one keeps each catalog id on the monument it names. tools/tests/test_arena_bot.py checks 27-29.
+# Engine checks, no rule data (tools/tests/test_full_game_coverage.py, TempleAndMonumentNamingTest, dev seeds 1-4,
+# diagnostic): 24 is offered only once no Research move is left and first right after the last one; 25 only with 5+
+# cities connected to the capital; 26 only with 100+ stars; 23 only with Meditation researched (its peace condition is
+# not isolated). The temples 17 / 18 / 19 / 20 are offered only on field / forest / water or ocean / mountain. The
+# names stay labels of catalog rows: the full game's own families and the reward terms decide by raw id.
 MONUMENT_TO_BUILDING = {23: "ALTAR_OF_PEACE", 24: "TOWER_OF_WISDOM", 25: "GRAND_BAZAR", 26: "EMPERORS_TOMB",
                         27: "GATE_OF_POWER", 28: "PARK_OF_FORTUNE", 29: "EYE_OF_GOD"}
 IMPROVEMENT_TO_BUILDING_WITH_MONUMENTS = {**IMPROVEMENT_TO_BUILDING, **MONUMENT_TO_BUILDING}
@@ -730,8 +735,8 @@ def translate_moves(turn, p: Planes, obs: dict, buildings: dict | None = None,
                 ("HEAL_OTHERS", f"HEAL by unit {uid}")
             add(i, {"type": our, "repr": text, "unit_id": uid, "src_x": sx, "src_y": sy, "target_x": sx,
                     "target_y": sy})
-        elif full_game and (fg := full_game_move(kind, src, dst, option, f(m, "opponent"), price, p, me_seat,
-                                                  n_seats, size)) is not None:
+        elif full_game and (fg := full_game_move(kind, src, dst, option, f(m, "opponent") if "opponent" in cols else -1,
+                                                  price, p, me_seat, n_seats, size)) is not None:
             if fg is _NO_FAMILY:
                 skip(kind)
             else:
