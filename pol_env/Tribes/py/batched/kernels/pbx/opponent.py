@@ -90,6 +90,8 @@ def parts(inp: C.PbxInputs) -> _Parts:
     p.enemy_seat = np.where(p.has_enemy, seat[ar, p.en_i], 3 - me)
     p.tribe_now = np.where(p.has_enemy, tribe_col[ar, p.en_i], -1)
 
+    _TRANSPOSE = C.spec.Spec(inp.side).transpose   # the board side's (veckernel); spec.TRANSPOSE at 11x11
+
     def P(name):  # planes in [x][y] flat order (the memory grids' layout)
         return inp.plane(name)[:, _TRANSPOSE].astype(np.int64)
 
@@ -228,7 +230,7 @@ def compute_batch(inp: C.PbxInputs):
     COVER["research_hits"] += int(lg[:, 0].sum()) if inp.R else 0
     COVER["memory"] += int(has_mem.sum())
     COVER["peace"] += int(sc[:, _SI["relation_peace"]].sum())
-    return np.zeros((g, 0, SIZE, SIZE), np.float32), sc.astype(np.float32), lg, ok
+    return np.zeros((g, 0, inp.side, inp.side), np.float32), sc.astype(np.float32), lg, ok
 
 
 C.register_group(GROUP, compute_batch)

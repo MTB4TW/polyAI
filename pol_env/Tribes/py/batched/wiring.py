@@ -26,6 +26,10 @@ recomputing merge_views + translate + array at the same state). The wrapper fiel
 
 Eligibility: a wrapper with the coach-v1 layout (polybots_extra on, obs 22423, 161 legal columns, 512 legal slots,
 11x11). Any other wrapper (an older snapshot without extras, a unit-safety seat) keeps the legacy inline path.
+Another square board side (POLYVISION_ANY_SIZE=1 shards of 8 or 14..30) is eligible only with
+POLYVISION_BATCHED_ANY_SIZE_VEC=1 (veckernel, opt-in): the same layout at that side (its own observation width); the
+kernels then use that side's tables and slices, and their output equals the legacy path's bit for bit (any_size
+parity tests). Off (the default), such slots keep the legacy path exactly as before.
 """
 
 from __future__ import annotations
@@ -42,6 +46,27 @@ from pol_env.Tribes.py.batched import kernels as K
 from pol_env.Tribes.py.batched import spec
 
 ENV_VAR = "POLYVISION_BATCHED_KERNELS"
+# veckernel (opt-in): the vec kernels also at board sides other than 11 (any-size shards); default off
+ANY_SIZE_VEC_ENV_VAR = "POLYVISION_BATCHED_ANY_SIZE_VEC"
+
+
+def any_size_vec_enabled(environ=None) -> bool:
+    e = os.environ if environ is None else environ
+    v = str(e.get(ANY_SIZE_VEC_ENV_VAR, "0") or "0").strip().lower()
+    if v not in ("0", "1", "true", "false", "yes", "no", "on", "off", ""):
+        raise ValueError(f"{ANY_SIZE_VEC_ENV_VAR}={v!r}: expected 0 or 1")
+    return v in ("1", "true", "yes", "on")
+
+
+def wrapper_side(w) -> int:
+    """The board side a wrapper encodes (its catalog's; 11 for the coach-v1 wrapper)."""
+    cat = getattr(w, "_catalog", None)
+    if cat is None:
+        return spec.BOARD
+    width, height = int(cat.width), int(cat.height)
+    if width != height:
+        raise ValueError(f"a {width}x{height} wrapper (the vec kernels need a square board)")
+    return width
 PBX_COMPONENTS = tuple(f"pbx.{g}" for g in K.PBX_GROUPS)
 ENCODE_COMPONENTS = ("catalog", "base_obs", "legal_features", *PBX_COMPONENTS, "privileged")
 # modules whose import registers a vec kernel (kernels/__init__.py has no autoload hook)
@@ -242,13 +267,18 @@ def _n_players_on() -> bool:
 
 
 def wrapper_eligible(w) -> bool:
-    """The coach-v1 layout the vec kernels were certified on (plus, opt-in, the 50 tribe inputs after it)."""
+    """The coach-v1 layout the vec kernels were certified on (plus, opt-in, the 50 tribe inputs after it). A board
+    side other than 11: only with POLYVISION_BATCHED_ANY_SIZE_VEC=1 (veckernel), the same layout at that side."""
     try:
+        side = wrapper_side(w)
+        if side != spec.BOARD and not any_size_vec_enabled():
+            return False
+        tribe = bool(getattr(w, "TRIBE_INPUTS", False))
         return (bool(getattr(w, "POLYBOTS_EXTRA", False)) and bool(getattr(w, "UNIT_STATUS", False))
                 and not bool(getattr(w, "FOG_MEMORY", False))
                 and not bool(getattr(w, "FULL_GAME", False))  # CHANGELOG 185: the full game takes the legacy path
                 and not _n_players_on()  # CHANGELOG 186: N players take the legacy path
-                and tuple(w.observation_space.shape) == (spec.obs_dim(bool(getattr(w, "TRIBE_INPUTS", False))),)
+                and tuple(w.observation_space.shape) == (spec.Spec(side).obs_dim_tribe(tribe),)
                 and int(w.ACTION_FEATURE_DIM) == spec.LEGAL_FEAT_DIM
                 and int(w._max_legal_actions) == spec.MAX_LEGAL)
     except Exception:
@@ -362,11 +392,12 @@ class WiredBaseObs(_Wired):
     def __call__(self, ctx, sel, out):
         objs = _slot_objs(ctx)
         rows = out.rows(sel)
+        sp = spec.Spec(spec.side_of(np.shape(ctx.tick.tiles)[-1]))   # the board side (veckernel)
         for r, slot in zip(rows.tolist(), np.asarray(sel, np.int64).tolist()):
             so = objs[slot]
             v = legacy_vector(so.req.encoder, so.tr.obs, so.req.turns_ended)   # no extras block: pbx columns 0
-            out.obs[r, BASE_PLANES] = v[BASE_PLANES]
-            out.obs[r, BASE_SCALARS] = v[BASE_SCALARS]
+            out.obs[r, sp.base_planes] = v[sp.base_planes]
+            out.obs[r, sp.base_scalars] = v[sp.base_scalars]
         return np.ones(len(sel), bool)
 
 
@@ -402,6 +433,7 @@ class WiredPbx(_Wired):
         self.group = group
         self.module = importlib.import_module(f"pol_env.Tribes.py.polybots_extra.{group}")
         from pol_env.Tribes.py.batched.kernels.pbx.m5e_common import group_slices
+        self._group_slices = group_slices
         self.ps, self.ss, self.ls = group_slices(group)
 
     def __call__(self, ctx, sel, out):
@@ -413,6 +445,8 @@ class WiredPbx(_Wired):
         bank = ctx.extras.get("pbx_bank")
         stateful = bank is not None and self.group in STATEFUL_GROUPS
         role = ctx.extras.get("pbx_role")
+        side = spec.side_of(np.shape(ctx.tick.tiles)[-1])   # the board side (veckernel)
+        ps, ss, ls = (self.ps, self.ss, self.ls) if side == spec.BOARD else self._group_slices(self.group, side)
         for r, slot in zip(rows.tolist(), np.asarray(sel, np.int64).tolist()):
             so = objs[slot]
             if stateful:
@@ -428,13 +462,13 @@ class WiredPbx(_Wired):
             n_legal = len(so.tr.legal)
             planes = np.asarray(res.get("planes", np.zeros((0,))), np.float32).reshape(-1)
             scal = np.asarray(res.get("scalars", np.zeros((0,))), np.float32).reshape(-1)
-            if self.ps.stop > self.ps.start:
-                out.obs[r, self.ps] = planes
-            out.obs[r, self.ss] = scal
+            if ps.stop > ps.start:
+                out.obs[r, ps] = planes
+            out.obs[r, ss] = scal
             a, b = int(off[r]), int(off[r + 1])
             if b > a:
-                lg = np.asarray(res.get("legal"), np.float32).reshape(n_legal, self.ls.stop - self.ls.start)
-                out.feats[a:b, self.ls] = lg[so.raw_idx]
+                lg = np.asarray(res.get("legal"), np.float32).reshape(n_legal, ls.stop - ls.start)
+                out.feats[a:b, ls] = lg[so.raw_idx]
         return np.ones(len(sel), bool)
 
     def _bank_ctx(self, bank, tick, so, role: int, slot: int):
@@ -526,7 +560,10 @@ class _WrapperConfig:
         self.base_cfg = BaseObsConfig.from_wrapper(w)
         # tribe inputs (CHANGELOG 182): 50 more observation columns, written by kernels/tribe.py
         self.tribe = bool(getattr(w, "TRIBE_INPUTS", False))
-        self.obs_dim = spec.obs_dim(self.tribe)
+        # the board side (veckernel; 11 unless POLYVISION_BATCHED_ANY_SIZE_VEC=1 let another side in)
+        self.side = wrapper_side(w)
+        self.sp = spec.Spec(self.side)
+        self.obs_dim = self.sp.obs_dim_tribe(self.tribe)
         self.key = (self.spec, self.base_cfg, self.tribe)
         self.tables = tables_for(self.spec, names)
         self.type_starts = np.array([s for _, s, _ in action_type_table(w._catalog)], np.int64)
@@ -567,7 +604,7 @@ class ObservePipeline:
         self.bank = None
         if self.bank_mode:
             from pol_env.Tribes.py.batched.kernels.pbx.memory_bank import MemoryBank
-            self.bank = MemoryBank(int(eb.G), roles=2)
+            self.bank = MemoryBank(int(eb.G), roles=2, side=int(getattr(eb, "size", spec.BOARD)))
         self._owner = [[None] * int(eb.G) for _ in range(2)]
         self._last_turn = [[None] * int(eb.G) for _ in range(2)]
         self.bank_resets = 0
@@ -661,13 +698,13 @@ class ObservePipeline:
         return role
 
     @staticmethod
-    def _tribe_inputs(ta, sel: np.ndarray, priv_sel: np.ndarray, objs, out) -> None:
+    def _tribe_inputs(ta, sel: np.ndarray, priv_sel: np.ndarray, objs, out, tribe_cols=spec.TRIBE_SCALARS) -> None:
         """The 50 tribe inputs (kernels/tribe.py, vectorised; no legacy fallback needed) of the actor rows and, with
         the opponent revealed, of the privileged rows (the merged view keeps the learner's player table)."""
         from pol_env.Tribes.py.batched.kernels.tribe import game_tribes_array, tribe_block
 
         gt = game_tribes_array([objs[s].req.game_tribes for s in sel.tolist()])
-        out.obs[out.rows(sel), spec.TRIBE_SCALARS] = tribe_block(ta.tiles, ta.scalars, ta.players, sel, gt, False)
+        out.obs[out.rows(sel), tribe_cols] = tribe_block(ta.tiles, ta.scalars, ta.players, sel, gt, False)
         if len(priv_sel):
             gp = game_tribes_array([objs[s].req.game_tribes for s in priv_sel.tolist()])
             other = ta.other()
@@ -675,7 +712,7 @@ class ObservePipeline:
             from pol_env.Tribes.py.batched.kernels.privileged import merge_tiles
             merged = merge_tiles(np.asarray(ta.tiles)[priv_sel], np.asarray(other.tiles)[priv_sel], their)
             loc = np.arange(len(priv_sel), dtype=np.int64)
-            out.priv[out.rows(priv_sel), spec.TRIBE_SCALARS] = tribe_block(
+            out.priv[out.rows(priv_sel), tribe_cols] = tribe_block(
                 merged, np.asarray(ta.scalars)[priv_sel], np.asarray(ta.players)[priv_sel], loc, gp, True)
 
     def _run_group(self, ta, cfg: _WrapperConfig, sel: np.ndarray, objs, results) -> None:
@@ -723,9 +760,9 @@ class ObservePipeline:
         if len(priv_sel):
             self._timed("privileged", kset.run, "privileged", ctx, priv_sel, out)
         if cfg.tribe:
-            self._timed("tribe", self._tribe_inputs, ta, sel, priv_sel, objs, out)
+            self._timed("tribe", self._tribe_inputs, ta, sel, priv_sel, objs, out, cfg.sp.tribe_scalars)
         # polybots_extra.compute_all refuses non-finite values
-        if not (np.isfinite(out.obs[:, spec.PBX_OBS]).all() and np.isfinite(out.obs[:, spec.PBX_SCALARS]).all()
+        if not (np.isfinite(out.obs[:, cfg.sp.pbx_obs]).all() and np.isfinite(out.obs[:, cfg.sp.pbx_scalars]).all()
                 and np.isfinite(out.feats[:, spec.LEGAL_PBX]).all()):
             raise ValueError("polybots_extra: non-finite values in the extra inputs")
         for j, s in enumerate(sel.tolist()):

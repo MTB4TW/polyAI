@@ -141,8 +141,17 @@ class PbxInputs:
         self.bank_slot = self.sel.copy()
         self.tick = tick
         self.ok = np.ones(g, dtype=bool)
-        if self._all_tiles.ndim != 3 or self._all_tiles.shape[2] != N:
+        # the board side (veckernel: any square board; the module's N / SIZE are the 11x11 values)
+        self.side, self.N = SIZE, N
+        if self._all_tiles.ndim != 3:
             self.ok[:] = False
+        else:
+            try:
+                self.side = spec.side_of(self._all_tiles.shape[2])
+                self.N = self.side * self.side
+            except ValueError:
+                self.ok[:] = False
+        N_ = self.N
         # legal rows
         self.row_pos = np.asarray(row_pos, np.int64)
         self.row_off = np.asarray(row_off, np.int64)
@@ -166,7 +175,7 @@ class PbxInputs:
             tgt = np.where(rule == T_SRC, self.src, tgt)
             tgt = np.where(rule == T_DST_ELSE_SRC, np.where(dst_ok, self.dst, self.src), tgt)
             tgt = np.where(rule == T_SRC_ELSE_DST, np.where(src_ok, self.src, self.dst), tgt)
-            bad = bad_row | (rule == T_UNKNOWN) | ((rule != T_NONE) & ((tgt < 0) | (tgt >= N)))
+            bad = bad_row | (rule == T_UNKNOWN) | ((rule != T_NONE) & ((tgt < 0) | (tgt >= N_)))
             bad |= (rule == T_DST) & ~(src_ok & dst_ok)
             if bad.any():
                 self.ok[np.unique(self.row_pos[bad])] = False
@@ -263,7 +272,7 @@ def attach_dicts(inp: PbxInputs, groups) -> None:
 
     if inp.bank is not None:
         return
-    bank = MB.MemoryBank(max(1, inp.g), roles=1)
+    bank = MB.MemoryBank(max(1, inp.g), roles=1, side=inp.side)
     role = np.full(inp.g, -1, np.int64)
     for i, root in enumerate(inp.memory):
         if not isinstance(root, dict):
@@ -312,24 +321,28 @@ def gather_inputs(ctx, sel: np.ndarray, out) -> "tuple[PbxInputs, np.ndarray, np
 
 # --- output slices -------------------------------------------------------------------------------------------------
 
-def group_slices(group: str):
-    """(obs plane slice, obs scalar slice, feats column slice) of one polybots_extra group."""
+def group_slices(group: str, side: int = SIZE):
+    """(obs plane slice, obs scalar slice, feats column slice) of one polybots_extra group (on a side x side board;
+    veckernel)."""
     from pol_env.Tribes.py import polybots_extra as pbx
 
+    sp = spec.Spec(side)
+    n = sp.nt
     p = s = l = 0
     for m in pbx.group_modules():
         name = m.__name__.rsplit(".", 1)[-1]
         if name == group:
-            ps = slice(spec.PBX_OBS.start + p * N, spec.PBX_OBS.start + (p + len(m.PLANES)) * N)
-            ss = slice(spec.PBX_SCALARS.start + s, spec.PBX_SCALARS.start + s + len(m.SCALARS))
+            ps = slice(sp.pbx_obs.start + p * n, sp.pbx_obs.start + (p + len(m.PLANES)) * n)
+            ss = slice(sp.pbx_scalars.start + s, sp.pbx_scalars.start + s + len(m.SCALARS))
             ls = slice(spec.LEGAL_PBX.start + l, spec.LEGAL_PBX.start + l + len(m.LEGAL))
             return ps, ss, ls
         p, s, l = p + len(m.PLANES), s + len(m.SCALARS), l + len(m.LEGAL)
     raise KeyError(group)
 
 
-def write_outputs(group: str, out, out_rows: np.ndarray, fidx: np.ndarray, planes, scalars, legal) -> None:
-    ps, ss, ls = group_slices(group)
+def write_outputs(group: str, out, out_rows: np.ndarray, fidx: np.ndarray, planes, scalars, legal,
+                  side: int = SIZE) -> None:
+    ps, ss, ls = group_slices(group, side)
     g = len(out_rows)
     if out.obs is not None:
         if ps.stop > ps.start:
@@ -341,8 +354,10 @@ def write_outputs(group: str, out, out_rows: np.ndarray, fidx: np.ndarray, plane
 
 # --- the legacy kernel (per slot, through translate + the group's compute) ----------------------------------------
 
-def slot_turn(tick, slot: int, names: dict, size: int = SIZE) -> SimpleNamespace:
-    """The mover's turn of one slot, as EngineGame.turn() builds it."""
+def slot_turn(tick, slot: int, names: dict, size=None) -> SimpleNamespace:
+    """The mover's turn of one slot, as EngineGame.turn() builds it (size: default from the tile axis)."""
+    if size is None:
+        size = spec.side_of(np.shape(tick.tiles)[-1])
     off = np.asarray(tick.moves_off)
     a, b = int(off[slot]), int(off[slot + 1])
     prev = getattr(tick, "previews", None)
@@ -373,7 +388,7 @@ class LegacyGroupKernel:
 
         inp, out_rows, fidx = gather_inputs(ctx, sel, out)
         ok = np.ones(inp.g, dtype=bool)
-        ps, ss, ls = group_slices(self.group)
+        ps, ss, ls = group_slices(self.group, inp.side)
         raw = np.asarray(ctx.legal.raw_row, np.int64)[fidx] if len(fidx) else np.zeros(0, np.int64)
         bank = inp.bank           # bank mode: export the group's state, run the oracle, import it back
         stateful = bank is not None and self.group in _BANK_GROUPS
@@ -432,7 +447,7 @@ class VecGroupKernel:
         if stateful:
             inp.ok &= ok
             detach_dicts(inp, (self.group,))
-        write_outputs(self.group, out, out_rows, fidx, planes, scalars, legal)
+        write_outputs(self.group, out, out_rows, fidx, planes, scalars, legal, inp.side)
         return ok
 
 
@@ -507,6 +522,7 @@ def register_group(group: str, compute_batch) -> None:
 def pad_grid(a: np.ndarray, k: int = 1, value=0) -> np.ndarray:
     """[g, N] flat engine order -> [g, SIZE + 2k, SIZE + 2k] (rows y, columns x) padded with `value`."""
     g = a.shape[0]
+    SIZE = spec.side_of(a.shape[1])
     out = np.full((g, SIZE + 2 * k, SIZE + 2 * k), value, dtype=a.dtype)
     out[:, k:k + SIZE, k:k + SIZE] = a.reshape(g, SIZE, SIZE)
     return out
@@ -518,18 +534,21 @@ NEIGHBOURS8 = tuple((dy, dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1) if (dy, d
 def shifted(padded: np.ndarray, dy: int, dx: int, k: int = 1) -> np.ndarray:
     """From a pad_grid(.., k) array: the value at (y + dy, x + dx) for every tile, as [g, N]."""
     g = padded.shape[0]
-    return padded[:, k + dy:k + dy + SIZE, k + dx:k + dx + SIZE].reshape(g, N)
+    SIZE = padded.shape[1] - 2 * k
+    return padded[:, k + dy:k + dy + SIZE, k + dx:k + dx + SIZE].reshape(g, SIZE * SIZE)
 
 
 def box_count(mask: np.ndarray, r: int) -> np.ndarray:
     """[g, N] bool -> int32 [g, N]: True tiles within chebyshev distance r (the tile included, off-board 0)."""
     g = mask.shape[0]
+    SIZE = spec.side_of(mask.shape[1])
     p = pad_grid(mask.astype(np.int32), r)
     rows = sum(p[:, i:i + SIZE, :] for i in range(2 * r + 1))
-    return sum(rows[:, :, j:j + SIZE] for j in range(2 * r + 1)).reshape(g, N)
+    return sum(rows[:, :, j:j + SIZE] for j in range(2 * r + 1)).reshape(g, SIZE * SIZE)
 
 
 def to_xy(a: np.ndarray) -> np.ndarray:
     """[g, C, N] engine order -> [g, C, SIZE(x), SIZE(y)] (the planes' [x][y] layout)."""
     g, c = a.shape[:2]
+    SIZE = spec.side_of(a.shape[2])
     return a.reshape(g, c, SIZE, SIZE).transpose(0, 1, 3, 2)

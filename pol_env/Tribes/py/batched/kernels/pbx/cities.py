@@ -64,6 +64,13 @@ OBS_PLANES = slice(spec.PBX_OBS.start + _P0 * NT, spec.PBX_OBS.start + (_P0 + N_
 OBS_SCALARS = slice(spec.PBX_SCALARS.start + _S0, spec.PBX_SCALARS.start + _S0 + N_SCALARS)
 FEAT_COLS = slice(spec.LEGAL_PBX.start + _L0, spec.LEGAL_PBX.start + _L0 + N_LEGAL)
 
+
+def _obs_slices(side: int):
+    """(OBS_PLANES, OBS_SCALARS) on a side x side board (veckernel); the module's are the 11x11 ones."""
+    sp = spec.Spec(side)
+    return (slice(sp.pbx_obs.start + _P0 * sp.nt, sp.pbx_obs.start + (_P0 + N_PLANES) * sp.nt),
+            slice(sp.pbx_scalars.start + _S0, sp.pbx_scalars.start + _S0 + N_SCALARS))
+
 LEVEL_SCALE = legacy_cities.LEVEL_SCALE
 COUNT_SCALE = legacy_cities.COUNT_SCALE
 CITY_COUNT_SCALE = legacy_cities.CITY_COUNT_SCALE
@@ -75,12 +82,7 @@ _TILE_FIELDS = ("explored", "improvement", "owner", "ruling_city", "capital_of",
                 "city_progress", "city_connected", "city_parks", "city_super_units", "unit_kind", "unit_owner",
                 "unit_home")
 
-# board tables (size 11): Chebyshev distance between tiles in the engine order y * size + x
-_flat = np.arange(NT, dtype=np.int64)
-_XS, _YS = _flat % SIZE, _flat // SIZE
-CHEB = np.maximum(np.abs(_XS[:, None] - _XS[None, :]), np.abs(_YS[:, None] - _YS[None, :])).astype(np.int64)
-CHEB.setflags(write=False)
-SPAN = float(max(1, SIZE - 1))
+# board tables: see _board(side) below (the module constants are the 11x11 ones)
 
 _UNIT_TO_OURS = np.zeros(256, dtype=bool)
 _UNIT_TO_OURS[list(ab.UNIT_TO_OURS)] = True
@@ -135,26 +137,48 @@ class CitiesBatch:
     ok: np.ndarray         # bool[g]
 
 
-# 8-neighbour table: NB[t] = the (up to 8) neighbours of tile t, NT (a padding column) where off the board
-_nb = np.full((NT, 8), NT, dtype=np.int64)
-for _t in range(NT):
-    _x, _y, _j = _t % SIZE, _t // SIZE, 0
-    for _dy in (-1, 0, 1):
-        for _dx in (-1, 0, 1):
-            if _dx == 0 and _dy == 0:
-                continue
-            if 0 <= _x + _dx < SIZE and 0 <= _y + _dy < SIZE:
-                _nb[_t, _j] = (_y + _dy) * SIZE + _x + _dx
-            _j += 1
-NB = _nb
-NB.setflags(write=False)
-OBS_CELL = spec.TRANSPOSE   # engine tile t -> obs cell (x * 11 + y); the permutation is its own inverse
-# PROX[p, cell] = float32(1.0 - Chebyshev(p, tile of cell) / span): legacy's proximity value of a single point p, in
-# obs order. d -> float32(1 - d / span) is strictly decreasing on 0..10, so the max over points of PROX equals
-# legacy's float32(1 - min_p d / span) exactly.
-PROX = (1.0 - CHEB / SPAN).astype(np.float32)[:, OBS_CELL]
-PROX.setflags(write=False)
-CHEB16 = CHEB.astype(np.int16)
+_BOARDS = {}
+
+
+def _board(side: int) -> SimpleNamespace:
+    """The board tables of one side (veckernel), cached: Chebyshev distance between tiles in the engine order
+    y * size + x, the 8-neighbour table, the proximity table. `_board(11)` holds the module constants below."""
+    side = int(side)
+    hit = _BOARDS.get(side)
+    if hit is not None:
+        return hit
+    nt = side * side
+    flat = np.arange(nt, dtype=np.int64)
+    xs, ys = flat % side, flat // side
+    cheb = np.maximum(np.abs(xs[:, None] - xs[None, :]), np.abs(ys[:, None] - ys[None, :])).astype(np.int64)
+    cheb.setflags(write=False)
+    span = float(max(1, side - 1))
+    # 8-neighbour table: NB[t] = the (up to 8) neighbours of tile t, NT (a padding column) where off the board
+    nb = np.full((nt, 8), nt, dtype=np.int64)
+    for t in range(nt):
+        x, y, j = t % side, t // side, 0
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dx == 0 and dy == 0:
+                    continue
+                if 0 <= x + dx < side and 0 <= y + dy < side:
+                    nb[t, j] = (y + dy) * side + x + dx
+                j += 1
+    nb.setflags(write=False)
+    obs_cell = spec.Spec(side).transpose   # engine tile t -> obs cell (x * side + y); its own inverse
+    # PROX[p, cell] = float32(1.0 - Chebyshev(p, tile of cell) / span): legacy's proximity value of a single point p,
+    # in obs order. d -> float32(1 - d / span) is strictly decreasing on 0..side-1, so the max over points of PROX
+    # equals legacy's float32(1 - min_p d / span) exactly.
+    prox = (1.0 - cheb / span).astype(np.float32)[:, obs_cell]
+    prox.setflags(write=False)
+    hit = _BOARDS[side] = SimpleNamespace(SIZE=side, NT=nt, flat=flat, XS=xs, YS=ys, CHEB=cheb, SPAN=span, NB=nb,
+                                          OBS_CELL=obs_cell, PROX=prox, CHEB16=cheb.astype(np.int16))
+    return hit
+
+
+_B11 = _board(SIZE)
+_flat, _XS, _YS, CHEB, SPAN = _B11.flat, _B11.XS, _B11.YS, _B11.CHEB, _B11.SPAN
+NB, OBS_CELL, PROX, CHEB16 = _B11.NB, _B11.OBS_CELL, _B11.PROX, _B11.CHEB16
 
 
 def _groups(rows: np.ndarray, g: int):
@@ -193,8 +217,10 @@ def compute_batch(tick, sel, names: dict, move_rows: Optional[np.ndarray] = None
     g = len(sel)
     lay = _Layout.of(names)
     T = lay.sub
-    if np.asarray(tick.tiles).shape[-1] != NT:
-        raise ValueError(f"cities kernel: board of {np.asarray(tick.tiles).shape[-1]} tiles (built for {SIZE}x{SIZE})")
+    # the board side (veckernel): its own tables; on the coach board the module's 11x11 ones
+    bd = _board(spec.side_of(np.asarray(tick.tiles).shape[-1]))
+    NT, SIZE, _flat, SPAN, NB, OBS_CELL, PROX, CHEB16 = (bd.NT, bd.SIZE, bd.flat, bd.SPAN, bd.NB, bd.OBS_CELL,
+                                                        bd.PROX, bd.CHEB16)
     tiles = np.asarray(tick.tiles)[sel[:, None], lay.plane_idx[None, :]]      # int16 [g, 14, 121], engine order
     me = np.asarray(tick.scalars)[sel, lay.viewer].astype(np.int64)           # [g]
     ok = np.ones(g, dtype=bool)
@@ -510,6 +536,7 @@ def write_outputs(res: CitiesBatch, out, rows: np.ndarray, csr, mask: np.ndarray
     if not mask.any():
         return
     r = rows[mask]
+    OBS_PLANES, OBS_SCALARS = _obs_slices(res.planes.shape[-1])
     if out.obs is not None:
         out.obs[r, OBS_PLANES] = res.planes[mask].reshape(int(mask.sum()), -1)
         out.obs[r, OBS_SCALARS] = res.scalars[mask]
@@ -535,8 +562,10 @@ class CitiesVec:
         return res.ok
 
 
-def slot_turn(tick, i: int, names: dict, size: int = SIZE):
+def slot_turn(tick, i: int, names: dict, size=None):
     """The mover's turn of slot i as EngineGame.turn() builds it, from a TickArrays-like tick."""
+    if size is None:
+        size = spec.side_of(np.shape(tick.tiles)[-1])
     off = np.asarray(tick.moves_off)
     a, b = int(off[i]), int(off[i + 1])
     previews = getattr(tick, "previews", None)
@@ -565,6 +594,7 @@ class CitiesLegacy:
         names = engine_names_of(ctx)
         rows = out.rows(sel)
         legal = getattr(ctx, "legal", None)
+        OBS_PLANES, OBS_SCALARS = _obs_slices(spec.side_of(np.shape(ctx.tick.tiles)[-1]))
         for j, s in enumerate(sel.tolist()):
             games = getattr(ctx, "games", None)
             turn = None

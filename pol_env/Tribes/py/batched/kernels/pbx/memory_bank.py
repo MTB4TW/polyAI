@@ -52,15 +52,34 @@ GROUPS = ("memory", "territory", "opponent", "terrain")     # = tools.batched.tr
 GI = {g: i for i, g in enumerate(GROUPS)}
 NEVER = M.NEVER
 MAXG = M.MAX_GHOSTS
-XY_TO_ENGINE = np.asarray(spec.TRANSPOSE, np.int64)          # xy flat (x*11+y) -> engine tile (y*11+x)
-_X = np.arange(N, dtype=np.int64) // SIZE                    # x of an xy-flat index
-_Y = np.arange(N, dtype=np.int64) % SIZE
-CHEB = np.maximum(np.abs(_X[:, None] - _X[None, :]), np.abs(_Y[:, None] - _Y[None, :])).astype(np.int64)
-# BOX[k, r]: xy-flat tiles of the legacy ghost box (memory._ghost_box) of radius r around xy tile k
-BOX = np.zeros((N, M.GHOST_MAX_RADIUS + 1, N), dtype=bool)
-for _k in range(N):
-    for _r in range(M.GHOST_MAX_RADIUS + 1):
-        BOX[_k, _r] = (np.abs(_X - _X[_k]) <= _r) & (np.abs(_Y - _Y[_k]) <= _r)
+_GEOM = {}
+
+
+def geom(side: int):
+    """The bank's board tables for one side (veckernel), cached; the module constants are the 11x11 ones."""
+    side = int(side)
+    hit = _GEOM.get(side)
+    if hit is None:
+        from types import SimpleNamespace
+
+        n = side * side
+        x = np.arange(n, dtype=np.int64) // side                     # x of an xy-flat index
+        y = np.arange(n, dtype=np.int64) % side
+        cheb = np.maximum(np.abs(x[:, None] - x[None, :]), np.abs(y[:, None] - y[None, :])).astype(np.int64)
+        # BOX[k, r]: xy-flat tiles of the legacy ghost box (memory._ghost_box) of radius r around xy tile k
+        box = np.zeros((n, M.GHOST_MAX_RADIUS + 1, n), dtype=bool)
+        for k in range(n):
+            for r in range(M.GHOST_MAX_RADIUS + 1):
+                box[k, r] = (np.abs(x - x[k]) <= r) & (np.abs(y - y[k]) <= r)
+        hit = _GEOM[side] = SimpleNamespace(SIZE=side, N=n, XY_TO_ENGINE=np.asarray(spec.Spec(side).transpose,
+                                                                                   np.int64),
+                                            X=x, Y=y, CHEB=cheb, BOX=box)
+    return hit
+
+
+_G11 = geom(SIZE)
+XY_TO_ENGINE = _G11.XY_TO_ENGINE                             # xy flat (x*11+y) -> engine tile (y*11+x)
+_X, _Y, CHEB, BOX = _G11.X, _G11.Y, _G11.CHEB, _G11.BOX
 _MOVE_LUT = np.ones(M._KMAX, np.int64)
 for _kk, _mv in M._MOVE.items():
     if _kk < M._KMAX:
@@ -93,6 +112,7 @@ class View:
     read. Cached on the inputs object (`inp.cache["bank_view"]`), so several kernels of one tick share it."""
 
     def __init__(self, inp):
+        XY_TO_ENGINE = geom(inp.side).XY_TO_ENGINE   # the board side (veckernel)
         tb = inp.tb
         T = XY_TO_ENGINE
 
@@ -136,14 +156,17 @@ def view_of(inp) -> View:
 
 
 def _fortran(a: np.ndarray) -> np.ndarray:
-    return np.asfortranarray(a.reshape(SIZE, SIZE))
+    side = spec.side_of(a.size)
+    return np.asfortranarray(a.reshape(side, side))
 
 
 # --- the bank -----------------------------------------------------------------------------------------------------
 
 class MemoryBank:
-    def __init__(self, G: int, roles: int = 2):
+    def __init__(self, G: int, roles: int = 2, side: int = SIZE):
         self.G, self.R = G, R = int(G), int(roles)
+        self.geo = geom(side)   # one board side per bank (one engine Batch holds one size; veckernel)
+        N = self.geo.N
         z = lambda *s, dt=bool: np.zeros((R, G) + s, dt)  # noqa: E731
         # memory group
         self.m_has = z()
@@ -333,6 +356,9 @@ class MemoryBank:
 
     def observe_inputs(self, inp, roles: np.ndarray, slots: np.ndarray, tick, groups: Sequence[str] = GROUPS):
         """`observe` on already gathered inputs: rows of `inp` with role >= 0 and inp.ok, at bank (roles, slots)."""
+        if int(getattr(inp, "side", self.geo.SIZE)) != self.geo.SIZE:
+            raise ValueError(f"MemoryBank of a {self.geo.SIZE}x{self.geo.SIZE} board observing a "
+                             f"{inp.side}x{inp.side} board")
         seq = self._seq(tick)
         roles = np.asarray(roles, np.int64)
         slots = np.asarray(slots, np.int64)
@@ -352,6 +378,7 @@ class MemoryBank:
     # memory group ---------------------------------------------------------------------------------------------
 
     def _observe_memory(self, inp, rows, rr, ss) -> None:
+        SIZE, N, BOX = self.geo.SIZE, self.geo.N, self.geo.BOX
         v = view_of(inp)
         t = inp.turns_ended[rows].astype(np.int64)
         me = inp.me[rows].astype(np.int64)
@@ -511,6 +538,7 @@ class MemoryBank:
 
     def _boundary(self, st, b, t, me, prev, cur, cur_n_own) -> None:
         """memory._turn_boundary on rows b."""
+        CHEB, _X, _Y = self.geo.CHEB, self.geo.X, self.geo.Y
         tb, meb = t[b], me[b][:, None]
         bx, bk, bo, bhp, bkl = prev["explored"][b], prev["kind"][b], prev["owner"][b], prev["hp"][b], prev["kills"][b]
         be, bown, bcity, bto, bim, broad = (prev["enemy"][b], prev["own"][b], prev["city"][b], prev["tile_owner"][b],
@@ -611,6 +639,7 @@ class MemoryBank:
 
     def _refresh_static(self, rr, ss, t, me) -> None:
         """The legacy (turn, version)-keyed cache of planes and scalars (computed right after the update)."""
+        N = self.geo.N
         ver = self.m_ver[rr, ss]
         need = ~self.m_has_static[rr, ss] | (self.m_static_t[rr, ss] != t) | (self.m_static_ver[rr, ss] != ver)
         if not need.any():
@@ -820,6 +849,7 @@ class MemoryBank:
         return T.memory_digest(self.export_root(r, i))
 
     def _export_memory(self, r, i, token):
+        SIZE = self.geo.SIZE
         if not self.m_has[r, i]:
             return None
         snap = None
@@ -851,6 +881,7 @@ class MemoryBank:
         return st
 
     def _import_memory(self, r, i, st):
+        SIZE, N = self.geo.SIZE, self.geo.N
         if st.get("size") != SIZE:
             return  # the legacy code starts afresh on another board size: an absent group is the same
         self.m_has[r, i] = True
@@ -941,6 +972,7 @@ class MemoryBank:
             self.r_last[r, i] = int(d["last_turn"])
 
     def _export_opponent(self, r, i, token):
+        SIZE = self.geo.SIZE
         if not self.o_has[r, i]:
             return None
         return {"contact": bool(self.o_contact[r, i]), "contact_turn": int(self.o_contact_turn[r, i]),
@@ -949,6 +981,7 @@ class MemoryBank:
                 "road_other": self.o_road[r, i].reshape(SIZE, SIZE).copy()}
 
     def _import_opponent(self, r, i, d):
+        SIZE = self.geo.SIZE
         if np.asarray(d["ours"]).shape != (SIZE, SIZE):
             return  # another board size: the legacy code clears it (absent here)
         self.o_has[r, i] = True

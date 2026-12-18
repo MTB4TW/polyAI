@@ -773,10 +773,10 @@ def attach_kernels(machine: SlotMachine, kernels: Optional[str] = None):
         for env in machine.slots:
             env.observer_on = wiring.wrapper_eligible(env.encoder.wrapper)
         fallback = sum(1 for env in machine.slots if getattr(env.encoder, "is_any_size", False) and not env.observer_on)
-        if fallback:  # CHANGELOG 184: the vec kernels are certified at 11x11; any other board size runs the legacy path
+        if fallback:  # CHANGELOG 184: another board size runs the legacy path unless POLYVISION_BATCHED_ANY_SIZE_VEC=1
             sizes = sorted({int(env.encoder.size) for env in machine.slots if not env.observer_on})
             print(f"[ANY] kernel pipeline: {fallback}/{len(machine.slots)} any-size slot(s) of board size(s) {sizes} "
-                  "take the legacy path (vec kernels are 11x11 only)", flush=True)
+                  f"take the legacy path (vec kernels at other sizes: {wiring.ANY_SIZE_VEC_ENV_VAR}=1)", flush=True)
         on = sum(1 for env in machine.slots if env.observer_on)
         if not on:
             print(f"[BATCHED] --kernels {flag}: no slot encoder has the coach-v1 layout; legacy path", flush=True)

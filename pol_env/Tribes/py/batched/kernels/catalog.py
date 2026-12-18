@@ -186,7 +186,7 @@ class CatalogSpec:
         """Settings this kernel reproduces on every slot (coach v1). With a village rule or the unit-2 backtrack
         rule on, it is exact only per slot (see `gated`): slots where such a rule could act fall back to legacy."""
         off = set(self.rules_off)
-        return (self.width, self.height) == (S, S) and all(r in off for r in VILLAGE_RULES) and "unit2_backtrack" in off
+        return self.board_supported() and all(r in off for r in VILLAGE_RULES) and "unit2_backtrack" in off
 
     def village_rules_on(self) -> bool:
         return any(r not in set(self.rules_off) for r in VILLAGE_RULES)
@@ -195,7 +195,9 @@ class CatalogSpec:
         return "unit2_backtrack" not in set(self.rules_off)
 
     def board_supported(self) -> bool:
-        return (self.width, self.height) == (S, S)
+        """A square board (veckernel: any side; the tables are built for `width`). The wiring sends a side other
+        than 11 here only with POLYVISION_BATCHED_ANY_SIZE_VEC=1."""
+        return int(self.width) == int(self.height) and int(self.width) > 0
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -203,9 +205,9 @@ class CatalogSpec:
 
 # --- the lookup tables --------------------------------------------------------------------------------------------
 
-def _ct(tile: int) -> int:
-    """engine tile y*S+x -> catalog tile x*S+y"""
-    return (tile % S) * S + tile // S
+def _ct(tile: int, side: int = S) -> int:
+    """engine tile y*S+x -> catalog tile x*S+y (S = the board side)"""
+    return (tile % side) * side + tile // side
 
 
 @dataclass
@@ -270,6 +272,8 @@ class CatalogTables:
         allowed = set(spec.allowed_types)
         off = set(spec.rules_off)
         wall_mask = "city_wall_mask" not in off
+        side = int(spec.width)        # the board side (veckernel: any square board; 11 for coach v1)
+        NT = side * side
 
         ko_fam = np.full((KIND_MAX, OPT_MAX + 1), SKIP, np.int8)
         ko_cond = np.zeros((KIND_MAX, OPT_MAX + 1), np.int8)
@@ -329,8 +333,8 @@ class CatalogTables:
                     for ea in (range(NT) if a else [None]):
                         for eb in (range(NT) if use_b else [None]):
                             ix = tuple(v for v in (o, ea, eb) if v is not None) or (0,)
-                            tab[ix] = _family_id(cat, fam, o, None if ea is None else _ct(ea),
-                                                 None if eb is None else _ct(eb), wall_mask, spec.fishing_mask, ab,
+                            tab[ix] = _family_id(cat, fam, o, None if ea is None else _ct(ea, side),
+                                                 None if eb is None else _ct(eb, side), wall_mask, spec.fishing_mask, ab,
                                                  buildings, spec.diplomacy_tech)
             fam_base[F[fam]] = cur
             fam_asel[F[fam]] = _A_SEL[a]
@@ -468,8 +472,10 @@ def legal_from_moves(ta, sel, tables: Optional[CatalogTables] = None, turns_ende
     g = len(sel)
     tiles = np.asarray(ta.tiles)
     G, NP_, NT_ = tiles.shape
+    side = int(tb.spec.width)         # the tables' board side (veckernel: any square board)
+    NT = side * side
     if NT_ != NT:
-        raise ValueError(f"legal_from_moves: board of {NT_} tiles (this kernel is for {S}x{S})")
+        raise ValueError(f"legal_from_moves: board of {NT_} tiles (these tables are for {side}x{side})")
     if not tb.supported:
         z = np.zeros(0, np.int32)
         return K.LegalCSR(np.zeros(g + 1, np.int64), z, np.zeros(0, np.int16), z, np.zeros(g, bool))
@@ -580,8 +586,10 @@ def legal_from_moves(ta, sel, tables: Optional[CatalogTables] = None, turns_ende
 
 # --- the legacy reference (per slot, the env's own code) ------------------------------------------------------------
 
-def turn_from_tick(ta, i: int, names: dict, size: int = S) -> SimpleNamespace:
-    """The mover's turn of slot i, as EngineGame.turn() builds it."""
+def turn_from_tick(ta, i: int, names: dict, size: Optional[int] = None) -> SimpleNamespace:
+    """The mover's turn of slot i, as EngineGame.turn() builds it (size: default from the tile axis)."""
+    if size is None:
+        size = int(round(float(np.shape(ta.tiles)[-1]) ** 0.5))
     a, b = int(ta.moves_off[i]), int(ta.moves_off[i + 1])
     return SimpleNamespace(game=f"slot{i}", seat=int(ta.scalars[i][0]), size=int(size), tiles=np.asarray(ta.tiles[i]),
                            scalars=np.asarray(ta.scalars[i]), players=np.asarray(ta.players[i]),
