@@ -42,7 +42,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from pol_env.Tribes.py.environment_contract import MAX_OWNED_CITIES, SUPPORTED_BUILDINGS  # noqa: E402
+from pol_env.Tribes.py.environment_contract import (MAX_OWNED_CITIES, SUPPORTED_BUILDINGS,  # noqa: E402
+                                                    UNCAPPED_CITIES_TOTAL_FIELD)
 from pol_env.Tribes.py.environment_contract import FULL_GAME_OBS_KEY, N_PLAYERS_OBS_KEY  # noqa: E402
 
 ARENA_URL = "wss://polybot-arena.taild6d50c.ts.net/"
@@ -386,15 +387,27 @@ def n_players_enabled(environ=None) -> bool:
     return resolve_n_players(environ)
 
 
+def uncapped_cities_enabled(environ=None) -> bool:
+    """POLYVISION_UNCAPPED_CITIES=1 (environment_contract.resolve_uncapped_cities; pol_env/Tribes/py/map_scaling.py)."""
+    raw = str((os.environ if environ is None else environ).get("POLYVISION_UNCAPPED_CITIES", "") or "").strip()
+    if raw in ("", "0"):
+        return False
+    from pol_env.Tribes.py.environment_contract import resolve_uncapped_cities
+
+    return resolve_uncapped_cities(environ)
+
+
 def translate(turn, turn_count: int = 0, with_moves: bool = True, monuments: bool | None = None,
               diplomacy_tech: bool | None = None, game_tribes=None, full_game: bool | None = None,
-              n_players: bool | None = None) -> Translation:
+              n_players: bool | None = None, uncapped_cities: bool | None = None) -> Translation:
     """Rebuild our combat observation dict and legal actions from an arena `turn` (see the module docstring).
 
     Our tribe is always 0 and the opponent 1, as in our engine's observation of the learner. `with_moves=False`
     skips the legal actions (the privileged critic's input needs only the observation). `monuments` (default:
     POLYVISION_POLYBOTS_MONUMENTS, `monuments_enabled`) adds the monuments to the building channels and their Build
-    moves to the legal actions (MONUMENT_TO_BUILDING).
+    moves to the legal actions (MONUMENT_TO_BUILDING). `uncapped_cities` (default: POLYVISION_UNCAPPED_CITIES): our
+    cities beyond MAX_OWNED_CITIES keep their actions outside the full game too, and our true city count is recorded
+    as tribes["0"][UNCAPPED_CITIES_TOTAL_FIELD] (only then: the dict without it stays exactly as before).
 
     Board-wide work is done with numpy; units and cities are visited in x-major order (x outer, y inner), so the
     dicts are built in the same order as a tile-by-tile loop would build them."""
@@ -402,6 +415,7 @@ def translate(turn, turn_count: int = 0, with_moves: bool = True, monuments: boo
     size = p.size
     full_game = full_game_enabled() if full_game is None else bool(full_game)
     n_players = n_players_enabled() if n_players is None else bool(n_players)
+    uncapped_cities = uncapped_cities_enabled() if uncapped_cities is None else bool(uncapped_cities)
     if full_game:  # the full game (CHANGELOG 185) translates the monuments and DIPLOMACY research always
         monuments, diplomacy_tech = True, True
     buildings = building_table(monuments_enabled() if monuments is None else bool(monuments))
@@ -596,6 +610,8 @@ def translate(turn, turn_count: int = 0, with_moves: bool = True, monuments: boo
     hidden = _cap_owned_cities(obs)
     if hidden:
         note("owned_city_over_cap", len(hidden))
+    if uncapped_cities:  # the true count, for the any-size cities_per_area scalar (map_scaling)
+        obs["tribes"]["0"][UNCAPPED_CITIES_TOTAL_FIELD] = n_own_cities
     if full_game:
         hid = np.asarray(sorted(hidden), dtype=np.int64)
         home_grid = np.zeros((size, size), dtype=bool)
@@ -623,7 +639,7 @@ def translate(turn, turn_count: int = 0, with_moves: bool = True, monuments: boo
     legal, arena_index, unmapped = translate_moves(
         turn, p, obs, buildings, diplomacy_tech_enabled() if diplomacy_tech is None else bool(diplomacy_tech),
         full_game=full_game, me=me, n_players=n_players)
-    if hidden and not full_game:  # the policy cannot see these cities, so it is not offered their actions
+    if hidden and not full_game and not uncapped_cities:  # the policy cannot see these cities: not offered their actions
         keep = [i for i, a in enumerate(legal) if a.get("city_id") not in hidden]
         legal, arena_index = [legal[i] for i in keep], [arena_index[i] for i in keep]
         for i, a in enumerate(legal):

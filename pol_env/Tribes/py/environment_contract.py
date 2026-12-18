@@ -568,6 +568,103 @@ def n_players_version(version: str) -> str:
     return v[:i] + N_PLAYERS_VERSION_SUFFIX + v[i:]
 
 
+# Map-scaled environment settings (docs/tribes-maps/changelog/mapsenv.md; pol_env/Tribes/py/map_scaling.py). Each is
+# opt-in, combat on polybots-engine with POLYVISION_ANY_SIZE=1 only, and off by default; with all of them off nothing
+# changes. Those that change what a checkpoint sees or does fold a suffix into the environment version (before the
+# wrapper-rules-off part or "+rules_"), so a checkpoint trained without them is rejected rather than mis-evaluated.
+# - POLYVISION_SCALE_EPISODE_CAPS=1 (+episode_caps_v1): the episode caps (POLYVISION_POLYBOTS_MAX_DECISIONS learner
+#   decisions, POLYVISION_POLYBOTS_ACTION_LIMIT engine actions) are the 11x11 / 2-seat / horizon values and scale
+#   with board area (never below them), the engine action limit also with the game's seat count, both with the game
+#   length (POLYVISION_GAME_TURNS) over the horizon.
+# - POLYVISION_AREA_SHAPING=1 or an exponent a in (0, 2] (reward only, no version suffix): the count-based potential
+#   weights (MAP_SCALED_SHAPING_TERMS) are multiplied by (121 / (W * H)) ** a.
+# - POLYVISION_UNCAPPED_CITIES=1 (+uncapped_cities_v1): outside the full game too, our cities beyond MAX_OWNED_CITIES
+#   keep their actions (as POLYVISION_FULL_GAME=1 does) and the any-size cities_per_area scalar counts all of them.
+# - POLYVISION_GAME_TURNS=N | side | "11:20,16:30" (+game_turns_v1): the game length in learner turns, decoupled from
+#   the observation and reward horizon POLYVISION_MAX_TURNS (which stays in the version string and keeps scaling the
+#   turn scalars and early_win): a fixed N, "side" = max(horizon, round(horizon * side / 11)), or a per-size table.
+# - POLYVISION_RELATIVE_FEATURES=1 (+relative_features_v1, legal feature version +relative_features_v1): every legal
+#   row gains RELATIVE_FEATURE_NAMES (Chebyshev distances of its source / target tile to our capital and to the
+#   nearest seen enemy city, over side - 1), after the wrapper's features and before the any-size integer columns.
+SCALE_EPISODE_CAPS_ENV_VAR = "POLYVISION_SCALE_EPISODE_CAPS"
+EPISODE_CAPS_VERSION_SUFFIX = "+episode_caps_v1"
+AREA_SHAPING_ENV_VAR = "POLYVISION_AREA_SHAPING"
+UNCAPPED_CITIES_ENV_VAR = "POLYVISION_UNCAPPED_CITIES"
+UNCAPPED_CITIES_VERSION_SUFFIX = "+uncapped_cities_v1"
+UNCAPPED_CITIES_TOTAL_FIELD = "ownCitiesTotal"  # obs["tribes"]["0"][...]: all our cities, before the slot cap
+GAME_TURNS_ENV_VAR = "POLYVISION_GAME_TURNS"
+GAME_TURNS_VERSION_SUFFIX = "+game_turns_v1"
+GAME_TURNS_MAX = 200  # engine_fast's own round cap (Batch max_turns)
+RELATIVE_FEATURES_ENV_VAR = "POLYVISION_RELATIVE_FEATURES"
+RELATIVE_FEATURES_VERSION_SUFFIX = "+relative_features_v1"
+RELATIVE_FEATURE_NAMES = ("rel_has_tile", "rel_has_capital", "rel_has_enemy_city", "rel_src_capital_dist",
+                          "rel_tgt_capital_dist", "rel_src_enemy_city_dist", "rel_tgt_enemy_city_dist")
+RELATIVE_FEATURE_DIM = len(RELATIVE_FEATURE_NAMES)  # 7
+# Potential terms that count things over the whole board (so their typical size grows with the board), the ones
+# POLYVISION_AREA_SHAPING scales: cities, score, kills, units, unit value, giants, territory tiles, roads, riders, the
+# per-unit capital proximity and zone of control tiles. Events and unit_types (bounded by the unit kinds) are not.
+MAP_SCALED_SHAPING_TERMS = ("city", "score_per_1000", "kill", "unit", "unit_value", "giant", "tile", "road", "rider",
+                            "capital_proximity", "capital_proximity_late", "zone_of_control")
+
+
+def _map_flag(environ, name: str) -> str:
+    """The raw value of a map-scaled setting ("" when off), checked to be on an any-size combat run."""
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(name, "") or "").strip().lower()
+    if raw in ("", "0", "false", "off"):
+        return ""
+    if not resolve_any_size(environ):
+        raise ValueError(f"{name}={raw!r} needs {ANY_SIZE_ENV_VAR}=1 (combat on polybots-engine)")
+    if str(environ.get("POLYVISION_ENGINE", "polybots") or "polybots").strip().lower() != "polybots":
+        raise ValueError(f"{name}=1 needs POLYVISION_ENGINE=polybots")
+    return raw
+
+
+def _bool_flag(environ, name: str) -> bool:
+    raw = _map_flag(environ, name)
+    if raw and raw not in ("1", "true", "on"):
+        raise ValueError(f"{name}={raw!r}: expected 0 or 1")
+    return bool(raw)
+
+
+def resolve_scale_episode_caps(environ: Mapping[str, str] | None = None) -> bool:
+    return _bool_flag(environ, SCALE_EPISODE_CAPS_ENV_VAR)
+
+
+def resolve_uncapped_cities(environ: Mapping[str, str] | None = None) -> bool:
+    return _bool_flag(environ, UNCAPPED_CITIES_ENV_VAR)
+
+
+def resolve_relative_features(environ: Mapping[str, str] | None = None) -> bool:
+    return _bool_flag(environ, RELATIVE_FEATURES_ENV_VAR)
+
+
+def resolve_area_shaping(environ: Mapping[str, str] | None = None) -> float:
+    """The exponent a of POLYVISION_AREA_SHAPING (0.0 when off; "1" / "true" -> 1.0)."""
+    raw = _map_flag(environ, AREA_SHAPING_ENV_VAR)
+    if not raw:
+        return 0.0
+    a = 1.0 if raw in ("true", "on") else float(raw)
+    if not (0.0 < a <= 2.0):
+        raise ValueError(f"{AREA_SHAPING_ENV_VAR}={raw!r}: the exponent must be in (0, 2]")
+    return a
+
+
+def resolve_game_turns(environ: Mapping[str, str] | None = None) -> str:
+    """The raw POLYVISION_GAME_TURNS setting ("" when off; parsed by map_scaling.game_turns_for)."""
+    return _map_flag(environ, GAME_TURNS_ENV_VAR)
+
+
+def with_version_suffix(version: str, suffix: str) -> str:
+    """`version` with `suffix`, before the wrapper-rules-off part or "+rules_" (idempotent)."""
+    v = str(version)
+    if suffix in v:
+        return v
+    cut = [i for i in (v.find(COMBAT_RULES_OFF_PREFIX), v.find("+rules_")) if i >= 0]
+    i = min(cut) if cut else len(v)
+    return v[:i] + suffix + v[i:]
+
+
 def resolve_tribe_inputs(environ: Mapping[str, str] | None = None) -> bool:
     """Whether the combat tribe one-hots are on. Combat-only: asking for them outside combat is an error."""
     environ = os.environ if environ is None else environ

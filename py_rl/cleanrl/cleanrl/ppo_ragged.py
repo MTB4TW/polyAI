@@ -144,6 +144,9 @@ def build_args(ppo_argv):
                              "board-size scalars must reach the network unnormalised)")
         if not any(a == "--legal-action-feature-dim" or a.startswith("--legal-action-feature-dim=") for a in ppo_argv):
             args.legal_action_feature_dim = int(args.legal_action_feature_dim) + len(ANY_SIZE_LEGAL_INT_COLUMNS)
+            from pol_env.Tribes.py.environment_contract import RELATIVE_FEATURE_DIM, resolve_relative_features
+            if resolve_relative_features():  # POLYVISION_RELATIVE_FEATURES (map_scaling): before the int columns
+                args.legal_action_feature_dim = int(args.legal_action_feature_dim) + RELATIVE_FEATURE_DIM
         from pol_env.Tribes.py.environment_contract import resolve_n_players
         if resolve_n_players():
             # POLYVISION_N_PLAYERS=1 (CHANGELOG 186): games of more than two seats want the per-seat value head
