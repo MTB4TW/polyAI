@@ -265,6 +265,14 @@ class Args:
     (ppo_update.py). The PPO ratio uses the stored log-probabilities in both modes"""
     recompute_sample_every: int = 1
     """with --old-logprob-recompute-mode grouped: recompute only every k-th forward group (1 = all)"""
+    fault_recovery: bool = False
+    """ppo_batched.py --scheduler ragged only (CHANGELOG 195, fault_recovery.py): survive transient GPU faults. A failed
+    old-logprob check is verified on the CPU (GPU glitch: retry once; corrupt data: drop the batch), a non-finite or
+    raising update is rolled back to an in-memory last-good copy and skipped, rollout forwards that fail are redone
+    (device, then CPU), and non-finite checkpoints are never written. Off (default): unchanged"""
+    fault_max_dropped_batches: int = 5
+    """with --fault-recovery: stop the run after this many consecutive dropped batches (an auto-resume wrapper,
+    tools/batched/resume_loop.py, then restarts it from the newest finite checkpoint)"""
     env_backend: str = "async"
     """training vector env backend (vector_env_factory.py); async is gymnasium's AsyncVectorEnv as before"""
     games_per_worker: int = 0
@@ -1822,6 +1830,8 @@ if __name__ == "__main__":
     if int(args.legal_action_feature_dim) <= 0:
         raise RuntimeError("--legal-action-feature-dim must be > 0.")
     _polybots_interface_from_init(args)
+    if args.fault_recovery:  # CHANGELOG 195: wired into the ragged trainer only
+        raise SystemExit("--fault-recovery is supported by ppo_batched.py --scheduler ragged only")
     from pol_env.Tribes.py.environment_contract import resolve_any_size
     if resolve_any_size():  # CHANGELOG 184 review: the any-size interface is wired into the ragged trainer only
         raise SystemExit("POLYVISION_ANY_SIZE=1 is supported by ppo_batched.py --scheduler ragged only (this trainer "

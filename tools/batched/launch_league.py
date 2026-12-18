@@ -203,7 +203,8 @@ def shown_env(env: dict) -> dict:
     return {k: v for k, v in sorted(env.items()) if k.startswith(keep)}
 
 
-def main(argv=None):
+def parse_args(argv=None):
+    """The launcher's arguments (also used by tools/batched/resume_loop.py)."""
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--name", required=True, help="league name: runs/league/NAME")
     p.add_argument("--init", required=True, help="warm start of every role (e.g. econ11) and the first pool member")
@@ -244,6 +245,11 @@ def main(argv=None):
     a.extra = [x for x in a.extra if x != "--"]
     if a.seed < SEED_BASE:
         raise SystemExit(f"--seed {a.seed}: training seeds start at {SEED_BASE}")
+    return a
+
+
+def main(argv=None):
+    a = parse_args(argv)
     root, cmds = build_all(a)
     for role, argv_, env in cmds:
         print(f"[{role}] device={'cpu' if a.cpu else DEVICES[role]}", flush=True)

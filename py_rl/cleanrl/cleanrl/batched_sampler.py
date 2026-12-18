@@ -118,6 +118,10 @@ class TorchRowPolicy:
         # uploads, forward and output copies, so it never queues work while the learner thread runs on the device
         # (CHANGELOG 156). None (default): no locking, as before.
         self.device_turn = None
+        # fault (fault_recovery.FaultRecovery; --fault-recovery, CHANGELOG 195): a forward that raises or returns
+        # non-finite log-probabilities / values is redone once on the device from the host inputs, then on a CPU copy
+        # of the agent. None (default): unchanged.
+        self.fault = None
 
     def __call__(self, obs, legal, keys):
         turn = self.device_turn
@@ -130,8 +134,6 @@ class TorchRowPolicy:
             release_fair(turn)
 
     def _act(self, obs, legal, keys):
-        from py_rl.cleanrl.cleanrl.precision import no_tf32 as _no_tf32
-
         ids, valid, feats = legal
         L = int(np.asarray(obs).shape[0])
         if self.bucket_rows and L > 1:
@@ -143,8 +145,43 @@ class TorchRowPolicy:
                 keys = tuple(np.asarray(k)[rep] for k in keys)
                 out = self.__class__.__call__(self._unbucketed(), obs, (ids, valid, feats), keys)
                 return tuple(np.asarray(x)[:L] for x in out)
-        dev = self.device
-        if self.pin_memory:
+        if self.fault is not None:
+            return self._act_guarded(obs, ids, valid, feats, keys)
+        return self._upload_and_run(self.agent, self.device, obs, ids, valid, feats, keys)
+
+    def _act_guarded(self, obs, ids, valid, feats, keys):
+        """--fault-recovery: _upload_and_run, checked; retried on the device, then on the CPU."""
+        from py_rl.cleanrl.cleanrl.fault_recovery import cpu_clone
+
+        err = None
+        for k in range(2):
+            try:
+                out = self._upload_and_run(self.agent, self.device, obs, ids, valid, feats, keys)
+                bad = _act_outputs_bad(out)
+                if bad is None:
+                    if k:
+                        self.fault.bump("inference_retry")
+                    return out
+                err = bad
+            except (RuntimeError, ValueError) as e:
+                err = repr(e)
+            print(f"[FAULT] rollout forward failed on {self.device} (attempt {k + 1}): {err}", flush=True)
+        if self.device.type == "cpu":
+            raise RuntimeError(f"rollout forward failed twice on the CPU: {err}")
+        out = self._upload_and_run(cpu_clone(self.agent), torch.device("cpu"), obs, ids, valid, feats, keys,
+                                   pin=False)
+        bad = _act_outputs_bad(out)
+        if bad is not None:
+            raise RuntimeError(f"rollout forward failed on the device twice and on the CPU: {bad}")
+        self.fault.bump("inference_retry")
+        self.fault.bump("inference_cpu")
+        print("[FAULT] rollout forward redone on the CPU", flush=True)
+        return out
+
+    def _upload_and_run(self, agent, dev, obs, ids, valid, feats, keys, pin=None):
+        from py_rl.cleanrl.cleanrl.precision import no_tf32 as _no_tf32
+
+        if self.pin_memory if pin is None else pin:
             o = self._stage("obs", np.asarray(obs, dtype=np.float32)).to(dev, non_blocking=True)
             i = self._stage("ids", np.asarray(ids, dtype=np.int64)).to(dev, non_blocking=True)
             v = self._stage("valid", np.asarray(valid, dtype=bool)).to(dev, non_blocking=True)
@@ -157,12 +194,26 @@ class TorchRowPolicy:
             f = torch.as_tensor(feats).to(dev) if (self.features and feats is not None) else None
         if self.autocast is not None:
             with _no_tf32(self.no_tf32), torch.autocast(device_type=dev.type, dtype=torch.bfloat16):
-                out = policy_act(self.agent, o, i, v, f, self.sampler, *keys, per_row=self.per_row)
+                out = policy_act(agent, o, i, v, f, self.sampler, *keys, per_row=self.per_row)
         else:
             with _no_tf32(self.no_tf32):
-                out = policy_act(self.agent, o, i, v, f, self.sampler, *keys, per_row=self.per_row)
+                out = policy_act(agent, o, i, v, f, self.sampler, *keys, per_row=self.per_row)
         return (out.slot.cpu().numpy(), out.gid.cpu().numpy(), out.logprob.float().cpu().numpy(),
                 out.value.float().cpu().numpy())
+
+
+def _act_outputs_bad(out):
+    """(slot, gid, logprob, value) numpy outputs: None if plausible, else what is wrong."""
+    slot, gid, logp, value = out
+    if not np.isfinite(logp).all():
+        return "non-finite log-probability"
+    if (logp > 1e-3).any():
+        return f"log-probability above 0 ({float(logp.max()):.4g})"
+    if not np.isfinite(value).all():
+        return "non-finite value"
+    if (np.asarray(slot) < 0).any():
+        return "negative slot"
+    return None
 
 
 def _stage(self, name: str, arr: np.ndarray) -> torch.Tensor:

@@ -2,13 +2,58 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Fault_Recovery-195] - (2026-12-17)
+
+Opt-in recovery from transient GPU faults, so a long ragged run survives them and a corrupted update never reaches the
+weights or a checkpoint. Motivation: this Mac's GPU silently drops Metal work under MPS (docs/tribes-maps/REPORT.md
+A4); the 12-tribe run died every ~40-50k steps on wrong old log-probabilities, garbage action-type ids and NaN logits.
+Everything is off by default; without the flags the trainer, the rollout and the launcher behave exactly as before.
+
+`--fault-recovery` (ppo.py Args; `ppo_batched.py --scheduler ragged` only, ppo.py refuses it), in
+`py_rl/cleanrl/cleanrl/fault_recovery.py`:
+- **Old-logprob check (legacy recompute):** the recompute runs in minibatch-sized chunks, each checked against the
+  stored log-probs. Failing chunks (raised, non-finite or over `--old-logprob-recompute-tol`) are recomputed on a CPU
+  copy of the behaviour net. CPU agrees -> the device recompute glitched: it is retried once, and the update goes
+  ahead if the retry passes (`fault/recompute_retry`); if it fails again the batch is dropped. CPU disagrees -> the
+  rollout data is corrupt: the batch is dropped (`fault/batch_dropped`). The grouped recompute, the pre-update slot
+  invariants and `--old-logprob-from-recompute` drop the batch on failure without the CPU check.
+- **The update:** a RuntimeError / ValueError inside it (e.g. an out-of-range type id or NaN logits in a minibatch),
+  non-finite losses, or non-finite parameters / buffers / Adam state after the optimizer steps restore the agent, the
+  privileged critic and the optimizer from an in-memory last-good copy (on the CPU, refreshed after every good update;
+  the learning rate the schedule set is kept) and skip the update (`fault/param_restore`, `fault/update_skipped`).
+- **Abort:** after `--fault-max-dropped-batches` (default 5) consecutive dropped batches the run stops (FaultAbort,
+  exit non-zero), so a fresh process can take over.
+- **Rollout forwards** (batched_sampler.TorchRowPolicy) that raise or return non-finite log-probs / values are redone
+  once on the device from the host inputs, then on a CPU copy of the acting net (`fault/inference_retry`,
+  `fault/inference_cpu`).
+- **Checkpoints** with non-finite weights are never written; the previous one stays LATEST_RESUME
+  (`fault/checkpoint_refused`).
+- The cumulative counters go to TensorBoard each iteration and the `[RAGGED]` line ends with
+  `faults=retry:R,drop:D,restore:P,infer:I`. Frequent checkpoints already exist (`--save-frequency`, the launcher's
+  `--save`, e.g. 20000).
+
+`tools/batched/resume_loop.py` (new): runs one league role (the launcher's own command, `launch_league.parse_args` +
+`build_all`) in the foreground and, when it exits non-zero, restarts it after `--delay` (30 s) from the newest
+checkpoint that has a resume bundle and finite weights (`--resume <file>`), up to `--max-restarts` (20) times.
+`--run RUN_DIR` resumes an existing run; `--fault-recovery` passes the trainer flag; `--dump-dir` sets
+POLYVISION_DEBUG_DUMP_DIR. Exit 0, exit 3 (STOP file / SIGTERM) and a signal to the loop (forwarded to the trainer)
+end it. `launch_league.py` only gained `parse_args` (same arguments).
+
+What it cannot catch: a dropped write that leaves finite but wrong weights after an update that passed every check,
+and hard aborts (a Metal assertion kills the process; resume_loop restarts it). No contract change: checkpoints are
+unchanged. Tests: `tools/tests/test_fault_recovery.py` (CPU; injected corrupt logprobs, glitched recomputes, NaN
+parameters, flaky rollout forwards, the resume loop's checkpoint choice).
+
 ## [Phase2-Any_Type_Table_MPS-194] - (2026-12-17)
 
-The root cause of the 12-tribe run's crashes on MPS (see 193): `torch.bucketize` on MPS (torch 2.11) occasionally
-returns garbage. In one crash, 409,212 legal slots got type ids near -1.1e12 while their global ids were ordinary
-(4159, 5481, ...). That happened in a single-threaded run, so it is not a threading race. When the garbage
-lands in range, the action types are silently wrong, which gave the old-logprob mismatches (0.1 to 10.6).
-Recomputing the dumped rows on the CPU matched the stored rollout log-probs to 1e-6.
+Harmless hardening, not the root cause (corrected in 195). When this entry was written, `torch.bucketize` on MPS
+(torch 2.11) looked like the cause of the 12-tribe run's crashes (see 193): in one crash, 409,212 legal slots got
+type ids near -1.1e12 while their global ids were ordinary (4159, 5481, ...), in a single-threaded run, and
+out-of-range garbage could also explain the old-logprob mismatches (0.1 to 10.6). The run crashed the same way after
+this change. Per docs/tribes-maps/REPORT.md A4, the root cause is this Mac's GPU (AMD Radeon Pro 5500M) silently
+dropping Metal work: an offline replay of a chunk the live recompute got wrong was correct on the CPU and on MPS
+(3e-6), so the garbage came from the live process, not from bucketize. Recomputing the dumped rows on the CPU
+matched the stored rollout log-probs to 1e-6.
 
 `spatial_resnet_any` without the integer legal columns now maps id -> type with a gather from a table built once on
 the CPU (`legacy_type_of_id`, a non-persistent buffer). It is exactly equal to the bucketize for every id. Test:

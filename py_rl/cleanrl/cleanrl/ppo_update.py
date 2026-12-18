@@ -298,6 +298,8 @@ class UpdateState:
     device_turn: Any = None
     # --human-bc-data (human_bc_aux.HumanBCAux): the auxiliary human BC loss; None = off.
     human_bc: Any = None
+    # --fault-recovery (fault_recovery.FaultRecovery, CHANGELOG 195): recover from transient GPU faults; None = off.
+    fault: Any = None
 
 
 @dataclass
@@ -440,13 +442,124 @@ def run_ppo_update(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
     """The PPO update (_run_ppo_update_body); with state.device_turn it holds the device for the update, offering it
     back to the rollout between minibatches."""
     turn = state.device_turn
+    body = _run_ppo_update_body if state.fault is None else _run_ppo_update_guarded
     if turn is None:
-        return _run_ppo_update_body(state, batch, args)
+        return body(state, batch, args)
     turn.acquire()
     try:
-        return _run_ppo_update_body(state, batch, args)
+        return body(state, batch, args)
     finally:
         turn.release()
+
+
+def _run_ppo_update_guarded(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
+    """--fault-recovery (fault_recovery.py): the update, skipped and rolled back to the last-good copy when its batch
+    is dropped, when it raises, or when it leaves non-finite losses, parameters or optimizer state."""
+    from py_rl.cleanrl.cleanrl.fault_recovery import BatchDropped, logs_finite
+
+    fr = state.fault
+    if not fr.has_good():  # the first update: the weights it starts from (init or resume) are the last good ones
+        fr.remember(state)
+
+    def skipped(reason, restore_counter=False):
+        fr.restore(state)
+        if restore_counter:
+            fr.bump("param_restore")
+        fr.drop(reason)  # FaultAbort after max_dropped in a row
+        return UpdateStats([("losses/epochs_completed", 0.0), ("fault/update_skipped", 1.0)], (0.0, 0, 0, 0))
+
+    try:
+        stats = _run_ppo_update_body(state, batch, args)
+    except BatchDropped as e:
+        return skipped(f"it={batch.it}: {e}")
+    except (RuntimeError, ValueError) as e:  # a fault inside the epochs: optimizer steps may already be applied
+        return skipped(f"it={batch.it}: the update raised {e!r}", restore_counter=True)
+    bad = logs_finite(stats.logs)
+    if bad:
+        return skipped(f"it={batch.it}: non-finite {bad}", restore_counter=True)
+    if not fr.state_finite(state):
+        return skipped(f"it={batch.it}: non-finite parameters or optimizer state after the update",
+                       restore_counter=True)
+    fr.good_update()
+    fr.remember(state)
+    return UpdateStats(list(stats.logs) + [("fault/update_skipped", 0.0)], stats.teacher_stats)
+
+
+def _legacy_recompute_guarded(fr, net, b_obs, legal_fn, sel, stored, n_real, args, features):
+    """--fault-recovery: the legacy old-logprob recompute in minibatch-sized chunks, each checked against the stored
+    logprobs. Failing chunks (raised, non-finite or over tol) are recomputed on a CPU copy of `net`: if the CPU
+    disagrees too, the rollout data is corrupt (BatchDropped); if it agrees, the device recompute glitched and is
+    retried once (fault/recompute_retry), dropping the batch if it fails again. Returns the recomputed logprobs."""
+    import os
+
+    from py_rl.cleanrl.cleanrl.fault_recovery import BatchDropped, cpu_clone
+
+    tol = float(args.old_logprob_recompute_tol)
+    step = max(1, int(args.minibatch_size))
+    n = int(b_obs.shape[0])
+    chunks = [np.arange(lo, min(lo + step, n)) for lo in range(0, n, step)]
+    stored_cpu = stored.detach().float().cpu()
+
+    def run_chunk(m, ci, to_cpu=False):
+        c_ids, c_valid, c_feats = legal_fn(ci)
+        o, s = b_obs[int(ci[0]):int(ci[-1]) + 1], sel[int(ci[0]):int(ci[-1]) + 1]
+        c_feats = c_feats if features else None
+        if to_cpu:
+            o, s, c_ids, c_valid = o.cpu(), s.cpu(), c_ids.cpu(), c_valid.cpu()
+            c_feats = None if c_feats is None else c_feats.cpu()
+        _, _, lp, _, _ = m.get_action_and_value(o, legal_global_ids=c_ids, legal_action_valid_mask=c_valid,
+                                                legal_action_features=c_feats, selected_slot=s)
+        return lp.detach().float().cpu()
+
+    def chunk_diff(ci, lp):
+        """max |recomputed - stored| over the chunk's real rows (inf when not finite, 0 with none)."""
+        if lp is None:
+            return float("inf")
+        real = ci < n_real
+        if not real.any():
+            return 0.0
+        d = (lp[torch.as_tensor(real)] - stored_cpu[torch.as_tensor(ci[real])]).abs()
+        return float(d.max()) if bool(torch.isfinite(d).all()) else float("inf")
+
+    def attempt(m, ci, to_cpu=False):
+        try:
+            return run_chunk(m, ci, to_cpu), None
+        except (RuntimeError, ValueError) as e:
+            return None, e
+
+    results, bad = [], []
+    for k, ci in enumerate(chunks):
+        lp, err = attempt(net, ci)
+        results.append(lp)
+        if chunk_diff(ci, lp) > tol:
+            bad.append((k, err))
+    if not bad:
+        return torch.cat(results).to(stored.device)
+    worst = max(chunk_diff(chunks[k], results[k]) for k, _ in bad)
+    print(f"[FAULT] old-logprob recompute failed on {len(bad)}/{len(chunks)} chunk(s) (max diff {worst:.4g}, tol "
+          f"{tol:g}; first error {next((repr(e) for _, e in bad if e is not None), None)}): checking on the CPU",
+          flush=True)
+    if os.environ.get("POLYVISION_DEBUG_DUMP_DIR") and all(r is not None for r in results):
+        _dump_logprob_mismatch(torch.cat(results)[:n_real], stored[:n_real].detach().cpu(), b_obs, legal_fn, sel,
+                               net, args)
+    cpu_net = cpu_clone(net)
+    for k, _ in bad:
+        lp_cpu, err = attempt(cpu_net, chunks[k], to_cpu=True)
+        d = chunk_diff(chunks[k], lp_cpu)
+        if d > tol:
+            raise BatchDropped(f"the CPU recompute of chunk {k} disagrees with the stored logprobs too (max diff "
+                               f"{d:.4g}{'' if err is None else ', ' + repr(err)}): the rollout data is corrupt")
+    for k, _ in bad:  # the inputs agree on the CPU: the device recompute glitched; retry it once
+        lp, err = attempt(net, chunks[k])
+        d = chunk_diff(chunks[k], lp)
+        if d > tol:
+            raise BatchDropped(f"the device recompute of chunk {k} failed again after the CPU agreed (max diff "
+                               f"{d:.4g}{'' if err is None else ', ' + repr(err)})")
+        results[k] = lp
+    fr.bump("recompute_retry")
+    print(f"[FAULT] old-logprob recompute: the CPU agreed and the device retry passed on {len(bad)} chunk(s)",
+          flush=True)
+    return torch.cat(results).to(stored.device)
 
 
 def _run_ppo_update_body(state: UpdateState, batch: UpdateBatch, args) -> UpdateStats:
@@ -607,24 +720,38 @@ def _run_ppo_update_body(state: UpdateState, batch: UpdateBatch, args) -> Update
             out.extend(vt_logs)
             if batch.vtrace_ratio_target:
                 b_ratio_logprobs = target_logprobs
+    fr = state.fault
+    if fr is not None:  # --fault-recovery: a failed check drops this batch (fault_recovery.BatchDropped)
+        from py_rl.cleanrl.cleanrl.fault_recovery import BatchDropped as _Invariant
+    else:
+        _Invariant = RuntimeError
     if args.actor_mode in ("legal_only", "legal_features"):
         with torch.no_grad():
             if csr is not None:
                 # The same two invariants, on the CSR rows (valid slots first, so "valid" is slot < count).
                 sl = b_selected_slots.detach().cpu().numpy().astype(np.int64)
                 if not bool((sl >= 0).all() and (sl < np.asarray(csr.counts)).all()):
-                    raise RuntimeError("Pre-update invariant failed: selected_slot points to invalid slot.")
+                    raise _Invariant("Pre-update invariant failed: selected_slot points to invalid slot.")
                 if not np.array_equal(np.asarray(csr.slot_gid(sl), dtype=np.int64),
                                       b_actions.detach().long().view(-1).cpu().numpy()):
-                    raise RuntimeError("Pre-update invariant failed: selected_slot does not map to selected_global_id.")
+                    raise _Invariant("Pre-update invariant failed: selected_slot does not map to selected_global_id.")
             else:
                 slot_valid = b_legal_action_valid_mask.gather(1, b_selected_slots.unsqueeze(1)).squeeze(1)
                 if not bool(torch.all(slot_valid)):
-                    raise RuntimeError("Pre-update invariant failed: selected_slot points to invalid slot.")
+                    raise _Invariant("Pre-update invariant failed: selected_slot points to invalid slot.")
                 slot_global_ids = b_legal_global_ids.gather(1, b_selected_slots.unsqueeze(1)).squeeze(1)
                 if not bool(torch.equal(slot_global_ids.long(), b_actions.long().view(-1))):
-                    raise RuntimeError("Pre-update invariant failed: selected_slot does not map to selected_global_id.")
-            if recompute_mode == "legacy":
+                    raise _Invariant("Pre-update invariant failed: selected_slot does not map to selected_global_id.")
+            if recompute_mode == "legacy" and fr is not None and not from_recompute:
+                recomputed_old_logprob = _legacy_recompute_guarded(
+                    fr, behaviour_net, b_obs, _legal_batch, b_selected_slots, b_logprobs, n_real, args,
+                    args.actor_mode == "legal_features")
+                max_abs_diff = float(torch.max(torch.abs(recomputed_old_logprob[:n_real] - b_logprobs[:n_real])).item())
+                out.append(("losses/old_logprob_recompute_max_abs_diff", max_abs_diff))
+                if not max_abs_diff <= float(args.old_logprob_recompute_tol):  # (the stored side changed under us)
+                    raise _Invariant(f"Pre-update old_logprob invariant failed after recovery: max_abs_diff="
+                                     f"{max_abs_diff:.8f}")
+            elif recompute_mode == "legacy":
                 if csr is None:
                     all_ids, all_valid, all_feats = _legal_batch(None)
                     _, _, recomputed_old_logprob, _, _ = behaviour_net.get_action_and_value(
@@ -668,7 +795,14 @@ def _run_ppo_update_body(state: UpdateState, batch: UpdateBatch, args) -> Update
                 every = int(getattr(args, "recompute_sample_every", 1))
                 n_groups = int(groups.max()) + 1
                 sampled = sampled_group_ids(n_groups, every, offset=it)
-                recomputed = recompute_old_logprobs(
+                _recompute = recompute_old_logprobs
+                if fr is not None:
+                    def _recompute(*a_, **k_):  # --fault-recovery: a raise drops the batch
+                        try:
+                            return recompute_old_logprobs(*a_, **k_)
+                        except (RuntimeError, ValueError) as e:
+                            raise _Invariant(f"grouped old-logprob recompute raised {e!r}") from e
+                recomputed = _recompute(
                     behaviour_net,
                     {"obs": b_obs, "legal_ids": b_legal_global_ids, "legal_valid": b_legal_action_valid_mask,
                      "legal_features": b_legal_action_features if args.actor_mode == "legal_features" else None,
@@ -692,7 +826,7 @@ def _run_ppo_update_body(state: UpdateState, batch: UpdateBatch, args) -> Update
                         b_logprobs, recomputed[rows_t.to(recomputed.device)], rows_t, report.max_abs_diff,
                         report.p999_abs_diff, float(args.old_logprob_recompute_tol), out)
                 elif not report.ok:
-                    raise RuntimeError("Pre-update old_logprob invariant failed: " + report.message())
+                    raise _Invariant("Pre-update old_logprob invariant failed: " + report.message())
     if from_recompute and not (batch.vtrace_fn is not None and batch.vtrace_ratio_target):
         # merge of 144 (old logprobs from the fp32 recompute) and 146 (b_ratio_logprobs): the ratio's denominator is
         # the behaviour logprobs, so it must follow b_logprobs once the recompute replaced them (on every other path

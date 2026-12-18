@@ -1260,6 +1260,14 @@ def main(ppo_argv, opts):
                         profiler=_Prof(), privileged_critic=privileged_critic, privileged_critic_guard=guard,
                         learner_stream=learner_stream, human_bc=human_bc, device_turn=device_turn)
     state.anchor_agent = anchor_agent  # --teacher checkpoint:PATH (None without it: run_ppo_update unchanged)
+    fault = None  # --fault-recovery (CHANGELOG 195, fault_recovery.py); None: nothing changes
+    if bool(getattr(args, "fault_recovery", False)):
+        from py_rl.cleanrl.cleanrl.fault_recovery import FaultRecovery
+
+        fault = FaultRecovery(int(args.fault_max_dropped_batches))
+        state.fault = fault
+        print(f"[FAULT] --fault-recovery on: CPU-verified recompute, last-good rollback, rollout retries, finite-only "
+              f"checkpoints; stop after {fault.max_dropped} consecutive dropped batches", flush=True)
 
     if resume_state is not None:
         agent.load_state_dict(torch.load(resume_checkpoint, map_location=device, weights_only=True))
@@ -1354,6 +1362,21 @@ def main(ppo_argv, opts):
                             bucket_rows=device.type != "cpu" and args.old_logprob_recompute_mode != "grouped",
                             **rollout_forward_options(opts, device))
     policy.device_turn = device_turn  # each rollout forward takes the device (MPS --async-update only)
+    policy.fault = fault  # --fault-recovery: rollout forwards retried (None: unchanged)
+
+    def checkpoint_finite(agent_sd, critic_sd=None) -> bool:
+        """--fault-recovery: False (and counted) when a checkpoint would hold non-finite weights; True without it."""
+        if fault is None:
+            return True
+        from py_rl.cleanrl.cleanrl.fault_recovery import tensors_finite
+
+        ts = list(agent_sd.values()) + (list(critic_sd.values()) if critic_sd is not None else [])
+        if tensors_finite(ts):
+            return True
+        fault.bump("checkpoint_refused")
+        print("[FAULT] checkpoint refused: non-finite weights (the previous checkpoint stays LATEST_RESUME)",
+              flush=True)
+        return False
 
     def resume_extras(snap=None) -> dict:
         sst = sched.state()
@@ -1395,6 +1418,8 @@ def main(ppo_argv, opts):
 
     def save_snapshot(path, snap, reason="periodic"):
         """save() from a take_snapshot() state (the scheduler counters are the main thread's, as in save())."""
+        if not checkpoint_finite(snap["agent"], snap.get("critic")):
+            return
         extras = resume_extras(snap)
         torch.save(snap["agent"], path)
         if privileged_critic is not None:
@@ -1409,6 +1434,9 @@ def main(ppo_argv, opts):
         print(f"checkpoint_saved={path}", flush=True)
 
     def save(path, completed_it, step, reason="periodic"):
+        if not checkpoint_finite(agent.state_dict(),
+                                 privileged_critic.state_dict() if privileged_critic is not None else None):
+            return
         extras = resume_extras()  # first: a failure here must not leave new weights beside an older bundle
         torch.save(agent.state_dict(), path)
         if privileged_critic is not None:
@@ -1572,6 +1600,7 @@ def main(ppo_argv, opts):
               + (f" human_bc={logs.get('losses/human_bc', float('nan')):.4f} "
                  f"human_bc_coef={logs['charts/human_bc_coef']:.5f}" if "charts/human_bc_coef" in logs else "")
               + extra
+              + ('' if fault is None else fault.summary())
               + ('' if info.get('cpu_limit') is None else ' cpu_limit=%d' % info['cpu_limit']), flush=True)
 
     def anchor_extra(logs) -> str:
@@ -1935,6 +1964,9 @@ def main(ppo_argv, opts):
         writer.add_scalar("perf/legal_csr_device_mb", legal_mb, global_step)
         for name, value in metrics.scalars().items():
             writer.add_scalar(name, value, global_step)
+        if fault is not None:  # cumulative fault counters (CHANGELOG 195)
+            for name, value in fault.logs():
+                writer.add_scalar(name, value, global_step)
         info = {"it": it, "global_step": global_step, "B": B, "width": width, "sps": sps, "sps_now": sps_now,
                 "t_roll": t_roll, "t_in": t_in, "policy_s": batch.stats["seconds_policy"],
                 "ticks": batch.stats.get("ticks", 0) - prev_ticks, "games": games, "cpu_limit": cpu_limit}

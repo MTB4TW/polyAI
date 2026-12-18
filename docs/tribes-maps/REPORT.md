@@ -223,7 +223,10 @@ after six resumes:
   - train on the CPU;
   - turn off automatic graphics switching, which keeps the discrete GPU powered (a system setting Kevin would change);
   - train on a cloud GPU;
-  - keep resuming from frequent checkpoints.
+  - keep resuming from frequent checkpoints. Built since (CHANGELOG 195, opt-in): the trainer's `--fault-recovery`
+    (CPU-verified recompute, last-good rollback, rollout retries, finite-only checkpoints) and
+    `tools/batched/resume_loop.py`, which restarts a crashed role from its newest finite checkpoint. Not yet run
+    on this Mac's GPU.
 
 The 100k/200k/300k checkpoints are in `runs/PolybotsCombat-v0__league_tribes12_main_v1_main_3__1000001__1797518084/` (local only, not uploaded).
 
