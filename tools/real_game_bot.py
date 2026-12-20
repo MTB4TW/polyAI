@@ -2430,6 +2430,9 @@ def main(argv=None):
                         "unless they gain something (tools/unit_safety.py; own view only; off by default)")
     args = p.parse_args(argv)
     from polybots_client import client  # pip install a clone of polybots-client
+    from tools.polybots_retry import install_client as install_retries
+
+    install_retries(say=lambda line: print(line, flush=True))  # one failed request no longer ends the session
 
     bot = RealGameBot(args.model_path, args.account_id, args.dry_run, args.f3, args.log, unit_safety=args.unit_safety)
     bot.say(f"bot ready: {bot.model_path.name}{' with f3 search' if args.f3 else ''}"
@@ -2494,6 +2497,10 @@ def main(argv=None):
                 return stamp + f"{bot.tag(ev.get('game'))} {self.STATUS.get(status, 'problem: ' + status)}"
             if kind == "connection_error":
                 return stamp + f"connection problem ({ev.get('error_type')}); reconnecting"
+            if kind == "retry":  # tools/polybots_retry.py: one request failed and is tried again
+                status = f" {ev.get('status')}" if ev.get("status") else ""
+                return (stamp + f"server hiccup on {ev.get('op')} ({ev.get('error_type')}{status}); "
+                        f"retry {ev.get('attempt')} in {ev.get('wait_s')} s")
             return line
 
         def flush(self):
