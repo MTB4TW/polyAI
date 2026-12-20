@@ -171,7 +171,7 @@ def build_args(ppo_argv):
             raise SystemExit(f"{what} is not supported with --scheduler ragged (M3)")
     args.update_precision = str(args.update_precision).strip().lower()
     args.old_logprob_recompute_mode = str(args.old_logprob_recompute_mode).strip().lower()
-    if float(args.opponent_tribe_aux_coef) > 0.0 or str(args.network_arch).endswith("+tribe_guess"):
+    if float(args.opponent_tribe_aux_coef) > 0.0 or "tribe_guess" in str(args.network_arch).split("+")[1:]:
         # --opponent-tribe-aux-coef (CHANGELOG 182): ppo.py's checks and "+tribe_guess" arch suffix; the loss itself
         # is run_ppo_update's. Off (0, the default): nothing here runs.
         P._configure_privileged_obs_and_tribe_guess(args, True)
@@ -1782,6 +1782,8 @@ def main(ppo_argv, opts):
         writer = wandb_track.start(writer, args, opts, run_dir, run_name, start_step=start_step)
         # the run's records (reward weights, run config with the POLYVISION_* vars) in the W&B config
         writer.update_config({k: v for k, v in meta.items() if k.startswith("training_")})
+        if wandb_track.live_enabled():  # CHANGELOG 223: live wall-clock Elo run
+            writer.live = wandb_track.start_live(args, run_dir, run_name)
     stop_requests = resume_lib.StopRequests(run_dir, on_terminate=_save_on_terminate)
     stopped_early = None
     global_step = start_step
@@ -1794,6 +1796,9 @@ def main(ppo_argv, opts):
     elo_path = os.path.join(run_dir, combat_metrics.ELO_WINDOW_FILE)
     if elo_log is not None and args.resume:  # continue the windows across a resume (CHANGELOG 180)
         print(f"[ELO] resumed {elo_log.load(elo_path)} games from {elo_path}", flush=True)
+    wall_clock = combat_metrics.WallClock(os.path.join(run_dir, combat_metrics.WALL_CLOCK_FILE))  # CHANGELOG 223
+    if args.resume:
+        print(f"[TIME] resumed at {wall_clock.resume():.2f} wall hours", flush=True)
     static_shaping = float(os.environ.get("POLYVISION_COMBAT_REWARD_SHAPING_SCALE") or 1.0)
     t_start = time.perf_counter()
     cpu_monitor = training_records.CpuSpeedLimitMonitor().start()  # macOS only; cpu_limit= (CHANGELOG 164)
@@ -2074,10 +2079,17 @@ def main(ppo_argv, opts):
                     pairing_persist.write(league_log.tracker.pairs)
                 except OSError as e:
                     print(f"[LEAGUE] warning: could not write the pairing table: {e}", flush=True)
+        wall_hours = wall_clock.hours()
+        writer.add_scalar("time/wall_hours", wall_hours, rollout_step)  # CHANGELOG 223
+        wall_clock.save()
         if elo_log is not None and elo_log.add(batch.final_infos):
-            for name, value in elo_log.scalars().items():
+            elo_scalars = elo_log.scalars()
+            for name, value in elo_scalars.items():
                 writer.add_scalar(name, value, rollout_step)
             elo_log.save(elo_path)
+            live = getattr(writer, "live", None)
+            if live is not None:
+                live.log(elo_scalars, wall_hours, rollout_step)
         if size_cur is not None:
             size_cur.after_rollout(batch.final_infos, writer, rollout_step)
         elapsed = time.perf_counter() - t_start

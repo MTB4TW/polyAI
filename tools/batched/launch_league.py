@@ -103,6 +103,9 @@ def role_command(a, role: str, root: Path, seed: int):
         argv = [x for x in argv if x != "--mps"] + ["--no-cuda"]
         env.pop("PYTORCH_MPS_HIGH_WATERMARK_RATIO", None)
         env.pop("PYTORCH_MPS_LOW_WATERMARK_RATIO", None)
+    for kv in getattr(a, "set_env", None) or []:  # CHANGELOG 223: --set-env KEY=VALUE, every role, applied last
+        key, value = kv.split("=", 1)
+        env[key] = value
     i = argv.index("--total-timesteps")
     argv = argv[:i] + flags + argv[i:]
     return argv, env
@@ -303,9 +306,16 @@ def parse_args(argv=None):
     p.add_argument("--new-param-lr-per-cycle", choices=("cycle", "reset"),
                    help="exploiters: restart the --new-param-lr-updates window per cycle")
     p.add_argument("--diversity-every", type=int, default=0, help="main: league/diversity/* every N rollouts")
+    p.add_argument("--set-env", action="append", default=[], metavar="KEY=VALUE",
+                   help="an environment variable for every role, set after the launcher's own (repeatable); the "
+                        "launcher drops the calling shell's POLYVISION_* variables, so options without a flag of "
+                        "their own (POLYVISION_SCALE_EPISODE_CAPS, POLYVISION_WANDB_LIVE, ...) go here")
     p.add_argument("extra", nargs=argparse.REMAINDER, help="after --: more trainer flags for every role")
     a = p.parse_args(argv)
     a.extra = [x for x in a.extra if x != "--"]
+    for kv in a.set_env:
+        if "=" not in kv or not kv.split("=", 1)[0].strip():
+            raise SystemExit(f"--set-env {kv!r}: expected KEY=VALUE")
     if a.seed < SEED_BASE:
         raise SystemExit(f"--seed {a.seed}: training seeds start at {SEED_BASE}")
     return a

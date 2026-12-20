@@ -2,6 +2,40 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Wall_Clock_Elo-223] - (2026-12-19)
+
+**Live wall-clock Elo on W&B, per-tribe Elo**
+
+What: the ragged trainer logs `time/wall_hours` after every rollout: training hours summed over every process of the
+run folder (`combat_metrics.WallClock`, saved in `<run dir>/wall_clock.json`, so `--resume` continues it; time with
+no trainer running is not counted). With `POLYVISION_WANDB_LIVE=1` and `--track`, a second W&B run `<run name>-live`
+(same group, id kept in `<run dir>/wandb_live_run_id.txt`) receives the Elo scalars, `time/wall_hours` and
+`global_step` after every rollout at once, with `time/wall_hours` as its x-axis. The main run is unchanged: its rows
+still wait for a checkpoint (CHANGELOG 166), which made its Elo chart move only every `--save` steps. The live run
+uses W&B's own row counter as Step, so the steps a resume repeats are appended rather than dropped. A W&B failure
+stops the live run, never the training. `EloTracker` also keeps a window per learner tribe (`polybots_learner_tribe`)
+and, when more than one tribe plays, logs `elo_tribe/<tribe>` (at least 20 games in the window) and
+`elo_tribe_games/<tribe>`; the windows are saved in `elo_window.json` (older files load without them).
+
+Why: in a 12-tribe mix `elo/estimate` pools every tribe (the Oumaji collapse of the tribes12 run was invisible in it),
+and it could only be watched with a checkpoint's delay, against environment steps rather than time.
+
+Fix: with `--opponent-tribe-aux-coef`, ppo.py appended `+tribe_guess` unless the arch ended with it, so an arch with
+the suffix in the middle (`spatial_resnet_any+tribe_guess+coord_planes_v1`, which agent_factory accepts) got it twice
+and was refused at startup; the check (and the "needs --opponent-tribe-aux-coef" check, in ppo.py and ppo_ragged.py)
+now looks at every suffix. Fix: with strategy z on (POLYVISION_STRATZ=1, which appends its 79 inputs after the
+observation layout) the opponent-tribe guess found no layout for the observation, raised in every update, and with
+`--fault-recovery` every batch was dropped; `tribe_guess.layout_for_dim` now also matches the size without z.
+
+Launcher: `tools/batched/launch_league.py --set-env KEY=VALUE` (repeatable) sets a variable for every role after the
+launcher's own. The launcher drops the calling shell's `POLYVISION_*` variables (the coach recipe), so the map flags
+(CHANGELOG 205-210), POLYVISION_ALL_OPPONENT_VIEWS, POLYVISION_BATCHED_ANY_SIZE_VEC, the diversity bandwidth and
+POLYVISION_WANDB_LIVE, which have no launcher flag, were silently off in a league launched with them exported.
+
+Flags: POLYVISION_WANDB_LIVE (default off); launcher --set-env (default none). `time/wall_hours` and `elo_tribe/*` are new scalars only.
+Contract: unchanged (logging only).
+Tests: tools/tests/test_elo_tracker.py, tools/tests/test_wandb_track.py (W&B faked).
+
 ## [Phase2-Map_Scaled_Interface_Checks-222] - (2026-12-18)
 
 **Map-scaled settings and all-opponent critics checked when a checkpoint's interface is taken (review fix)**

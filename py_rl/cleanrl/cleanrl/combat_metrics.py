@@ -184,6 +184,8 @@ class EloTracker:
         self.anchors = dict(anchors)
         self.window = int(window)
         self.games = {name: deque(maxlen=self.window) for name in self.anchors}
+        # CHANGELOG 223: games against the anchors per learner tribe (polybots_learner_tribe), as (rating, score)
+        self.tribe_games: Dict[str, deque] = {}
         self.added = 0
 
     @staticmethod
@@ -204,6 +206,10 @@ class EloTracker:
             opp = str(opp)
             if opp in self.games:
                 self.games[opp].append(ELO_SCORES[outcome])
+                tribe = tribe_label(info.get("polybots_learner_tribe"))
+                if tribe is not None:
+                    self.tribe_games.setdefault(tribe, deque(maxlen=self.window)).append(
+                        (float(self.anchors[opp]), ELO_SCORES[outcome]))
                 n += 1
         self.added += n
         return n
@@ -218,7 +224,78 @@ class EloTracker:
             if d:
                 out[f"elo/score_{short}"] = float(np.mean(d))
             out[f"elo/games_{short}"] = float(len(d))
+        if len(self.tribe_games) > 1:  # a tribe mix: one estimate per learner tribe (one tribe = elo/estimate)
+            for tribe, d in sorted(self.tribe_games.items()):
+                if len(d) >= ELO_TRIBE_MIN_GAMES:
+                    out[f"elo_tribe/{tribe}"] = elo_from_games(list(d))
+                out[f"elo_tribe_games/{tribe}"] = float(len(d))
         return out
+
+
+ELO_TRIBE_MIN_GAMES = 20  # an elo_tribe/<tribe> estimate needs this many games in its window
+
+
+def tribe_label(tribe_id):
+    """The learner tribe's name for elo_tribe/<name> (the game's ids, environment_contract.GAME_TRIBE_NAMES), or
+    None when the info has none."""
+    if tribe_id is None:
+        return None
+    try:
+        tid = int(tribe_id)
+    except (TypeError, ValueError):
+        return None
+    names = {2: "Ai-Mo", 3: "Aquarion", 4: "Bardur", 5: "Elyrion", 6: "Hoodrick", 7: "Imperius", 8: "Kickoo",
+             9: "Luxidoor", 10: "Oumaji", 11: "Quetzali", 12: "Vengir", 13: "Xin-xi", 14: "Yadakk", 15: "Zebasi",
+             16: "Polaris", 17: "Cymanti"}
+    return names.get(tid, f"tribe{tid}")
+
+
+class WallClock:
+    """Training wall-clock time that survives --resume (CHANGELOG 223): the hours of every earlier process of this
+    run folder (saved in WALL_CLOCK_FILE after each rollout) plus this process's. Time while no trainer runs (a
+    crash before the restart) is not counted. time/wall_hours is the x-axis of the live Elo charts."""
+
+    def __init__(self, path: str, now=None):
+        import time
+
+        self.path = path
+        self._now = now or time.monotonic
+        self.offset_s = 0.0
+        self._t0 = self._now()
+
+    def resume(self) -> float:
+        """Continue from the saved hours (0 if no file); returns them."""
+        import json
+
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                self.offset_s = max(0.0, float(json.load(f).get("wall_seconds", 0.0)))
+        except (OSError, ValueError, TypeError, AttributeError):
+            self.offset_s = 0.0
+        self._t0 = self._now()
+        return self.offset_s / 3600.0
+
+    def seconds(self) -> float:
+        return self.offset_s + (self._now() - self._t0)
+
+    def hours(self) -> float:
+        return self.seconds() / 3600.0
+
+    def save(self) -> None:
+        """Atomic write of the hours so far; never raises."""
+        import json
+        import os
+
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"wall_seconds": self.seconds()}, f)
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+
+
+WALL_CLOCK_FILE = "wall_clock.json"
 
 
 ELO_WINDOW_FILE = "elo_window.json"
@@ -232,7 +309,8 @@ def _elo_save(self, path: str) -> None:
     try:
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"anchors": self.anchors, "games": {o: list(d) for o, d in self.games.items()}}, f)
+            json.dump({"anchors": self.anchors, "games": {o: list(d) for o, d in self.games.items()},
+                       "tribe_games": {t: [list(g) for g in d] for t, d in self.tribe_games.items()}}, f)
         os.replace(tmp, path)
     except OSError:
         pass
@@ -252,6 +330,14 @@ def _elo_load(self, path: str) -> int:
         if o in self.games:
             self.games[o].extend(float(s) for s in scores)
             n += len(scores)
+    for t, games in (saved.get("tribe_games") or {}).items():  # CHANGELOG 223 (absent in older files)
+        try:
+            pairs = [(float(r), float(sc)) for r, sc in games]
+        except (TypeError, ValueError):
+            continue
+        ratings = set(float(v) for v in self.anchors.values())
+        pairs = [g for g in pairs if g[0] in ratings]  # games against a dropped or re-rated anchor are left out
+        self.tribe_games.setdefault(str(t), deque(maxlen=self.window)).extend(pairs)
     self.added += n
     return n
 

@@ -333,3 +333,45 @@ class BackfillTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeLiveRun(FakeRun):
+    def log(self, row, step=None):
+        assert step is None  # the live run's Step is W&B's row counter
+        self.rows.append(dict(row))
+
+
+class LiveRunTest(unittest.TestCase):
+    def test_live_enabled_is_opt_in(self):
+        self.assertFalse(wandb_track.live_enabled({}))
+        self.assertTrue(wandb_track.live_enabled({"POLYVISION_WANDB_LIVE": "1"}))
+
+    def test_live_run_logs_elo_against_wall_hours_and_keeps_its_id(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs = []
+            init = lambda **kw: runs.append(FakeLiveRun(**kw)) or runs[-1]
+            live = wandb_track.start_live(fake_args(), d, "r1", init=init)
+            self.assertEqual(runs[0].kw["name"], "r1-live")
+            self.assertEqual(runs[0].kw["group"], "r1")
+            self.assertIn(("*", "time/wall_hours"), runs[0].metrics)
+            live.log({"elo/estimate": 900.0, "elo_tribe/Oumaji": 1100.0, "charts/SPS": 5.0,
+                      "elo/score_x": float("nan")}, 0.5, 1234)
+            self.assertEqual(runs[0].rows, [{"elo/estimate": 900.0, "elo_tribe/Oumaji": 1100.0,
+                                             "time/wall_hours": 0.5, "global_step": 1234}])
+            wandb_track.start_live(fake_args(), d, "r1", init=init)  # resume: same id
+            self.assertEqual(runs[0].kw["id"], runs[1].kw["id"])
+            tee = wandb_track.WandbTee(FakeWriter(), FakeRun(id="m"))
+            tee.live = live
+            tee.close(0)
+            self.assertEqual(runs[0].finished, 0)
+
+    def test_live_run_never_breaks_training(self):
+        with tempfile.TemporaryDirectory() as d:
+            def boom(**kw):
+                raise RuntimeError("no network")
+            self.assertIsNone(wandb_track.start_live(fake_args(), d, "r1", init=boom))
+            bad = FakeLiveRun()
+            bad.log = lambda row, step=None: (_ for _ in ()).throw(RuntimeError("x"))
+            live = wandb_track.LiveRun(bad)
+            live.log({"elo/estimate": 1.0}, 0.1, 1)
+            live.log({"elo/estimate": 1.0}, 0.2, 2)  # stopped after the first failure, no exception

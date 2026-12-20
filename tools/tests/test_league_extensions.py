@@ -549,3 +549,29 @@ if __name__ == "__main__":
     unittest.main()
 
 _restore_env()
+
+
+class LauncherSetEnvTest(unittest.TestCase):
+    """launch_league.py --set-env KEY=VALUE (CHANGELOG 223): every role gets it, after the launcher's own."""
+
+    def test_set_env_reaches_every_role_and_default_changes_nothing(self):
+        from tools.batched import launch_league as LL
+
+        with tempfile.TemporaryDirectory() as tmp:
+            init = os.path.join(tmp, "m.cleanrl_model")
+            for f in (init, init + ".action_interface.json"):
+                open(f, "w").write("x")
+            base = ["--name", "t", "--init", init, "--steps", "1000", "--root", os.path.join(tmp, "league")]
+            with mock.patch.dict(os.environ, {"KEVINZ_CHAMPION_WEIGHTS": "/w.npz", "POLYVISION_WANDB_LIVE": "1"}):
+                _, off = LL.build_all(LL.parse_args(base))
+                _, on = LL.build_all(LL.parse_args(base + ["--set-env", "POLYVISION_WANDB_LIVE=1",
+                                                           "--set-env", "POLYVISION_GAME_TURNS=side"]))
+            for (_, argv0, env0), (_, argv1, env1) in zip(off, on):
+                self.assertNotIn("POLYVISION_WANDB_LIVE", env0)  # the shell's POLYVISION_* are dropped
+                self.assertEqual(env1["POLYVISION_WANDB_LIVE"], "1")
+                self.assertEqual(env1["POLYVISION_GAME_TURNS"], "side")
+                self.assertEqual(argv0, argv1)
+                self.assertEqual({k: v for k, v in env1.items() if k not in ("POLYVISION_WANDB_LIVE",
+                                                                             "POLYVISION_GAME_TURNS")}, env0)
+            with self.assertRaises(SystemExit):
+                LL.parse_args(base + ["--set-env", "NOEQUALS"])

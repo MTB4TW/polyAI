@@ -61,3 +61,72 @@ def test_save_and_load_keep_the_window(tmp_path):
     assert list(u.games[CHAMP]) == list(t.games[CHAMP])
     assert u.scalars()["elo/games_in_window"] == 5
     assert EloTracker({CHAMP: 1000.0}).load(str(tmp_path / "missing.json")) == 0
+
+
+# --- CHANGELOG 223: per-tribe Elo and the wall clock ---------------------------------------------------------------
+def _tribe_infos(tribe, outcomes):
+    return [(i, {"combat_league_opponent": CHAMP, "combat_outcome": o, "polybots_learner_tribe": tribe})
+            for i, o in enumerate(outcomes)]
+
+
+def test_per_tribe_estimates_only_in_a_tribe_mix():
+    t = EloTracker({CHAMP: 1000.0}, window=100)
+    t.add(_tribe_infos(10, ["win"] * 30))
+    assert not any(k.startswith("elo_tribe") for k in t.scalars())  # one tribe: elo/estimate says it all
+    t.add(_tribe_infos(4, ["loss"] * 30))
+    s = t.scalars()
+    assert s["elo_tribe/Oumaji"] > 1000 > s["elo_tribe/Bardur"]
+    assert s["elo_tribe_games/Oumaji"] == 30.0
+    t.add(_tribe_infos(7, ["win"] * 5))  # below ELO_TRIBE_MIN_GAMES: count only
+    s = t.scalars()
+    assert "elo_tribe/Imperius" not in s and s["elo_tribe_games/Imperius"] == 5.0
+
+
+def test_tribe_names_match_the_contract():
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "pol_env" / "Tribes" / "py"))
+    from environment_contract import GAME_TRIBE_NAMES
+    from py_rl.cleanrl.cleanrl.combat_metrics import tribe_label
+    assert {i: tribe_label(i) for i in GAME_TRIBE_NAMES} == GAME_TRIBE_NAMES
+    assert tribe_label(None) is None and tribe_label("x") is None and tribe_label(99) == "tribe99"
+
+
+def test_tribe_windows_survive_save_and_load(tmp_path):
+    t = EloTracker({CHAMP: 1000.0}, window=100)
+    t.add(_tribe_infos(10, ["win"] * 25) + _tribe_infos(4, ["loss"] * 25))
+    t.save(str(tmp_path / "elo.json"))
+    u = EloTracker({CHAMP: 1000.0}, window=100)
+    assert u.load(str(tmp_path / "elo.json")) == 50
+    assert u.scalars() == t.scalars()
+
+
+def test_wall_clock_survives_resume(tmp_path):
+    from py_rl.cleanrl.cleanrl.combat_metrics import WallClock
+    now = [100.0]
+    w = WallClock(str(tmp_path / "wall.json"), now=lambda: now[0])
+    now[0] += 3600
+    w.save()
+    now[0] += 9999  # downtime before the restart is not counted
+    w2 = WallClock(str(tmp_path / "wall.json"), now=lambda: now[0])
+    assert abs(w2.resume() - 1.0) < 1e-9
+    now[0] += 1800
+    assert abs(w2.hours() - 1.5) < 1e-9
+    assert WallClock(str(tmp_path / "missing.json")).resume() == 0.0
+
+
+def test_layout_for_dim_ignores_the_strategy_z_columns(monkeypatch):
+    from pol_env.Tribes.py.environment_contract import observation_layout
+    from py_rl.cleanrl.cleanrl.strategy_z import STRATZ_DIM
+    from py_rl.cleanrl.cleanrl.tribe_guess import layout_for_dim
+    import pytest
+    monkeypatch.setenv("POLYVISION_ANY_SIZE", "1")
+    monkeypatch.setenv("POLYVISION_COMBAT_MODE", "1")
+    monkeypatch.setenv("POLYVISION_TRIBE_INPUTS", "1")
+    lay = observation_layout(16, 16, any_size=True)
+    monkeypatch.setenv("POLYVISION_STRATZ", "0")
+    with pytest.raises(RuntimeError):
+        layout_for_dim(lay.expected_obs_dim + STRATZ_DIM)
+    monkeypatch.setenv("POLYVISION_STRATZ", "1")
+    assert layout_for_dim(lay.expected_obs_dim + STRATZ_DIM).expected_obs_dim == lay.expected_obs_dim
+    assert layout_for_dim(lay.expected_obs_dim).expected_obs_dim == lay.expected_obs_dim

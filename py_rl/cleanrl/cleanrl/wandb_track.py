@@ -125,6 +125,7 @@ class WandbTee:
         self._covered = int(covered_step)  # highest step a saved checkpoint covers
         self._newest = None  # the step of the latest add_scalar
         self._finished = False
+        self.live = None  # LiveRun (POLYVISION_WANDB_LIVE, CHANGELOG 223), finished with this run
 
     @property
     def run(self):
@@ -193,6 +194,8 @@ class WandbTee:
     def _finish(self, exit_code: int):
         if not self._finished:
             self._finished = True
+            if self.live is not None:
+                self.live.finish(exit_code)
             self._run.finish(exit_code=int(exit_code))
 
     def __getattr__(self, name):  # anything else the SummaryWriter has
@@ -239,3 +242,91 @@ def start(writer, args, opts, run_dir: str, run_name: str, start_step: int = 0, 
     _ACTIVE = WandbTee(writer, run, defer_to_checkpoints=bool(getattr(args, "save_model", False)),
                        covered_step=int(start_step))
     return _ACTIVE
+
+
+# --- live wall-clock Elo (CHANGELOG 223) -----------------------------------------------------------------------------
+# The main run's rows wait for a checkpoint (see the module doc), so its Elo chart moves only every --save steps.
+# With POLYVISION_WANDB_LIVE=1 (and --track), a second W&B run "<run name>-live" in the same group gets the Elo
+# scalars, time/wall_hours and global_step after every rollout, at once, with time/wall_hours as its x-axis. Its own
+# Step is W&B's row counter (no step=), so a resume (which repeats the steps after the last checkpoint) appends rows
+# instead of being dropped; time/wall_hours (combat_metrics.WallClock) keeps increasing across the resume.
+LIVE_ENV = "POLYVISION_WANDB_LIVE"
+LIVE_RUN_ID_FILE = "wandb_live_run_id.txt"
+LIVE_PREFIXES = ("elo/", "elo_tribe/", "elo_tribe_games/", "time/", "league/win_rate", "charts/combat_win_rate")
+
+
+def live_enabled(environ: Optional[Mapping[str, str]] = None) -> bool:
+    environ = os.environ if environ is None else environ
+    return str(environ.get(LIVE_ENV, "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+class LiveRun:
+    """The companion run: `log(scalars, wall_hours, global_step)` sends one row now. Never raises (a W&B problem
+    stops the live run, not the training)."""
+
+    def __init__(self, run):
+        self._run = run
+        self._ok = True
+
+    @property
+    def run(self):
+        return self._run
+
+    def log(self, scalars: Mapping[str, float], wall_hours: float, global_step: int) -> None:
+        if not self._ok:
+            return
+        row = {k: float(v) for k, v in scalars.items()
+               if k.startswith(LIVE_PREFIXES) and math.isfinite(float(v))}
+        row["time/wall_hours"] = float(wall_hours)
+        row["global_step"] = int(global_step)
+        try:
+            self._run.log(row)
+        except Exception as e:
+            self._ok = False
+            print(f"[WANDB] live run stopped: {e!r}", flush=True)
+
+    def finish(self, exit_code: int = 0) -> None:
+        if self._run is None:
+            return
+        run, self._run, self._ok = self._run, None, False
+        try:
+            run.finish(exit_code=int(exit_code))
+        except Exception as e:
+            print(f"[WANDB] could not finish the live run: {e!r}", flush=True)
+
+
+def start_live(args, run_dir: str, run_name: str, init=None) -> Optional[LiveRun]:
+    """Open (or after --resume continue) the run folder's live run; None (with a message) if W&B refuses."""
+    try:
+        if init is None:
+            import wandb
+            init = wandb.init
+        live_id = read_run_id_file(run_dir, LIVE_RUN_ID_FILE) or write_run_id_file(
+            run_dir, LIVE_RUN_ID_FILE, new_run_id())
+        run = init(project=project_name(args), entity=getattr(args, "wandb_entity", None) or None,
+                   id=live_id, resume="allow", name=f"{run_name}-live", group=run_name, job_type="train-live",
+                   config={"main_run_id": read_run_id(run_dir), "run_name": run_name},
+                   reinit="create_new", sync_tensorboard=False, save_code=False)
+        run.define_metric("time/wall_hours")
+        run.define_metric("*", step_metric="time/wall_hours")
+        print(f"[WANDB] live Elo run {getattr(run, 'id', '?')} ({run_name}-live), x-axis time/wall_hours", flush=True)
+        return LiveRun(run)
+    except Exception as e:
+        print(f"[WANDB] no live run: {e!r}", flush=True)
+        return None
+
+
+def read_run_id_file(run_dir: str, name: str) -> Optional[str]:
+    try:
+        with open(os.path.join(run_dir, name), encoding="utf-8") as f:
+            return f.read().strip() or None
+    except FileNotFoundError:
+        return None
+
+
+def write_run_id_file(run_dir: str, name: str, run_id: str) -> str:
+    path = os.path.join(run_dir, name)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        f.write(run_id + "\n")
+    os.replace(path + ".tmp", path)
+    return run_id

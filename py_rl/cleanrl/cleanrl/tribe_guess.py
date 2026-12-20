@@ -32,9 +32,14 @@ def layout_for_dim(dim: int, width: int = 11, height: int = 11):
     candidates = [observation_layout(width, height)]
     if resolve_any_size():
         candidates = [observation_layout(p, p, any_size=True) for p in range(8, 31)] + candidates
-    for layout in candidates:
-        if int(layout.expected_obs_dim) == int(dim):
-            return layout
+    dims = [int(dim)]
+    from py_rl.cleanrl.cleanrl.strategy_z import STRATZ_DIM, stratz_enabled
+    if stratz_enabled():  # strategy z appends STRATZ_DIM columns after the layout (CHANGELOG 215, 223)
+        dims.append(int(dim) - STRATZ_DIM)
+    for d in dims:
+        for layout in candidates:
+            if int(layout.expected_obs_dim) == d:
+                return layout
     raise RuntimeError(f"opponent-tribe guess: no observation layout has {dim} values "
                        f"(any_size={resolve_any_size()}); cannot locate the tribe block")
 

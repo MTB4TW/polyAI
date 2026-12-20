@@ -1824,10 +1824,10 @@ def _configure_privileged_obs_and_tribe_guess(args, _combat_run):
         if not (_combat_run and resolve_tribe_inputs() and args.privileged_critic):
             raise SystemExit("--opponent-tribe-aux-coef needs combat, POLYVISION_TRIBE_INPUTS=1 and --privileged-critic "
                              "(the label is the opponent's tribe in the privileged observation)")
-        if not args.network_arch.endswith(TRIBE_GUESS_ARCH_SUFFIX):
+        if TRIBE_GUESS_ARCH_SUFFIX[1:] not in str(args.network_arch).split("+")[1:]:  # may stand anywhere (223)
             args.network_arch = args.network_arch + TRIBE_GUESS_ARCH_SUFFIX
         print(f"[TRIBE_GUESS] opponent-tribe guess head, aux coef {args.opponent_tribe_aux_coef}; arch {args.network_arch}")
-    elif str(args.network_arch).endswith("+tribe_guess"):
+    elif "tribe_guess" in str(args.network_arch).split("+")[1:]:
         raise SystemExit("network_arch ...+tribe_guess needs --opponent-tribe-aux-coef > 0")
 
 
