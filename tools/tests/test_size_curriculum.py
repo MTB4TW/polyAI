@@ -2,8 +2,8 @@
 
 Pure tests (no engine): the mode switch and its requirements, game scores, the deficit scheduler (time shares follow
 the weights, also with fewer shards than sizes), the bounded weak-size multipliers, the placement (at most max_moves
-shards move, only movable ones), the per-shard progress gate, the launcher flag, and flags off = the fixed split
-unchanged.
+shards move, only movable ones), the per-shard progress gate, the launcher flag, flags off = the fixed split
+unchanged, and the --resume restore of the state file (CHANGELOG 226: atomic write, round trip, fallbacks).
 
 Real games (engine_fast + the JVM wrapper + the econ11 interface; skipped otherwise): a 2-shard ShardedRaggedScheduler
 on an 11 + 14 mix; shard 0 is resized 11 -> 14 between collects: its games restart at 14x14 with episode counters
@@ -185,6 +185,110 @@ class LauncherTest(unittest.TestCase):
             a.size_curriculum, a.sizes = "rotate", None
             with self.assertRaises(SystemExit):
                 LL.new_model_overlay(a, argv, {}, Path("/nonexistent/league"))
+
+
+
+class _FakeSched:
+    def __init__(self, sizes, Gs=4):
+        self.board_sizes, self.Gs = list(sizes), Gs
+
+
+class ResumeTest(unittest.TestCase):
+    """CHANGELOG 226: the state file is written atomically and a --resume restores the curriculum and shard sizes;
+    a missing / corrupt / mismatched file falls back to the first split."""
+
+    MIX = [(11, 1.0), (14, 1.0), (16, 2.0)]
+
+    def _run(self, tmp, rollouts=7):
+        cur = SC.SizeCurriculum(self.MIX, 2, mode="weak", slots_per_shard=4, games_per_slot=0.0, max_moves=2,
+                                min_games=1)
+        sched = _FakeSched(cur.initial())
+        drv = SC.CurriculumDriver(cur, sched, 0, tmp)
+        for it in range(rollouts):
+            sched.board_sizes = cur.plan(sched.board_sizes)
+            drv.after_rollout([(0, _win(sched.board_sizes[0], "loss")), (5, _win(sched.board_sizes[1]))], step=it)
+        return cur, sched
+
+    def _fresh(self, **kw):
+        cur = SC.SizeCurriculum(self.MIX, 2, mode=kw.pop("mode", "weak"), slots_per_shard=4, games_per_slot=0.0,
+                                max_moves=2, min_games=1)
+        return cur, cur.initial()
+
+    def test_atomic_write_and_round_trip(self):
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cur, sched = self._run(tmp)
+            self.assertEqual(sorted(os.listdir(tmp)), [SC.CurriculumDriver.STATE_FILE])  # no temporary left
+            saved = SC.read_state_file(tmp)
+            self.assertEqual(saved["shard_sizes"], sched.board_sizes)
+            new, first = self._fresh()
+            sizes = SC.restore(new, saved, first)
+            self.assertEqual(sizes, sched.board_sizes)
+            np.testing.assert_allclose(new.debt, cur.debt)
+            np.testing.assert_array_equal(new.slot_rollouts, cur.slot_rollouts)
+            self.assertEqual((new.periods, new.resizes), (cur.periods, cur.resizes))
+            for s in cur.sizes:
+                self.assertEqual(list(new.recent[s]), list(cur.recent[s]))
+            np.testing.assert_allclose(new.weights(), cur.weights())
+            self.assertEqual(new.games_since.tolist(), [0, 0])
+            # the restored run plans what the uninterrupted one would (same debt, weights and sizes)
+            self.assertEqual(new.plan(sizes), cur.plan(sched.board_sizes))
+            json.dumps(new.state())
+
+    def test_missing_corrupt_or_mismatched_falls_back(self):
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(SC.read_state_file(tmp))  # no file
+            self.assertIsNone(SC.read_state_file(None))
+            with open(os.path.join(tmp, SC.CurriculumDriver.STATE_FILE), "w") as f:
+                f.write('{"mode": "weak", "sizes": [11')  # torn
+            self.assertIsNone(SC.read_state_file(tmp))
+            self._run(tmp)
+            good = SC.read_state_file(tmp)
+        bad = [None, [], dict(good, mode="rotate"), dict(good, sizes=[11, 14]), dict(good, shards=3),
+               dict(good, shard_sizes=[11, 20]), dict(good, shard_sizes=[11]), dict(good, debt=[0.0]),
+               dict(good, slot_rollouts="x"), {k: v for k, v in good.items() if k != "periods"},
+               dict(good, recent={"11": ["nan"]})]
+        for b in bad:
+            cur, first = self._fresh()
+            before = json.dumps(cur.state())
+            self.assertEqual(SC.restore(cur, b, first), first, b if not isinstance(b, dict) else "")
+            self.assertEqual(json.dumps(cur.state()), before)  # unchanged
+        # an older file without "recent" / "shards": counts and sizes restored, recent scores empty
+        cur, first = self._fresh()
+        old = {k: v for k, v in good.items() if k not in ("recent", "shards")}
+        self.assertEqual(SC.restore(cur, old, first), good["shard_sizes"])
+        self.assertEqual(sum(len(r) for r in cur.recent.values()), 0)
+
+    def test_build_hook_restores_only_with_restore_dir(self):
+        import argparse
+        import tempfile
+
+        built = []
+
+        class FakeSharded:
+            def __init__(self, slots, S, spec, legal_trim, max_legal, priv, board_sizes):
+                built.append(list(board_sizes))
+
+        env = dict(COMBAT, POLYVISION_ANY_SIZE="1", POLYVISION_POLYBOTS_SIZES="11,14,16:2",
+                   **{SC.CURRICULUM_ENV_VAR: "weak", "POLYVISION_SIZE_CURRICULUM_MIN_GAMES": "1",
+                      "POLYVISION_SIZE_CURRICULUM_GAMES_PER_SLOT": "0", "POLYVISION_SIZE_CURRICULUM_MAX_MOVES": "2"})
+        args = argparse.Namespace(max_legal_actions=512, privileged_critic=False)
+        with tempfile.TemporaryDirectory() as tmp, _clean_env(env), \
+                patch("pol_env.Tribes.py.batched.scheduler.ShardedRaggedScheduler", FakeSharded):
+            _cur, sched = self._run(tmp)
+            first = SC.SizeCurriculum.from_env(2, 4).initial()
+            self.assertNotEqual(sched.board_sizes, first)  # else the test proves nothing
+            SC.build_scheduler_with_curriculum(args, {"slots": 8, "shards": 2}, 32, {})
+            SC.build_scheduler_with_curriculum(args, {"slots": 8, "shards": 2}, 32, {}, restore_dir=None)
+            SC.build_scheduler_with_curriculum(args, {"slots": 8, "shards": 2}, 32, {}, restore_dir=tmp)
+            with tempfile.TemporaryDirectory() as empty:
+                SC.build_scheduler_with_curriculum(args, {"slots": 8, "shards": 2}, 32, {}, restore_dir=empty)
+        self.assertEqual(built, [first, first, sched.board_sizes, first])
 
 
 # --- real games ------------------------------------------------------------------------------------------------------

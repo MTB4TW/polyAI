@@ -22,7 +22,11 @@ What a resize costs (honest limits)
   quarter of its games are cut), and at most `max_moves` shards per rollout boundary (default 1).
 - The league PFSP win-rate table of a rebuilt shard is carried over (CombatLeague.share_stats), but its snapshot
   pool and champion are rebuilt (their caches start empty).
-- Resuming a run starts again from the configured mix (the curriculum state is logged, not checkpointed).
+- A --resume restores the curriculum from <run dir>/size_curriculum.json (CHANGELOG 226): the deficit debt, the
+  realised counts, the recent scores and the shards' sizes, so crash-restarts do not reset the schedule to its first
+  split. The file is written (atomically) after every rollout, so it can be a little ahead of the checkpoint resumed
+  from. A missing, unreadable or mismatched file (other mode, sizes or shard count) falls back to the first split, as
+  before. The per-shard game counts are not restored (a resumed shard starts new games).
 
 Modes
 - rotate: target weights = the configured mix (POLYVISION_POLYBOTS_SIZES), honoured over time by a deficit
@@ -305,7 +309,83 @@ class SizeCurriculum:
         return {"mode": self.mode, "sizes": self.sizes, "weights": self.weights().tolist(),
                 "multipliers": self.multipliers().tolist(), "debt": self.debt.tolist(), "periods": self.periods,
                 "resizes": self.resizes, "slot_rollouts": self.slot_rollouts.tolist(),
-                "recent_scores": {str(s): [self.score(s)[0], self.score(s)[1]] for s in self.sizes}}
+                "recent_scores": {str(s): [self.score(s)[0], self.score(s)[1]] for s in self.sizes},
+                "shards": self.S, "recent": {str(s): list(self.recent[s]) for s in self.sizes}}
+
+    def load_state(self, d) -> Optional[str]:
+        """Restore what state() saved (CHANGELOG 226): debt, periods, resizes, realised counts and the recent scores
+        (when saved). None on success; otherwise the reason, and nothing is changed (all checks before any write).
+        games_since stays 0: a restored run's shards start new games."""
+        try:
+            if not isinstance(d, dict):
+                return "not a JSON object"
+            if d.get("mode") != self.mode:
+                return f"mode {d.get('mode')!r} != {self.mode!r}"
+            if [int(x) for x in d.get("sizes") or []] != self.sizes:
+                return f"sizes {d.get('sizes')} != {self.sizes}"
+            if "shards" in d and int(d["shards"]) != self.S:
+                return f"{d['shards']} shards != {self.S}"
+            n = len(self.sizes)
+            debt = np.asarray(d["debt"], dtype=np.float64)
+            rolls = np.asarray(d["slot_rollouts"], dtype=np.int64)
+            if debt.shape != (n,) or rolls.shape != (n,) or not np.isfinite(debt).all() or (rolls < 0).any():
+                return "debt / slot_rollouts have the wrong shape or values"
+            periods, resizes = int(d["periods"]), int(d["resizes"])
+            recent = {}
+            for s in self.sizes:
+                vals = [float(v) for v in (d.get("recent") or {}).get(str(s), [])]
+                if not all(math.isfinite(v) for v in vals):
+                    return f"recent scores of size {s} are not finite"
+                recent[s] = vals
+        except (KeyError, TypeError, ValueError) as e:
+            return f"{type(e).__name__}: {e}"
+        self.debt = np.clip(debt, -self.S, self.S)
+        self.slot_rollouts = rolls
+        self.periods, self.resizes = periods, resizes
+        for s, vals in recent.items():
+            self.recent[s].clear()
+            self.recent[s].extend(vals)  # the deque keeps the newest `window`
+        return None
+
+
+def read_state_file(run_dir: Optional[str]) -> Optional[dict]:
+    """<run_dir>/size_curriculum.json as a dict, or None (no folder, no file, unreadable or not JSON; printed)."""
+    if not run_dir:
+        return None
+    path = os.path.join(run_dir, CurriculumDriver.STATE_FILE)
+    if not os.path.exists(path):
+        print(f"[SIZE_CURRICULUM] resume: no {path}; starting from the first split", flush=True)
+        return None
+    import json
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError) as e:
+        print(f"[SIZE_CURRICULUM] resume: could not read {path} ({e}); starting from the first split", flush=True)
+        return None
+
+
+def restore(cur: SizeCurriculum, saved: Optional[dict], first: List[int]) -> List[int]:
+    """The shards' first sizes on a resume: the saved shard_sizes when `saved` loads into `cur` and its shard_sizes
+    are S sizes of the mix; otherwise `first` (and `cur` unchanged)."""
+    if saved is None:
+        return first
+    raw = saved.get("shard_sizes") if isinstance(saved, dict) else None
+    try:
+        sizes = [int(x) for x in raw]
+    except (TypeError, ValueError):
+        sizes = None
+    if sizes is None or len(sizes) != cur.S or any(x not in cur.sizes for x in sizes):
+        print(f"[SIZE_CURRICULUM] resume: saved shard sizes {raw} do not fit {cur.S} shards of {cur.sizes}; "
+              "starting from the first split", flush=True)
+        return first
+    why = cur.load_state(saved)
+    if why is not None:
+        print(f"[SIZE_CURRICULUM] resume: saved state not used ({why}); starting from the first split", flush=True)
+        return first
+    print(f"[SIZE_CURRICULUM] resume: restored period {cur.periods}, debt {np.round(cur.debt, 3).tolist()}, "
+          f"shard sizes {sizes}", flush=True)
+    return sizes
 
 
 class CurriculumDriver:
@@ -347,17 +427,22 @@ class CurriculumDriver:
         print(self.cur.line(current), flush=True)
         if self.run_dir:
             import json
-            try:
-                with open(os.path.join(self.run_dir, self.STATE_FILE), "w") as f:
+            path = os.path.join(self.run_dir, self.STATE_FILE)
+            tmp = f"{path}.tmp{os.getpid()}"
+            try:  # temporary name, then os.replace: a crash mid-write never leaves a torn file for --resume to read
+                with open(tmp, "w") as f:
                     json.dump(dict(self.cur.state(), shard_sizes=current, step=int(step)), f)
+                os.replace(tmp, path)
             except OSError as e:  # logging only: never stops training
                 print(f"[SIZE_CURRICULUM] warning: could not write the state file: {e}", flush=True)
 
 
-def build_scheduler_with_curriculum(args, opts, legal_trim: int, shard_spec):
+def build_scheduler_with_curriculum(args, opts, legal_trim: int, shard_spec, restore_dir: Optional[str] = None):
     """ppo_ragged.build_scheduler under POLYVISION_SIZE_CURRICULUM: a ShardedRaggedScheduler (also for --shards 1:
     the size changes by rebuilding the shard process's engine Batch) with the curriculum's first split, and the
-    SizeCurriculum on `sched.size_curriculum`. None when the curriculum is off (build_scheduler unchanged)."""
+    SizeCurriculum on `sched.size_curriculum`. None when the curriculum is off (build_scheduler unchanged).
+    restore_dir (the run folder, given on --resume only): restore the curriculum and the shards' sizes from its
+    size_curriculum.json when it fits (CHANGELOG 226); otherwise the first split, as without it."""
     if resolve_mode() is None:
         return None
     if int(opts.get("pipeline", 1) or 1) > 1:
@@ -371,6 +456,8 @@ def build_scheduler_with_curriculum(args, opts, legal_trim: int, shard_spec):
         raise SystemExit(f"{S} shards must divide {slots} slots")
     cur = SizeCurriculum.from_env(S, slots // S)
     first = cur.initial()
+    if restore_dir:
+        first = restore(cur, read_state_file(restore_dir), first)
     print(f"[SIZE_CURRICULUM] mode={cur.mode} sizes={cur.sizes} base weights={np.round(cur.base, 4).tolist()} "
           f"shards={S} first split={first}", flush=True)
     sched = ShardedRaggedScheduler(slots, S, shard_spec, legal_trim=legal_trim, max_legal=int(args.max_legal_actions),

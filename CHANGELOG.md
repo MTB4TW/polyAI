@@ -2,6 +2,209 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Elo_Snapshot_Anchors-228] - (2026-12-20)
+
+**Training Elo that updates often: rated pool snapshots as anchors, a step-bounded window, intervals and splits**
+
+Why: in the league the training Elo scored only games against the champion (`POLYVISION_ELO_ANCHORS=
+champion_polybots=1000`), about 1% of games, so its 300-game window spanned ~1M steps and `elo/estimate` was flat and
+stale; the main exploiter, which never plays the champion, had no estimate at all.
+
+What (all opt-in, default off; `combat_metrics.EloTracker`, wired in ppo_ragged):
+- `POLYVISION_ELO_SNAPSHOT_ANCHORS=1`: when a role publishes a pool snapshot (main's `main_<step>`, the exploiters'
+  `mexp_c<k>` / `lexp_c<k>`) it writes `<pool>/<stem>.elo.json` with its current `elo/estimate` (`publish_rating`;
+  only with at least `POLYVISION_ELO_SNAPSHOT_MIN_GAMES` = 20 games in the window; temporary file + `os.replace`, one
+  writer per sidecar, so no lock). Games against a snapshot with a sidecar (combat_selfplay labels pool files
+  `pool/<stem>`) are then games against an anchor at that frozen rating, each snapshot with its own 300-game window;
+  sidecars are rescanned every `POLYVISION_ELO_SNAPSHOT_RELOAD` (10) rollouts. For main, `self/model_checkpoint_<N>`
+  (its own checkpoint, which PFSP and verification pick far more often than the pool copy) counts as `pool/main_<N>`
+  when that snapshot is rated (`EloTracker(self_alias="main")`, `snapshot_stem`). Never anchors: `self/latest` (the
+  role's own current weights), `main/latest` (main's live weights), the exploiters' `self/*` run checkpoints, unrated
+  snapshots. The fixed `POLYVISION_ELO_ANCHORS` stay the scale (and win a name clash). Prior: each fixed anchor keeps
+  its one virtual draw, while all snapshots share one virtual draw split evenly (`_elo_rows(fixed_ratings=...)`, used
+  by the estimate, its interval, the per-tribe estimates and `publish_rating`); a prior per snapshot would grow with
+  the pool and pull the estimate toward the snapshots (60 snapshots at 1100 with 2 games each: 1226 instead of 1300),
+  and that shrunken value would be frozen into the next sidecar. When an exploiter's weights reset after a publish,
+  its windows are emptied (`EloTracker.reset_windows`, then `elo_window.json` is saved), so the next snapshot's rating
+  holds only the new agent's games. Pool folder: `POLYVISION_ELO_SNAPSHOT_DIR`,
+  else the league role's `<root>/pool`. The per-tribe windows include the snapshot games when this is on. New
+  scalars: `elo/games_snapshots`, `elo/snapshots_rated`, `elo/estimate_fixed_only` (the old fixed-anchor estimate on
+  the same window).
+- `POLYVISION_ELO_WINDOW_STEPS=K`: each game carries its global step; games more than K steps behind the newest leave
+  every window (fixed, snapshot, per-tribe); the maxlen caps stay. Logs `elo/window_oldest_step`.
+- `POLYVISION_ELO_DETAIL=1`: `elo/ci95_low` / `elo/ci95_high` (estimate +- 1.96 / sqrt(Fisher information), sum over
+  anchors of (n + prior) p (1 - p) (ln10/400)^2, `combat_metrics.elo_fit`); `elo/win_rate_<a>`, `elo/timeout_rate_<a>`,
+  `elo/loss_rate_<a>` beside the 0.5-scored `elo/score_<a>`; over the fixed-anchor games `elo_split/<name>` (at least
+  20 games) and `elo_split_games/<name>` for `size<N>` (`polybots_board_size`, any-size runs only), `seat<N>`
+  (`polybots_learner_seat`) and `oumaji` / `non_oumaji` (`polybots_learner_tribe` 10). The W&B live run (CHANGELOG
+  223) also takes `elo_split*`.
+- `elo_window.json` carries the steps, game details and snapshot games in new keys beside the old ones (an older
+  reader still loads it). Older files load with every game dated at the resume step (`load(path, step=start_step)`),
+  so under a step window they leave it K steps after the resume; a saved step past the resume step is clamped to it.
+- Launcher: `launch_league.py --elo-v2 [--elo-window-steps K]` (default 200000) sets the three variables for every
+  role. docs/league-stage2.md uses it.
+- `tools/league_backfill_elo.py --pool <root>/pool --run ROLE=RUN_DIR [--history ROLE=FILE.csv|.jsonl]
+  [--tolerance 50000] [--overwrite] [--dry-run]`: rates snapshots published before from the role's logged
+  `elo/estimate` (TensorBoard events in its run folder, every resume merged) at the step nearest the snapshot's
+  (sidecar `league_published.step`, else `main_<step>`), only within the tolerance. Not run against a live league.
+
+Contract: unchanged (logging only; no observation, action, reward or checkpoint change). Phase 1 untouched.
+Tests: tools/tests/test_elo_tracker.py (snapshot labels incl. main's self checkpoints, sidecar read/write incl.
+concurrent writers, latest and unrated excluded, rescans, the shared snapshot prior (many lightly played snapshots stay
+near the one-anchor estimate; without snapshots the fit is unchanged), reset_windows, snapshot-only role, step window incl. snapshot and tribe windows, Fisher CI, rates, splits,
+save/load incl. old files), tools/tests/test_league_backfill_elo.py, tools/tests/test_league_extensions.py
+`LauncherEloV2Test`.
+
+## [Phase2-Stage2_Restart_Knobs-227] - (2026-12-20)
+
+**Stage-2 restart knobs: timeout = loss, a teacher floor, the shaping scale kept across size-curriculum resizes**
+
+Why: a stage-2 restart of league allfeat_v1's main wants a timeout to cost as much as a loss (the league's reward has
+loss -15, timeout -10, so a 20-turn stall is cheaper than fighting), an anchor-KL teacher that fades but never fully
+lets go, and the shaping faded with `--shaping-scale-schedule`. The weight check (`loss < timeout < win`) refused
+`POLYVISION_COMBAT_REWARD_TIMEOUT=-15`, and `--teacher-coef` always decayed to 0.
+
+What (all opt-in, default off):
+- `POLYVISION_COMBAT_REWARD_TIMEOUT_AS_LOSS=1` (register_env `_load_combat_reward_weights`, so every combat path incl.
+  the polybots env workers): a timeout pays the `loss` weight (it replaces any `_TIMEOUT`); the only way timeout may
+  equal loss (an explicit equal `_TIMEOUT` is still refused). Not a weight (not in the weights dict, never scaled).
+  In a league: `launch_league.py --set-env POLYVISION_COMBAT_REWARD_TIMEOUT_AS_LOSS=1` (every role; the exploiters'
+  outcome-only reward then also scores a timeout as a loss). Games of more than two seats still pay the placement
+  reward plus the timeout weight, so there a timeout now adds the loss weight to the placement.
+- `ppo_batched --teacher-floor F` (ragged, with `--teacher checkpoint:PATH`; `ppo_ragged.teacher_coef_at_step(...,
+  floor)`): the coefficient decays as before but never below min(F, `--teacher-coef`); recorded as
+  `training_teacher.floor` (key only when F > 0). Refused without `--teacher` and under lockstep. Launcher:
+  `launch_league.py --main-teacher-floor F` (main only; needs `--main-teacher`; default 0).
+- Fix (`--shaping-scale-schedule`, CHANGELOG 159, with `--size-curriculum`): a shard resized by the size curriculum
+  rebuilt its slot envs at scale 1.0 while the trainer re-sends the scale only when it changes, so a resized shard
+  trained at full shaping until the scale next moved (on the schedule's flat parts, never). `_resize_shard` now
+  carries the old slots' scale over. Without a schedule the scale is 1.0 and nothing is sent (unchanged). Otherwise
+  the schedule already works in a league: given after `--` it reaches every role, and the exploiters' shaping is
+  already 0 (`OUTCOME_ONLY_REWARD_ENV`), so it only acts on main.
+- docs/league-stage2.md: the stage-2 command for allfeat_v1 main and its untested risks.
+
+Contract: unchanged (training only; no observation, action or checkpoint change). Phase 1 untouched.
+Tests: tools/tests/test_combat_reward_shaping.py `test_timeout_as_loss`, tools/tests/test_ragged_anchor.py
+(`test_teacher_floor`, `test_teacher_floor_flag`), tools/tests/test_shaping_schedule.py
+`test_resized_shard_keeps_the_scale`, tools/tests/test_league_extensions.py `LauncherStage2KnobsTest` (floor on
+main only, the variable reaches every role's environment and its reward weights).
+
+## [Phase2-Size_Curriculum_Resume-226] - (2026-12-20)
+
+**A --resume continues the size curriculum instead of restarting it from the first split**
+
+Why: `CurriculumDriver` wrote `<run dir>/size_curriculum.json` after every rollout, but nothing read it back: every
+trainer --resume rebuilt `SizeCurriculum` from scratch (zero debt, the first split, empty recent scores, every shard
+needing `GAMES_PER_SLOT` games before it may move). The league's resume loop restarts often, so each restart put the
+shards back on the heaviest sizes and the big maps got about 2% of the games instead of their configured share.
+
+What (pol_env/Tribes/py/size_curriculum.py, py_rl/cleanrl/cleanrl/ppo_ragged.py):
+- The state file is now written atomically (temporary name, then `os.replace`), so a crash mid-write never leaves a
+  torn file. It also records `shards` and the raw recent scores per size (`recent`; the window's newest games).
+- `SizeCurriculum.load_state` restores the deficit debt, periods, resizes, realised counts (`slot_rollouts`) and the
+  recent scores; `restore` also returns the saved per-shard sizes, which `build_scheduler_with_curriculum(...,
+  restore_dir=)` uses as the shards' first sizes. The per-shard game counts are not restored (a resumed shard starts
+  new games, so the progress gate starts again; the debt carries what was owed).
+- `ppo_ragged` passes the run folder as `restore_dir` only on `--resume` (`build_scheduler(...,
+  curriculum_restore_dir=)`).
+- Fallback: a missing or unreadable file, or one that does not fit (other mode, sizes or shard count, shard sizes
+  outside the mix, bad shapes or values) prints one `[SIZE_CURRICULUM] resume:` line and starts from the first split,
+  exactly as before, with the curriculum untouched. A file from before this change (no `recent` / `shards`) restores
+  everything but the recent scores.
+
+Why no flag: restoring is the intended behaviour of a resume (it continues a run, and every other piece of trainer
+state is already restored); the old restart was a known limitation (CHANGELOG 213 "Honest costs"), not a setting
+anyone relied on. Without `--resume` nothing is read and the first split, schedule and random stream are identical
+(the file only gains two keys and an atomic write). The file is written after every rollout, so it can be a few
+rollouts ahead of the checkpoint resumed from; it is a schedule, not learned state, so that only means the schedule
+continues from where the crashed process left it. Contract: unchanged (only sizes of the mix are assigned, as
+before). Phase 1 untouched.
+Tests: tools/tests/test_size_curriculum.py `ResumeTest` (atomic write leaves no temporary, round trip restores debt,
+counts, recent scores and shard sizes and plans what the uninterrupted run would, missing / torn / mismatched /
+older files, the build hook restores only with `restore_dir`).
+
+## [Phase2-PFSP_State_And_Own_Cap-225] - (2026-12-20)
+
+**The PFSP win-rate table survives a --resume; the league mix's PFSP pool can cap its own snapshots**
+
+Why: the league's PFSP table (CombatLeague.stats, one per shard process) lived only in memory, so every resume of a
+role (the resume loop restarts often) started PFSP from 0.5 against every member: the strongest opponents were no
+longer favoured until each was replayed. And with a mix the PFSP pool holds every own checkpoint, uncapped: with
+--save 25,000 a long run has hundreds, most of them near-identical old weights that dilute PFSP.
+
+What (both opt-in, default off; no champion share is added):
+- `POLYVISION_COMBAT_LEAGUE_PFSP_STATE=<folder>` (`combat_selfplay.PfspStatePersistence`): every table owner writes
+  `<folder>/pfsp_<key>.json` after every `POLYVISION_COMBAT_LEAGUE_PFSP_STATE_EVERY` (default 50) results it records
+  (temporary name, then `os.replace`). The key is `shard<slot offset>` in the ragged trainer
+  (`scheduler.set_pfsp_state_keys`, called by `build_ragged_machine`): one file per shard, since the slot leagues
+  of a shard share one table (`share_stats` now also shares the persistence object; a shard rebuilt by the size
+  curriculum keeps its offset and its table); a slot's own table (no mix, no role, no SHARE) gets `shard<offset+k>`;
+  `worker` when nothing names it (legacy env workers then share one file, the last writer's). On start, lazily
+  before the first pick or result, the table is the average over every `pfsp_*.json` in the folder (the shards'
+  tables estimate the same win rates, and this works when the shard count changes), with games and wins halved.
+  Files of an earlier shard layout stay and keep being averaged in (delete the folder to start over). Read / write
+  errors print once and never stop a worker. A relative folder is taken inside the run folder:
+  `ppo_ragged` calls `resolve_pfsp_state_dir(run_dir)` before it builds the shards (a --resume reuses the run
+  folder). The 'latest' / target windows are not saved.
+- `tools/batched/launch_league.py --pfsp-persist`: `POLYVISION_COMBAT_LEAGUE_PFSP_STATE=pfsp_state` for every role,
+  so `<role run folder>/pfsp_state/`.
+- `POLYVISION_COMBAT_LEAGUE_MIX_MAX_SELF=N` (with a mix or a role): `mix_candidates` keeps, of the own history
+  (ANCESTOR, then own checkpoints by step), the newest N, those of age 2N, 4N, 8N, ... (snapshots back from the
+  newest, age 0) and the oldest (the ANCESTOR when set): `cap_own_history`, e.g. N=4 of 20 keeps ages 0-3, 8, 16
+  and 19. GLOB snapshots and fixed bots are untouched; verification, the curriculum and the self-play fallback still
+  use the whole own history; `stats` keeps every member's results. Unset / 0: every own snapshot (unchanged).
+
+Flags: the three variables above and `--pfsp-persist`, all off by default (no variable set: no file is read or
+written, and the pool and random stream are unchanged). Contract: unchanged (matchmaking only; no observation, action
+or checkpoint change). Phase 1 untouched.
+Tests: tools/tests/test_league_pfsp_state.py (cap_own_history's choice, the capped pool with verification uncapped,
+off by default, periodic atomic writes, averaged and halved reload loaded once, one file per shared shard table and
+one per unshared slot, broken / other-version files skipped, the relative folder, the launcher flag).
+
+## [Phase2-Refused_Start_Recovery-224] - (2026-12-20)
+
+**A refused game no longer crashes reset; an opt-in clamp keeps the scaled engine action limit inside the engine's range**
+
+Why: the main learner crash-restarted on games of 3 seats with `polybots game did not start for the learner:
+configuration outside the environment's scope`. Probing the installed engine_fast build: it refuses every game whose
+action limit is above 10,000 (any side, any seat count; 10,000 plays). With POLYVISION_SCALE_EPISODE_CAPS the
+per-game limit is ACTION_LIMIT x area x seats/2 x turns/horizon, e.g. 3000 x 256/121 x 1.5 x 29/20 = 13,800 for 3
+seats on 16x16 with POLYVISION_GAME_TURNS=side, so every such game was refused. Reset already redrew the whole
+configuration on a refusal (map seed; then the map preset, the tribes or league pairing pick, and from
+`seat_rng(map_seed)` the seat count, the learner's seat and the extra tribes), but only 5 times: in a seat mix where
+every 3+ seat game is refused, 5 refusals in a row happen often enough to kill a long run.
+
+What:
+- `POLYVISION_ENGINE_ACTION_LIMIT_CLAMP=1` (opt-in, default off): `map_scaling.game_action_limit` clamps the scaled
+  limit to `ENGINE_ACTION_LIMIT_MAX = 10000` (only with POLYVISION_SCALE_EPISODE_CAPS; without it the configured
+  limit is passed as before). Those games then play, with an engine action limit of 10,000 (shorter than the scaled
+  cap intended, so more of them end as timeouts).
+- `PolybotsCombatEnv.RESET_ATTEMPTS` 5 -> 25, and a refused start goes through `_note_refused_start`: it counts the
+  refusals per reason (`env.reset_refusals`) and prints one warning per reason per process (with the refused game's
+  episode info) instead of a line per attempt. The final `RuntimeError` is unchanged. With `options["map_seed"]`
+  (evaluation) there is still exactly one attempt. `SlotEnv.reset_gen` (the ragged trainer's path) mirrors it, and
+  `slot_machine.ORACLE_SOURCE_SHA256["reset"]` is re-pinned (the L1 traces are unaffected: their games start on the
+  first attempt).
+
+The attempts and the warning are on by default: attempts 6-25 run only after 5 refusals in a row, where reset used to
+raise, and a game that starts consumes exactly the same draws from the env's RNG as before (the redraw is the existing
+per-attempt draw), so a run that did not crash plays the same configurations. The clamp is opt-in because it does
+change a run that did not crash: wherever a start used to be refused and recovered on a later attempt (most refusals:
+in league allfeat_v1, 207 of 343 refusals were first attempts and only 16 ended in a crash), the clamped game now
+plays instead of a fresh draw, so the realised seat / size mix (3+ seat games on big boards appear) and the RNG stream
+from that reset on differ; a run resumed with the clamp is not a continuation of its old game distribution. The
+opponent pick (league snapshot, champion) is drawn before the attempts and is kept: it does not decide whether the
+engine accepts the game.
+
+Flags: `POLYVISION_ENGINE_ACTION_LIMIT_CLAMP` (default off; RESET_ATTEMPTS is a class constant). Contract: unchanged
+(no observation, action or checkpoint change; with the clamp, games that used to be refused play with the clamped
+limit).
+Tests: tools/tests/test_polybots_env.py (a fake batch refusing the first 7 starts: 8 distinct configurations, the
+first draw equal to a non-refusing env's, one warning; always refused: raises after RESET_ATTEMPTS; fixed map seed:
+one attempt; opt-in real-engine check that 10,000 plays and 10,001 is refused), tools/tests/test_map_scaling.py (the
+clamp only with the variable), pol_env/Tribes/py/tests/test_batched_slot_machine.py (re-pinned oracle; reset_gen shares the bound and the
+refusal note).
+
 ## [Phase2-Wall_Clock_Elo-223] - (2026-12-19)
 
 **Live wall-clock Elo on W&B, per-tribe Elo**
@@ -431,7 +634,7 @@ span them. Neither exists.
 - A resized shard's unfinished games end without a result. Their last rows were bootstrapped from the post-drain
   value, as at any rollout end, but there is no win/loss reward and no final info, and their late states go unseen.
 - The rebuilt shard's snapshot pool and champion start with empty caches.
-- `--resume` restarts the curriculum from the configured mix; its state is logged, not checkpointed.
+- `--resume` restarts the curriculum from the configured mix; its state is logged, not checkpointed. (Fixed in CHANGELOG 226: a --resume restores it from `size_curriculum.json`.)
 - `weak` treats a hopeless size like a hard one, capped at `hi`. It is not a learning-progress curriculum.
 
 **Flags:** `POLYVISION_SIZE_CURRICULUM` (0/unset = off), plus `_BOUNDS`, `_POWER`, `_WINDOW`, `_MIN_GAMES`,

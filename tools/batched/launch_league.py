@@ -32,6 +32,15 @@ League extensions (CHANGELOG 200-204; every option off by default, the commands 
 - --new-param-lr-per-cycle cycle|reset: the exploiters' new-parameter LR window restarts per cycle (with
   --new-param-lr-updates after --).
 - --diversity-every N: main logs league/diversity/* over the fingerprint files every N rollouts.
+- --main-teacher-floor F (CHANGELOG 227): with --main-teacher, main's anchor-KL coefficient decays as before but never
+  below F (ppo_batched --teacher-floor). Default 0: unchanged.
+- --pfsp-persist (CHANGELOG 225): each role keeps its PFSP win-rate table in <its run folder>/pfsp_state/ (one
+  pfsp_shard<offset>.json per shard, POLYVISION_COMBAT_LEAGUE_PFSP_STATE=pfsp_state), reloaded with halved counts
+  when the role resumes.
+- --elo-v2 (CHANGELOG 228): every role's training Elo also scores games against rated pool snapshots (each role
+  writes <snapshot>.elo.json with its elo/estimate when it publishes), over a window of the last --elo-window-steps
+  steps (default 200000), with the detail scalars (POLYVISION_ELO_SNAPSHOT_ANCHORS=1, POLYVISION_ELO_WINDOW_STEPS,
+  POLYVISION_ELO_DETAIL=1). The main exploiter, which never plays the champion, gets an estimate this way.
 Training seeds are 1,000,001 and up (one per role). --dry-run prints each command and its league settings and exits;
 otherwise each role starts in the background with its log in <root>/logs/<role>.log and its pid in <root>/pids.json.
 """
@@ -87,6 +96,8 @@ def role_command(a, role: str, root: Path, seed: int):
     flags = ["--lr-warmup-updates", str(a.lr_warmup_updates)]
     if role == "main":
         flags += ["--no-anneal-lr"]
+        if float(getattr(a, "main_teacher_floor", 0.0) or 0.0) > 0.0:  # CHANGELOG 227 (needs --main-teacher)
+            flags += ["--teacher-floor", str(float(a.main_teacher_floor))]
     else:
         env.update(LR.OUTCOME_ONLY_REWARD_ENV)
         env.pop("POLYVISION_COMBAT_LEAGUE_MIX", None)
@@ -112,7 +123,7 @@ def role_command(a, role: str, root: Path, seed: int):
 
 
 def league_extension_env(a, role: str) -> dict:
-    """The CHANGELOG 200-204 options' variables for one role (empty with none of them)."""
+    """The CHANGELOG 200-204 (and 225, 228) options' variables for one role (empty with none of them)."""
     env = {}
     if getattr(a, "pairing_groups", None):
         env["POLYVISION_LEAGUE_PAIRING_GROUPS"] = a.pairing_groups
@@ -123,6 +134,12 @@ def league_extension_env(a, role: str) -> dict:
             env["POLYVISION_LEAGUE_NEW_PARAM_LR_PER_CYCLE"] = a.new_param_lr_per_cycle
     elif int(getattr(a, "diversity_every", 0) or 0) > 0:
         env["POLYVISION_LEAGUE_DIVERSITY_EVERY"] = str(int(a.diversity_every))
+    if getattr(a, "pfsp_persist", False):  # CHANGELOG 225: relative, so inside the role's run folder (ppo_ragged)
+        env["POLYVISION_COMBAT_LEAGUE_PFSP_STATE"] = "pfsp_state"
+    if getattr(a, "elo_v2", False):  # CHANGELOG 228: snapshot anchors, a step window, the detail scalars
+        env["POLYVISION_ELO_SNAPSHOT_ANCHORS"] = "1"
+        env["POLYVISION_ELO_WINDOW_STEPS"] = str(int(getattr(a, "elo_window_steps", 200_000)))
+        env["POLYVISION_ELO_DETAIL"] = "1"
     return env
 
 
@@ -265,6 +282,9 @@ def parse_args(argv=None):
     p.add_argument("--focus", type=int, help="main's focus preset")
     p.add_argument("--main-teacher", action="store_true", help="main: anchor-KL teacher = --init")
     p.add_argument("--main-teacher-decay-frac", type=float, default=0.5)
+    p.add_argument("--main-teacher-floor", type=float, default=0.0,
+                   help="main, with --main-teacher: the anchor-KL coef never decays below this (ppo_batched "
+                        "--teacher-floor, CHANGELOG 227; default 0 = decays to 0 as before)")
     p.add_argument("--critic-actor-pbx", action="store_true")
     p.add_argument("--elo-anchors", default="champion_polybots=1000")
     p.add_argument("--publish-every", type=int, default=250_000, help="main: steps between frozen pool copies")
@@ -306,6 +326,14 @@ def parse_args(argv=None):
     p.add_argument("--new-param-lr-per-cycle", choices=("cycle", "reset"),
                    help="exploiters: restart the --new-param-lr-updates window per cycle")
     p.add_argument("--diversity-every", type=int, default=0, help="main: league/diversity/* every N rollouts")
+    p.add_argument("--pfsp-persist", action="store_true",
+                   help="keep each role's PFSP win-rate table in <run folder>/pfsp_state across --resume "
+                        "(POLYVISION_COMBAT_LEAGUE_PFSP_STATE, CHANGELOG 225)")
+    p.add_argument("--elo-v2", action="store_true",
+                   help="training Elo also against rated pool snapshots, over a step window, with CIs, rates and "
+                        "splits (POLYVISION_ELO_SNAPSHOT_ANCHORS / _WINDOW_STEPS / _DETAIL, CHANGELOG 228)")
+    p.add_argument("--elo-window-steps", type=int, default=200_000,
+                   help="with --elo-v2: POLYVISION_ELO_WINDOW_STEPS (games older than this many steps are dropped)")
     p.add_argument("--set-env", action="append", default=[], metavar="KEY=VALUE",
                    help="an environment variable for every role, set after the launcher's own (repeatable); the "
                         "launcher drops the calling shell's POLYVISION_* variables, so options without a flag of "
@@ -316,6 +344,10 @@ def parse_args(argv=None):
     for kv in a.set_env:
         if "=" not in kv or not kv.split("=", 1)[0].strip():
             raise SystemExit(f"--set-env {kv!r}: expected KEY=VALUE")
+    if a.main_teacher_floor < 0 or (a.main_teacher_floor > 0 and not a.main_teacher):
+        raise SystemExit("--main-teacher-floor needs --main-teacher (and must be >= 0)")
+    if a.elo_window_steps <= 0:
+        raise SystemExit("--elo-window-steps must be positive")
     if a.seed < SEED_BASE:
         raise SystemExit(f"--seed {a.seed}: training seeds start at {SEED_BASE}")
     return a

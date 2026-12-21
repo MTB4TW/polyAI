@@ -58,7 +58,8 @@ _CLASSES: Dict[str, type] = {}
 # sha256 of inspect.getsource(PolybotsCombatEnv.<method>) for the methods SlotEnv re-expresses as generators.
 # Pinned against the oracle the L1 traces were recorded from; test_batched_slot_machine.py checks it.
 ORACLE_SOURCE_SHA256: Dict[str, str] = {
-    "reset": "aeaa975d40f44d9b53f937419203b1fbca9fc3a9eb938937470e53260b0034cb",  # CHANGELOG 161 (league mix)
+    "reset": "84dd1b9aeb2aeb16d4a81fe620bd99d6ab87228708571a0003f5d4563db41335",  # CHANGELOG 161 (league mix)
+    # + 224 (a refused start warns once per reason via _note_refused_start, mirrored in SlotEnv.reset_gen)
     # CHANGELOG 186 (seat hooks, learner out) + 190 (league pairing, fingerprints) + 191 (pairing picks the seat
     # count) + 205 (per-game engine action limit, mirrored in SlotEnv): every addition is off by default (unchanged
     # streams)
@@ -263,8 +264,7 @@ def slot_env_class():
                     started = yield from self._start_game_gen(map_seed, learner_seat, options)
                     if started:
                         break
-                    print(f"[POLYBOTS] game refused at the start ({self.stop_reason}); seed {map_seed}, "
-                          f"attempt {attempt + 1}")
+                    self._note_refused_start(map_seed, attempt)  # CHANGELOG 224
                 else:
                     raise RuntimeError(f"polybots game did not start for the learner: {self.stop_reason} "
                                        f"({self.episode_info})")

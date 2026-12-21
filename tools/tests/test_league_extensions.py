@@ -575,3 +575,73 @@ class LauncherSetEnvTest(unittest.TestCase):
                                                                              "POLYVISION_GAME_TURNS")}, env0)
             with self.assertRaises(SystemExit):
                 LL.parse_args(base + ["--set-env", "NOEQUALS"])
+
+
+class LauncherStage2KnobsTest(unittest.TestCase):
+    """CHANGELOG 227: --main-teacher-floor (main only) and timeout = loss through --set-env (every role's env)."""
+
+    def test_teacher_floor_main_only_and_timeout_as_loss_reaches_the_reward(self):
+        from pol_env.Tribes.py.register_env import TribesGymWrapper
+        from tools.batched import launch_league as LL
+
+        with tempfile.TemporaryDirectory() as tmp:
+            init = os.path.join(tmp, "m.cleanrl_model")
+            for f in (init, init + ".action_interface.json"):
+                open(f, "w").write("x")
+            base = ["--name", "t", "--init", init, "--steps", "1000", "--root", os.path.join(tmp, "league"),
+                    "--main-teacher"]
+            with mock.patch.dict(os.environ, {"KEVINZ_CHAMPION_WEIGHTS": "/w.npz"}):
+                _, off = LL.build_all(LL.parse_args(base))
+                _, zero = LL.build_all(LL.parse_args(base + ["--main-teacher-floor", "0"]))
+                _, on = LL.build_all(LL.parse_args(base + ["--main-teacher-floor", "0.1", "--set-env",
+                                                           "POLYVISION_COMBAT_REWARD_TIMEOUT_AS_LOSS=1"]))
+                with self.assertRaises(SystemExit):
+                    LL.parse_args(base[:-1] + ["--main-teacher-floor", "0.1"])  # needs --main-teacher
+            self.assertEqual(off, zero)
+            for (role, argv0, env0), (_, argv1, env1) in zip(off, on):
+                self.assertNotIn("--teacher-floor", argv0)
+                if role == "main":
+                    i = argv1.index("--teacher-floor")
+                    self.assertEqual(argv1[i + 1], "0.1")
+                    self.assertEqual(argv1[:i] + argv1[i + 2:], argv0)
+                else:
+                    self.assertEqual(argv1, argv0)
+                self.assertNotIn("POLYVISION_COMBAT_REWARD_TIMEOUT_AS_LOSS", env0)
+                self.assertEqual(env1["POLYVISION_COMBAT_REWARD_TIMEOUT_AS_LOSS"], "1")
+                w0 = TribesGymWrapper._load_combat_reward_weights(env0)
+                w1 = TribesGymWrapper._load_combat_reward_weights(env1)
+                self.assertLess(w0["loss"], w0["timeout"])
+                self.assertEqual(w1["timeout"], w1["loss"])
+                self.assertEqual(w1["loss"], w0["loss"])
+
+
+class LauncherEloV2Test(unittest.TestCase):
+    """CHANGELOG 228: --elo-v2 sets the three Elo variables for every role; off changes nothing."""
+
+    def test_elo_v2_every_role_and_off_unchanged(self):
+        from tools.batched import launch_league as LL
+
+        with tempfile.TemporaryDirectory() as tmp:
+            init = os.path.join(tmp, "m.cleanrl_model")
+            for f in (init, init + ".action_interface.json"):
+                open(f, "w").write("x")
+            base = ["--name", "t", "--init", init, "--steps", "1000", "--root", os.path.join(tmp, "league")]
+            with mock.patch.dict(os.environ, {"KEVINZ_CHAMPION_WEIGHTS": "/w.npz"}):
+                _, off = LL.build_all(LL.parse_args(base))
+                _, off2 = LL.build_all(LL.parse_args(base + ["--elo-window-steps", "5000"]))
+                _, on = LL.build_all(LL.parse_args(base + ["--elo-v2", "--elo-window-steps", "150000"]))
+                with self.assertRaises(SystemExit):
+                    LL.parse_args(base + ["--elo-v2", "--elo-window-steps", "0"])
+            self.assertEqual(off, off2)  # the window alone (without --elo-v2) changes nothing
+            new = ("POLYVISION_ELO_SNAPSHOT_ANCHORS", "POLYVISION_ELO_WINDOW_STEPS", "POLYVISION_ELO_DETAIL")
+            self.assertEqual(sorted(r for r, _, _ in on), sorted(LR.ROLES))
+            for (role, argv0, env0), (_, argv1, env1) in zip(off, on):
+                self.assertFalse([k for k in env0 if k in new])
+                self.assertEqual((env1["POLYVISION_ELO_SNAPSHOT_ANCHORS"], env1["POLYVISION_ELO_WINDOW_STEPS"],
+                                  env1["POLYVISION_ELO_DETAIL"]), ("1", "150000", "1"))
+                self.assertEqual(argv1, argv0)
+                self.assertEqual({k: v for k, v in env1.items() if k not in new}, env0)
+                from py_rl.cleanrl.cleanrl.combat_metrics import EloTracker
+                t = EloTracker.from_env(env1)  # what the trainer reads back: the pool from POLYVISION_LEAGUE_ROOT
+                self.assertEqual(t.snapshot_dir, os.path.join(env1["POLYVISION_LEAGUE_ROOT"], "pool"))
+                self.assertEqual((t.window_steps, t.detail), (150000, True))

@@ -96,6 +96,7 @@ MODE_MIGHT = 4
 TRIBE_BARDUR, TRIBE_IMPERIUS, TRIBE_XIN_XI, TRIBE_OUMAJI = 4, 7, 13, 10
 # Training seeds start here; evaluation uses seeds below it (tools/evaluate_polybots.py), so they never overlap.
 TRAINING_SEED_BASE = 1_000_000
+_REFUSAL_WARNED: set = set()  # refusal reasons already printed by reset (CHANGELOG 224): once per process per reason
 STATUS_EMPTY, STATUS_PLAYING, STATUS_ENDED, STATUS_TRUNCATED, STATUS_REFUSED, STATUS_FAILED = range(6)
 APPLIED_TAKEN = 1
 PREVIEW_KILLS, PREVIEW_ATTACKER_DIES, PREVIEW_RETALIATION = 1, 2, 4
@@ -2086,7 +2087,7 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
             map_seed = int(options.get("map_seed", TRAINING_SEED_BASE + int(self._rng.integers(0, 2**30))))
             if self._start_game(map_seed, learner_seat, options):
                 break
-            print(f"[POLYBOTS] game refused at the start ({self.stop_reason}); seed {map_seed}, attempt {attempt + 1}")
+            self._note_refused_start(map_seed, attempt)
         else:
             raise RuntimeError(f"polybots game did not start for the learner: {self.stop_reason} "
                                f"({self.episode_info})")
@@ -2097,7 +2098,22 @@ class PolybotsCombatEnv(gym.Env if gym is not None else object):
         self.reward.reset(self._state)
         return self._obs_vec, self._info(reset=True)
 
-    RESET_ATTEMPTS = 5
+    # CHANGELOG 224: each attempt redraws the whole game configuration (map seed, then in _start_game the map preset,
+    # the tribes or league pairing pick, and from seat_rng(map_seed) the seat count, the learner's seat and the extra
+    # tribes). Attempts after the first run only when the engine refused the game, so a game that starts consumes
+    # exactly the draws it did with 5 attempts; only what used to raise after 5 refusals now keeps redrawing.
+    RESET_ATTEMPTS = 25
+
+    def _note_refused_start(self, map_seed: int, attempt: int) -> None:
+        """A refused game at reset (CHANGELOG 224): count it and warn once per process per refusal reason."""
+        reason = str(self.stop_reason)
+        counts = self.__dict__.setdefault("reset_refusals", {})
+        counts[reason] = counts.get(reason, 0) + 1
+        if reason not in _REFUSAL_WARNED:
+            _REFUSAL_WARNED.add(reason)
+            print(f"[POLYBOTS] WARNING: game refused at the start ({reason}): seed {map_seed}, attempt {attempt + 1}, "
+                  f"{json.dumps(self.episode_info, default=str)}; redrawing the configuration (up to "
+                  f"{self.RESET_ATTEMPTS} attempts; further refusals for this reason are not printed)")
 
     def _start_game(self, map_seed: int, learner_seat: int, options: dict) -> bool:
         """Start one game and play the opponent up to the learner's first decision; False if it stopped first."""

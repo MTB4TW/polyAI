@@ -252,7 +252,9 @@ def start(writer, args, opts, run_dir: str, run_name: str, start_step: int = 0, 
 # instead of being dropped; time/wall_hours (combat_metrics.WallClock) keeps increasing across the resume.
 LIVE_ENV = "POLYVISION_WANDB_LIVE"
 LIVE_RUN_ID_FILE = "wandb_live_run_id.txt"
-LIVE_PREFIXES = ("elo/", "elo_tribe/", "elo_tribe_games/", "time/", "league/win_rate", "charts/combat_win_rate")
+# elo_split/ and elo_split_games/ (CHANGELOG 228) exist only with POLYVISION_ELO_DETAIL=1
+LIVE_PREFIXES = ("elo/", "elo_tribe/", "elo_tribe_games/", "elo_split/", "elo_split_games/", "time/",
+                 "league/win_rate", "charts/combat_win_rate")
 
 
 def live_enabled(environ: Optional[Mapping[str, str]] = None) -> bool:

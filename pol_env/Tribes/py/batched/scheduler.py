@@ -532,7 +532,22 @@ def build_ragged_machine(G: int, offset: int = 0, spec: Optional[dict] = None, e
                                           snapshot_pool=bool(spec.get("snapshot_pool")),
                                           kernels=spec.get("kernels"), board_size=spec.get("board_size"),
                                           encoder=encoder)
+    set_pfsp_state_keys(machine, offset)
     return machine, encoder
+
+
+def set_pfsp_state_keys(machine, offset: int = 0) -> int:
+    """POLYVISION_COMBAT_LEAGUE_PFSP_STATE (CHANGELOG 225): name each league table's file after this shard's slot
+    offset, pfsp_shard<offset>.json (one per shard when the slot leagues share a table; pfsp_shard<offset + k>.json
+    for slot k's own table otherwise). A shard rebuilt by the size curriculum keeps its offset, so its name. Returns
+    the number of files named (0 without the variable)."""
+    named = 0
+    for k, env in enumerate(getattr(machine, "slots", ()) or ()):
+        st = getattr(getattr(env, "league", None), "pfsp_state", None)
+        if st is not None and st.key is None:
+            st.key = f"shard{int(offset) + k}"
+            named += 1
+    return named
 
 
 def shard_board_sizes(shards: int, environ=None):
@@ -689,6 +704,10 @@ def _resize_shard(machine, encoder, G: int, offset: int, spec: dict, size: int, 
     import gc
 
     old = [getattr(env, "league", None) for env in machine.slots]
+    # --shaping-scale-schedule (CHANGELOG 159): the new slot envs start at 1.0, and the trainer only re-sends the
+    # scale when it changes, so carry the old slots' scale over (CHANGELOG 227; 1.0 without a schedule: unchanged)
+    old_scale = next((float(env.reward.shaping_scale) for env in machine.slots
+                      if getattr(getattr(env, "reward", None), "shaping_scale", None) is not None), 1.0)
     old_mstats = dict(getattr(machine, "stats", {}) or {})
     old_cstats = dict(old_core.stats) if old_core is not None else None
     spec = dict(spec, board_size=int(size))
@@ -698,6 +717,8 @@ def _resize_shard(machine, encoder, G: int, offset: int, spec: dict, size: int, 
     machine = None
     gc.collect()  # the old engine Batch (the caller still holds its core until this returns)
     machine, _enc = build_ragged_machine(G, offset, spec, encoder=encoder)
+    if old_scale != 1.0:
+        set_slots_shaping_scale(machine, old_scale)
     keep = next((lg for lg in old if lg is not None), None)
     if keep is not None:
         for env in machine.slots:

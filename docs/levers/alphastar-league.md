@@ -18,6 +18,28 @@ checkpoints keep the init's interface (`+monuments_v1` for B_250k).
   its last 50 games against it, with at least 20; fallbacks newest own snapshot, then PFSP). A timeout scores 0.5.
   LRU cache of loaded snapshots per league (`POLYVISION_COMBAT_LEAGUE_CACHE`, default 8). The startup line is
   printed once per process (the batched path has one league per slot).
+- CHANGELOG 225 (both opt-in, default off): `POLYVISION_COMBAT_LEAGUE_MIX_MAX_SELF=N` caps the own snapshots in the
+  PFSP pool to the newest N, those of age 2N, 4N, 8N, ... (snapshots back from the newest) and the oldest (the
+  ancestor when set); verification and the curriculum still see all of them (`combat_selfplay.cap_own_history`).
+  `POLYVISION_COMBAT_LEAGUE_PFSP_STATE=<folder>` (relative: inside the run folder) saves the PFSP win-rate table
+  there, one `pfsp_shard<offset>.json` per shard, every `POLYVISION_COMBAT_LEAGUE_PFSP_STATE_EVERY` (50) results,
+  and reloads it on start averaged over the files with games halved, so a `--resume` keeps it
+  (`PfspStatePersistence`; `launch_league.py --pfsp-persist` sets `pfsp_state` for every role).
+- CHANGELOG 228 (all opt-in, default off; `launch_league.py --elo-v2 [--elo-window-steps K]` sets the first three for
+  every role): training Elo (`combat_metrics.EloTracker`, anchors from `POLYVISION_ELO_ANCHORS`).
+  `POLYVISION_ELO_SNAPSHOT_ANCHORS=1`: when a role publishes a pool snapshot it writes `pool/<stem>.elo.json` with its
+  `elo/estimate` (only with at least `POLYVISION_ELO_SNAPSHOT_MIN_GAMES`, default 20, games in the window), and games
+  against a rated snapshot (opponent label `pool/<stem>`) count as games against an anchor at that frozen rating; the
+  sidecars are rescanned every `POLYVISION_ELO_SNAPSHOT_RELOAD` (10) rollouts. For main, `self/model_checkpoint_<N>`
+  counts as `pool/main_<N>` when that is rated. `self/latest`, `main/latest` and unrated snapshots never count; the
+  fixed anchors keep the scale and one virtual draw each, while all snapshots share one virtual draw (so many lightly
+  played snapshots do not pull the estimate). An exploiter's weight reset empties its Elo windows. Pool folder: `POLYVISION_ELO_SNAPSHOT_DIR`, else the
+  role's `<league root>/pool`. `POLYVISION_ELO_WINDOW_STEPS=K`: games more than K steps behind the newest leave every
+  window (the 300-game caps stay). `POLYVISION_ELO_DETAIL=1`: `elo/ci95_low` / `_high` (Fisher information of the
+  MLE), `elo/{win,timeout,loss}_rate_<anchor>`, `elo_split/<sizeN | seatN | oumaji | non_oumaji>` (20 games) and
+  `elo_split_games/*`. With snapshot anchors also `elo/estimate_fixed_only`, `elo/games_snapshots`,
+  `elo/snapshots_rated`. `tools/league_backfill_elo.py` rates snapshots published before from a role's logged
+  `elo/estimate` (TensorBoard events or a CSV / JSONL; `--dry-run`).
 - `polybots_env.PolybotsCombatEnv`: with a mix the champion joins the league as a PFSP member (`add_fixed_bot`) instead
   of its fixed share; `reset` plays it when the league picks it; `_end_info` records the champion's results and
   reports `combat_league_branch`. Without a mix the infos are the ones before.

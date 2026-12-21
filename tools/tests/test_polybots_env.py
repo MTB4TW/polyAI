@@ -259,6 +259,51 @@ class EnvTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "tribe outside scope"):
             env.reset(seed=0)
 
+    def test_refused_start_redraws_the_configuration(self):
+        """CHANGELOG 224: refusals past the old 5 attempts keep redrawing (seed, preset, tribes) up to RESET_ATTEMPTS,
+        warn once per reason, and the first draw is the one an env without refusals makes."""
+        import contextlib
+        import io
+
+        class RefuseFirst(FakeBatch):
+            def __init__(self, n, **kw):
+                super().__init__(**kw)
+                self.left = n
+
+            def reset(self, *a, **kw):
+                self.refuse = self.left > 0
+                self.left -= 1
+                super().reset(*a, **kw)
+
+        pe._REFUSAL_WARNED.discard("tribe outside scope")
+        plain = make_env(learner_tribes=(4, 7, 10), opponent_tribes=(4, 7, 10), maps=(1, 2, 3))
+        plain.reset(seed=3)
+        env = make_env(batch=RefuseFirst(7), learner_tribes=(4, 7, 10), opponent_tribes=(4, 7, 10), maps=(1, 2, 3))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            _, info = env.reset(seed=3)
+        self.assertEqual(info["polybots_reset_attempts"], 8)
+        self.assertEqual(env.reset_refusals, {"tribe outside scope": 7})
+        self.assertEqual(env.batch.resets[0], plain.batch.resets[0])  # no extra draw before a refusal
+        configs = {(r["seeds"][0], tuple(r["tribes"]), r["map"]) for r in env.batch.resets}
+        self.assertEqual(len(configs), 8)  # every attempt is a new configuration
+        self.assertEqual(out.getvalue().count("game refused at the start"), 1)  # once per reason
+        env.batch.left = 2
+        with contextlib.redirect_stdout(out):
+            env.reset()
+        self.assertEqual(out.getvalue().count("game refused at the start"), 1)
+        self.assertEqual(env.reset_refusals, {"tribe outside scope": 9})
+
+    def test_always_refused_raises_after_the_bound(self):
+        env = make_env(batch=FakeBatch(refuse=True))
+        with self.assertRaisesRegex(RuntimeError, "tribe outside scope"):
+            env.reset(seed=0)
+        self.assertEqual(len(env.batch.resets), pe.PolybotsCombatEnv.RESET_ATTEMPTS)
+        env = make_env(batch=FakeBatch(refuse=True))
+        with self.assertRaises(RuntimeError):
+            env.reset(seed=0, options={"map_seed": 5})  # a fixed seed (evaluation) is not redrawn
+        self.assertEqual(len(env.batch.resets), 1)
+
     def test_privileged_obs_uses_the_merged_view(self):
         env = make_env()
         env.privileged_obs = True
@@ -640,6 +685,20 @@ class RealEngineTest(unittest.TestCase):
             for a, v in saved.items():
                 getattr(ab, a).clear()
                 getattr(ab, a).update(v)
+
+    def test_action_limit_ceiling(self):
+        """CHANGELOG 224: the engine plays a game at map_scaling.ENGINE_ACTION_LIMIT_MAX and refuses one above it (3
+        seats, 16x16: a scaled limit there used to exceed it, so every such game was refused)."""
+        from pol_env.Tribes.py import map_scaling as MS
+
+        batch = pe.make_batch(_real_engine(), 16, rules=os.environ.get(pe.RULES_ENV_VAR) or None)
+        game = pe.EngineGame(batch, _real_engine())
+        game.reset(7, [pe.TRIBE_BARDUR, pe.TRIBE_IMPERIUS, pe.TRIBE_OUMAJI], 2, pe.MODE_MIGHT,
+                   MS.ENGINE_ACTION_LIMIT_MAX)
+        self.assertTrue(game.playing(), game.reason())
+        game.reset(7, [pe.TRIBE_BARDUR, pe.TRIBE_IMPERIUS, pe.TRIBE_OUMAJI], 2, pe.MODE_MIGHT,
+                   MS.ENGINE_ACTION_LIMIT_MAX + 1)
+        self.assertFalse(game.playing())
 
     @unittest.skipUnless(RUN_JAVA, "also set POLYVISION_RUN_JAVA_TESTS=1 for the full env rollout")
     def test_short_training_rollout(self):

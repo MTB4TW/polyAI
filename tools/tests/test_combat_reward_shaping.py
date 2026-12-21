@@ -32,6 +32,25 @@ class CombatRewardWeightsTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=str(env)):
                 TribesGymWrapper._load_combat_reward_weights(env)
 
+    def test_timeout_as_loss(self):
+        # CHANGELOG 227: opt-in, a timeout pays the loss weight (overrides _TIMEOUT); off/unset: unchanged
+        base = {"POLYVISION_COMBAT_REWARD_LOSS": "-15", "POLYVISION_COMBAT_REWARD_TIMEOUT": "-10"}
+        self.assertEqual(TribesGymWrapper._load_combat_reward_weights(base)["timeout"], -10.0)
+        self.assertEqual(TribesGymWrapper._load_combat_reward_weights(
+            dict(base, POLYVISION_COMBAT_REWARD_TIMEOUT_AS_LOSS="0"))["timeout"], -10.0)
+        w = TribesGymWrapper._load_combat_reward_weights(dict(base, POLYVISION_COMBAT_REWARD_TIMEOUT_AS_LOSS="1"))
+        self.assertEqual((w["timeout"], w["loss"]), (-15.0, -15.0))
+        self.assertNotIn("timeout_as_loss", w)
+        # an explicit timeout equal to the loss is still refused without the switch
+        with self.assertRaises(ValueError):
+            TribesGymWrapper._load_combat_reward_weights(dict(base, POLYVISION_COMBAT_REWARD_TIMEOUT="-15"))
+        with self.assertRaises(ValueError):
+            TribesGymWrapper._load_combat_reward_weights(dict(base, POLYVISION_COMBAT_REWARD_TIMEOUT_AS_LOSS="maybe"))
+        # the shaping scale never touches it (an outcome term)
+        w = TribesGymWrapper._load_combat_reward_weights(dict(base, POLYVISION_COMBAT_REWARD_TIMEOUT_AS_LOSS="1",
+                                                              POLYVISION_COMBAT_REWARD_SHAPING_SCALE="0"))
+        self.assertEqual(w["timeout"], -15.0)
+
 
 class CombatPotentialTests(unittest.TestCase):
     def test_new_terms(self):

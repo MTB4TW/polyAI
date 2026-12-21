@@ -38,6 +38,17 @@ Settings (environment variables, read by the wrapper in combat mode):
                                               historical snapshot (verification and curriculum; also a PFSP member)
   POLYVISION_COMBAT_LEAGUE_CACHE              with a mix: loaded snapshots kept per worker, least recently used
                                               evicted (default 8)
+  POLYVISION_COMBAT_LEAGUE_MIX_MAX_SELF       with a mix or a role (CHANGELOG 225): if > 0, the PFSP pool holds only
+                                              the newest N own snapshots, those of age 2N, 4N, 8N, ... (snapshots
+                                              back from the newest) and the oldest (the ANCESTOR when set);
+                                              cap_own_history. Verification and the curriculum still see every
+                                              own snapshot. Unset / 0 (default): all of them
+  POLYVISION_COMBAT_LEAGUE_PFSP_STATE         a folder (CHANGELOG 225): the PFSP win-rate table is saved there (one
+                                              pfsp_<key>.json per shard / worker, atomic replace) and reloaded on
+                                              start, averaged over the files with games halved, so it survives a
+                                              --resume (PfspStatePersistence). A relative path is inside the run
+                                              folder (ragged trainer). Unset (default): not kept
+  POLYVISION_COMBAT_LEAGUE_PFSP_STATE_EVERY   results between writes of that file (default 50)
   POLYVISION_LEAGUE_ROLE                      league roles (CHANGELOG 190, py_rl/cleanrl/cleanrl/league_roles.py):
                                               main (needs a mix; its verification branch checks the main exploiters
                                               first), main_exploiter (plays POLYVISION_COMBAT_LEAGUE_TARGET, falls
@@ -66,7 +77,7 @@ Settings (environment variables, read by the wrapper in combat mode):
 
 League mix (POLYVISION_COMBAT_LEAGUE_MIX="SELF,PFSP,VERIFY"; AlphaStar's main agent, one draw u ~ U(0,1) per game):
 - u < PFSP: PFSP branch. "All historical players" = every own checkpoint in SELF_DIR (not capped by MAX_SELF or
-  MAX_SNAPSHOTS), the ANCESTOR, every GLOB snapshot, and the fixed bots as members: the "simple" opponent (choose()
+  MAX_SNAPSHOTS; MIX_MAX_SELF caps them), the ANCESTOR, every GLOB snapshot, and the fixed bots as members: the "simple" opponent (choose()
   returns None; included unless SIMPLE_PROB is 0) and, when the polybots env plays kevinz917's champion
   (add_fixed_bot(CHAMPION_KEY, CHAMPION); included unless SCRIPTED_PROB is 0). Weight (1 - x)^PFSP_POWER ('squared'
   at the default 2), x = the learner's smoothed win rate (wins + 1) / (games + 2) against that member (0.5 unplayed).
@@ -172,6 +183,145 @@ def pfsp_probs(win_rates, weighting: str = "squared", power: float = 2.0) -> np.
         raise ValueError(f"unknown PFSP weighting {weighting!r}")
     total = float(w.sum())
     return w / total if total > 1e-10 else np.full(len(x), 1.0 / max(1, len(x)))
+
+
+def cap_own_history(history: Sequence[str], n: int) -> List[str]:
+    """POLYVISION_COMBAT_LEAGUE_MIX_MAX_SELF (CHANGELOG 225): of the own snapshots `history` (oldest first), keep the
+    newest n, the ones whose age (snapshots back from the newest, which has age 0) is 2n, 4n, 8n, ... (log-spaced),
+    and the oldest (the ANCESTOR when set). E.g. n=4 of 20: ages 0-3, 8, 16 and 19 (7 kept). n <= 0, or n >= the
+    length: everything (unchanged)."""
+    history = list(history)
+    n = int(n)
+    if n <= 0 or len(history) <= n:
+        return history
+    last = len(history) - 1
+    keep = set(range(len(history) - n, len(history))) | {0}
+    age = 2 * n
+    while age <= last:
+        keep.add(last - age)
+        age *= 2
+    return [history[i] for i in sorted(keep)]
+
+
+PFSP_STATE_ENV_VAR = "POLYVISION_COMBAT_LEAGUE_PFSP_STATE"
+PFSP_STATE_EVERY_ENV_VAR = "POLYVISION_COMBAT_LEAGUE_PFSP_STATE_EVERY"
+PFSP_STATE_VERSION = 1
+PFSP_STATE_PREFIX = "pfsp_"
+
+
+def resolve_pfsp_state_dir(run_dir: str, environ=None) -> Optional[str]:
+    """POLYVISION_COMBAT_LEAGUE_PFSP_STATE given as a relative path is taken inside the run folder (the ragged trainer
+    calls this before it builds the shards, which inherit the environment; a --resume reuses the run folder, so the
+    files are found again). Sets the variable to the absolute folder and returns it; None when unset."""
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(PFSP_STATE_ENV_VAR, "") or "").strip()
+    if not raw:
+        return None
+    path = raw if os.path.isabs(raw) else os.path.join(run_dir, raw)
+    environ[PFSP_STATE_ENV_VAR] = os.path.abspath(path)
+    return environ[PFSP_STATE_ENV_VAR]
+
+
+class PfspStatePersistence:
+    """POLYVISION_COMBAT_LEAGUE_PFSP_STATE (CHANGELOG 225, opt-in): keeps a league's PFSP win-rate table (`stats`)
+    across a trainer --resume. The variable names a folder; every table owner writes its own file
+    <folder>/pfsp_<key>.json (key: "shard<slot offset>" in the ragged trainer, set by build_ragged_machine, so one file
+    per shard; "worker" when nothing sets it, so legacy env workers share one file, the last writer's table) after
+    every POLYVISION_COMBAT_LEAGUE_PFSP_STATE_EVERY (default 50) results it records, written to a temporary name and
+    moved into place. On start (lazily, before the first pick or result) the table is the average over every
+    pfsp_*.json in the folder (the shards' tables estimate the same win rates), with games and wins halved, so old
+    results count but new ones soon outweigh them. Files of an earlier shard count stay and are averaged in (delete
+    the folder to start over). A read or write failure is printed once and never stops the worker."""
+
+    def __init__(self, folder: str, every: int = 50, key: Optional[str] = None):
+        self.folder = os.path.abspath(folder)
+        self.every = max(1, int(every))
+        self.key = key
+        self.loaded = False
+        self.since_write = 0
+        self.writes = 0
+        self.loaded_files: List[str] = []
+        self._warned = False
+
+    @classmethod
+    def from_env(cls, environ=None) -> Optional["PfspStatePersistence"]:
+        environ = os.environ if environ is None else environ
+        folder = str(environ.get(PFSP_STATE_ENV_VAR, "") or "").strip()
+        if not folder:
+            return None
+        every = int(str(environ.get(PFSP_STATE_EVERY_ENV_VAR, "50") or "50"))
+        if every < 1:
+            raise ValueError(f"{PFSP_STATE_EVERY_ENV_VAR} must be >= 1 (got {every})")
+        return cls(folder, every)
+
+    @property
+    def path(self) -> str:
+        return os.path.join(self.folder, f"{PFSP_STATE_PREFIX}{self.key or 'worker'}.json")
+
+    def _warn(self, what: str, exc: Exception) -> None:
+        if not self._warned:
+            self._warned = True
+            print(f"[LEAGUE] PFSP state {what} failed ({self.folder}): {type(exc).__name__}: {exc}", flush=True)
+
+    def load_into(self, stats: Dict[str, list]) -> int:
+        """Once: add the saved tables' average, halved, into `stats` (in place: the dict is shared by a shard's slot
+        leagues). Returns the number of files read."""
+        import json
+
+        if self.loaded:
+            return len(self.loaded_files)
+        self.loaded = True
+        tables = []
+        for p in sorted(glob.glob(os.path.join(self.folder, f"{PFSP_STATE_PREFIX}*.json"))):
+            try:
+                with open(p, encoding="utf-8") as f:
+                    d = json.load(f)
+                if int(d.get("version", -1)) != PFSP_STATE_VERSION:
+                    continue
+                tables.append({str(k): (float(v[0]), float(v[1])) for k, v in d["stats"].items()})
+                self.loaded_files.append(p)
+            except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+                self._warn(f"read of {os.path.basename(p)}", exc)
+        if not tables:
+            return 0
+        scale = 0.5 / len(tables)
+        merged: Dict[str, List[float]] = {}
+        for t in tables:
+            for k, (g, w) in t.items():
+                c = merged.setdefault(k, [0.0, 0.0])
+                c[0] += g
+                c[1] += w
+        for k, (g, w) in merged.items():
+            cell = stats.setdefault(k, [0, 0])
+            cell[0] += g * scale
+            cell[1] += w * scale
+        print(f"[LEAGUE] PFSP win-rate table: {len(merged)} opponents from {len(tables)} file(s) in {self.folder} "
+              "(averaged, games halved)", flush=True)
+        return len(tables)
+
+    def write(self, stats: Dict[str, list]) -> Optional[str]:
+        import json
+
+        try:
+            os.makedirs(self.folder, exist_ok=True)
+            path = self.path
+            tmp = f"{path}.tmp{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"version": PFSP_STATE_VERSION, "key": self.key or "worker",
+                           "stats": {str(k): [float(v[0]), float(v[1])] for k, v in stats.items()}}, f,
+                          sort_keys=True)
+            os.replace(tmp, path)
+        except (OSError, TypeError, ValueError) as exc:
+            self._warn("write", exc)
+            return None
+        self.writes += 1
+        self.since_write = 0
+        return path
+
+    def recorded(self, stats: Dict[str, list]) -> Optional[str]:
+        """One more result in `stats`: writes the file every `every` results."""
+        self.since_write += 1
+        return self.write(stats) if self.since_write >= self.every else None
 
 
 class FixedBot:
@@ -1097,6 +1247,10 @@ class CombatLeague:
         # > 0: every GLOB opponent stays in the pool and only the newest max_self own checkpoints are kept
         # (MAX_SNAPSHOTS is then ignored). 0 (default): the newest MAX_SNAPSHOTS of all candidates, by mtime.
         self.max_self = int(environ.get("POLYVISION_COMBAT_LEAGUE_MAX_SELF", "0"))
+        # with a mix or a role (CHANGELOG 225): > 0 caps the own snapshots in the PFSP pool (cap_own_history)
+        self.mix_max_self = int(str(environ.get("POLYVISION_COMBAT_LEAGUE_MIX_MAX_SELF", "0") or "0"))
+        if self.mix_max_self < 0:
+            raise ValueError("POLYVISION_COMBAT_LEAGUE_MIX_MAX_SELF must be >= 0")
         self.power = float(environ.get("POLYVISION_COMBAT_LEAGUE_PFSP_POWER", "2"))
         self.refresh_every = int(environ.get("POLYVISION_COMBAT_LEAGUE_REFRESH_EVERY", "20"))
         self.swap_prob = float(environ.get("POLYVISION_COMBAT_LEAGUE_SWAP_PROB", "0"))
@@ -1124,6 +1278,8 @@ class CombatLeague:
         self.rejected: Dict[str, str] = {}
         self.pool: List[str] = []
         self._games_since_refresh = 10**9
+        # POLYVISION_COMBAT_LEAGUE_PFSP_STATE (CHANGELOG 225): None unless set; shared with `stats` (share_stats)
+        self.pfsp_state = PfspStatePersistence.from_env(environ)
         # --- with a mix only (AlphaStar main agent) ---
         self.fixed_bots: Dict[str, object] = {}  # PFSP members that are not snapshots: key -> what choose() returns
         ancestor = str(environ.get(LEAGUE_ANCESTOR_ENV_VAR, "") or "").strip()
@@ -1176,6 +1332,7 @@ class CombatLeague:
             raise ValueError(f"shared league statistics need {LEAGUE_MIX_ENV_VAR}, a {LEAGUE_ROLE_ENV_VAR} or "
                              "POLYVISION_COMBAT_LEAGUE_SHARE=process")
         self.stats = other.stats
+        self.pfsp_state = other.pfsp_state  # one file per shared table (CHANGELOG 225)
         self.latest_results = other.latest_results
         self.target_results = other.target_results
         if self.pairing is not None and other.pairing is not None:
@@ -1234,8 +1391,9 @@ class CombatLeague:
         return out
 
     def mix_candidates(self) -> List[str]:
-        """All historical players: own history (uncapped), GLOB snapshots, then the fixed bots' keys."""
-        out = self.own_history()
+        """All historical players: own history (uncapped, or cap_own_history with MIX_MAX_SELF), GLOB snapshots,
+        then the fixed bots' keys."""
+        out = cap_own_history(self.own_history(), self.mix_max_self)
         seen = set(out)
         for pattern in self.globs:
             for p in sorted(glob.glob(pattern)):
@@ -1439,6 +1597,7 @@ class CombatLeague:
         """None = SimpleAgent; a ScriptedOpponent (POLYVISION_COMBAT_LEAGUE_SCRIPTED); otherwise a loaded snapshot.
         With a mix also CHAMPION (a fixed bot added with add_fixed_bot). Without a scripted opponent and without a
         mix the random stream is the same as before either existed."""
+        self._load_pfsp_state()
         if self._games_since_refresh >= self.refresh_every:
             self.refresh()
         self._games_since_refresh += 1
@@ -1535,15 +1694,26 @@ class CombatLeague:
             elif self._is_latest(path):
                 self.latest_results.append(result)
                 return
+            self._load_pfsp_state()
             cell = self.stats.setdefault(path, [0, 0])
             cell[0] += 1
             cell[1] += result
+            if self.pfsp_state is not None:
+                self.pfsp_state.recorded(self.stats)
             return
         if path is None:
             return
+        self._load_pfsp_state()
         cell = self.stats.setdefault(path, [0, 0])
         cell[0] += 1
         cell[1] += int(bool(learner_won))
+        if self.pfsp_state is not None:
+            self.pfsp_state.recorded(self.stats)
+
+    def _load_pfsp_state(self) -> None:
+        """POLYVISION_COMBAT_LEAGUE_PFSP_STATE: the saved table, once per (shared) table, before it is first used."""
+        if self.pfsp_state is not None and not self.pfsp_state.loaded:
+            self.pfsp_state.load_into(self.stats)
 
 
 # --- league statistics across env workers (trainer side) ------------------------------------------------------

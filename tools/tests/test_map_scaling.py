@@ -158,7 +158,11 @@ class ConfigTest(unittest.TestCase):
         c20 = self._cfg(env, 20)
         self.assertEqual(c20.max_decisions, round(800 * 400 / 121))
         self.assertEqual(MS.game_action_limit(c20, 2), round(3000 * 400 / 121))
-        self.assertEqual(MS.game_action_limit(c20, 4), round(3000 * 400 / 121 * 2))
+        # 19835 for 4 seats: above the engine's ceiling, which refuses the game; clamped only on request (CHANGELOG 224)
+        self.assertEqual(MS.game_action_limit(c20, 4, {}), round(3000 * 400 / 121 * 2))
+        self.assertEqual(MS.game_action_limit(c20, 4, {MS.ENGINE_ACTION_LIMIT_CLAMP_ENV: "1"}),
+                         MS.ENGINE_ACTION_LIMIT_MAX)
+        self.assertEqual(MS.game_action_limit(c20, 2, {MS.ENGINE_ACTION_LIMIT_CLAMP_ENV: "1"}), round(3000 * 400 / 121))
         # idempotent: 20 then back to 11 gives the configured caps again
         from pol_env.Tribes.py import any_size as AS
         with _clean_env(env):
@@ -171,7 +175,11 @@ class ConfigTest(unittest.TestCase):
         c = self._cfg(env, 20)
         self.assertEqual((c.max_turns, c.game_turns, c.turn_limit), (20, 36, 36))  # the horizon stays 20
         self.assertEqual(c.max_decisions, round(1000 * 400 / 121 * 36 / 20))
-        self.assertEqual(MS.game_action_limit(c, 3), round(3000 * 400 / 121 * 1.5 * 36 / 20))
+        self.assertEqual(MS.scaled_action_limit(3000, 20, 3, MS.turn_factor(c)),
+                         round(3000 * 400 / 121 * 1.5 * 36 / 20))
+        self.assertEqual(MS.game_action_limit(c, 3, {}), round(3000 * 400 / 121 * 1.5 * 36 / 20))
+        self.assertEqual(MS.game_action_limit(c, 3, {MS.ENGINE_ACTION_LIMIT_CLAMP_ENV: "1"}),
+                         MS.ENGINE_ACTION_LIMIT_MAX)  # 26777: clamped (CHANGELOG 224)
         c11 = self._cfg(env, 11)
         self.assertEqual((c11.turn_limit, c11.max_decisions), (20, 1000))
 

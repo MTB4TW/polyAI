@@ -29,6 +29,9 @@ time: the update recomputes them with one no-grad forward of the frozen net, on 
   `{"mode": "checkpoint", "path", "coef", "decay_frac", "loss": "anchor_kl_v1"}` (same as ppo.py, informational).
 - Contract: unchanged. The anchor is used in training only: it changes neither what a checkpoint sees nor what it
   does at inference.
+- `--teacher-floor F` (ppo_batched, ragged; CHANGELOG 227; default 0 = unchanged): the coefficient decays as above but
+  never below min(F, `--teacher-coef`); recorded as `training_teacher.floor`. Refused without `--teacher` and under
+  lockstep. The league launcher passes it to main only: `launch_league.py --main-teacher --main-teacher-floor F`.
 - Still refused under ragged: the env-side kickstart teacher (`--teacher lookahead_visible` / combat search).
 - Off (no `--teacher`): nothing on the code path changes (`anchor_agent` None, `teacher_coef_now` 0.0 as before; the
   `[RAGGED]` line is unchanged).

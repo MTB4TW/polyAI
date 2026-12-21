@@ -69,6 +69,9 @@ Batched flags (all optional):
                             any POLYVISION_COMBAT_REWARD_SHAPING_SCALE. Logged as charts/shaping_scale, written to the
                             sidecar (training_shaping_scale_schedule); --resume continues it from the restored step.
                             Off (default) = unchanged (CHANGELOG 159)
+  --teacher-floor F         ragged, with --teacher checkpoint:PATH: the anchor-KL coefficient decays linearly as
+                            before (--teacher-coef / --teacher-decay-frac) but never below min(F, --teacher-coef).
+                            Default: off (0, unchanged; CHANGELOG 227)
   --league-latest-every N   ragged, POLYVISION_COMBAT_LEAGUE_MIX (AlphaStar main-agent league, CHANGELOG 161): write the
                             weights the next rollout acts with as <run dir>/latest.cleanrl_model (+ sidecar) before
                             the first rollout and every N rollouts; the shards' leagues play it in the mix's self-play
@@ -147,6 +150,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--vtrace-c-bar", type=float, default=None)
     p.add_argument("--vtrace-ratio", default=None, choices=("target", "behaviour"))
     p.add_argument("--shaping-scale-schedule", default=None)
+    p.add_argument("--teacher-floor", type=float, default=None)
     p.add_argument("--kernels", default="all=legacy")
     p.add_argument("--champion-batch", default="exact", choices=("exact", "batched", "pairsafe"))
     p.add_argument("--snapshot-batch", default="batch1", choices=("batch1", "stacked", "grouped"))
@@ -209,6 +213,8 @@ def prepare(argv):
     lr_flags = (ns.lr_warmup_updates, ns.lr_floor, ns.lr_scale, ns.lr_cycle_decay)
     if not ragged and any(v is not None for v in lr_flags):
         raise SystemExit("--lr-warmup-updates / --lr-floor / --lr-scale / --lr-cycle-decay need --scheduler ragged")
+    if not ragged and ns.teacher_floor is not None:
+        raise SystemExit("--teacher-floor needs --scheduler ragged")
     if not ragged and ns.league_latest_every is not None:
         raise SystemExit("--league-latest-every needs --scheduler ragged (ppo.py's league mix is not ported here)")
     if not ragged and (ns.new_param_lr_mult is not None or ns.new_param_lr_updates is not None):
@@ -319,6 +325,11 @@ def prepare(argv):
                 raise SystemExit("--lr-cycle-decay must be > 0")
             if float(ns.lr_cycle_decay) != 1.0:
                 ropts["lr_cycle_decay"] = float(ns.lr_cycle_decay)
+        if ns.teacher_floor is not None:  # CHANGELOG 227: recorded only when > 0 (unchanged runs)
+            if not (float(ns.teacher_floor) >= 0.0 and float(ns.teacher_floor) < float("inf")):
+                raise SystemExit("--teacher-floor must be >= 0")
+            if float(ns.teacher_floor) > 0.0:
+                ropts["teacher_floor"] = float(ns.teacher_floor)
         if ns.vtrace:
             ropts["vtrace"] = True
             ropts["vtrace_rho_bar"] = float(1.0 if ns.vtrace_rho_bar is None else ns.vtrace_rho_bar)

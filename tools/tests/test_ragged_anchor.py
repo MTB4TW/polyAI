@@ -42,6 +42,39 @@ class CoefScheduleTest(unittest.TestCase):
         self.assertAlmostEqual(teacher_coef_at_step(total // 4, total, 0.5, 0.5), 0.25)
         self.assertEqual(teacher_coef_at_step(total, total, 0.5, 0.5), 0.0)
 
+    def test_teacher_floor(self):
+        # --teacher-floor (CHANGELOG 227): 0 is the old schedule bit for bit; F > 0 holds the coef at min(F, coef)
+        from py_rl.cleanrl.cleanrl.ppo_ragged import teacher_coef_at_step
+
+        total = 4096 * 50
+        for step in range(0, total + 1, 4096):
+            self.assertEqual(teacher_coef_at_step(step, total, 0.5, 0.5, 0.0), teacher_coef_at_step(step, total, 0.5, 0.5))
+            want = max(teacher_coef_at_step(step, total, 0.5, 0.5), 0.1)
+            self.assertAlmostEqual(teacher_coef_at_step(step, total, 0.5, 0.5, 0.1), want, places=12)
+        self.assertEqual(teacher_coef_at_step(0, total, 0.5, 0.5, 0.1), 0.5)
+        self.assertEqual(teacher_coef_at_step(total, total, 0.5, 0.5, 0.1), 0.1)
+        self.assertEqual(teacher_coef_at_step(total, total, 0.5, 0.5, 2.0), 0.5)  # never above the start coef
+        self.assertEqual(teacher_coef_at_step(total, total, 0.0, 0.5, 0.1), 0.0)  # no teacher: still off
+
+    def test_teacher_floor_flag(self):
+        with mock.patch.dict(os.environ, {"POLYVISION_COMBAT_MODE": "1", "POLYVISION_ENGINE": "polybots"}):
+            self._teacher_floor_flag()
+
+    def _teacher_floor_flag(self):
+        from py_rl.cleanrl.cleanrl.ppo_batched import prepare
+
+        base = ["--scheduler", "ragged", "--num-envs", "8"]
+        _, opts = prepare(base)
+        self.assertNotIn("teacher_floor", opts)
+        _, opts = prepare(base + ["--teacher-floor", "0"])
+        self.assertNotIn("teacher_floor", opts)
+        _, opts = prepare(base + ["--teacher-floor", "0.1"])
+        self.assertEqual(opts["teacher_floor"], 0.1)
+        with self.assertRaises(SystemExit):
+            prepare(base + ["--teacher-floor", "-0.1"])
+        with self.assertRaises(SystemExit):
+            prepare(["--num-envs", "8", "--teacher-floor", "0.1"])  # lockstep
+
 
 class BuildArgsTest(unittest.TestCase):
     def test_accepts_checkpoint_anchor_refuses_kickstart(self):

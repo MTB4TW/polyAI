@@ -135,6 +135,7 @@ those techs from `UNUSED_TECH`.
 fine-tuning of a trained checkpoint: `cluster/run_combat_finetune.sh CHECKPOINT NAME` (shaping × 0 for 2M steps
 with a fresh critic; `cluster/combat_outcome_finetune.env`).
 | `POLYVISION_COMBAT_REWARD_TIMEOUT` | 0 | outcome reward on a turn-limit timeout (loss < timeout < win) |
+| `POLYVISION_COMBAT_REWARD_TIMEOUT_AS_LOSS` | unset | `1`: a timeout pays the `LOSS` weight (replaces `TIMEOUT`; the only way timeout may equal loss; CHANGELOG 227) |
 | `POLYVISION_COMBAT_REWARD_TERMINAL_POTENTIAL` | 1 | share of the final Φ paid at game end; 0 makes the shaping net ~0 per game |
 
 Each step's `info` reports `combat_outcome_reward`, `combat_shaping_reward` and `combat_potential`. The last

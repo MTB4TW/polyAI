@@ -62,6 +62,24 @@ class OraclePinTest(unittest.TestCase):
                                       "slot_machine.SlotEnv's generators, re-record the L1 traces, then update "
                                       f"ORACLE_SOURCE_SHA256 to {now}")
 
+    def test_reset_gen_redraws_a_refused_start_like_the_oracle(self):
+        """CHANGELOG 224: SlotEnv.reset_gen shares the oracle's attempt bound and refusal note."""
+        import inspect
+
+        saved = dict(os.environ)
+        os.environ.update(POLYVISION_COMBAT_MODE="1", POLYVISION_ENGINE="polybots")
+        try:
+            from pol_env.Tribes.py.batched import slot_machine as SM
+            cls = SM.slot_env_class()
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        for method in (cls.reset_gen, cls.__mro__[1].reset):
+            src = inspect.getsource(method)
+            self.assertIn("self.RESET_ATTEMPTS", src)
+            self.assertIn("self._note_refused_start(map_seed, attempt)", src)
+        self.assertEqual(cls.RESET_ATTEMPTS, 25)
+
 
 @unittest.skipUnless(RUN_JAVA and _engine_ok(), "needs engine_fast, the JVM and POLYVISION_RUN_JAVA_TESTS=1")
 class SlotMachineL1Test(unittest.TestCase):

@@ -5812,7 +5812,14 @@ class TribesGymWrapper(gym.Env):
                 raise ValueError(f"POLYVISION_COMBAT_REWARD_{name.upper()} must be finite, got {raw!r}")
         if weights["win"] <= 0 or weights["loss"] >= 0:
             raise ValueError("Combat reward needs win > 0 and loss < 0")
-        if not weights["loss"] < weights["timeout"] < weights["win"]:
+        # POLYVISION_COMBAT_REWARD_TIMEOUT_AS_LOSS=1 (opt-in, CHANGELOG 227): a timeout pays the loss weight (it replaces
+        # any POLYVISION_COMBAT_REWARD_TIMEOUT); the only case where timeout may equal loss. Unset: unchanged.
+        raw_tal = str(environ.get("POLYVISION_COMBAT_REWARD_TIMEOUT_AS_LOSS", "") or "").strip().lower()
+        if raw_tal not in ("", "0", "1", "false", "true", "no", "yes", "off", "on"):
+            raise ValueError(f"POLYVISION_COMBAT_REWARD_TIMEOUT_AS_LOSS must be 0 or 1, got {raw_tal!r}")
+        if raw_tal in ("1", "true", "yes", "on"):
+            weights["timeout"] = weights["loss"]
+        elif not weights["loss"] < weights["timeout"] < weights["win"]:
             raise ValueError("Combat reward needs loss < timeout < win")
         if not 0.0 <= weights["terminal_potential"] <= 1.0:
             raise ValueError("POLYVISION_COMBAT_REWARD_TERMINAL_POTENTIAL must be between 0 and 1")

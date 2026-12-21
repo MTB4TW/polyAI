@@ -110,6 +110,41 @@ class ShardCommandTest(unittest.TestCase):
         self.assertEqual(set_slots_shaping_scale(machine, 0.3), 5)
         self.assertEqual([s.scale for s in machine.slots], [0.3] * 5)
 
+    def test_resized_shard_keeps_the_scale(self):
+        # CHANGELOG 227: a size-curriculum resize rebuilds the slot envs (at 1.0); the trainer re-sends the scale only
+        # when it changes, so _resize_shard carries the old slots' scale over (1.0: nothing is sent)
+        from unittest import mock
+        saved = dict(os.environ)
+        try:
+            os.environ.update({"POLYVISION_COMBAT_MODE": "1", "POLYVISION_ENGINE": "polybots"})
+            from pol_env.Tribes.py.batched import scheduler as S
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
+        class _Env(_Slot):
+            def __init__(self, scale=1.0):
+                super().__init__()
+                self.reward = type("R", (), {"shaping_scale": scale})()
+                self.league = None
+
+            def set_shaping_scale(self, s):
+                self.reward.shaping_scale = s
+                return super().set_shaping_scale(s)
+
+        def machine(scale):
+            m = type("M", (), {})()
+            m.slots, m.G, m.stats = [_Env(scale) for _ in range(3)], 3, {}
+            return m
+
+        for old, want in ((0.4, [0.4] * 3), (1.0, [1.0] * 3)):
+            new = machine(1.0)
+            with mock.patch.object(S, "build_ragged_machine", return_value=(new, None)), \
+                    mock.patch.object(S, "_RaggedSlots", return_value=type("C", (), {"stats": {}})()):
+                got, _, _ = S._resize_shard(machine(old), None, 3, 0, {"board_size": 11}, 14, 1)
+            self.assertIs(got, new)
+            self.assertEqual([e.reward.shaping_scale for e in got.slots], want)
+
 
 class FlagTest(unittest.TestCase):
     def _prepare(self, extra, scheduler="ragged"):

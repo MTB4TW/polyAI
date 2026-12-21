@@ -65,7 +65,8 @@ in the learner on the minibatch the update already holds (run_ppo_update's ancho
 advantage filter drops are dropped from the anchor term too, and under --async-update it runs in the learner thread
 inside its device turn. coef follows --teacher-coef / --teacher-decay-frac (linear to 0) by step, like --anneal-lr:
 coef * max(0, 1 - (step before the rollout / total) / decay_frac), which is ppo.py's per-iteration schedule when every
-rollout has B rows and continues from the restored step after --resume. Logged as losses/anchor_kl and
+rollout has B rows and continues from the restored step after --resume. --teacher-floor F (ppo_batched, CHANGELOG 227;
+default 0 = unchanged): the coefficient never decays below min(F, coef) (recorded as training_teacher.floor). Logged as losses/anchor_kl and
 charts/teacher_coef (and anchor_kl= teacher_coef= at the end of the [RAGGED] line). Off: nothing changes.
 
 --track (opt-in, CHANGELOG 166; wandb_track.py): every TensorBoard scalar also goes to one W&B run per run folder
@@ -465,15 +466,20 @@ def update_rows_for(B_target: int, slots: int) -> int:
     return int(B_target) + int(slots)
 
 
-def teacher_coef_at_step(step: int, total_timesteps: int, coef: float, decay_frac: float) -> float:
+def teacher_coef_at_step(step: int, total_timesteps: int, coef: float, decay_frac: float,
+                         floor: float = 0.0) -> float:
     """--teacher checkpoint:PATH coefficient for the update of the rollout collected after `step` rows: linear from
-    `coef` to 0 at `decay_frac` of --total-timesteps (teacher_kickstart.teacher_coef_at by step, as --anneal-lr is)."""
+    `coef` to 0 at `decay_frac` of --total-timesteps (teacher_kickstart.teacher_coef_at by step, as --anneal-lr is).
+    `floor` (--teacher-floor, CHANGELOG 227; 0 = unchanged): the coefficient never decays below min(floor, coef)."""
     if coef <= 0:
         return 0.0
     if decay_frac <= 0:
         return float(coef)
     progress = float(step) / max(1, int(total_timesteps))
-    return float(coef) * max(0.0, 1.0 - progress / float(decay_frac))
+    value = float(coef) * max(0.0, 1.0 - progress / float(decay_frac))
+    if floor > 0.0:
+        value = max(value, min(float(floor), float(coef)))
+    return value
 
 
 def minibatch_size_for(B: int, num_minibatches: int) -> int:
@@ -619,13 +625,14 @@ def _any_size_mix_size_count() -> int:
     return len(AS.size_mix())
 
 
-def build_scheduler(args, opts, legal_trim: int):
+def build_scheduler(args, opts, legal_trim: int, curriculum_restore_dir=None):
     """(scheduler, encoder or None): RaggedScheduler over one in-process shard, or ShardedRaggedScheduler over
-    --shards processes."""
+    --shards processes. curriculum_restore_dir (the run folder on --resume): the size curriculum's saved state."""
     from pol_env.Tribes.py.batched.scheduler import RaggedScheduler, ShardedRaggedScheduler
     from pol_env.Tribes.py.size_curriculum import build_scheduler_with_curriculum
 
-    sched = build_scheduler_with_curriculum(args, opts, legal_trim, shard_spec(args, opts))  # sizecurr; None: off
+    sched = build_scheduler_with_curriculum(args, opts, legal_trim, shard_spec(args, opts),  # sizecurr; None: off
+                                            restore_dir=curriculum_restore_dir)
     if sched is not None:
         return sched, None
     S = int(opts.get("shards", 1) or 1)
@@ -974,6 +981,10 @@ def main(ppo_argv, opts):
         os.environ.pop(PRIVILEGED_OBS_ENV_VAR, None)
     print(f"[RAGGED] device={device} slots={G} rows_per_rollout={B_target} iterations={args.num_iterations} "
           f"opts={opts}", flush=True)
+    from pol_env.Tribes.py.combat_selfplay import resolve_pfsp_state_dir
+    pfsp_state_dir = resolve_pfsp_state_dir(run_dir)  # CHANGELOG 225 (opt-in): relative -> inside the run folder
+    if pfsp_state_dir:
+        print(f"[LEAGUE] PFSP win-rate table kept in {pfsp_state_dir}", flush=True)
     # POLYVISION_COMBAT_LEAGUE_MIX (CHANGELOG 161): before the shards are built; (None, None) without a mix
     league_mix, league_latest_dir = league_mix_setup(args, opts, run_dir)
     # league/* scalars whenever the league runs (as ppo.py), not only under a league mix (CHANGELOG 168)
@@ -989,7 +1000,8 @@ def main(ppo_argv, opts):
     lr_custom = lr_warmup > 0 or lr_floor > 0.0 or lr_scale != 1.0
 
     t0 = time.perf_counter()
-    sched, encoder = build_scheduler(args, opts, legal_trim)
+    # CHANGELOG 226: on --resume the size curriculum continues from <run dir>/size_curriculum.json (if it fits)
+    sched, encoder = build_scheduler(args, opts, legal_trim, run_dir if resume_state is not None else None)
     start_it, start_step = 0, 0
     reset_seed = args.seed
     if resume_state is not None:
@@ -1133,12 +1145,17 @@ def main(ppo_argv, opts):
     from py_rl.cleanrl.cleanrl.anchor_kl import anchor_path, load_anchor
     anchor_teacher = anchor_path(args.teacher)
     anchor_agent = None
+    teacher_floor = float(opts.get("teacher_floor", 0.0) or 0.0)  # --teacher-floor (CHANGELOG 227); 0: off
+    if teacher_floor > 0.0 and not anchor_teacher:
+        raise SystemExit("--teacher-floor needs --teacher checkpoint:PATH")
     if anchor_teacher:
         # --teacher checkpoint:PATH (CHANGELOG 160): ppo.py's sidecar record, then the frozen anchor (interface checked
         # against this run's). Its construction draws from torch's CPU generator: restored, so the run's RNG streams
         # are those of a run without the anchor (and a --resume restores them below anyway).
         meta["training_teacher"] = {"mode": "checkpoint", "path": anchor_teacher, "coef": float(args.teacher_coef),
                                     "decay_frac": float(args.teacher_decay_frac), "loss": "anchor_kl_v1"}
+        if teacher_floor > 0.0:  # CHANGELOG 227 (opt-in: the key exists only when given)
+            meta["training_teacher"]["floor"] = teacher_floor
         rng_cpu = torch.get_rng_state()
         anchor_agent = load_anchor(anchor_teacher, spaces, device, expected_meta=meta)
         torch.set_rng_state(rng_cpu)
@@ -1182,7 +1199,8 @@ def main(ppo_argv, opts):
                       f"({len(ids)} ids {min(ids)}..{max(ids)})", flush=True)
             meta["training_teacher"]["boost"] = groups[0] if len(groups) == 1 and boost_techs else {"groups": groups}
         print(f"[RAGGED] --teacher checkpoint:{anchor_teacher}: KL anchor coef={float(args.teacher_coef):g} "
-              f"decay_frac={float(args.teacher_decay_frac):g} (by step)", flush=True)
+              f"decay_frac={float(args.teacher_decay_frac):g} (by step)"
+              + (f" floor={teacher_floor:g}" if teacher_floor > 0.0 else ""), flush=True)
     # --human-bc-data (CHANGELOG 162): human positions loaded once, refused unless they match this run's interface
     # (None: off, nothing below changes). The update adds the BC term on a separate batch of human positions.
     from py_rl.cleanrl.cleanrl import human_bc_aux
@@ -1792,10 +1810,17 @@ def main(ppo_argv, opts):
     ep_len = np.zeros(G, dtype=np.int64)
     from py_rl.cleanrl.cleanrl import combat_metrics
     metrics = combat_metrics.CombatMetrics()  # ppo.py's per-game charts (CHANGELOG 168)
-    elo_log = combat_metrics.EloTracker.from_env()  # POLYVISION_ELO_ANCHORS: running Elo (CHANGELOG 179)
+    # POLYVISION_ELO_ANCHORS: running Elo (CHANGELOG 179); CHANGELOG 228 (opt-in): a league role's pool folder for
+    # POLYVISION_ELO_SNAPSHOT_ANCHORS, POLYVISION_ELO_WINDOW_STEPS, POLYVISION_ELO_DETAIL
+    elo_log = combat_metrics.EloTracker.from_env(
+        pool_dir=role_cfg.pool_dir if role_cfg is not None else None,
+        self_alias="main" if role_cfg is not None and role_cfg.role == "main" else None)  # self/ ckpt = pool main_N
     elo_path = os.path.join(run_dir, combat_metrics.ELO_WINDOW_FILE)
+    if elo_log is not None and (elo_log.snapshot_dir or elo_log.window_steps or elo_log.detail):
+        print(f"[ELO] snapshot anchors {elo_log.snapshot_dir or 'off'}, window steps {elo_log.window_steps or 'off'}, "
+              f"detail {'on' if elo_log.detail else 'off'} (CHANGELOG 228)", flush=True)
     if elo_log is not None and args.resume:  # continue the windows across a resume (CHANGELOG 180)
-        print(f"[ELO] resumed {elo_log.load(elo_path)} games from {elo_path}", flush=True)
+        print(f"[ELO] resumed {elo_log.load(elo_path, step=start_step)} games from {elo_path}", flush=True)
     wall_clock = combat_metrics.WallClock(os.path.join(run_dir, combat_metrics.WALL_CLOCK_FILE))  # CHANGELOG 223
     if args.resume:
         print(f"[TIME] resumed at {wall_clock.resume():.2f} wall hours", flush=True)
@@ -1830,6 +1855,9 @@ def main(ppo_argv, opts):
                 if pairing_persist is not None:  # CHANGELOG 200-204: main's table at this snapshot (a record)
                     pairing_persist.save_beside(p_, league_log.tracker.pairs, {"kind": "main", "step": int(step_k)})
                 print(f"[LEAGUE] main published {p_}", flush=True)
+                if elo_log is not None and elo_log.snapshot_dir:  # CHANGELOG 228: the snapshot's frozen rating
+                    print(f"[ELO] rating of {os.path.basename(p_)}: {elo_log.publish_rating(p_, step_k, 'main')}",
+                          flush=True)
                 while role_next_publish[0] <= step_k:
                     role_next_publish[0] += role_cfg.publish_every
             return
@@ -1855,6 +1883,9 @@ def main(ppo_argv, opts):
             pairing_persist.save_beside(p_, role_handback, {"kind": "vs_main", "role": role_cfg.role, "cycle": name})
             role_handback.rebase(PairingTable())
             role_handback.delta = None
+        if elo_log is not None and elo_log.snapshot_dir:  # CHANGELOG 228: the snapshot's frozen rating
+            print(f"[ELO] rating of {os.path.basename(p_)}: {elo_log.publish_rating(p_, step_k, role_cfg.role)}",
+                  flush=True)
         reset = role_cycle.after_publish(step_k, it_k, p_)
         msg = f"[LEAGUE] {role_cfg.role} published {p_} ({reason}: score {rate:.3f} over {games} games)"
         if reset:
@@ -1875,6 +1906,10 @@ def main(ppo_argv, opts):
             if fault is not None:  # --fault-recovery: the last-good copy predates the reset; the next update retakes it
                 fault.forget()
             msg += f"; reset to {src}, Adam state cleared"
+            if elo_log is not None and elo_log.snapshot_dir:  # CHANGELOG 228: rate only the new agent
+                elo_log.reset_windows()
+                elo_log.save(elo_path)
+                msg += "; Elo windows emptied"
             if role_cfg.reset_critic:
                 msg += f"; critic reset to the start ({n_vh} value-head tensors" + (
                     ", privileged critic" if role_critic_reset_path is not None else "") + ")"
@@ -1975,7 +2010,7 @@ def main(ppo_argv, opts):
         coef_now = 0.0
         if anchor_agent is not None:  # by step, from the step before this rollout (continues after --resume)
             coef_now = teacher_coef_at_step(global_step, int(args.total_timesteps), float(args.teacher_coef),
-                                            float(args.teacher_decay_frac))
+                                            float(args.teacher_decay_frac), teacher_floor)
         lr_now = None
         if role_cycle is not None:  # exploiter: warmup + decay to the floor inside each cycle (CHANGELOG 190)
             a.anneal_lr = False
@@ -2082,7 +2117,7 @@ def main(ppo_argv, opts):
         wall_hours = wall_clock.hours()
         writer.add_scalar("time/wall_hours", wall_hours, rollout_step)  # CHANGELOG 223
         wall_clock.save()
-        if elo_log is not None and elo_log.add(batch.final_infos):
+        if elo_log is not None and elo_log.add(batch.final_infos, step=rollout_step):
             elo_scalars = elo_log.scalars()
             for name, value in elo_scalars.items():
                 writer.add_scalar(name, value, rollout_step)

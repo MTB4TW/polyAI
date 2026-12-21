@@ -11,7 +11,8 @@ Formulas (11x11, 2 seats and the horizon POLYVISION_MAX_TURNS are the reference 
 - turn factor  t = max(1, game_turns / horizon)
 - seat factor  s(n) = max(1, n / 2)
 - learner decision cap  = round(MAX_DECISIONS * a * t)        (one learner's own turns do not lengthen with seats)
-- engine action limit   = round(ACTION_LIMIT * a * s(n) * t)  (it counts every seat's engine decisions)
+- engine action limit   = round(ACTION_LIMIT * a * s(n) * t)  (it counts every seat's engine decisions; the engine
+  refuses a limit above 10000: POLYVISION_ENGINE_ACTION_LIMIT_CLAMP=1 caps it there, CHANGELOG 224)
 - shaping weight w_k <- w_k * (121 / (W * H)) ** alpha for k in MAP_SCALED_SHAPING_TERMS (alpha = POLYVISION_AREA_SHAPING)
 - game turns: N, or "side" = max(horizon, round(horizon * side / 11)), or a table "11:20,16:30" (sizes not listed:
   the horizon), each at most GAME_TURNS_MAX.
@@ -32,6 +33,12 @@ from pol_env.Tribes.py import environment_contract as EC
 
 REFERENCE_AREA = 121.0  # 11 x 11
 REFERENCE_SEATS = 2
+# engine_fast refuses a game whose action limit is above this ("configuration outside the environment's scope", any
+# board side and seat count; probed on the installed build, Dec 20). With POLYVISION_ENGINE_ACTION_LIMIT_CLAMP=1
+# game_action_limit clamps the scaled limit to it (CHANGELOG 224; off by default: such games stay refused and reset
+# redraws the configuration).
+ENGINE_ACTION_LIMIT_MAX = 10000
+ENGINE_ACTION_LIMIT_CLAMP_ENV = "POLYVISION_ENGINE_ACTION_LIMIT_CLAMP"
 
 
 def area_factor(width: int, height: Optional[int] = None) -> float:
@@ -125,12 +132,18 @@ def apply_to_config(config, environ=None):
     return config
 
 
-def game_action_limit(config, n_seats: int) -> int:
+def game_action_limit(config, n_seats: int, environ=None) -> int:
     """The engine action limit of one game of `n_seats` seats: config.action_limit, or with
-    POLYVISION_SCALE_EPISODE_CAPS=1 the configured limit scaled by area, seats and game length."""
+    POLYVISION_SCALE_EPISODE_CAPS=1 the configured limit scaled by area, seats and game length; with
+    POLYVISION_ENGINE_ACTION_LIMIT_CLAMP=1 as well, at most ENGINE_ACTION_LIMIT_MAX (the engine refuses a larger one,
+    so without the clamp such a game is refused at reset and reset draws another configuration)."""
     if not getattr(config, "cap_base", ()):
         return int(config.action_limit)
-    return scaled_action_limit(config.cap_base[1], config.size, int(n_seats), turn_factor(config))
+    limit = scaled_action_limit(config.cap_base[1], config.size, int(n_seats), turn_factor(config))
+    environ = os.environ if environ is None else environ
+    if str(environ.get(ENGINE_ACTION_LIMIT_CLAMP_ENV, "") or "").strip() == "1":
+        limit = min(ENGINE_ACTION_LIMIT_MAX, limit)
+    return limit
 
 
 def turn_limit(config) -> int:
