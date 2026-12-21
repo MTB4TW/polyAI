@@ -2,7 +2,7 @@
 
 Games the bot `polyAI#7317` played online in *The Battle of Polytopia* (11x11 Drylands, Oumaji), built by `tools/bot_game_pages.py` from the bot's log. Live games, not an evaluation. Opponents are shown as letters, and games appear only after they end.
 
-**91 finished games: 31 wins, 60 losses.**
+**92 finished games: 32 wins, 60 losses.**
 
 ## Record by model
 
@@ -12,7 +12,7 @@ Games the bot `polyAI#7317` played online in *The Battle of Polytopia* (11x11 Dr
 | allfeat_1m | 1 | 0 | 1 | 0% | -1 |
 | allfeat_1m + f3 | 21 | 4 | 17 | 19% | +36 |
 | coach_s11_1500k + f3 | 47 | 19 | 28 | 40% | +105 |
-| coach_s11_1500k + f3 → lev_econ11_5002k + f3 | 1 | 1 | 0 | 100% | +27 |
+| coach_s11_1500k + f3 → lev_econ11_5002k + f3 | 2 | 2 | 0 | 100% | +27 |
 | coach_s11_1500k | 1 | 1 | 0 | 100% | +18 |
 | winter_B_250k + f3 | 2 | 0 | 2 | 0% | -6 |
 | lev_econ6_1001k + f3 | 1 | 1 | 0 | 100% | +29 |
@@ -25,6 +25,7 @@ Games the bot `polyAI#7317` played online in *The Battle of Polytopia* (11x11 Dr
 
 | Ended (Pacific) | Result | Opponent | Their tribe | Their Elo | Model | Bot Elo after | Turns |
 |---|---|---|---|---|---|---|---|
+| 2026-12-20 18:40 | [win](2026-12-04-55670669.md) | Opponent X | Zebasi | 1057 | coach_s11_1500k + f3 → lev_econ11_5002k + f3 | - | 5 |
 | 2026-12-17 21:47 | [loss](2026-12-17-956c6f9d.md) | Opponent AX | Tribe #16 | 1906 | lev_econ11_5002k + f3 | 1241 (-1) | 13 |
 | 2026-12-17 18:44 | [loss](2026-12-17-a02956e0.md) | Opponent AX | Hoodrick | 1905 | lev_econ11_5002k + f3 | 1242 (-1) | 21 |
 | 2026-12-17 14:54 | [loss](2026-12-17-3975feca.md) | Opponent AS | Tribe #17 | 1459 | lev_econ11_5002k + f3 | 1243 (-7) | 19 |
