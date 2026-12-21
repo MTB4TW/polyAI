@@ -677,3 +677,94 @@ def _elo_load(self, path: str, step=None) -> int:
 
 EloTracker.save = _elo_save
 EloTracker.load = _elo_load
+
+
+# --- CHANGELOG 229 (opt-in): Elo change per wall-clock hour ------------------------------------------------------------
+ELO_RATE_HOURS_ENV = "POLYVISION_ELO_RATE_HOURS"  # H > 0: log elo/per_hour (slope over the last H wall hours)
+ELO_RATE_FILE = "elo_rate.json"
+ELO_RATE_MIN_SPAN = 0.25  # hours of samples a rate needs (the trailing slope also needs H/4)
+ELO_RATE_MAX_SAMPLES = 20000
+
+
+class EloRate:
+    """How fast the training Elo moves with wall-clock time (CHANGELOG 229). Fed (time/wall_hours, elo/estimate) after
+    every Elo update; wall hours survive --resume (WallClock), and so do the samples (save/load, ELO_RATE_FILE).
+    Logs elo/per_hour: least-squares slope of the estimate over the last `hours` wall hours (needs >= 3 samples
+    spanning at least max(ELO_RATE_MIN_SPAN, hours/4)); elo/per_hour_since_start: (latest - first estimate) / hours
+    between them; elo/change_since_start. A diagnostic: the estimate itself is a windowed training-game MLE."""
+
+    def __init__(self, hours: float):
+        self.hours = float(hours)
+        self.samples: deque = deque(maxlen=ELO_RATE_MAX_SAMPLES)
+        self.first = None  # (hours, estimate) of the first sample ever (kept across resume and pruning)
+
+    @staticmethod
+    def from_env(environ=None) -> "EloRate | None":
+        try:
+            h = float((environ if environ is not None else os.environ).get(ELO_RATE_HOURS_ENV, "") or 0)
+        except ValueError:
+            return None
+        return EloRate(h) if h > 0 and math.isfinite(h) else None
+
+    def add(self, wall_hours: float, estimate: float) -> None:
+        h, e = float(wall_hours), float(estimate)
+        if not (math.isfinite(h) and math.isfinite(e)):
+            return
+        if self.samples and h < self.samples[-1][0]:  # a clock that went back (a lost wall_clock.json): start over
+            self.samples.clear()
+            self.first = None
+        if self.first is None:
+            self.first = (h, e)
+        self.samples.append((h, e))
+        while self.samples and self.samples[0][0] < h - self.hours:
+            self.samples.popleft()
+
+    def scalars(self) -> Dict[str, float]:
+        out: Dict[str, float] = {}
+        if not self.samples:
+            return out
+        h1, e1 = self.samples[-1]
+        if self.first is not None:
+            h0, e0 = self.first
+            out["elo/change_since_start"] = e1 - e0
+            if h1 - h0 >= ELO_RATE_MIN_SPAN:
+                out["elo/per_hour_since_start"] = (e1 - e0) / (h1 - h0)
+        xs = [s[0] for s in self.samples]
+        if len(xs) >= 3 and xs[-1] - xs[0] >= max(ELO_RATE_MIN_SPAN, self.hours / 4):
+            ys = [s[1] for s in self.samples]
+            mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+            sxx = sum((x - mx) ** 2 for x in xs)
+            if sxx > 0:
+                out["elo/per_hour"] = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
+        return out
+
+    def save(self, path: str) -> None:
+        """Atomic write of the samples and the first sample; never raises."""
+        import json
+
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"hours": self.hours, "first": self.first, "samples": [list(s) for s in self.samples]}, f)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def load(self, path: str) -> int:
+        """Refill from save()'s file; returns the samples loaded (0 if none or unreadable)."""
+        import json
+
+        try:
+            with open(path, encoding="utf-8") as f:
+                saved = json.load(f)
+            first = saved.get("first")
+            samples = [(float(h), float(e)) for h, e in saved.get("samples") or []]
+            first = (float(first[0]), float(first[1])) if first else None
+        except (OSError, ValueError, TypeError, AttributeError, IndexError):
+            return 0
+        self.first = first
+        for h, e in samples:
+            self.add(h, e)
+        if self.first is None and self.samples:
+            self.first = self.samples[0]
+        return len(samples)

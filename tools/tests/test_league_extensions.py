@@ -633,7 +633,8 @@ class LauncherEloV2Test(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     LL.parse_args(base + ["--elo-v2", "--elo-window-steps", "0"])
             self.assertEqual(off, off2)  # the window alone (without --elo-v2) changes nothing
-            new = ("POLYVISION_ELO_SNAPSHOT_ANCHORS", "POLYVISION_ELO_WINDOW_STEPS", "POLYVISION_ELO_DETAIL")
+            new = ("POLYVISION_ELO_SNAPSHOT_ANCHORS", "POLYVISION_ELO_WINDOW_STEPS", "POLYVISION_ELO_DETAIL",
+                   "POLYVISION_ELO_RATE_HOURS")
             self.assertEqual(sorted(r for r, _, _ in on), sorted(LR.ROLES))
             for (role, argv0, env0), (_, argv1, env1) in zip(off, on):
                 self.assertFalse([k for k in env0 if k in new])
@@ -645,3 +646,6 @@ class LauncherEloV2Test(unittest.TestCase):
                 t = EloTracker.from_env(env1)  # what the trainer reads back: the pool from POLYVISION_LEAGUE_ROOT
                 self.assertEqual(t.snapshot_dir, os.path.join(env1["POLYVISION_LEAGUE_ROOT"], "pool"))
                 self.assertEqual((t.window_steps, t.detail), (150000, True))
+                from py_rl.cleanrl.cleanrl.combat_metrics import EloRate
+                self.assertEqual(EloRate.from_env(env1).hours, 2.0)  # CHANGELOG 229
+                self.assertIsNone(EloRate.from_env(env0))

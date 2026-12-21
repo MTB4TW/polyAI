@@ -2,6 +2,28 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-Elo_Per_Wall_Hour-229] - (2026-12-21)
+
+**Elo change per wall-clock hour**
+
+Why: the live Elo charts (CHANGELOG 223) plot `elo/estimate` against `time/wall_hours`, but how fast the model is
+improving had to be read off the slope by eye.
+
+What (opt-in, default off; `combat_metrics.EloRate`, wired in ppo_ragged):
+- `POLYVISION_ELO_RATE_HOURS=H` (H > 0): after every Elo update the trainer records (`time/wall_hours`,
+  `elo/estimate`) and logs `elo/per_hour`, the least-squares slope of the estimate over the last H wall hours (needs at
+  least 3 samples spanning max(0.25, H/4) hours), `elo/per_hour_since_start` ((latest - first estimate) / the hours
+  between them, from 0.25 h) and `elo/change_since_start`. All are under `elo/`, so the live wall-clock run gets them.
+- The samples are saved in `<run dir>/elo_rate.json` (atomic) and reloaded on `--resume`; wall hours already survive a
+  resume (`WallClock`), so the rate continues across crash-restarts. A clock that goes backwards (a lost
+  `wall_clock.json`) starts the samples over. When an exploiter's weights reset after a publish and its Elo windows are
+  emptied (CHANGELOG 228), the rate starts over too.
+- `launch_league.py --elo-v2` sets `POLYVISION_ELO_RATE_HOURS=2`.
+- Diagnostic: the estimate is a windowed MLE over sampled training games, so the rate inherits its window lag.
+
+Tests: `tools/tests/test_elo_tracker.py` (off by default, slope over the window, since-start rate, pruning, clock
+reset, save/load), `tools/tests/test_league_extensions.py` (`--elo-v2` sets it).
+
 ## [Phase2-Elo_Snapshot_Anchors-228] - (2026-12-20)
 
 **Training Elo that updates often: rated pool snapshots as anchors, a step-bounded window, intervals and splits**

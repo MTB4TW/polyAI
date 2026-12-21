@@ -1821,6 +1821,12 @@ def main(ppo_argv, opts):
               f"detail {'on' if elo_log.detail else 'off'} (CHANGELOG 228)", flush=True)
     if elo_log is not None and args.resume:  # continue the windows across a resume (CHANGELOG 180)
         print(f"[ELO] resumed {elo_log.load(elo_path, step=start_step)} games from {elo_path}", flush=True)
+    elo_rate = combat_metrics.EloRate.from_env() if elo_log is not None else None  # CHANGELOG 229
+    elo_rate_path = os.path.join(run_dir, combat_metrics.ELO_RATE_FILE)
+    if elo_rate is not None:
+        n_rate = elo_rate.load(elo_rate_path) if args.resume else 0
+        print(f"[ELO] elo/per_hour over the last {elo_rate.hours:g} wall hours (CHANGELOG 229); resumed {n_rate} "
+              f"samples", flush=True)
     wall_clock = combat_metrics.WallClock(os.path.join(run_dir, combat_metrics.WALL_CLOCK_FILE))  # CHANGELOG 223
     if args.resume:
         print(f"[TIME] resumed at {wall_clock.resume():.2f} wall hours", flush=True)
@@ -1909,6 +1915,10 @@ def main(ppo_argv, opts):
             if elo_log is not None and elo_log.snapshot_dir:  # CHANGELOG 228: rate only the new agent
                 elo_log.reset_windows()
                 elo_log.save(elo_path)
+                if elo_rate is not None:  # CHANGELOG 229: the rate of the new agent only
+                    elo_rate.samples.clear()
+                    elo_rate.first = None
+                    elo_rate.save(elo_rate_path)
                 msg += "; Elo windows emptied"
             if role_cfg.reset_critic:
                 msg += f"; critic reset to the start ({n_vh} value-head tensors" + (
@@ -2119,6 +2129,10 @@ def main(ppo_argv, opts):
         wall_clock.save()
         if elo_log is not None and elo_log.add(batch.final_infos, step=rollout_step):
             elo_scalars = elo_log.scalars()
+            if elo_rate is not None and "elo/estimate" in elo_scalars:  # CHANGELOG 229
+                elo_rate.add(wall_hours, elo_scalars["elo/estimate"])
+                elo_scalars.update(elo_rate.scalars())
+                elo_rate.save(elo_rate_path)
             for name, value in elo_scalars.items():
                 writer.add_scalar(name, value, rollout_step)
             elo_log.save(elo_path)

@@ -41,6 +41,8 @@ League extensions (CHANGELOG 200-204; every option off by default, the commands 
   writes <snapshot>.elo.json with its elo/estimate when it publishes), over a window of the last --elo-window-steps
   steps (default 200000), with the detail scalars (POLYVISION_ELO_SNAPSHOT_ANCHORS=1, POLYVISION_ELO_WINDOW_STEPS,
   POLYVISION_ELO_DETAIL=1). The main exploiter, which never plays the champion, gets an estimate this way.
+  It also logs elo/per_hour, the Elo change per wall-clock hour over the last 2 hours (POLYVISION_ELO_RATE_HOURS=2,
+  CHANGELOG 229).
 Training seeds are 1,000,001 and up (one per role). --dry-run prints each command and its league settings and exits;
 otherwise each role starts in the background with its log in <root>/logs/<role>.log and its pid in <root>/pids.json.
 """
@@ -140,6 +142,7 @@ def league_extension_env(a, role: str) -> dict:
         env["POLYVISION_ELO_SNAPSHOT_ANCHORS"] = "1"
         env["POLYVISION_ELO_WINDOW_STEPS"] = str(int(getattr(a, "elo_window_steps", 200_000)))
         env["POLYVISION_ELO_DETAIL"] = "1"
+        env["POLYVISION_ELO_RATE_HOURS"] = "2"  # CHANGELOG 229: elo/per_hour over the last 2 wall hours
     return env
 
 

@@ -416,3 +416,63 @@ def test_reset_windows_forgets_the_old_agent(tmp_path):
     t2 = EloTracker({CHAMP: 1000.0}, snapshot_dir=pool)
     t2.load(str(tmp_path / "elo_window.json"), step=80)
     assert len(t2.snapshot_pairs()) == 6 and not t2.fixed_pairs()
+
+
+# --- CHANGELOG 229: Elo change per wall-clock hour --------------------------------------------------------------------
+def test_elo_rate_off_by_default_and_parses():
+    from py_rl.cleanrl.cleanrl.combat_metrics import EloRate
+
+    assert EloRate.from_env({}) is None
+    assert EloRate.from_env({"POLYVISION_ELO_RATE_HOURS": "0"}) is None
+    assert EloRate.from_env({"POLYVISION_ELO_RATE_HOURS": "x"}) is None
+    assert EloRate.from_env({"POLYVISION_ELO_RATE_HOURS": "2"}).hours == 2.0
+
+
+def test_elo_rate_slope_window_and_since_start():
+    from py_rl.cleanrl.cleanrl.combat_metrics import EloRate
+
+    r = EloRate(2.0)
+    r.add(0.0, 500.0)
+    assert "elo/per_hour" not in r.scalars() and r.scalars()["elo/change_since_start"] == 0.0
+    r.add(0.1, 510.0)
+    assert "elo/per_hour_since_start" not in r.scalars()  # under 0.25 h
+    for i in range(2, 41):  # 0.2 .. 4.0 h: +100 Elo/h for the first 2 h, then flat at 700
+        h = i / 10
+        r.add(h, 500.0 + 100.0 * min(h, 2.0))
+    s = r.scalars()
+    assert abs(s["elo/per_hour"]) < 1e-6  # the last 2 h are flat
+    assert abs(s["elo/per_hour_since_start"] - 50.0) < 1e-6 and s["elo/change_since_start"] == 200.0
+    assert r.samples[0][0] >= 2.0 - 1e-9  # pruned to the window
+    r2 = EloRate(10.0)
+    for i in range(0, 31):
+        r2.add(i / 10, 1000.0 + 30.0 * i / 10)
+    assert abs(r2.scalars()["elo/per_hour"] - 30.0) < 1e-6
+    r2.add(float("nan"), 1.0)
+    r2.add(3.1, float("nan"))
+    assert len(r2.samples) == 31
+
+
+def test_elo_rate_clock_going_back_starts_over():
+    from py_rl.cleanrl.cleanrl.combat_metrics import EloRate
+
+    r = EloRate(2.0)
+    for i in range(10):
+        r.add(5 + i / 10, 600.0 + i)
+    r.add(0.0, 400.0)
+    assert list(r.samples) == [(0.0, 400.0)] and r.first == (0.0, 400.0)
+
+
+def test_elo_rate_save_load_keeps_first_sample(tmp_path):
+    from py_rl.cleanrl.cleanrl.combat_metrics import EloRate
+
+    r = EloRate(1.0)
+    for i in range(30):
+        r.add(i / 10, 500.0 + 10.0 * i / 10)
+    path = str(tmp_path / "elo_rate.json")
+    r.save(path)
+    r2 = EloRate(1.0)
+    assert r2.load(path) == len(r.samples) and r2.first == (0.0, 500.0)
+    assert r2.scalars() == r.scalars()
+    assert EloRate(1.0).load(str(tmp_path / "missing.json")) == 0
+    (tmp_path / "bad.json").write_text("{")
+    assert EloRate(1.0).load(str(tmp_path / "bad.json")) == 0

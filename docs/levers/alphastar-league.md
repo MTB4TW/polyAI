@@ -40,6 +40,9 @@ checkpoints keep the init's interface (`+monuments_v1` for B_250k).
   `elo_split_games/*`. With snapshot anchors also `elo/estimate_fixed_only`, `elo/games_snapshots`,
   `elo/snapshots_rated`. `tools/league_backfill_elo.py` rates snapshots published before from a role's logged
   `elo/estimate` (TensorBoard events or a CSV / JSONL; `--dry-run`).
+  `POLYVISION_ELO_RATE_HOURS=H` (CHANGELOG 229): `elo/per_hour` (least-squares slope of `elo/estimate` against
+  `time/wall_hours` over the last H wall hours), `elo/per_hour_since_start` and `elo/change_since_start`; the samples
+  survive `--resume` (`elo_rate.json`). `--elo-v2` sets H = 2.
 - `polybots_env.PolybotsCombatEnv`: with a mix the champion joins the league as a PFSP member (`add_fixed_bot`) instead
   of its fixed share; `reset` plays it when the league picks it; `_end_info` records the champion's results and
   reports `combat_league_branch`. Without a mix the infos are the ones before.
