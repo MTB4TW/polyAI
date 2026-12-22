@@ -74,6 +74,14 @@ class CoefScheduleTest(unittest.TestCase):
             prepare(base + ["--teacher-floor", "-0.1"])
         with self.assertRaises(SystemExit):
             prepare(["--num-envs", "8", "--teacher-floor", "0.1"])  # lockstep
+        # the trainer's own --teacher must pass through, not be read as an abbreviation of --teacher-floor
+        teacher = ["--teacher", "checkpoint:/x.cleanrl_model", "--teacher-coef", "1.0"]
+        rest, opts = prepare(base + teacher + ["--teacher-floor", "0.1"])
+        self.assertEqual(opts["teacher_floor"], 0.1)
+        self.assertEqual(rest[rest.index("--teacher") + 1], "checkpoint:/x.cleanrl_model")
+        rest, opts = prepare(base + teacher)
+        self.assertNotIn("teacher_floor", opts)
+        self.assertIn("--teacher", rest)
 
 
 class BuildArgsTest(unittest.TestCase):

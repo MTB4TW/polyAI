@@ -120,7 +120,9 @@ OPTION_ENV = {
 
 
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(add_help=False)
+    # allow_abbrev=False: unknown flags pass through to the trainer, so a prefix must never match one of ours
+    # (--teacher checkpoint:X was read as --teacher-floor once that flag existed; CHANGELOG 230)
+    p = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     p.add_argument("--slots", type=int, default=None)
     p.add_argument("--shards", type=int, default=1)
     p.add_argument("--scheduler", default="lockstep")

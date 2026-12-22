@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented in this file.
 
+## [Fix-Batched_Flag_Abbrev-230] - (2026-12-21)
+
+**`--teacher` no longer read as `--teacher-floor`**
+
+Why: ppo_batched splits its own flags from the trainer's with `parse_known_args`, and argparse matches prefixes by
+default. Once CHANGELOG 227 added `--teacher-floor`, the trainer's `--teacher checkpoint:PATH` became an abbreviation
+of it ("invalid float value"). Every `--teacher` run through ppo_batched failed to start, and the resume loop
+restarted it again and again.
+
+What: the batched parser is built with `allow_abbrev=False`, so only exact batched flags are taken and everything else
+passes to the trainer unchanged. No behaviour change for exact flags; no contract change. Test:
+test_ragged_anchor `test_teacher_floor_flag` (`--teacher` passes through with and without `--teacher-floor`).
+
 ## [Phase2-Elo_Per_Wall_Hour-229] - (2026-12-21)
 
 **Elo change per wall-clock hour**
