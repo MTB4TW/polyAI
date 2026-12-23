@@ -74,6 +74,16 @@ Settings (environment variables, read by the wrapper in combat mode):
                                               _HANDBACK_WEIGHT (default 0.5) per game, newest _HANDBACK_MAX (4) files.
                                               Default off
   POLYVISION_LEAGUE_PAIRING_RELOAD_EVERY      games between checks of the two files above (default 20)
+  POLYVISION_COMBAT_LEAGUE_HISTORY            with a role (CHANGELOG 231): "pool" makes the learner's own historical
+                                              players its PUBLISHED league snapshots, POLYVISION_LEAGUE_ROOT/pool/
+                                              <prefix>_*.cleanrl_model (main_*, mexp_c*, lexp_c*), plus the ANCESTOR,
+                                              instead of every model_checkpoint_* in SELF_DIR: AlphaStar's Historical
+                                              players with parent == this agent. Used by the PFSP pool, verification
+                                              and the self-play curriculum; SELF_DIR still holds 'latest'. Unset
+                                              (default): SELF_DIR checkpoints, as before
+  POLYVISION_LEAGUE_EXPLOITER_PFSP_WEIGHTING  league_exploiter only (CHANGELOG 231): its PFSP weighting, "squared"
+                                              (default, (1 - x)^PFSP_POWER), "variance" x(1 - x) or "linear" 1 - x.
+                                              Other roles ignore it
 
 League mix (POLYVISION_COMBAT_LEAGUE_MIX="SELF,PFSP,VERIFY"; AlphaStar's main agent, one draw u ~ U(0,1) per game):
 - u < PFSP: PFSP branch. "All historical players" = every own checkpoint in SELF_DIR (not capped by MAX_SELF or
@@ -347,6 +357,14 @@ LEAGUE_PAIRING_ENV_VAR = "POLYVISION_LEAGUE_PAIRING"
 TARGET_FALLBACK_THRESHOLD = 0.1  # AlphaStar MainExploiter: play the main agent while the win rate is > 0.1
 EXPLOITER_VERIFY_THRESHOLD = 0.3  # AlphaStar MainPlayer._verification_branch: exploiters while min rate < 0.3
 _POOL_STEP = re.compile(r"_c?(\d+)\.cleanrl_model$")
+# CHANGELOG 231: own history from the league pool (POLYVISION_COMBAT_LEAGUE_HISTORY=pool)
+LEAGUE_HISTORY_ENV_VAR = "POLYVISION_COMBAT_LEAGUE_HISTORY"
+LEAGUE_HISTORY_MODES = ("pool",)
+LEAGUE_ROOT_ENV_VAR = "POLYVISION_LEAGUE_ROOT"
+# the published snapshot names of each role (py_rl/cleanrl/cleanrl/league_roles.py ROLE_PREFIX; a test keeps them equal)
+LEAGUE_ROLE_PREFIX = {"main": "main", "main_exploiter": "mexp", "league_exploiter": "lexp"}
+LEAGUE_EXPLOITER_WEIGHTING_ENV_VAR = "POLYVISION_LEAGUE_EXPLOITER_PFSP_WEIGHTING"
+PFSP_WEIGHTINGS = ("squared", "variance", "linear")
 
 
 def league_role(environ=None) -> Optional[str]:
@@ -1314,6 +1332,31 @@ class CombatLeague:
                                  f"POLYVISION_COMBAT_LEAGUE_SCRIPTED={scripted!r} (a Tribes Java opponent)")
             if self.simple_prob > 0.0:
                 self.fixed_bots[SIMPLE_KEY] = None
+        # CHANGELOG 231 (both default off): own history from the league pool; the league exploiter's PFSP weighting
+        self.history_glob: Optional[str] = None
+        history = str(environ.get(LEAGUE_HISTORY_ENV_VAR, "") or "").strip().lower()
+        if history:
+            if history not in LEAGUE_HISTORY_MODES:
+                raise ValueError(f"{LEAGUE_HISTORY_ENV_VAR}={history!r}: expected one of {LEAGUE_HISTORY_MODES}")
+            root = str(environ.get(LEAGUE_ROOT_ENV_VAR, "") or "").strip()
+            if self.role is None or not root:
+                raise ValueError(f"{LEAGUE_HISTORY_ENV_VAR}={history} needs {LEAGUE_ROLE_ENV_VAR} and {LEAGUE_ROOT_ENV_VAR}")
+            self.history_glob = os.path.join(os.path.abspath(root), "pool",
+                                             f"{LEAGUE_ROLE_PREFIX[self.role]}_*.cleanrl_model")
+        self.pfsp_weighting = "squared"
+        weighting = str(environ.get(LEAGUE_EXPLOITER_WEIGHTING_ENV_VAR, "") or "").strip().lower()
+        if weighting:
+            if weighting not in PFSP_WEIGHTINGS:
+                raise ValueError(f"{LEAGUE_EXPLOITER_WEIGHTING_ENV_VAR}={weighting!r}: expected one of {PFSP_WEIGHTINGS}")
+            if self.role == "league_exploiter":
+                self.pfsp_weighting = weighting
+        if self.history_glob or self.pfsp_weighting != "squared":
+            key = ("cl231", self.role, self.history_glob, self.pfsp_weighting)
+            if key not in _ANNOUNCED:
+                _ANNOUNCED.add(key)
+                print(f"[LEAGUE] {self.role}: own history "
+                      f"{'= ancestor + ' + self.history_glob if self.history_glob else 'from SELF_DIR checkpoints'}; "
+                      f"PFSP weighting {self.pfsp_weighting} (CHANGELOG 231)", flush=True)
 
     @property
     def scoring(self) -> bool:
@@ -1376,10 +1419,14 @@ class CombatLeague:
 
     def own_history(self) -> List[str]:
         """The learner's own historical snapshots, oldest first (absolute paths): the ANCESTOR, then its
-        model_checkpoint_<step> files in self_dir ordered by step (not mtime: a resume rewrites mtimes)."""
+        model_checkpoint_<step> files in self_dir ordered by step (not mtime: a resume rewrites mtimes). With
+        POLYVISION_COMBAT_LEAGUE_HISTORY=pool (CHANGELOG 231) its published pool snapshots instead, by the step /
+        cycle in the name."""
         out = []
         if self.ancestor and self._sidecar_ok(self.ancestor):
             out.append(self.ancestor)
+        if self.history_glob:
+            return out + [p for p in self._glob_sorted(self.history_glob) if p not in out]
         if self.self_dir:
             own = []
             for p in glob.glob(os.path.join(self.self_dir, "model_checkpoint_*.cleanrl_model")):
@@ -1393,8 +1440,10 @@ class CombatLeague:
     def mix_candidates(self) -> List[str]:
         """All historical players: own history (uncapped, or cap_own_history with MIX_MAX_SELF), GLOB snapshots,
         then the fixed bots' keys."""
-        out = cap_own_history(self.own_history(), self.mix_max_self)
-        seen = set(out)
+        own = self.own_history()
+        out = cap_own_history(own, self.mix_max_self)
+        # with HISTORY=pool the GLOB (pool/*) also matches the own snapshots: the ones the cap dropped stay out
+        seen = set(own) if self.history_glob else set(out)
         for pattern in self.globs:
             for p in sorted(glob.glob(pattern)):
                 p = os.path.abspath(p)
@@ -1445,7 +1494,7 @@ class CombatLeague:
 
     def _pfsp_branch(self, wrapper, branch: str = "pfsp"):
         while self.pool:
-            probs = pfsp_probs([self.win_rate(k) for k in self.pool], "squared", self.power)
+            probs = pfsp_probs([self.win_rate(k) for k in self.pool], self.pfsp_weighting, self.power)
             key = self.pool[int(self.rng.choice(len(self.pool), p=probs))]
             self.last_branch = branch
             if key in self.fixed_bots:
@@ -1503,7 +1552,8 @@ class CombatLeague:
     def _choose_role(self, wrapper):
         """Exploiter matchmaking (AlphaStar MainExploiter / LeagueExploiter.get_match)."""
         if self.role == "league_exploiter":
-            return self._pfsp_branch(wrapper)  # squared PFSP over the pool (GLOB) plus the fixed bots
+            # squared PFSP (or POLYVISION_LEAGUE_EXPLOITER_PFSP_WEIGHTING) over the pool (GLOB) plus the fixed bots
+            return self._pfsp_branch(wrapper)
         # main exploiter: the main agent's latest weights while we win > 0.1 of the games against it; otherwise
         # variance PFSP over its past snapshots (non-absorbing: each fallback game forgets the oldest result)
         if len(self.target_results) >= MIN_LATEST_GAMES and self.target_win_rate() <= TARGET_FALLBACK_THRESHOLD:

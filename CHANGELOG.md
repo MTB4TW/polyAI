@@ -2,6 +2,36 @@
 
 All notable changes to this project are documented in this file.
 
+## [Phase2-League_Pool_History-231] - (2026-12-23)
+
+**AlphaStar historical players for the league roles; variance PFSP for the league exploiter**
+
+Why: in stage 2 of allfeat_v1 (diagnostic, live training numbers) main's Elo stayed flat (about 530-560) for 1.5M
+steps while both exploiters' frozen copies beat it (main scores 0.19 against mexp_c0 and lexp_c0). Main's "own
+history" was every `model_checkpoint_*` in its run folder (89 by 2.1M, written every 25k steps): ~13 of them (after
+the MIX_MAX_SELF=8 cap) sat in the PFSP pool next to the 8 published `pool/main_*` copies of the same agent, so the
+two exploiter snapshots were 2 of ~25 members. AlphaStar's Historical players are only the snapshots each agent
+publishes. The league exploiter, with squared PFSP at power 4, spent 68% of its games against the champion, which it
+beats 9% of the time.
+
+What (both opt-in, default off; `combat_selfplay.CombatLeague`):
+- `POLYVISION_COMBAT_LEAGUE_HISTORY=pool` (needs `POLYVISION_LEAGUE_ROLE` and `POLYVISION_LEAGUE_ROOT`): a role's own
+  history is the ANCESTOR plus its published snapshots `<root>/pool/<prefix>_*.cleanrl_model` (main_*, mexp_c*,
+  lexp_c*, ordered by the step / cycle in the name) instead of its SELF_DIR checkpoints. This feeds the PFSP pool,
+  main's forgetting check (verification) and the self-play curriculum; `latest` still comes from SELF_DIR. With
+  MIX_MAX_SELF the own snapshots the cap drops are also kept out of the GLOB part of the pool (pool/* matches them).
+- `POLYVISION_LEAGUE_EXPLOITER_PFSP_WEIGHTING=squared|variance|linear`: the league exploiter's PFSP weighting
+  (default squared, unchanged). Other roles ignore it, so it can go through `launch_league.py --set-env`.
+- Nothing changes what a checkpoint sees or does (matchmaking only): no contract bump.
+
+Use (stage 2b of allfeat_v1): `--set-env POLYVISION_COMBAT_LEAGUE_HISTORY=pool --set-env
+POLYVISION_LEAGUE_EXPLOITER_PFSP_WEIGHTING=variance`, with `POLYVISION_COMBAT_LEAGUE_PFSP_POWER=2` (AlphaStar) and
+`POLYVISION_COMBAT_LEAGUE_MIX_MAX_SELF=0` (AlphaStar keeps every historical player).
+
+Tests: `tools/tests/test_league_history_pool.py` (default unchanged, main / exploiter history from the pool, cap not
+undone by the GLOB, verification over pool history, errors, prefixes equal league_roles', the weighting read only by
+the league exploiter and playing an unbeatable bot less).
+
 ## [Fix-Batched_Flag_Abbrev-230] - (2026-12-21)
 
 **`--teacher` no longer read as `--teacher-floor`**
