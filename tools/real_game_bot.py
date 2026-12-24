@@ -778,6 +778,42 @@ class RealGameBot:
                     status=status)
         return True
 
+    def check_missing(self, listed, read_state, capture: bool = True, now: Optional[float] = None) -> None:
+        """Games we played (this run or earlier runs in the log) that have no result yet and that the backend's game
+        list shows neither open nor ended. A game can leave the list without an ended row (Dec 19: a 2-player game
+        after its third skipped turn), so its end was never reported. Each such game's state is read (by id, as the
+        ended path does), captured, and its end reported from it (report_end: who won and why). A state that shows no
+        end, or that cannot be read, is said and logged once per run (game_missing) and read again after
+        MISSING_RECHECK_SECONDS. Never raises: the client would reconnect the account."""
+        if self.account_id is None:
+            return
+        now = time.time() if now is None else float(now)
+        checked = self.__dict__.setdefault("_missing_checked", {})
+        noted = self.__dict__.setdefault("_missing_noted", set())
+        listed = {str(g) for g in listed}
+        for gid in sorted(str(g) for g in self.seen - self.reported):
+            if gid in listed or now - checked.get(gid, float("-inf")) < MISSING_RECHECK_SECONDS:
+                continue
+            checked[gid] = now
+            detail = {}
+            try:
+                state = read_state(gid)
+                if capture:
+                    self.capture_state(gid, state)
+                if self.report_end(gid, state):
+                    continue
+                detail = {"status": getattr(self.game, "status", None)}
+            except Exception as e:  # noqa: BLE001
+                detail = {"error": type(e).__name__}
+            if gid in noted:
+                continue
+            noted.add(gid)
+            why = (f"its state could not be read ({detail['error']})" if "error" in detail
+                   else f"its last state shows no end (status {detail.get('status')})")
+            self.say(f"{self.tag(gid)} not in the game list any more and {why}: no result yet "
+                     f"(checked again every {MISSING_RECHECK_SECONDS // 60} minutes)")
+            self.record(gid, "game_missing", **detail)
+
     def claim_win(self, game_id: str):
         """A game we won that the server still lists as open: send EndMatch, as the app does when the winner sees the
         victory screen. After some resignations the backend keeps the game in its final turn (no DateEnded) until
@@ -1101,6 +1137,7 @@ END_MATCH_COMMAND = 22  # engine_fast's command kind for EndMatch (batch/src/lib
 FINAL_TURN_PHASE = 3  # the game's current_state while it waits for EndMatch (4 once ended)
 END_TURN_COMMAND = 15  # engine_fast's command kind for EndTurn; the server ends a timed-out turn with it
 TIMEOUT_GRACE_SECONDS = 120  # past an opponent's deadline and time bank before the bot ends their turn
+MISSING_RECHECK_SECONDS = 3600  # a game of ours missing from the game list: its state is read at most this often
 
 
 def end_match_command(rules_version: int, seat: int) -> bytes:
@@ -2532,6 +2569,7 @@ def main(argv=None):
         finally:
             del a.call
         bot.playing = set(playing)
+        listed = set(playing) | set(ended)  # the whole list (pass_games below may keep only the urgent games)
         if player is not None:
             for gid in ended:
                 player.forget(gid)
@@ -2572,6 +2610,10 @@ def main(argv=None):
                     bot.say(f"{bot.tag(gid)} GAME OVER (could not read the final state: {type(e).__name__})")
                     bot.record(gid, "game_over", result="unknown", error=type(e).__name__)
                     bot.reported.add(gid)
+        # only after a real list (a failed fetch would make every game missing), and not while a game is on a short
+        # clock (each missing game costs a state download)
+        if captured.get("rows") is not None and not urgent:
+            bot.check_missing(listed, lambda gid: client.state(a, gid), capture=not args.no_capture)
         return playing, ended
 
     client.games = games
