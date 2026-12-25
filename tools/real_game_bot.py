@@ -200,6 +200,9 @@ class RealGameBot:
         self.seen: set = set()      # games we played (this run, or earlier runs from the log): their end is reported
         self.reported: set = set()  # games whose end was logged
         self.claimed: set = set()   # games we won that were still open: EndMatch sent (said once per run)
+        self.their_clock: Dict[str, tuple] = {}  # game -> (the opponent's turn deadline as epoch seconds, their
+        #                                         time bank in seconds, the time limit), while the list shows one
+        self.timeouts: set = set()  # (game, command index) of timed-out opponent turns ended (said once)
         self._summarised: set = set()  # (game, ended): its game-list entry is logged when first seen and when it ends
         self.rating: Optional[int] = None  # the bot's multiplayer Elo, as the game list last showed it
         self.clock: Dict[str, tuple] = {}  # game -> (our turn's deadline as epoch seconds or None, our time bank
@@ -316,6 +319,9 @@ class RealGameBot:
                 continue
             facts = summary_facts(row, self.account_id)
             self.clock[gid] = summary_clock(row, self.account_id)
+            if not hasattr(self, "their_clock"):
+                self.their_clock = {}
+            self.their_clock[gid] = summary_their_clock(row, self.account_id)
             if not facts.get("ended"):
                 self._check_playable(gid, row, facts)
                 owner, deadline = summary_turn(row, self.account_id)
@@ -772,6 +778,42 @@ class RealGameBot:
                     status=status)
         return True
 
+    def check_missing(self, listed, read_state, capture: bool = True, now: Optional[float] = None) -> None:
+        """Games we played (this run or earlier runs in the log) that have no result yet and that the backend's game
+        list shows neither open nor ended. A game can leave the list without an ended row (Dec 19: a 2-player game
+        after its third skipped turn), so its end was never reported. Each such game's state is read (by id, as the
+        ended path does), captured, and its end reported from it (report_end: who won and why). A state that shows no
+        end, or that cannot be read, is said and logged once per run (game_missing) and read again after
+        MISSING_RECHECK_SECONDS. Never raises: the client would reconnect the account."""
+        if self.account_id is None:
+            return
+        now = time.time() if now is None else float(now)
+        checked = self.__dict__.setdefault("_missing_checked", {})
+        noted = self.__dict__.setdefault("_missing_noted", set())
+        listed = {str(g) for g in listed}
+        for gid in sorted(str(g) for g in self.seen - self.reported):
+            if gid in listed or now - checked.get(gid, float("-inf")) < MISSING_RECHECK_SECONDS:
+                continue
+            checked[gid] = now
+            detail = {}
+            try:
+                state = read_state(gid)
+                if capture:
+                    self.capture_state(gid, state)
+                if self.report_end(gid, state):
+                    continue
+                detail = {"status": getattr(self.game, "status", None)}
+            except Exception as e:  # noqa: BLE001
+                detail = {"error": type(e).__name__}
+            if gid in noted:
+                continue
+            noted.add(gid)
+            why = (f"its state could not be read ({detail['error']})" if "error" in detail
+                   else f"its last state shows no end (status {detail.get('status')})")
+            self.say(f"{self.tag(gid)} not in the game list any more and {why}: no result yet "
+                     f"(checked again every {MISSING_RECHECK_SECONDS // 60} minutes)")
+            self.record(gid, "game_missing", **detail)
+
     def claim_win(self, game_id: str):
         """A game we won that the server still lists as open: send EndMatch, as the app does when the winner sees the
         victory screen. After some resignations the backend keeps the game in its final turn (no DateEnded) until
@@ -800,6 +842,102 @@ class RealGameBot:
         if self.dry_run:
             return None
         return end_match_command(int(self.ef.RULES), self.seat_id), self.commands
+
+    def timeout_move(self, game_id: str, state: bytes):
+        """The opponent's turn is over their deadline and time bank (by TIMEOUT_GRACE_SECONDS, from the game list):
+        end it as the server ends a timed-out turn (timed_out_command), or EndMatch if the game is in its final
+        turn. Said and logged once per state; the client's journal never sends the same command twice for one
+        state, and a command the backend refuses leaves the game as it was. None otherwise (or in a dry run)."""
+        game_id = str(game_id)
+        clock = (getattr(self, "their_clock", None) or {}).get(game_id)
+        if not clock or clock[0] is None:
+            return None
+        deadline, bank, _, holder = clock
+        over = time.time() - (deadline + float(bank or 0.0))
+        if over < TIMEOUT_GRACE_SECONDS:
+            return None
+        # games to kick a timed-out opponent in: game id prefixes (8+ characters), one per line, in kick_games.txt
+        # beside the log, or in POLYAI_KICK_GAMES (comma separated)
+        wanted = os.environ.get("POLYAI_KICK_GAMES", "").replace(",", "\n")
+        if getattr(self, "log_path", None) is not None:
+            try:
+                wanted += "\n" + Path(self.log_path).with_name("kick_games.txt").read_text()
+            except OSError:
+                pass
+        lines = [k.strip() for k in wanted.split("\n") if len(k.strip().split(":")[0]) >= 8]
+        hits = [k for k in lines if game_id.startswith(k.split(":")[0])]
+        kick, stamp_self = bool(hits), any(k.endswith(":self") for k in hits)
+        if not kick and os.environ.get("POLYAI_END_TIMED_OUT_TURNS") != "1":
+            return None  # off: the backend refused an EndTurn sent for a timed-out opponent (Dec 16, RuntimeError)
+        found = timed_out_command(state, holder, getattr(self, "account_id", None), kick=kick, stamp_self=stamp_self)
+        if found is None:
+            return None
+        command, index, what = found
+        if not hasattr(self, "timeouts"):
+            self.timeouts = set()
+        if (game_id, index) not in self.timeouts:
+            self.timeouts.add((game_id, index))
+            self.say(f"{self.tag(game_id)} the opponent ran out of time ({_duration(over)} past their deadline): "
+                     f"{what}" + ("  (dry run: not sent)" if self.dry_run else ""))
+            self.record(game_id, "opponent_timeout", action=what, index=index, overdue_seconds=round(over),
+                        dry_run=self.dry_run)
+        if self.dry_run:
+            return None
+        return command, index
+
+    def skip_timed_out(self, account, playing, read_state):
+        """Skip the turn of an opponent past their deadline and time bank (by TIMEOUT_GRACE_SECONDS, from the game
+        list), as a player does in the app (the player's timer, then Skip turn): the backend's SkipTurn call with the
+        game, its current turn and IsAutoSkip false, not a game command (the backend refuses an EndTurn or a Resign
+        sent for another player). Only when the game's player to move is the account whose deadline passed (never us,
+        Nature or a computer player) and the game is being played. Tried once per state, said and logged; a refusal
+        is caught here (no reconnect). Off with POLYAI_SKIP_TIMED_OUT=0."""
+        if os.environ.get("POLYAI_SKIP_TIMED_OUT", "1") == "0" or self.account_id is None:
+            return
+        import hashlib
+        tried = self.__dict__.setdefault("_skips_tried", set())
+        only = None  # skip_games.txt beside the log (game id prefixes, one per line): only those games
+        if getattr(self, "log_path", None) is not None:
+            try:
+                only = [k.strip() for k in Path(self.log_path).with_name("skip_games.txt").read_text().split() if k.strip()]
+            except OSError:
+                only = None
+        for gid in list(playing):
+            gid = str(gid)
+            if only is not None and not any(gid.startswith(k) for k in only):
+                continue
+            clock = (getattr(self, "their_clock", None) or {}).get(gid)
+            if not clock or clock[0] is None or gid in self.unplayable:
+                continue
+            deadline, bank, _, holder = clock
+            over = time.time() - (deadline + float(bank or 0.0))
+            if over < TIMEOUT_GRACE_SECONDS:
+                continue
+            try:
+                state = read_state(gid)
+            except Exception:  # noqa: BLE001
+                continue
+            key = (gid, hashlib.sha256(state).hexdigest())
+            if key in tried:
+                continue
+            tried.add(key)
+            found = timed_out_command(state, holder, self.account_id)
+            if found is None or "EndMatch" in found[2]:
+                continue
+            from tools.human_games import binfmt
+            turn = int(binfmt.read_blob(bytes(state), True).state.current_turn)
+            try:
+                # UserId: the player skipped (without it the backend answers "User not participating in game")
+                skip_turn_call(account.hub, [{"GameId": gid, "UserId": holder, "TurnNumber": turn, "IsAutoSkip": False}])
+            except Exception as e:  # noqa: BLE001
+                self.say(f"{self.tag(gid)} the opponent ran out of time ({_duration(over)} past their deadline): "
+                         f"Skip turn refused ({type(e).__name__}: {str(e)[:60]})")
+                self.record(gid, "opponent_skip", ok=False, turn=turn, overdue_seconds=round(over),
+                            error=f"{type(e).__name__}: {str(e)[:120]}")
+                continue
+            self.say(f"{self.tag(gid)} the opponent ran out of time ({_duration(over)} past their deadline): "
+                     f"skipped their turn {turn}")
+            self.record(gid, "opponent_skip", ok=True, turn=turn, overdue_seconds=round(over))
 
     def _turn_summary(self, game_id: str, g: GameSeat, turn):
         from tools import arena_bot as ab
@@ -942,7 +1080,8 @@ class RealGameBot:
             self.note_turn(game_id, "ours" if index is not None else "theirs")  # the game list does not say
         if index is None:
             self.report_end(game_id)  # the opponent resigned or the game otherwise ended (said once)
-            return self.claim_win(game_id)  # None unless we won and the server still lists the game as open
+            # None unless we won and the server still lists the game as open, or the opponent ran out of time
+            return self.claim_win(game_id) or self.timeout_move(game_id, state)
         g = self.games.get(game_id)
         # polybots-client never calls again for a state it already answered (its journal), and after a dropped
         # ("stale") command the next state may hold the same command count: only a dry run, which answers
@@ -996,6 +1135,9 @@ LIVE_TURN_GUESS_SECONDS = 60.0  # a live turn's time left when the game list doe
 F3_FIRST_GUESS_SECONDS = 10.0  # a search decision's cost before the game has timed one
 END_MATCH_COMMAND = 22  # engine_fast's command kind for EndMatch (batch/src/lib.rs); the final turn's first move
 FINAL_TURN_PHASE = 3  # the game's current_state while it waits for EndMatch (4 once ended)
+END_TURN_COMMAND = 15  # engine_fast's command kind for EndTurn; the server ends a timed-out turn with it
+TIMEOUT_GRACE_SECONDS = 120  # past an opponent's deadline and time bank before the bot ends their turn
+MISSING_RECHECK_SECONDS = 3600  # a game of ours missing from the game list: its state is read at most this often
 
 
 def end_match_command(rules_version: int, seat: int) -> bytes:
@@ -1288,6 +1430,99 @@ def summary_clock(row, me: Optional[str]) -> tuple:
         if str(_field(p, "userId")) == me:
             return _epoch(_field(p, "dateCurrentTurnDeadline")), _seconds(_field(p, "timeBank")), _field(row, "timeLimit")
     return None, 0.0, _field(row, "timeLimit")
+
+
+def skip_turn_call(hub, arguments: list):
+    """The backend's SkipTurn (what the app's Skip turn button sends) through the client's hub connection.
+    polybots-client's invoke allows only the calls the client makes itself, so this one (approved by Kevin, Dec 16)
+    is framed and awaited as that invoke does (same message, same 20 s reply wait). Raises RuntimeError when the
+    backend refuses it."""
+    hub.sequence += 1
+    invocation = str(hub.sequence)
+    hub.send({"type": 1, "invocationId": invocation, "target": "SkipTurn", "arguments": arguments})
+    deadline = time.monotonic() + 20
+    while True:
+        msg = hub.receive(deadline)
+        if msg.get("type") == 3 and msg.get("invocationId") == invocation:
+            if "error" in msg:
+                raise RuntimeError(f"hub error: {str(msg.get('error'))[:120]}")
+            result = msg.get("result")
+            ok = next((v for k, v in result.items() if k.lower() == "success"), None) if isinstance(result, dict) else None
+            if ok is not True:
+                raise RuntimeError(f"backend refused: {json.dumps(result)[:160]}")
+            return result
+        if msg.get("type") == 7:
+            raise RuntimeError("server closed the hub connection")
+        if msg.get("type") == 1:
+            hub.activity_pending = True
+
+
+def summary_their_clock(row, me: Optional[str]) -> Optional[tuple]:
+    """(the opponent's turn deadline as epoch seconds, their time bank in seconds, the time limit, their account id)
+    from a game-list entry while another player holds the turn's deadline, else None."""
+    me = me or BOT_ACCOUNT_ID
+    for p in _field(row, "participators") or []:
+        deadline = _epoch(_field(p, "dateCurrentTurnDeadline"))
+        if deadline is not None and str(_field(p, "userId")) != me:
+            return deadline, _seconds(_field(p, "timeBank")), _field(row, "timeLimit"), str(_field(p, "userId"))
+    return None
+
+
+def _account_key(text) -> str:
+    """An account id compared without case, dashes or braces."""
+    return "".join(ch for ch in str(text or "").lower() if ch not in "-{} ")
+
+
+RESIGN_COMMAND = 35  # Resign: the resigning player, the kicker (0: the server), kicked (a timed-out player removed)
+
+
+def timed_out_command(state: bytes, holder: str, me: Optional[str] = None, kick: bool = False,
+                      stamp_self: bool = False) -> Optional[tuple]:
+    """For a game whose player to move has run out of time: (the command that ends their turn, the index it is
+    sent with, what it does), or None. The command is the one the server itself writes when a live game's player
+    runs out of time (the logs of our games: EndTurn stamped with that player, three of them and the player is
+    kicked): EndTurn while the game goes on, EndMatch in its final turn (the game is decided and waits for it).
+    Every command carries the player to move, not the sender. The state is read with the game-state reader of
+    tools/human_games (no engine needed). Only when the player to move is the account `holder` whose deadline the
+    game list showed as passed: the list is fetched once a pass and the state later, so the turn may have moved on
+    to us or to another player meanwhile. None also for a state it cannot read to its end, a computer player or
+    Nature to move (the server plays those), us to move, or a status other than playing (2) or final turn (3)."""
+    from tools.human_games import binfmt
+    try:
+        blob = binfmt.read_blob(bytes(state), True)
+    except Exception:  # noqa: BLE001
+        return None
+    if not blob.exact:
+        return None
+    st = blob.state
+    try:
+        mover = st.players[int(st.current_player_index)]
+    except (IndexError, TypeError, ValueError):
+        return None
+    account = _account_key(getattr(mover, "account", ""))
+    if (mover.id == binfmt.NATURE or mover.auto_play or not account or account != _account_key(holder)
+            or account == _account_key(me or BOT_ACCOUNT_ID)):
+        return None
+    code = getattr(st, "status_code", -1)
+    if kick and code == 2:
+        ours = [p.id for p in st.players if _account_key(getattr(p, "account", "")) == _account_key(me or BOT_ACCOUNT_ID)]
+        if len(ours) != 1:
+            return None
+        import struct
+        version = struct.unpack("<i", bytes(state[:4]))[0]
+        # as the server's own kick in our logs (Resign stamped with the kicked player, who is to move), kicker = us
+        stamp = int(ours[0]) if stamp_self else int(mover.id)  # ":self" in the kick list: stamped with us instead
+        command = struct.pack("<iHBBB?", version, RESIGN_COMMAND, stamp, int(mover.id), int(ours[0]), True)
+        return command, len(blob.commands), "kicking them (Resign, kicked" + (", stamped with us)" if stamp_self else ")")
+    if code == 2:
+        kind, what = END_TURN_COMMAND, "ending their turn"
+    elif code == 3:
+        kind, what = END_MATCH_COMMAND, "ending the game (EndMatch)"
+    else:
+        return None
+    import struct
+    version = struct.unpack("<i", bytes(state[:4]))[0]
+    return struct.pack("<iHB", version, kind, int(mover.id)), len(blob.commands), what
 
 
 def summary_turn(row, me: Optional[str]) -> tuple:
@@ -1718,6 +1953,10 @@ WORKER_RESPAWNS = 3  # a worker that dies is started again this many times; afte
 ERROR_RETRIES = 3  # a decision that failed (not an unreadable state) is asked again this many times for one state
 URGENT_WAIT_SECONDS = 2.0  # a game on a short clock waits this long in the same pass for its worker's move
 WORKER_CRASHES_PER_STATE = 2  # workers that may die on one state before that state is given up
+WORKER_IDLE_SECONDS = 300.0  # --max-workers: a worker whose games all sat this long with nothing to think is stopped
+SCALE_CHECK_SECONDS = 5.0  # --max-workers: how often decide looks for idle workers to stop
+SCALE_MIN_CPU_LIMIT = 50  # --max-workers: no new worker while macOS limits the CPU below this (pmset -g therm)
+SCALE_MAX_LOAD = 0.75  # --max-workers: no new worker while the 1-minute load average is above this share of the CPUs
 WORKER_HUNG_SECONDS = 900.0  # a worker silent this long on one decision is stopped (searches take seconds to ~2 min)
 
 
@@ -1733,7 +1972,8 @@ class ParallelPlayer:
     `ready` is set when a worker answers, to wake the client's wait for server activity."""
 
     def __init__(self, bot: "RealGameBot", workers: int, model_path: Path, dry_run: bool, f3: bool,
-                 unit_safety: bool = False):
+                 unit_safety: bool = False, max_workers: Optional[int] = None,
+                 idle_seconds: float = WORKER_IDLE_SECONDS, scale_guard: bool = True):
         import multiprocessing as mp
         import threading
         self.bot, self.ready = bot, threading.Event()
@@ -1755,6 +1995,14 @@ class ParallelPlayer:
         self.sent_at: Dict[str, float] = {}  # game -> when its pending state went to its worker
         self.announced = False
         self.stopping = False
+        # auto-scaling (--max-workers above --workers): workers 0..n-1 always stay; more start while games wait for
+        # a free worker, and a worker above n stops once its games have had nothing to think about for idle_seconds
+        self.min_workers, self.max_workers = n, max(n, int(max_workers or n))
+        self.idle_seconds, self.scale_guard = float(idle_seconds), bool(scale_guard)
+        self.last_work: Dict[str, float] = {}  # game -> when a state of it last went to, or came back from, a worker
+        self.idle_since: list = [time.monotonic()] * n  # worker -> when it last finished a decision
+        self.retired: list = [False] * n  # worker slot stopped for being idle (reused by the next new worker)
+        self._next_scale, self._guard_cache = 0.0, (0.0, True, "")
         try:
             for k in range(n):
                 self._spawn(k)
@@ -1843,10 +2091,13 @@ class ParallelPlayer:
                 if msg[0] == "ready":
                     with self.lock:
                         self.up[k] = True
-                        everyone = all(self.up)
+                        live = [j for j, c in enumerate(self.conns) if c is not None]
+                        everyone = all(self.up[j] for j in live)
                     if everyone and not self.announced:
                         self.announced = True
-                        self.bot.say(f"{len(self.up)} workers ready: games think in parallel")
+                        self.bot.say(f"{len(live)} workers ready: games think in parallel")
+                    elif self.announced:
+                        self.bot.say(f"worker {k + 1} ready ({len(live)} running)")
                     self.ready.set()
                     continue
                 _, game_id, digest, move, our_turn, records, error, kind = msg
@@ -1871,6 +2122,11 @@ class ParallelPlayer:
                 with self.lock:
                     self.busy[k] = None
                     self.sent_at.pop(game_id, None)
+                    now = time.monotonic()
+                    if hasattr(self, "idle_since") and k < len(self.idle_since):
+                        self.idle_since[k] = now
+                    if hasattr(self, "last_work"):
+                        self.last_work[game_id] = now
                     if our_turn is not None:
                         self.bot.our_turn[game_id] = our_turn
                     if error is not None:
@@ -1893,7 +2149,7 @@ class ParallelPlayer:
         k = self.assigned.get(game_id)
         if k is None or self.conns[k] is None:
             free = [j for j in range(len(self.conns))
-                    if self.up[j] and self.busy[j] is None and j not in avoid]
+                    if self.conns[j] is not None and self.up[j] and self.busy[j] is None and j not in avoid]
             if not free:
                 return None
             load = [sum(1 for v in self.assigned.values() if v == j) for j in range(len(self.conns))]
@@ -1930,7 +2186,12 @@ class ParallelPlayer:
                 if isinstance(e, ValueError):
                     raise
                 raise ValueError(f"{type(e).__name__}: {e}"[:300]) from e
+        timeout_move = getattr(self.bot, "timeout_move", None)  # the opponent ran out of time: no worker needed
+        timed_out = timeout_move(game_id, state) if timeout_move is not None else None
+        if timed_out is not None:
+            return timed_out
         self._check_hung()
+        self._retire_idle()
         urgent = self.bot.urgent()
         with self.lock:
             answer = self._answer(game_id, digest)
@@ -1941,7 +2202,10 @@ class ParallelPlayer:
                 if game_id not in urgent and k is not None and k in hot:
                     return None  # its worker holds a game on a short clock: wait until that turn is done
                 k = self._worker_for(game_id, set() if game_id in urgent else hot)
+                if k is not None and self.busy[k] not in (None, game_id) and self.up[k]:
+                    k = self._move_to_free_worker(game_id, k, hot)  # its worker is busy: an empty worker takes it
                 if k is None or self.busy[k] is not None or not self.up[k]:
+                    self._grow(game_id)  # every worker is busy or starting: maybe start one more
                     return None  # its worker is thinking for another game, or still starting
                 conn = self.conns[k]
                 try:
@@ -1955,6 +2219,8 @@ class ParallelPlayer:
                     self.busy[k] = game_id
                     self.pending[game_id] = (digest, state)
                     self.sent_at[game_id] = time.monotonic()
+                    if hasattr(self, "last_work"):
+                        self.last_work[game_id] = self.sent_at[game_id]
                     self.results.pop(game_id, None)
             else:
                 sent = None
@@ -1985,6 +2251,142 @@ class ParallelPlayer:
                 self.results.pop(game_id, None)  # asked again on the next pass
         raise ValueError(f"{kind}: {error}" + (f" (trying again, {n}/{ERROR_RETRIES})" if n < ERROR_RETRIES else
                                                 " (given up for this state)"))
+
+    # ---- auto-scaling (--max-workers) ----------------------------------------------------------------------
+
+    def _scaling(self) -> bool:
+        return getattr(self, "max_workers", 0) > getattr(self, "min_workers", 0)
+
+    def _live(self) -> list:
+        return [j for j, c in enumerate(self.conns) if c is not None]
+
+    def _guard(self) -> tuple:
+        """(may a new worker start, why not): the Mac is not throttled and the load leaves room. Cached for 60 s."""
+        if not getattr(self, "scale_guard", True):
+            return True, ""
+        t, ok, why = self._guard_cache
+        now = time.monotonic()
+        if now - t < 60.0 and t > 0:
+            return ok, why
+        ok, why = True, ""
+        try:
+            load = os.getloadavg()[0]
+            cpus = os.cpu_count() or 1
+            if load > SCALE_MAX_LOAD * cpus:
+                ok, why = False, f"load {load:.1f} on {cpus} CPUs"
+        except OSError:
+            pass
+        if ok and sys.platform == "darwin":
+            import subprocess
+            try:
+                out = subprocess.run(["pmset", "-g", "therm"], capture_output=True, text=True, timeout=5).stdout
+                for line in out.splitlines():
+                    if "CPU_Speed_Limit" in line:
+                        limit = int(line.split("=")[-1].strip())
+                        if limit < SCALE_MIN_CPU_LIMIT:
+                            ok, why = False, f"the Mac is throttled (CPU_Speed_Limit {limit})"
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+        self._guard_cache = (now, ok, why)
+        return ok, why
+
+    def _grow(self, game_id: str):
+        """A game has a state to think about and no worker is free: start one more worker, up to --max-workers, one
+        at a time (a new worker takes about half a minute), unless the Mac is throttled or busy. Under the lock."""
+        if not self._scaling() or self.stopping:
+            return
+        live = self._live()
+        if len(live) >= self.max_workers or any(not self.up[j] for j in live):
+            return  # at the cap, or a worker is still starting
+        ok, why = self._guard()
+        if not ok:
+            if getattr(self, "_said_guard", "") != why:
+                self._said_guard = why
+                self.bot.say(f"games are waiting for a worker but no new worker starts: {why}")
+            return
+        self._said_guard = ""
+        k = next((j for j, c in enumerate(self.conns) if c is None and self.retired[j]), None)
+        if k is None:
+            k = len(self.conns)
+            for lst, v in ((self.conns, None), (self.procs, None), (self.busy, None), (self.up, False),
+                           (self.respawns, 0), (self.idle_since, time.monotonic()), (self.retired, False)):
+                lst.append(v)
+        self.retired[k], self.respawns[k], self.idle_since[k] = False, 0, time.monotonic()
+        try:
+            self._spawn(k)
+        except Exception as e:  # noqa: BLE001
+            self.retired[k] = True
+            self.bot.say(f"could not start another worker ({type(e).__name__})")
+            return
+        self.bot.say(f"starting worker {k + 1} ({len(live) + 1} of at most {self.max_workers}): "
+                     f"game {str(game_id)[:8]} is waiting for a free worker")
+
+    def _move_to_free_worker(self, game_id: str, k: int, hot: set) -> int:
+        """The game's worker is thinking for another game: if a running worker holds no game at all, give this game
+        to it (it starts without its search memory). Under the lock. Returns the worker the game now has."""
+        if not self._scaling():
+            return k
+        held = set(self.assigned.values())
+        empty = [j for j in self._live() if self.up[j] and self.busy[j] is None and j not in held and j not in hot]
+        if not empty:
+            return k
+        j = empty[0]
+        self.assigned[game_id] = j
+        try:
+            self.conns[k].send(("forget", game_id))  # the old worker drops the game's seat
+        except (OSError, EOFError, ValueError, AttributeError):
+            pass
+        return j
+
+    def _retire_idle(self):
+        """Stop workers above --workers whose games have all had nothing to think about for idle_seconds: waiting
+        on an opponent who is not moving, or a game the bot cannot move. Their games go to another worker when they
+        get a new state (without their search memory). Checked every SCALE_CHECK_SECONDS."""
+        if not self._scaling():
+            return
+        now = time.monotonic()
+        if now < self._next_scale:
+            return
+        self._next_scale = now + SCALE_CHECK_SECONDS
+        stopped = []
+        with self.lock:
+            live = self._live()
+            for k in sorted(live, reverse=True):  # the newest first; workers 0..min-1 always stay
+                if len(live) - len(stopped) <= self.min_workers:
+                    break
+                if k < self.min_workers or not self.up[k] or self.busy[k] is not None:
+                    continue
+                games = [g for g, j in self.assigned.items() if j == k]
+                if any(g in self.pending for g in games):
+                    continue
+                last = max([self.idle_since[k]] + [self.last_work.get(g, 0.0) for g in games])
+                if now - last < self.idle_seconds:
+                    continue
+                for g in games:
+                    del self.assigned[g]
+                conn, proc = self.conns[k], self.procs[k]
+                self.conns[k], self.procs[k], self.up[k], self.busy[k] = None, None, False, None
+                self.retired[k] = True
+                stopped.append((k, conn, proc, len(games)))
+            if stopped:
+                self.changed.notify_all()
+        for k, conn, proc, n_games in stopped:
+            try:
+                conn.send(("stop",))
+            except (OSError, EOFError, ValueError):
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+            if proc is not None:
+                import threading
+                threading.Thread(target=lambda p=proc: (p.join(timeout=5), p.is_alive() and p.terminate()),
+                                 daemon=True).start()
+            left = len(self._live())
+            self.bot.say(f"worker {k + 1} stopped: nothing to think about for {self.idle_seconds / 60:.0f} min"
+                         f"{f' ({n_games} waiting game(s) move to another worker when they need one)' if n_games else ''}"
+                         f"; {left} running")
 
     def _check_hung(self):
         """A worker that has not answered for WORKER_HUNG_SECONDS is stopped (it counts as a death on that state)."""
@@ -2051,11 +2453,23 @@ def main(argv=None):
     p.add_argument("--workers", type=int, default=4, help="games think in parallel in this many worker processes "
                                                           "(about 2 GB each); 0 thinks in the main loop, one game "
                                                           "after another")
+    p.add_argument("--max-workers", type=int, default=None,
+                   help="auto-scale: start more workers (up to this many) while games wait for a free one, and stop "
+                        "the extra ones again once their games have had nothing to think about for "
+                        "--worker-idle-minutes (opponent not moving, or a game the bot cannot move); --workers is "
+                        "the minimum. No new worker while the Mac is throttled or the load is high")
+    p.add_argument("--worker-idle-minutes", type=float, default=WORKER_IDLE_SECONDS / 60,
+                   help="auto-scale: stop an extra worker after this long with nothing to think about")
+    p.add_argument("--no-scale-guard", action="store_true",
+                   help="auto-scale: start workers even while the Mac is throttled or the load is high")
     p.add_argument("--unit-safety", action="store_true",
                    help="veto moves onto tiles where the enemy units the bot can see could kill the unit next turn, "
                         "unless they gain something (tools/unit_safety.py; own view only; off by default)")
     args = p.parse_args(argv)
     from polybots_client import client  # pip install a clone of polybots-client
+    from tools.polybots_retry import install_client as install_retries
+
+    install_retries(say=lambda line: print(line, flush=True))  # one failed request no longer ends the session
 
     bot = RealGameBot(args.model_path, args.account_id, args.dry_run, args.f3, args.log, unit_safety=args.unit_safety)
     bot.say(f"bot ready: {bot.model_path.name}{' with f3 search' if args.f3 else ''}"
@@ -2120,6 +2534,10 @@ def main(argv=None):
                 return stamp + f"{bot.tag(ev.get('game'))} {self.STATUS.get(status, 'problem: ' + status)}"
             if kind == "connection_error":
                 return stamp + f"connection problem ({ev.get('error_type')}); reconnecting"
+            if kind == "retry":  # tools/polybots_retry.py: one request failed and is tried again
+                status = f" {ev.get('status')}" if ev.get("status") else ""
+                return (stamp + f"server hiccup on {ev.get('op')} ({ev.get('error_type')}{status}); "
+                        f"retry {ev.get('attempt')} in {ev.get('wait_s')} s")
             return line
 
         def flush(self):
@@ -2151,6 +2569,7 @@ def main(argv=None):
         finally:
             del a.call
         bot.playing = set(playing)
+        listed = set(playing) | set(ended)  # the whole list (pass_games below may keep only the urgent games)
         if player is not None:
             for gid in ended:
                 player.forget(gid)
@@ -2174,7 +2593,9 @@ def main(argv=None):
             urgent = bot.urgent()  # the games on a short clock first
             playing = pass_games(playing, urgent)
         except Exception:  # noqa: BLE001
-            pass
+            urgent = {}
+        if not urgent and not args.dry_run:
+            bot.skip_timed_out(a, playing, lambda gid: client.state(a, gid))
         for gid in ended:
             if gid in bot.seen and gid not in bot.reported and bot.account_id is not None:
                 try:
@@ -2189,6 +2610,10 @@ def main(argv=None):
                     bot.say(f"{bot.tag(gid)} GAME OVER (could not read the final state: {type(e).__name__})")
                     bot.record(gid, "game_over", result="unknown", error=type(e).__name__)
                     bot.reported.add(gid)
+        # only after a real list (a failed fetch would make every game missing), and not while a game is on a short
+        # clock (each missing game costs a state download)
+        if captured.get("rows") is not None and not urgent:
+            bot.check_missing(listed, lambda gid: client.state(a, gid), capture=not args.no_capture)
         return playing, ended
 
     client.games = games
@@ -2243,8 +2668,12 @@ def main(argv=None):
                     raise
                 raise ValueError(f"{type(e).__name__}: {e}"[:300]) from e
         if player is None:  # started once the account id is known (the workers find the bot's seat with it)
-            player = ParallelPlayer(bot, args.workers, bot.model_path, args.dry_run, args.f3, args.unit_safety)
-            bot.say(f"starting {args.workers} workers (about half a minute)")
+            scaling = args.max_workers is not None and args.max_workers > args.workers
+            extra = (dict(max_workers=args.max_workers, idle_seconds=args.worker_idle_minutes * 60,
+                          scale_guard=not args.no_scale_guard) if scaling else {})
+            player = ParallelPlayer(bot, args.workers, bot.model_path, args.dry_run, args.f3, args.unit_safety, **extra)
+            scale = f", more as games need them, up to {args.max_workers}" if scaling else ""
+            bot.say(f"starting {args.workers} workers{scale} (about half a minute)")
         return player.decide(game_id, state)
 
     try:

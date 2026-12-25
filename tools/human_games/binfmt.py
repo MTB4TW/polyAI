@@ -124,6 +124,7 @@ class Player:
     resigned_at_command: int
     wiped_at_command: int
     resigned_turn: int
+    account: str = ""  # the player's account id as the server writes it ("" for Nature and computer players)
 
     @property
     def tribe_name(self) -> str:
@@ -154,6 +155,7 @@ class State:
     tile_improvement: List[int] = field(repr=False, default_factory=list)
     tile_resource: List[int] = field(repr=False, default_factory=list)
     tile_terrain: List[int] = field(repr=False, default_factory=list)
+    status_code: int = -1  # the status byte as written (status names 1, 3 and 4; anything else reads as Started)
 
 
 @dataclass
@@ -197,7 +199,8 @@ def read_game_state(r: Reader) -> State:
     current_turn = r.u32()
     current_player_index = r.u8()
     r.u32()  # current unit id
-    status = GAME_STATUS.get(r.u8(), "Started")
+    status_code = r.u8()
+    status = GAME_STATUS.get(status_code, "Started")
     seed = r.i32()
     turn_limit = r.i32()
     r.i32()  # score limit
@@ -264,7 +267,8 @@ def read_game_state(r: Reader) -> State:
     players: List[Player] = []
     for _ in range(r.u16()):
         pid = r.u8()
-        r.string(), r.string()  # name, account (not kept)
+        r.string()  # name (not kept)
+        account = r.string()
         auto_play = r.bool()
         start_tile = r.wc()
         tribe = r.u16()
@@ -303,10 +307,10 @@ def read_game_state(r: Reader) -> State:
         if version >= 0x79:
             r.u8()  # climate
         players.append(Player(pid, tribe, auto_play, start_tile, currency, score, cities, tech, kills, casualties,
-                              killer_id, killed_turn, resigned_at, wiped_at, resigned_turn))
+                              killer_id, killed_turn, resigned_at, wiped_at, resigned_turn, account))
     return State(version, current_command, current_turn, current_player_index, status, seed, turn_limit,
                  win_by_capital, base_game_mode, rules_game_mode, map_size_setting, map_preset, w, h, players,
-                 units, owners, capitals, imps, resources, terrains)
+                 units, owners, capitals, imps, resources, terrains, status_code)
 
 
 def _read_command(r: Reader) -> Command:
