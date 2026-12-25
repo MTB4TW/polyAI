@@ -2,7 +2,7 @@
 
 Games the bot `polyAI#7317` played online in *The Battle of Polytopia* (11x11 Drylands, Oumaji), built by `tools/bot_game_pages.py` from the bot's log. Live games, not an evaluation. Opponents are shown as letters, and games appear only after they end.
 
-**98 finished games: 35 wins, 63 losses.**
+**99 finished games: 36 wins, 63 losses.**
 
 ## Record by model
 
@@ -17,7 +17,7 @@ Games the bot `polyAI#7317` played online in *The Battle of Polytopia* (11x11 Dr
 | winter_B_250k + f3 | 2 | 0 | 2 | 0% | -6 |
 | lev_econ6_1001k + f3 | 1 | 1 | 0 | 100% | +29 |
 | lev_econ7_1001k + f3 | 4 | 0 | 4 | 0% | -12 |
-| lev_econ11_5002k + f3 | 15 | 6 | 9 | 40% | +19 |
+| lev_econ11_5002k + f3 | 16 | 7 | 9 | 44% | +41 |
 
 ![Bot Elo by model](charts/elo.svg)
 
@@ -25,6 +25,7 @@ Games the bot `polyAI#7317` played online in *The Battle of Polytopia* (11x11 Dr
 
 | Ended (Pacific) | Result | Opponent | Their tribe | Their Elo | Model | Bot Elo after | Turns |
 |---|---|---|---|---|---|---|---|
+| 2026-12-25 10:26 | [win](2026-12-25-01164f9b.md) | Opponent BA | Vengir | 1387 | lev_econ11_5002k + f3 | 1284 (+22) | 11 |
 | 2026-12-25 08:33 | [loss](2026-12-25-9c8e982c.md) | Opponent BA | Vengir | 1337 | lev_econ11_5002k + f3 | 1262 (-13) | 12 |
 | 2026-12-25 06:57 | [loss](2026-12-25-01dd3ac1.md) | Opponent BA | Vengir | 1322 | lev_econ11_5002k + f3 | 1275 (-15) | 8 |
 | 2026-12-24 12:57 | [win](2026-12-18-d3755983.md) | Opponent AT | Tribe #3 | 1471 | lev_econ11_5002k + f3 | - | 7 |
